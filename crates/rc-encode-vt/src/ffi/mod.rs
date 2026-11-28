@@ -547,26 +547,39 @@ pub(crate) fn pixel_buffer_dimensions(ptr: *mut c_void) -> (u32, u32) {
 }
 
 /// 按帧率计算异步流水线编码在途帧上限（与 `HostPipeline` 对齐）：
-/// - `<= 120fps`：严格 2 帧（铁律 1，避免 Pipe4 在 60/120fps 下延迟翻倍而无吞吐收益）；
-/// - `121..=240fps`：3 帧；
+/// - `<= 144fps`：严格 2 帧（铁律 1，避免 60/120/144fps 在途排队 3 帧拉高端到端延迟）；
+/// - `145..=240fps`：3 帧；
 /// - `> 240fps`：4 帧（240/380fps 高刷极限吞吐）。
 pub(crate) const fn pipelined_in_flight_limit(fps: u32) -> usize {
     if fps > 240 {
         4
-    } else if fps > 120 {
+    } else if fps > 144 {
         3
     } else {
         2
     }
 }
 
-/// 异步流水线单帧提交元数据：保活 SCK `resource_guard` 直到回调输出提取/丢弃。
+/// 异步流水线单帧提交元数据：保活 SCK `resource_guard` 直到回调输出提取/丢弃或超时淘汰。
 struct InFlightMeta {
     submit_id: usize,
     token: u64,
     frame_ts: u32,
     started: Instant,
+    deadline: Instant,
     _resource_guard: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+/// 若在途队首帧已超过编码预算截止时间，则将其原子弹出交由上层记超时并补发 IDR。
+fn pop_expired_in_flight_front(
+    in_flight: &mut VecDeque<InFlightMeta>,
+    now: Instant,
+) -> Option<InFlightMeta> {
+    if in_flight.front().is_some_and(|m| now >= m.deadline) {
+        in_flight.pop_front()
+    } else {
+        None
+    }
 }
 
 /// 异步流水线单帧输出。
@@ -605,8 +618,10 @@ pub(crate) struct CompressionSession {
     timescale: i32,
     /// 当前会话是否为 HEVC 编码。
     is_hevc: bool,
-    /// 最近一次生效的 `AverageBitRate`（用于决定升码率时先放宽 `DataRateLimits`、降码率时先降 `AverageBitRate`）。
+    /// 最近一次生效的 `AverageBitRate`。
     last_bitrate_bps: u32,
+    /// 最近一次生效的硬峰值上限基准 `ceiling_bps`（`DataRateLimits` 始终锚定峰值天花板，不被内容自适应短时衰减收紧）。
+    last_ceiling_bps: u32,
     /// 非连续 `CMBlockBuffer` 时的可复用提取暂存区（常规连续缓冲走零拷贝切片）。
     extract_scratch: Vec<u8>,
 }
@@ -745,6 +760,7 @@ impl CompressionSession {
             timescale,
             is_hevc,
             last_bitrate_bps: params.bitrate_bps,
+            last_ceiling_bps: params.bitrate_bps,
             extract_scratch: Vec::new(),
         };
 
@@ -915,27 +931,47 @@ impl CompressionSession {
         let _ = self.set_value_status(VtKey::DataRateLimits, &*arr);
     }
 
-    /// 动态调整目标码率（自适应码率入口）。
+    /// 仅更新平均目标码率 `AverageBitRate`，保持 `DataRateLimits` 峰值天花板不变（供内容自适应局部降码率使用，
+    /// 避免滚动/IDR 突刺被收紧的 `DataRateLimits` 压出阻塞等待）。
+    pub(crate) fn set_average_bitrate_only(&mut self, bps: u32) -> Result<(), String> {
+        self.set_number(
+            VtKey::AverageBitRate,
+            CFNumber::new_i64(bps as i64),
+            " (set_average_bitrate_only)",
+        )?;
+        self.last_bitrate_bps = bps;
+        Ok(())
+    }
+
+    /// 动态调整目标码率与外部 `ceiling_bps` 对应的硬峰值上限（自适应码率与外部 BWE 入口）。
     ///
-    /// 升码率时先放宽 `DataRateLimits` 再抬高 `AverageBitRate`，降码率时先降 `AverageBitRate` 再收紧
-    /// `DataRateLimits`，避免出现瞬态 `AverageBitRate > DataRateLimits` 倒挂。
-    pub(crate) fn set_bitrate(&mut self, bps: u32) -> Result<(), String> {
-        if bps > self.last_bitrate_bps {
-            self.try_set_data_rate_limits(bps);
+    /// 升天花板时先放宽 `DataRateLimits` 再抬高 `AverageBitRate`，降天花板时先降 `AverageBitRate` 再收紧
+    /// `DataRateLimits`，避免出现瞬态 `AverageBitRate > DataRateLimits` 倒挂；
+    /// 当仅 `avg_bps` 低于 `ceiling_bps`（内容自适应降载）时，`DataRateLimits` 仍锚定 `ceiling_bps`。
+    pub(crate) fn set_bitrate_with_ceiling(
+        &mut self,
+        avg_bps: u32,
+        ceiling_bps: u32,
+    ) -> Result<(), String> {
+        if ceiling_bps > self.last_ceiling_bps {
+            self.try_set_data_rate_limits(ceiling_bps);
             self.set_number(
                 VtKey::AverageBitRate,
-                CFNumber::new_i64(bps as i64),
+                CFNumber::new_i64(avg_bps as i64),
                 " (set_bitrate)",
             )?;
         } else {
             self.set_number(
                 VtKey::AverageBitRate,
-                CFNumber::new_i64(bps as i64),
+                CFNumber::new_i64(avg_bps as i64),
                 " (set_bitrate)",
             )?;
-            self.try_set_data_rate_limits(bps);
+            if ceiling_bps != self.last_ceiling_bps {
+                self.try_set_data_rate_limits(ceiling_bps);
+            }
         }
-        self.last_bitrate_bps = bps;
+        self.last_bitrate_bps = avg_bps;
+        self.last_ceiling_bps = ceiling_bps;
         Ok(())
     }
 
@@ -1070,6 +1106,7 @@ impl CompressionSession {
         frame_ts: u32,
         buffer: *mut c_void,
         force_idr: bool,
+        budget_us: u32,
         resource_guard: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Result<(), EncodeError> {
         if self.in_flight.len() >= self.max_in_flight {
@@ -1122,11 +1159,15 @@ impl CompressionSession {
             EncodeError::Failed("会话帧号耗尽 u64，无法继续保证 PTS 单调".to_string())
         })?;
         self.frame_index = next_index;
+        let frame_deadline = started
+            .checked_add(Duration::from_micros(u64::from(budget_us)))
+            .unwrap_or_else(|| started + Duration::from_secs(1));
         self.in_flight.push_back(InFlightMeta {
             submit_id,
             token,
             frame_ts,
             started,
+            deadline: frame_deadline,
             _resource_guard: resource_guard,
         });
         Ok(())
@@ -1198,15 +1239,38 @@ impl CompressionSession {
                 });
             }
 
+            if let Some(meta) = pop_expired_in_flight_front(&mut self.in_flight, Instant::now()) {
+                drop(guard);
+                return Some(PipelinedOutput {
+                    token: meta.token,
+                    frame_ts: meta.frame_ts,
+                    started: meta.started,
+                    result: Err(EncodeError::Timeout),
+                });
+            }
+
             let dl = deadline?;
+            let effective_dl = self
+                .in_flight
+                .front()
+                .map_or(dl, |front| dl.min(front.deadline));
             let now = Instant::now();
-            if now >= dl {
+            if now >= effective_dl {
+                if let Some(meta) = pop_expired_in_flight_front(&mut self.in_flight, now) {
+                    drop(guard);
+                    return Some(PipelinedOutput {
+                        token: meta.token,
+                        frame_ts: meta.frame_ts,
+                        started: meta.started,
+                        result: Err(EncodeError::Timeout),
+                    });
+                }
                 return None;
             }
             let (next_guard, _) = self
                 .shared
                 .cond
-                .wait_timeout(guard, dl - now)
+                .wait_timeout(guard, effective_dl - now)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next_guard;
         }
@@ -1995,9 +2059,39 @@ mod tests {
         assert_eq!(pipelined_in_flight_limit(30), 2);
         assert_eq!(pipelined_in_flight_limit(60), 2);
         assert_eq!(pipelined_in_flight_limit(120), 2);
-        assert_eq!(pipelined_in_flight_limit(144), 3);
+        assert_eq!(pipelined_in_flight_limit(144), 2);
+        assert_eq!(pipelined_in_flight_limit(165), 3);
         assert_eq!(pipelined_in_flight_limit(240), 3);
         assert_eq!(pipelined_in_flight_limit(380), 4);
+    }
+
+    #[test]
+    fn pop_expired_in_flight_front_pops_only_past_deadline() {
+        let base = Instant::now();
+        let mut q = VecDeque::from([
+            InFlightMeta {
+                submit_id: 1,
+                token: 101,
+                frame_ts: 10,
+                started: base,
+                deadline: base + Duration::from_millis(8),
+                _resource_guard: None,
+            },
+            InFlightMeta {
+                submit_id: 2,
+                token: 102,
+                frame_ts: 26,
+                started: base + Duration::from_millis(16),
+                deadline: base + Duration::from_millis(24),
+                _resource_guard: None,
+            },
+        ]);
+        assert!(pop_expired_in_flight_front(&mut q, base + Duration::from_millis(7)).is_none());
+        let expired = pop_expired_in_flight_front(&mut q, base + Duration::from_millis(8))
+            .expect("队首到达截止时间应返回超时");
+        assert_eq!(expired.token, 101);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().unwrap().token, 102);
     }
 
     #[test]

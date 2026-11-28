@@ -452,7 +452,8 @@
  * 关于弹窗（O2「关于」出口）
  * ──────────────────────────────────────────────────────────────── */
 .rc-about {
-  width: 340px;
+  width: 420px;
+  max-width: calc(100vw - 32px);
   padding: 24px 22px 20px;
   border: 1px solid var(--stroke-popover);
   border-radius: var(--r-modal);
@@ -519,7 +520,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 30px;
+  min-height: 32px;
+  padding: 5px 0;
   font-size: var(--size-caption);
   line-height: 18px;
 }
@@ -534,13 +536,38 @@
 }
 
 .rc-about__val {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
   min-width: 0;
-  overflow: hidden;
   color: var(--text-primary);
   font-family: var(--font-mono);
   text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: break-word;
+}
+
+.rc-about__val--muted {
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+}
+
+.rc-about__val--warn {
+  color: var(--warning);
+}
+
+.rc-about__warn {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-family: var(--font-sans);
+  font-size: var(--size-caption);
+  font-weight: var(--font-weight-semibold);
+  line-height: 16px;
 }
 
 .rc-about__footer {

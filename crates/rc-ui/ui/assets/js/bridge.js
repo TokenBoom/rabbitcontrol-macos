@@ -152,6 +152,28 @@
     disconnectHostClient: function () {
       return invoke("disconnect_host_client");
     },
+    getActiveControllers: function () {
+      return invoke("get_active_controllers");
+    },
+    disconnectActiveControllers: function (sessionId) {
+      return invoke("disconnect_active_controllers", {
+        sessionId: sessionId ? String(sessionId) : null
+      });
+    },
+    forceDisconnectRemoteDevice: function (deviceId, controllerDeviceId, sessionId) {
+      return invoke("force_disconnect_remote_device", {
+        deviceId: String(deviceId || ""),
+        controllerDeviceId: controllerDeviceId ? String(controllerDeviceId) : null,
+        sessionId: sessionId ? String(sessionId) : null
+      });
+    },
+    setControlledPanelCollapsed: function (collapsed, expandedHeight) {
+      var args = { collapsed: Boolean(collapsed) };
+      if (typeof expandedHeight === "number" && isFinite(expandedHeight) && expandedHeight > 0) {
+        args.expandedHeight = expandedHeight;
+      }
+      return invoke("set_controlled_panel_collapsed", args);
+    },
     listLanDevices: function () {
       return invoke("list_lan_devices");
     },
@@ -384,8 +406,10 @@
     requestDeviceWol: function (targetDeviceId) {
       return invoke("request_device_wol", { targetDeviceId: String(targetDeviceId || "") });
     },
-    triggerReconnectNow: function () {
-      return invoke("trigger_reconnect_now");
+    triggerReconnectNow: function (takeover) {
+      return invoke("trigger_reconnect_now", {
+        takeover: typeof takeover === "boolean" ? takeover : null
+      });
     },
     setSessionWatchOnly: function (enabled) {
       return invoke("set_session_watch_only", { enabled: Boolean(enabled) });
@@ -536,8 +560,10 @@
         }
       });
     },
-    reconnectLastSession: function () {
-      return invoke("reconnect_last_session");
+    reconnectLastSession: function (takeover) {
+      return invoke("reconnect_last_session", {
+        takeover: typeof takeover === "boolean" ? takeover : null
+      });
     },
     onTrayOpenPermissions: function (cb) {
       return listen("tray://open-permissions", function (ev) {
@@ -574,6 +600,13 @@
         }
       });
     },
+    onControllersChanged: function (cb) {
+      return listen("host://controllers-changed", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
     onLanDevices: function (cb) {
       return listen("lan://devices", function (ev) {
         if (typeof cb === "function") {
@@ -590,6 +623,13 @@
     },
     onDeviceWolChanged: function (cb) {
       return listen("device://wol-changed", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onDeviceControlState: function (cb) {
+      return listen("signal://device-control-state", function (ev) {
         if (typeof cb === "function") {
           cb(ev && ev.payload !== undefined ? ev.payload : ev);
         }
@@ -657,6 +697,16 @@
           cb(ev && ev.payload !== undefined ? ev.payload : ev);
         }
       });
+    },
+    onUpdateRestartRequired: function (cb) {
+      return listen("app://update-restart-required", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    restartAppForUpdate: function () {
+      return invoke("restart_app_for_update");
     }
   };
 })(window);

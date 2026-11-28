@@ -6,7 +6,7 @@
 //! 窗口已存在时只聚焦、不重建（`WebviewWindowBuilder` 对同 label 重复创建会报错）。
 
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
@@ -34,6 +34,17 @@ const SESSION_MIN_H: f64 = 440.0;
 /// 无法读取显示器尺寸时的逻辑分辨率兜底（14" MacBook Pro）。
 const FALLBACK_MONITOR_W: f64 = 1512.0;
 const FALLBACK_MONITOR_H: f64 = 982.0;
+
+/// 「本机被控中」独立悬浮状态窗口 label。
+pub(crate) const CONTROLLED_WINDOW_LABEL: &str = "controlled";
+const CONTROLLED_EXPANDED_W: f64 = 412.0;
+const CONTROLLED_EXPANDED_DEFAULT_H: f64 = 296.0;
+const CONTROLLED_EXPANDED_MIN_H: f64 = 200.0;
+const CONTROLLED_EXPANDED_MAX_H: f64 = 480.0;
+const CONTROLLED_COLLAPSED_W: f64 = 316.0;
+const CONTROLLED_COLLAPSED_H: f64 = 60.0;
+const CONTROLLED_SCREEN_MARGIN_X: f64 = 16.0;
+const CONTROLLED_TOP_Y: f64 = 40.0;
 
 /// 工具窗口种类（对应设计文档 §2 窗口清单的 W1–W4 与 S1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -741,21 +752,197 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 关闭所有已打开的 S1 远控与 W2–W4 工具窗口（登出、切换服务器、踢线或主窗口退出时调用）。
-pub(crate) fn close_session_and_tool_windows(app: &AppHandle) {
+const SESSION_AND_TOOL_WINDOW_KINDS: [ToolWindow; 4] = [
+    ToolWindow::Session,
+    ToolWindow::Transfer,
+    ToolWindow::Terminal,
+    ToolWindow::PortMap,
+];
+
+const ALL_CHILD_WINDOW_KINDS: [ToolWindow; 5] = [
+    ToolWindow::Settings,
+    ToolWindow::Session,
+    ToolWindow::Transfer,
+    ToolWindow::Terminal,
+    ToolWindow::PortMap,
+];
+
+fn close_tool_windows(app: &AppHandle, kinds: &'static [ToolWindow]) {
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {
-        for kind in [
-            ToolWindow::Session,
-            ToolWindow::Transfer,
-            ToolWindow::Terminal,
-            ToolWindow::PortMap,
-        ] {
+        for kind in kinds {
             if let Some(win) = app_main.get_webview_window(kind.label()) {
                 let _ = win.destroy();
             }
         }
     });
+}
+
+/// 关闭所有已打开的 S1 远控与 W2–W4 远控工具窗口（登出、切换服务器、踢线等场景调用，保留 W1 设置窗口避免打断配置流程）。
+pub(crate) fn close_session_and_tool_windows(app: &AppHandle) {
+    close_tool_windows(app, &SESSION_AND_TOOL_WINDOW_KINDS);
+}
+
+/// 关闭全部已打开的子窗口（含 W1 设置、S1 远控与 W2–W4 工具窗口；用于应用退出清理与安全锁定）。
+pub(crate) fn close_all_child_windows(app: &AppHandle) {
+    close_tool_windows(app, &ALL_CHILD_WINDOW_KINDS);
+}
+
+fn primary_monitor_logical_size(app: &AppHandle) -> (f64, f64) {
+    let Some(monitor) = app.primary_monitor().ok().flatten() else {
+        return (FALLBACK_MONITOR_W, FALLBACK_MONITOR_H);
+    };
+    let scale = monitor.scale_factor();
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let size = monitor.size();
+    let w = f64::from(size.width) / scale;
+    let h = f64::from(size.height) / scale;
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        (w, h)
+    } else {
+        (FALLBACK_MONITOR_W, FALLBACK_MONITOR_H)
+    }
+}
+
+/// 纯几何计算：「本机被控中」悬浮窗口在展开态/收起态切换时的 `(x, y, width, height)`。
+///
+/// 保持当前右上角坐标锚定不跳动，并安全夹紧在当前显示器逻辑边界内。
+pub(crate) fn compute_controlled_panel_geometry(
+    collapsed: bool,
+    expanded_height: Option<f64>,
+    current_rect: Option<(f64, f64, f64, f64)>,
+    monitor_size: (f64, f64),
+) -> (f64, f64, f64, f64) {
+    let (mon_w, mon_h) = if monitor_size.0.is_finite()
+        && monitor_size.1.is_finite()
+        && monitor_size.0 > 0.0
+        && monitor_size.1 > 0.0
+    {
+        monitor_size
+    } else {
+        (FALLBACK_MONITOR_W, FALLBACK_MONITOR_H)
+    };
+    let (target_w, target_h) = if collapsed {
+        (CONTROLLED_COLLAPSED_W, CONTROLLED_COLLAPSED_H)
+    } else {
+        let raw_h = expanded_height.unwrap_or(CONTROLLED_EXPANDED_DEFAULT_H);
+        let clamped_h = if raw_h.is_finite() {
+            raw_h.clamp(CONTROLLED_EXPANDED_MIN_H, CONTROLLED_EXPANDED_MAX_H)
+        } else {
+            CONTROLLED_EXPANDED_DEFAULT_H
+        };
+        (CONTROLLED_EXPANDED_W, clamped_h)
+    };
+    let (x, y) = match current_rect {
+        Some((cur_x, cur_y, cur_w, _))
+            if cur_x.is_finite() && cur_y.is_finite() && cur_w.is_finite() && cur_w > 0.0 =>
+        {
+            let right_edge = cur_x + cur_w;
+            let max_x = (mon_w - target_w - 8.0).max(8.0);
+            let max_y = (mon_h - target_h - 8.0).max(24.0);
+            let next_x = (right_edge - target_w).clamp(8.0, max_x);
+            let next_y = cur_y.clamp(24.0, max_y);
+            (next_x, next_y)
+        }
+        _ => {
+            let next_x = (mon_w - target_w - CONTROLLED_SCREEN_MARGIN_X).max(8.0);
+            let max_y = (mon_h - target_h - 8.0).max(24.0);
+            let next_y = CONTROLLED_TOP_Y.min(max_y);
+            (next_x, next_y)
+        }
+    };
+    (x, y, target_w, target_h)
+}
+
+/// 创建（或显示置顶）「本机被控中」独立悬浮状态窗口（绝不抢占主窗口导航）。
+pub(crate) fn ensure_controlled_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window(CONTROLLED_WINDOW_LABEL) {
+        let _ = existing.set_always_on_top(true);
+        let _ = existing.show();
+        return Ok(());
+    }
+    let mon_size = primary_monitor_logical_size(app);
+    let (x, y, w, h) = compute_controlled_panel_geometry(false, None, None, mon_size);
+    let win = WebviewWindowBuilder::new(
+        app,
+        CONTROLLED_WINDOW_LABEL,
+        WebviewUrl::App("controlled.html".into()),
+    )
+    .title("本机被控中")
+    .inner_size(w, h)
+    .position(x, y)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .build()
+    .map_err(|e| e.to_string())?;
+    let _ = win.set_always_on_top(true);
+    Ok(())
+}
+
+/// 关闭「本机被控中」悬浮状态窗口；若当前为 `--controlled-panel` 临时拉起且主窗未开，则自动退出收口。
+pub(crate) fn close_controlled_window(app: &AppHandle) {
+    let existed = if let Some(win) = app.get_webview_window(CONTROLLED_WINDOW_LABEL) {
+        let _ = win.destroy();
+        true
+    } else {
+        false
+    };
+    if !existed {
+        let st = app.state::<AppState>();
+        if st.is_controlled_panel_only()
+            && !st.is_quitting()
+            && !crate::commands::has_any_auxiliary_window(app)
+            && !st.has_outbound_session_activity()
+        {
+            st.mark_quitting();
+            crate::commands::stop_gui_ipc(&st);
+            app.exit(0);
+        }
+    }
+}
+
+/// IPC 命令：切换「本机被控中」悬浮状态窗口的展开/收起（紧凑胶囊）尺寸与位置。
+#[allow(dead_code)]
+#[tauri::command]
+pub fn set_controlled_panel_collapsed(
+    collapsed: bool,
+    expanded_height: Option<f64>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let Some(win) = app.get_webview_window(CONTROLLED_WINDOW_LABEL) else {
+        return Ok(());
+    };
+    let mon_size = monitor_logical_size(&win).unwrap_or_else(|| primary_monitor_logical_size(&app));
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let current_rect = match (win.outer_position(), win.inner_size()) {
+        (Ok(pos), Ok(size)) => Some((
+            f64::from(pos.x) / scale,
+            f64::from(pos.y) / scale,
+            f64::from(size.width) / scale,
+            f64::from(size.height) / scale,
+        )),
+        _ => None,
+    };
+    let (x, y, w, h) =
+        compute_controlled_panel_geometry(collapsed, expanded_height, current_rect, mon_size);
+    win.set_size(LogicalSize::new(w, h))
+        .map_err(|e| format!("调整被控状态窗尺寸失败: {e}"))?;
+    let _ = win.set_position(LogicalPosition::new(x, y));
+    Ok(())
 }
 
 /// 在主线程异步销毁仍属于 `expected_epoch` 且当前无活动会话的 S1 窗口，并将焦点交回主窗口（避免同步 IPC 回调自销毁死锁或早期连接失败残留空白窗口）。
@@ -779,10 +966,12 @@ pub(crate) fn destroy_session_window_if_epoch(app: &AppHandle, expected_epoch: u
             if let Some(win) = app_main.get_webview_window(ToolWindow::Session.label()) {
                 let _ = win.destroy();
             }
-            if let Some(main_win) = app_main.get_webview_window("main") {
-                let _ = main_win.unminimize();
-                let _ = main_win.show();
-                let _ = main_win.set_focus();
+            if !st.is_main_hidden_to_tray() {
+                if let Some(main_win) = app_main.get_webview_window("main") {
+                    let _ = main_win.unminimize();
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
             }
         }
     });
@@ -1188,5 +1377,57 @@ mod tests {
         );
         assert!(w2.is_finite() && h2.is_finite() && w2 >= 640.0 && h2 >= 440.0);
         assert_stage_aspect_matches(w2, h2, 1920, 1080);
+    }
+
+    #[test]
+    fn child_window_sets_distinguish_settings_from_remote_tools() {
+        assert!(!super::SESSION_AND_TOOL_WINDOW_KINDS.contains(&ToolWindow::Settings));
+        for kind in [
+            ToolWindow::Session,
+            ToolWindow::Transfer,
+            ToolWindow::Terminal,
+            ToolWindow::PortMap,
+        ] {
+            assert!(super::SESSION_AND_TOOL_WINDOW_KINDS.contains(&kind));
+            assert!(super::ALL_CHILD_WINDOW_KINDS.contains(&kind));
+        }
+        assert!(super::ALL_CHILD_WINDOW_KINDS.contains(&ToolWindow::Settings));
+    }
+
+    #[test]
+    fn controlled_panel_geometry_anchors_top_right_and_clamps_bounds() {
+        // 初始展开位置（右上角留边距）
+        let (x, y, w, h) =
+            super::compute_controlled_panel_geometry(false, None, None, (1512.0, 982.0));
+        assert_eq!(w, super::CONTROLLED_EXPANDED_W);
+        assert_eq!(h, super::CONTROLLED_EXPANDED_DEFAULT_H);
+        assert_eq!(
+            x,
+            1512.0 - super::CONTROLLED_EXPANDED_W - super::CONTROLLED_SCREEN_MARGIN_X
+        );
+        assert_eq!(y, super::CONTROLLED_TOP_Y);
+
+        // 收起时保持右上角锚定不变
+        let right_edge = x + w;
+        let (cx, cy, cw, ch) = super::compute_controlled_panel_geometry(
+            true,
+            None,
+            Some((x, y, w, h)),
+            (1512.0, 982.0),
+        );
+        assert_eq!(cw, super::CONTROLLED_COLLAPSED_W);
+        assert_eq!(ch, super::CONTROLLED_COLLAPSED_H);
+        assert!((cx + cw - right_edge).abs() < 0.01);
+        assert_eq!(cy, y);
+
+        // 展开传自定义高度时受上下限夹紧
+        let (_, _, ew, eh) = super::compute_controlled_panel_geometry(
+            false,
+            Some(999.0),
+            Some((cx, cy, cw, ch)),
+            (1512.0, 982.0),
+        );
+        assert_eq!(ew, super::CONTROLLED_EXPANDED_W);
+        assert_eq!(eh, super::CONTROLLED_EXPANDED_MAX_H);
     }
 }

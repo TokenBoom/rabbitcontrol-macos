@@ -156,10 +156,13 @@ mod tests {
             pressed: true,
         })
         .unwrap();
+        // 像素滚轮透传
+        inj.inject(InputEvent::PointerPixelScroll { dx: -3, dy: 8 })
+            .unwrap();
         drop(inj);
 
         let posted = recorded.borrow();
-        assert_eq!(posted.len(), 2, "两条事件都应投递");
+        assert_eq!(posted.len(), 3, "三条事件都应投递");
         assert_eq!(
             posted[0],
             PlannedEvent::Mouse {
@@ -176,6 +179,7 @@ mod tests {
                 pressed: true,
             }
         );
+        assert_eq!(posted[2], PlannedEvent::PixelScroll { dx: -3, dy: 8 });
     }
 
     /// 真机验证：注入的 `PointerMove` 真的进入系统事件流。

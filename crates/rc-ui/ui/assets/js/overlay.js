@@ -417,6 +417,81 @@
     );
   }
 
+  function normalizeAboutVersion(raw) {
+    return String(raw == null ? "" : raw).trim().replace(/^[vV]+/, "").trim();
+  }
+
+  function formatServiceVersionMeta(installed, running, rawVersion, outdated, guiVersion) {
+    var ver = normalizeAboutVersion(rawVersion);
+    if (running) {
+      if (ver) {
+        var isMismatch = Boolean(guiVersion && ver !== guiVersion);
+        var needRestart = Boolean(outdated) || isMismatch;
+        var base = "v" + ver;
+        var warn = needRestart ? "（需重启更新）" : "";
+        return {
+          text: base,
+          warnText: warn,
+          valClass: needRestart ? "rc-about__val--warn" : "",
+          summary: base + warn
+        };
+      }
+      var legacyBase = "运行中（旧版本）";
+      var legacyWarn = outdated ? "（需重启更新）" : "";
+      return {
+        text: legacyBase,
+        warnText: legacyWarn,
+        valClass: "rc-about__val--warn",
+        summary: legacyBase + legacyWarn
+      };
+    }
+    if (!installed) {
+      return {
+        text: "未安装（独立模式）",
+        warnText: "",
+        valClass: "rc-about__val--muted",
+        summary: "未安装（独立模式）"
+      };
+    }
+    return {
+      text: "未运行",
+      warnText: "",
+      valClass: "rc-about__val--muted",
+      summary: "未运行"
+    };
+  }
+
+  function buildAboutMetaRow(keyText, valText, opts) {
+    var row = document.createElement("div");
+    row.className = "rc-about__row";
+
+    var keyEl = document.createElement("span");
+    keyEl.className = "rc-about__key";
+    keyEl.textContent = keyText;
+
+    var valEl = document.createElement("span");
+    valEl.className = "rc-about__val" + (opts && opts.valClass ? " " + opts.valClass : "");
+
+    var textSpan = document.createElement("span");
+    textSpan.textContent = valText;
+    valEl.appendChild(textSpan);
+
+    if (opts && opts.warnText) {
+      var warnEl = document.createElement("span");
+      warnEl.className = "rc-about__warn";
+      warnEl.textContent = opts.warnText;
+      valEl.appendChild(warnEl);
+    }
+
+    if (opts && opts.title) {
+      valEl.title = opts.title;
+    }
+
+    row.appendChild(keyEl);
+    row.appendChild(valEl);
+    return row;
+  }
+
   /* ── 关于弹窗（O2「关于」出口）───────────────────────────────── */
   function openAbout(info) {
     if (document.querySelector(".rc-about")) return;
@@ -424,22 +499,51 @@
 
     var data = info && typeof info === "object" ? info : {};
     var name = String(data.name || "RabbitControl");
-    var version = String(data.version || "0.1.7");
-    var build = data.build ? String(data.build) : "";
+    var guiVer = normalizeAboutVersion(data.version || "0.1.7") || "0.1.7";
+    var build = data.build ? String(data.build).trim() : "";
     var description = String(data.description || "低延迟远程桌面控制软件");
     var os = String(data.os || "macOS");
     var arch = String(data.arch || "");
     var bundleId = String(data.bundleId || "com.rabbitcontrol.dev");
     var license = String(data.license || "AGPL-3.0-only");
+    var coreVersion = normalizeAboutVersion(data.coreVersion);
 
-    var versionText = "版本 " + version;
-    if (build && build !== version) {
-      versionText += " (" + build + ")";
-    }
+    var serviceInstalled = Boolean(data.serviceInstalled);
+    var daemonRunning = Boolean(data.daemonRunning);
+    var daemonOutdated = Boolean(data.daemonOutdated);
+    var agentRunning = Boolean(data.agentRunning);
+    var agentOutdated = Boolean(data.agentOutdated);
+
+    var guiVerText = "v" + guiVer + (build && build !== guiVer ? " (" + build + ")" : "");
+    var versionPillText = "版本 " + guiVer + (build && build !== guiVer ? " (" + build + ")" : "");
     var platformText = arch ? os + " · " + arch : os;
-    var copySummary = name + " " + version +
-      (build && build !== version ? " (" + build + ")" : "") +
-      " · " + (arch ? os + " " + arch : os);
+
+    var daemonMeta = formatServiceVersionMeta(
+      serviceInstalled,
+      daemonRunning,
+      data.daemonVersion,
+      daemonOutdated,
+      guiVer
+    );
+    var agentMeta = formatServiceVersionMeta(
+      serviceInstalled,
+      agentRunning,
+      data.agentVersion,
+      agentOutdated,
+      guiVer
+    );
+
+    var copyLines = [
+      name + " " + guiVerText + " · " + (arch ? os + " " + arch : os),
+      "前台界面 (GUI): " + guiVerText,
+      "后台守护 (rc-daemon): " + daemonMeta.summary,
+      "后台代理 (rc-host-agent): " + agentMeta.summary,
+      "应用标识: " + bundleId
+    ];
+    if (coreVersion) {
+      copyLines.push("Core 版本: v" + coreVersion);
+    }
+    var copySummary = copyLines.join("\n");
 
     var layer = document.createElement("div");
     layer.className = "rc-layer";
@@ -448,20 +552,36 @@
       '<div class="rc-about__header">' +
       '<img class="rc-about__icon" src="assets/img/app-icon.png" alt="' + escapeHtml(name) + '">' +
       '<h2 class="rc-about__title" id="rc-about-title">' + escapeHtml(name) + "</h2>" +
-      '<div class="rc-about__version">' + escapeHtml(versionText) + "</div>" +
+      '<div class="rc-about__version">' + escapeHtml(versionPillText) + "</div>" +
       '<p class="rc-about__desc">' + escapeHtml(description) + "</p>" +
       "</div>" +
-      '<div class="rc-about__meta">' +
-      '<div class="rc-about__row"><span class="rc-about__key">运行平台</span><span class="rc-about__val">' + escapeHtml(platformText) + "</span></div>" +
-      '<div class="rc-about__row"><span class="rc-about__key">应用标识</span><span class="rc-about__val">' + escapeHtml(bundleId) + "</span></div>" +
-      '<div class="rc-about__row"><span class="rc-about__key">开源协议</span><span class="rc-about__val">' + escapeHtml(license) + "</span></div>" +
-      "</div>" +
+      '<div class="rc-about__meta"></div>' +
       '<div class="rc-about__footer">' +
       '<button type="button" class="rc-btn rc-btn--secondary" data-action="copy">复制版本信息</button>' +
       '<button type="button" class="rc-btn rc-btn--secondary" data-action="check-update">检查更新</button>' +
       '<button type="button" class="rc-btn rc-btn--primary" data-action="close">关闭</button>' +
       "</div>" +
       "</div>";
+
+    var metaEl = layer.querySelector(".rc-about__meta");
+    metaEl.appendChild(buildAboutMetaRow("前台界面 (GUI)", guiVerText, { title: guiVerText }));
+    metaEl.appendChild(
+      buildAboutMetaRow("后台守护 (rc-daemon)", daemonMeta.text, {
+        valClass: daemonMeta.valClass,
+        warnText: daemonMeta.warnText,
+        title: daemonMeta.summary
+      })
+    );
+    metaEl.appendChild(
+      buildAboutMetaRow("后台代理 (rc-host-agent)", agentMeta.text, {
+        valClass: agentMeta.valClass,
+        warnText: agentMeta.warnText,
+        title: agentMeta.summary
+      })
+    );
+    metaEl.appendChild(buildAboutMetaRow("运行平台", platformText, { title: platformText }));
+    metaEl.appendChild(buildAboutMetaRow("应用标识", bundleId, { title: bundleId }));
+    metaEl.appendChild(buildAboutMetaRow("开源协议", license, { title: license }));
 
     var card = layer.querySelector(".rc-about");
     card.tabIndex = -1;

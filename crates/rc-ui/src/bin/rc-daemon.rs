@@ -192,6 +192,7 @@ fn main() {
     proxy::set_global_proxy_config(initial_prefs.proxy);
 
     let binary_sha256 = current_exe_sha256();
+    let app_version = Some(rc_ui::updater_macos::resolve_current_app_version());
     let secret_path = config_paths::ipc_secret_path();
     let ipc_secret = match read_or_create_ipc_secret(&secret_path) {
         Ok(s) => s,
@@ -230,6 +231,7 @@ fn main() {
 
     let rt_ipc = Arc::clone(&rt);
     let binary_sha_ipc = binary_sha256.clone();
+    let app_ver_ipc = app_version.clone();
     let mut ipc_server = match IpcServer::bind(
         config_paths::daemon_socket_path(),
         ipc_secret,
@@ -238,6 +240,7 @@ fn main() {
                 pid: std::process::id(),
                 session_type: ServiceSessionType::Standalone,
                 binary_sha256: binary_sha_ipc.clone(),
+                app_version: app_ver_ipc.clone(),
             },
             ServiceRequest::RefreshAuthAndCerts => {
                 let latest_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());

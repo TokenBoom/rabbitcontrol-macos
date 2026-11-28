@@ -1,0 +1,364 @@
+//! `#11` 分辨率默认采用被控端当前系统分辨率 + 分辨率/帧率二级「更多」收起菜单契约与 DOM 回归测试。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn ui_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
+}
+
+#[test]
+fn stream_menus_html_css_js_contracts_hold() {
+    let ui = ui_dir();
+    let html = std::fs::read_to_string(ui.join("session.html")).expect("读取 session.html");
+    let css =
+        std::fs::read_to_string(ui.join("assets/css/pages/session.css")).expect("读取 session.css");
+    let js = std::fs::read_to_string(ui.join("assets/js/session.js")).expect("读取 session.js");
+
+    for id in [
+        "id=\"quality-menu\"",
+        "id=\"menu-fps-more\"",
+        "id=\"menu-fps-more-check\"",
+        "id=\"menu-fps-more-val\"",
+        "id=\"fps-more-menu\"",
+        "id=\"screen-main-res-list\"",
+        "id=\"screen-res-list\"",
+        "id=\"screen-more-menu\"",
+    ] {
+        assert!(html.contains(id), "session.html 缺少 {id}");
+    }
+
+    assert!(
+        css.contains(".sn-submenu--fps-more"),
+        "session.css 缺少 .sn-submenu--fps-more 样式"
+    );
+    assert!(
+        js.contains("PRIMARY_RESOLUTION_LIMIT = 4")
+            && js.contains("getAllFpsOptions")
+            && js.contains("getMenuPresets"),
+        "session.js 缺少外层 4 档分辨率收起或跨菜单帧率同步逻辑"
+    );
+}
+
+#[test]
+fn resolution_and_fps_more_menus_work_in_node_dom_harness() {
+    let ui = ui_dir();
+    let script = r#"
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiDir = process.env.RC_UI_DIR;
+const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
+const js = fs.readFileSync(path.join(uiDir, "assets/js/session.js"), "utf8");
+
+// 1) 校验 #quality-menu 外层仅含 120/90/60/30，#fps-more-menu 含 380/240/144
+const qMatch = html.match(/id="quality-menu"[\s\S]*?<\/section>/);
+const fMatch = html.match(/id="fps-more-menu"[\s\S]*?<\/section>/);
+assert(qMatch && fMatch, "Missing quality-menu or fps-more-menu");
+const qFps = [...qMatch[0].matchAll(/data-group="fps"\s+data-value="(\d+)"/g)].map((m) => m[1]);
+const fFps = [...fMatch[0].matchAll(/data-group="fps"\s+data-value="(\d+)"/g)].map((m) => m[1]);
+assert.deepStrictEqual(qFps, ["120", "90", "60", "30"]);
+assert.deepStrictEqual(fFps, ["380", "240", "144"]);
+
+class MockEl {
+  constructor(tag = "div") {
+    this.tagName = tag.toUpperCase();
+    this.attributes = {};
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.style = {};
+    this.listeners = {};
+    this._text = "";
+    this.classList = {
+      _set: new Set(),
+      add: (c) => this.classList._set.add(c),
+      remove: (c) => this.classList._set.delete(c),
+      toggle: (c, f) =>
+        f === undefined
+          ? this.classList._set.has(c)
+            ? this.classList._set.delete(c)
+            : this.classList._set.add(c)
+          : f
+            ? this.classList._set.add(c)
+            : this.classList._set.delete(c),
+      contains: (c) => this.classList._set.has(c),
+    };
+  }
+  get id() { return this.attributes.id || ""; }
+  set id(v) { this.attributes.id = v; }
+  get className() { return Array.from(this.classList._set).join(" "); }
+  set className(v) { this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get firstChild() { return this.children[0] || null; }
+  get textContent() { return this._text || this.children.map((c) => c.textContent).join(""); }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = v; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
+  removeAttribute(k) { delete this.attributes[k]; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    c.parentNode = null;
+    return c;
+  }
+  addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    ev.preventDefault = ev.preventDefault || (() => {});
+    ev.stopPropagation = ev.stopPropagation || (() => {});
+    for (const fn of this.listeners[ev.type] || []) fn(ev);
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+    return false;
+  }
+  closest(sel) {
+    if (!sel.startsWith(".")) return null;
+    const cls = sel.slice(1);
+    let cur = this;
+    while (cur) { if (cur.classList.contains(cls)) return cur; cur = cur.parentNode; }
+    return null;
+  }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 }; }
+  get offsetWidth() { return 220; }
+  get offsetHeight() { return 200; }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = (el) => {
+      if (sel === '.sn-submenu__item[data-group="fps"]') return el.classList.contains("sn-submenu__item") && el.getAttribute("data-group") === "fps";
+      if (sel === ".sn-submenu__item[data-group]") return el.classList.contains("sn-submenu__item") && el.hasAttribute("data-group");
+      if (sel === ".sn-submenu__item") return el.classList.contains("sn-submenu__item");
+      if (sel === ".sn-check") return el.classList.contains("sn-check");
+      if (sel === ".sn-menu__item") return el.classList.contains("sn-menu__item");
+      if (sel === ".sn-submenu__block") return el.classList.contains("sn-submenu__block");
+      return false;
+    };
+    const walk = (n) => { for (const c of n.children) { if (match(c)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byId = new Map();
+const root = new MockEl("body");
+function reg(id, tag = "div", cls = "", attrs = {}) {
+  const el = new MockEl(tag);
+  if (id) { el.id = id; byId.set(id, el); }
+  if (cls) el.className = cls;
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+}
+
+const winEl = reg("session-window");
+const stageEl = reg("session-stage");
+const toastEl = reg("session-toast");
+const hudEl = reg("session-hud");
+for (let i = 0; i < 8; i++) hudEl.appendChild(new MockEl("span"));
+const screenMainResList = reg("screen-main-res-list");
+const screenResList = reg("screen-res-list");
+const screenMoreEl = reg("screen-more-menu", "section", "sn-popover sn-submenu sn-submenu--res sn-submenu--nested");
+screenMoreEl.hidden = true;
+const screenMoreResList = reg("screen-more-res-list");
+screenMoreEl.appendChild(screenMoreResList);
+
+const qualityEl = reg("quality-menu", "section", "sn-popover sn-submenu");
+qualityEl.hidden = true;
+for (const fpsVal of ["120", "90", "60", "30"]) {
+  const b = reg(null, "button", "sn-submenu__item", {
+    "data-group": "fps",
+    "data-value": fpsVal,
+    "aria-checked": fpsVal === "60" ? "true" : "false",
+  });
+  const ck = reg(null, "span", "sn-check");
+  ck.hidden = fpsVal !== "60";
+  b.appendChild(ck);
+  qualityEl.appendChild(b);
+}
+const menuFpsMore = reg("menu-fps-more", "button", "sn-submenu__item", { "aria-expanded": "false" });
+const menuFpsMoreCheck = reg("menu-fps-more-check", "span", "sn-check");
+menuFpsMoreCheck.hidden = true;
+const menuFpsMoreVal = reg("menu-fps-more-val", "span", "sn-menu__shortcut");
+menuFpsMoreVal.hidden = true;
+menuFpsMore.appendChild(menuFpsMoreCheck);
+menuFpsMore.appendChild(menuFpsMoreVal);
+qualityEl.appendChild(menuFpsMore);
+qualityEl.appendChild(reg(null, "div", "sn-submenu__block"));
+
+const fpsMoreEl = reg("fps-more-menu", "section", "sn-popover sn-submenu sn-submenu--nested sn-submenu--fps-more");
+fpsMoreEl.hidden = true;
+for (const fpsVal of ["380", "240", "144"]) {
+  const b = reg(null, "button", "sn-submenu__item", {
+    "data-group": "fps",
+    "data-value": fpsVal,
+    "aria-checked": "false",
+  });
+  const ck = reg(null, "span", "sn-check");
+  ck.hidden = true;
+  b.appendChild(ck);
+  fpsMoreEl.appendChild(b);
+}
+
+const menuEl = reg("control-menu", "section", "sn-popover sn-menu");
+menuEl.hidden = true;
+const qualityItem = reg("menu-quality", "button", "sn-menu__item", { "data-submenu": "quality" });
+menuEl.appendChild(qualityItem);
+const ctrlBtn = reg("btn-control-center", "button", "sn-bar__ctrl");
+
+[winEl, stageEl, toastEl, hudEl, screenMainResList, screenResList, screenMoreEl, qualityEl, fpsMoreEl, menuEl, ctrlBtn].forEach((e) => root.appendChild(e));
+
+let sessionUpdateCb = null;
+const sentCommands = [];
+const docListeners = {};
+const sandbox = {
+  window: {
+    location: { search: "", hash: "" },
+    addEventListener: () => {},
+    getComputedStyle: () => ({ lineHeight: "20px" }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    RCBridge: {
+      isTauri: true,
+      onSessionUpdate: (cb) => { sessionUpdateCb = cb; return Promise.resolve(); },
+      sessionSnapshot: () => Promise.resolve(null),
+      getAppPrefs: () => Promise.resolve({ resolutionWidth: 1280, resolutionHeight: 720, fps: 60 }),
+      sessionCommand: (cmd) => { sentCommands.push(cmd); return Promise.resolve(); },
+      stageRect: () => Promise.resolve(),
+      listSessionDisplays: () => Promise.resolve(),
+      sendInputEvent: () => Promise.resolve(),
+    },
+  },
+  document: {
+    readyState: "complete",
+    body: root,
+    title: "",
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    createElement: (tag) => new MockEl(tag),
+    createElementNS: (_ns, tag) => new MockEl(tag),
+    addEventListener: (t, fn) => (docListeners[t] ||= []).push(fn),
+  },
+  URLSearchParams,
+  console,
+};
+sandbox.window.window = sandbox.window;
+vm.runInNewContext(js, sandbox);
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  // 2) 历史 prefs.resolutionWidth=1280x720 绝不可自动下发覆盖被控端
+  assert.strictEqual(sentCommands.filter((c) => c.type === "set_stream_params").length, 0);
+
+  // 3) 即使被控端当前分辨率为未列在 presets 中的非标准缩放值 (1620x1050)，也必须作为首项保留并勾选
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 1620,
+      height: 1050,
+      fps: 60,
+      native_width: 1620,
+      native_height: 1050,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 3024, height: 1964, label: "3024 × 1964", is_native: false, is_hidpi: false },
+        { width: 2560, height: 1600, label: "2560 × 1600", is_native: false, is_hidpi: false },
+        { width: 1920, height: 1200, label: "1920 × 1200", is_native: false, is_hidpi: false },
+        { width: 1512, height: 982, label: "1512 × 982 (HiDPI)", is_native: false, is_hidpi: true },
+        { width: 1280, height: 800, label: "1280 × 800", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
+  assert.strictEqual(screenMainResList.children.length, 5);
+  assert(screenMainResList.children[0].textContent.includes("1620 × 1050"));
+  assert.strictEqual(screenMainResList.children[0].getAttribute("aria-checked"), "true");
+  assert(screenMainResList.children[4].textContent.includes("更多"));
+
+  // 4) 16:9 6 档预设外层只放 4 项（原生 + 常用标准档），其余进「更多」
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      native_width: 1920,
+      native_height: 1080,
+      max_fps: 240,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 3840, height: 2160, label: "3840 × 2160", is_native: false, is_hidpi: false },
+        { width: 2560, height: 1440, label: "2560 × 1440", is_native: false, is_hidpi: false },
+        { width: 1920, height: 1080, label: "1920 × 1080", is_native: true, is_hidpi: false },
+        { width: 1600, height: 900, label: "1600 × 900", is_native: false, is_hidpi: false },
+        { width: 1280, height: 720, label: "1280 × 720", is_native: false, is_hidpi: false },
+        { width: 960, height: 540, label: "960 × 540", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
+  assert.strictEqual(screenMainResList.children.length, 5);
+  assert.strictEqual(screenResList.children.length, 5);
+  assert(screenMainResList.children[0].textContent.includes("1920 × 1080"));
+  assert(screenMainResList.children[1].textContent.includes("3840 × 2160"));
+  assert(screenMainResList.children[2].textContent.includes("2560 × 1440"));
+  assert(screenMainResList.children[3].textContent.includes("1280 × 720"));
+
+  // 点「更多」中 1600x900 后，外层「更多」显示勾选与 1600×900 提示
+  screenMainResList.children[4].dispatchEvent({ type: "click" });
+  assert.strictEqual(screenMoreResList.children.length, 2);
+  screenMoreResList.children[0].dispatchEvent({ type: "click" });
+  assert.strictEqual(screenMainResList.children[4].querySelector(".sn-check").hidden, false);
+  assert(screenMainResList.children[4].textContent.includes("1600×900"));
+
+  // 5) 帧率二级「更多帧率」与 ESC 层级关闭
+  ctrlBtn.dispatchEvent({ type: "click" });
+  qualityItem.dispatchEvent({ type: "click" });
+  toastEl.textContent = "";
+  menuFpsMore.dispatchEvent({ type: "click" });
+  assert.strictEqual(fpsMoreEl.hidden, false);
+  assert(!toastEl.textContent.includes("下次连接"));
+
+  const btn144 = fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')[2];
+  btn144.dispatchEvent({ type: "click" });
+  assert.strictEqual(btn144.getAttribute("aria-checked"), "true");
+  assert.strictEqual(menuFpsMoreCheck.hidden, false);
+  assert.strictEqual(menuFpsMoreVal.textContent, "144 帧");
+
+  for (const fn of docListeners.keydown || []) fn({ key: "Escape", preventDefault: () => {} });
+  assert.strictEqual(fpsMoreEl.hidden, true);
+  assert.strictEqual(qualityEl.hidden, false);
+  for (const fn of docListeners.keydown || []) fn({ key: "Escape", preventDefault: () => {} });
+  assert.strictEqual(qualityEl.hidden, true);
+  assert.strictEqual(menuEl.hidden, false);
+  for (const fn of docListeners.keydown || []) fn({ key: "Escape", preventDefault: () => {} });
+  assert.strictEqual(menuEl.hidden, true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .env("RC_UI_DIR", &ui)
+        .output()
+        .expect("执行 node 校验脚本失败（需安装 Node.js）");
+    assert!(
+        out.status.success(),
+        "Node DOM 行为测试失败:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

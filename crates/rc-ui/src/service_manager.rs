@@ -54,6 +54,18 @@ pub struct ServiceStatusReport {
     pub manual_stopped: bool,
     /// 状态说明或操作提示信息。
     pub message: Option<String>,
+    /// `rc-daemon` 当前实际运行的应用版本号（来自 IPC `Pong.app_version`，旧进程缺省为 `None`）。
+    #[serde(default)]
+    pub daemon_version: Option<String>,
+    /// `rc-host-agent` 当前实际运行的应用版本号（来自 IPC `Pong.app_version`，旧进程缺省为 `None`）。
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    /// `rc-daemon` 运行中二进制与当前应用包或磁盘配置不一致。
+    #[serde(default)]
+    pub daemon_outdated: bool,
+    /// `rc-host-agent` 运行中二进制与当前应用包或磁盘配置不一致。
+    #[serde(default)]
+    pub agent_outdated: bool,
 }
 
 /// 对 XML 文本内容做安全转义。
@@ -126,6 +138,61 @@ pub fn needs_binary_upgrade(running_sha: Option<&str>, disk_sha: &str) -> bool {
         return false;
     }
     running_sha != Some(disk_sha)
+}
+
+/// 规范化版本号字符串（去空白并剥离前导 `v`/`V`，空串转为 `None`）。
+fn normalize_pong_app_version(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().trim_start_matches(['v', 'V']).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 根据后台进程 `Pong` 响应与期望磁盘二进制 SHA-256，解析实际运行版本号及是否过期。
+///
+/// 关键约束：若旧进程未传 `app_version`（`None`），即使 `outdated` 为 `true` 也绝不可回填成
+/// 前台新版号，必须保留 `None` 以避免把旧进程误报为新版本。
+pub(crate) fn resolve_pong_version_and_outdated(
+    running: bool,
+    pong_app_version: Option<&str>,
+    pong_binary_sha256: Option<&str>,
+    expected_disk_sha256: Option<&str>,
+) -> (Option<String>, bool) {
+    if !running {
+        return (None, false);
+    }
+    let version = normalize_pong_app_version(pong_app_version);
+    let outdated = expected_disk_sha256
+        .filter(|s| !s.is_empty())
+        .is_some_and(|disk| needs_binary_upgrade(pong_binary_sha256, disk));
+    (version, outdated)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ping_service_pong(
+    sock_path: &Path,
+    secret_path: &Path,
+) -> (
+    bool,
+    Option<ServiceSessionType>,
+    Option<String>,
+    Option<String>,
+) {
+    use crate::service_ipc::{IpcClient, ServiceRequest, ServiceResponse};
+    use std::time::Duration;
+
+    match IpcClient::call(
+        sock_path,
+        secret_path,
+        ServiceRequest::Ping,
+        Duration::from_millis(350),
+    ) {
+        Ok(ServiceResponse::Pong {
+            session_type,
+            binary_sha256,
+            app_version,
+            ..
+        }) => (true, Some(session_type), binary_sha256, app_version),
+        _ => (false, None, None, None),
+    }
 }
 
 /// 判断已安装 plist 指向的二进制是否落在了当前 `.app` Bundle 之外的其它应用包路径。
@@ -495,32 +562,56 @@ mod macos_imp {
             && sys_dir.join(SERVICE_MANAGED_MARKER).is_file();
 
         let secret_path = config_paths::ipc_secret_path();
-        let (daemon_running, daemon_sha) = match IpcClient::call(
-            &config_paths::daemon_socket_path(),
-            &secret_path,
-            ServiceRequest::Ping,
-            Duration::from_millis(350),
-        ) {
-            Ok(ServiceResponse::Pong { binary_sha256, .. }) => (true, binary_sha256),
-            _ => (false, None),
-        };
-
-        let agent_pong = IpcClient::call(
-            &config_paths::agent_socket_path(),
-            &secret_path,
-            ServiceRequest::Ping,
-            Duration::from_millis(350),
-        );
-        let (agent_running, session_type, agent_sha) = match agent_pong {
-            Ok(ServiceResponse::Pong {
-                session_type,
-                binary_sha256,
-                ..
-            }) => (true, Some(session_type), binary_sha256),
-            _ => (false, None, None),
-        };
+        let (daemon_running, _, daemon_sha, daemon_pong_ver) =
+            ping_service_pong(&config_paths::daemon_socket_path(), &secret_path);
+        let (agent_running, session_type, agent_sha, agent_pong_ver) =
+            ping_service_pong(&config_paths::agent_socket_path(), &secret_path);
 
         let bundle = locate_app_bundle();
+        let current_bundle = std::env::current_exe()
+            .ok()
+            .and_then(|exe| locate_app_bundle_from_exe(&exe));
+        let daemon_plist_bin = if installed {
+            std::fs::read_to_string(DAEMON_PLIST_PATH)
+                .ok()
+                .and_then(|xml| parse_plist_program_path(&xml))
+        } else {
+            None
+        };
+        let agent_plist_bin = if installed {
+            std::fs::read_to_string(AGENT_PLIST_PATH)
+                .ok()
+                .and_then(|xml| parse_plist_program_path(&xml))
+        } else {
+            None
+        };
+
+        let expected_daemon_sha = current_bundle
+            .as_ref()
+            .map(|b| b.join("Contents/MacOS/rc-daemon"))
+            .or_else(|| daemon_plist_bin.clone())
+            .as_deref()
+            .and_then(compute_file_sha256);
+        let expected_agent_sha = current_bundle
+            .as_ref()
+            .map(|b| b.join("Contents/MacOS/rc-host-agent"))
+            .or_else(|| agent_plist_bin.clone())
+            .as_deref()
+            .and_then(compute_file_sha256);
+
+        let (daemon_version, daemon_outdated) = resolve_pong_version_and_outdated(
+            daemon_running,
+            daemon_pong_ver.as_deref(),
+            daemon_sha.as_deref(),
+            expected_daemon_sha.as_deref(),
+        );
+        let (agent_version, agent_outdated) = resolve_pong_version_and_outdated(
+            agent_running,
+            agent_pong_ver.as_deref(),
+            agent_sha.as_deref(),
+            expected_agent_sha.as_deref(),
+        );
+
         let manual_stopped = config_paths::manual_stop_path().exists();
         let message = if bundle.is_none() && !installed {
             Some(
@@ -533,16 +624,6 @@ mod macos_imp {
                     .to_string(),
             )
         } else if installed {
-            let current_bundle = std::env::current_exe()
-                .ok()
-                .and_then(|exe| locate_app_bundle_from_exe(&exe));
-            let daemon_plist_bin = std::fs::read_to_string(DAEMON_PLIST_PATH)
-                .ok()
-                .and_then(|xml| parse_plist_program_path(&xml));
-            let agent_plist_bin = std::fs::read_to_string(AGENT_PLIST_PATH)
-                .ok()
-                .and_then(|xml| parse_plist_program_path(&xml));
-
             let other_bundle = current_bundle.as_deref().is_some_and(|cur| {
                 daemon_plist_bin
                     .as_deref()
@@ -557,25 +638,13 @@ mod macos_imp {
                     "系统后台服务当前指向其他路径的应用包，请点击「重新安装服务」以切换至当前应用"
                         .to_string(),
                 )
+            } else if daemon_outdated || agent_outdated {
+                Some(
+                    "检测到后台服务仍为旧版本进程，重启电脑或点击「重新安装服务」即可切换至最新版本"
+                        .to_string(),
+                )
             } else {
-                let daemon_outdated = daemon_running
-                    && daemon_plist_bin
-                        .as_deref()
-                        .and_then(compute_file_sha256)
-                        .is_some_and(|disk| needs_binary_upgrade(daemon_sha.as_deref(), &disk));
-                let agent_outdated = agent_running
-                    && agent_plist_bin
-                        .as_deref()
-                        .and_then(compute_file_sha256)
-                        .is_some_and(|disk| needs_binary_upgrade(agent_sha.as_deref(), &disk));
-                if daemon_outdated || agent_outdated {
-                    Some(
-                        "检测到后台服务仍为旧版本进程，重启电脑或点击「重新安装服务」即可切换至最新版本"
-                            .to_string(),
-                    )
-                } else {
-                    None
-                }
+                None
             }
         } else {
             None
@@ -592,6 +661,10 @@ mod macos_imp {
             app_bundle_path: bundle.map(|p| p.to_string_lossy().to_string()),
             manual_stopped,
             message,
+            daemon_version,
+            agent_version,
+            daemon_outdated,
+            agent_outdated,
         }
     }
 
@@ -1063,6 +1136,10 @@ mod macos_imp {
             app_bundle_path: None,
             manual_stopped: false,
             message: Some("仅 macOS 支持开机与锁屏前系统级后台服务注册".to_string()),
+            daemon_version: None,
+            agent_version: None,
+            daemon_outdated: false,
+            agent_outdated: false,
         }
     }
 
@@ -1263,6 +1340,7 @@ mod tests {
                 pid: 101,
                 session_type: ServiceSessionType::Aqua,
                 binary_sha256: Some("sha_new".to_string()),
+                app_version: Some("0.2.7".to_string()),
             },
             ServiceRequest::RestartForUpgrade => {
                 restarted_flag.store(true, Ordering::Release);
@@ -1289,6 +1367,7 @@ mod tests {
                     pid: 202,
                     session_type: ServiceSessionType::Aqua,
                     binary_sha256: Some("sha_old".to_string()),
+                    app_version: Some("0.2.6".to_string()),
                 },
                 ServiceRequest::RestartForUpgrade => {
                     restarted2_flag.store(true, Ordering::Release);
@@ -1313,6 +1392,7 @@ mod tests {
                 pid: 303,
                 session_type: ServiceSessionType::Aqua,
                 binary_sha256: None,
+                app_version: None,
             },
             ServiceRequest::RestartForUpgrade => ServiceResponse::Error {
                 message: "unknown op".to_string(),
@@ -1343,6 +1423,7 @@ mod tests {
                     pid: 404,
                     session_type: ServiceSessionType::Aqua,
                     binary_sha256: Some("sha_old".to_string()),
+                    app_version: Some("0.2.6".to_string()),
                 })
                 .unwrap();
                 pong.push(b'\n');
@@ -1408,5 +1489,172 @@ mod tests {
                 "生成的 POSIX sh 脚本必须语法合法: {full_script}"
             );
         }
+    }
+
+    #[test]
+    fn service_status_report_backward_compatible_serde() {
+        let legacy = serde_json::json!({
+            "supported": true,
+            "installed": true,
+            "daemonRunning": true,
+            "agentRunning": true,
+            "proxyActive": true,
+            "sessionType": "aqua",
+            "filevaultEnabled": false,
+            "appBundlePath": "/Applications/RabbitControl.app",
+            "manualStopped": false,
+            "message": null
+        });
+        let parsed: ServiceStatusReport =
+            serde_json::from_value(legacy).expect("deserialize legacy ServiceStatusReport");
+        assert_eq!(parsed.daemon_version, None);
+        assert_eq!(parsed.agent_version, None);
+        assert!(!parsed.daemon_outdated);
+        assert!(!parsed.agent_outdated);
+
+        let full = ServiceStatusReport {
+            daemon_version: Some("0.1.13".to_string()),
+            agent_version: None,
+            daemon_outdated: true,
+            agent_outdated: true,
+            ..parsed
+        };
+        let encoded = serde_json::to_value(&full).expect("serialize ServiceStatusReport");
+        assert_eq!(
+            encoded.get("daemonVersion").and_then(|v| v.as_str()),
+            Some("0.1.13")
+        );
+        assert_eq!(encoded.get("agentVersion"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            encoded.get("daemonOutdated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            encoded.get("agentOutdated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn resolve_pong_version_and_outdated_never_misreports_legacy_process() {
+        // 未运行：版本为空且不标 outdated
+        assert_eq!(
+            resolve_pong_version_and_outdated(
+                false,
+                Some("0.2.7"),
+                Some("sha_new"),
+                Some("sha_new")
+            ),
+            (None, false)
+        );
+
+        // 新版本且指纹一致：准确回传版本，不标 outdated
+        assert_eq!(
+            resolve_pong_version_and_outdated(
+                true,
+                Some("v0.2.7 "),
+                Some("sha_new"),
+                Some("sha_new")
+            ),
+            (Some("0.2.7".to_string()), false)
+        );
+
+        // 旧版本有 app_version 且指纹不一致：保留旧版本号且标 outdated
+        assert_eq!(
+            resolve_pong_version_and_outdated(
+                true,
+                Some("0.2.6"),
+                Some("sha_old"),
+                Some("sha_new")
+            ),
+            (Some("0.2.6".to_string()), true)
+        );
+
+        // 旧版本无 app_version 且无 SHA-256（或 SHA 不匹配）：outdated = true 且绝不可误填新版号
+        assert_eq!(
+            resolve_pong_version_and_outdated(true, None, None, Some("sha_new")),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_pong_version_and_outdated(true, Some("   "), Some("sha_old"), Some("sha_new")),
+            (None, true)
+        );
+
+        // 无 app_version 但 SHA-256 与磁盘一致：不标 outdated，版本保持 None 不猜测
+        assert_eq!(
+            resolve_pong_version_and_outdated(true, None, Some("sha_new"), Some("sha_new")),
+            (None, false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ping_service_pong_reads_legacy_and_versioned_sockets_without_false_version() {
+        use crate::service_ipc::{
+            encode_hex_lower, read_or_create_ipc_secret, IpcServer, ServiceRequest, ServiceResponse,
+        };
+        use rand::rngs::OsRng;
+        use rand::RngCore;
+
+        let mut b = [0u8; 8];
+        OsRng.fill_bytes(&mut b);
+        let root = std::env::temp_dir().join(format!("rc-ui-pong-ver-{}", encode_hex_lower(&b)));
+        std::fs::create_dir_all(&root).unwrap();
+        let daemon_sock = root.join("run/daemon.sock");
+        let agent_sock = root.join("run/agent.sock");
+        let secret_path = root.join("run/ipc.secret");
+        let secret = read_or_create_ipc_secret(&secret_path).unwrap();
+
+        // 模拟旧版 daemon：未携带 app_version 与 binary_sha256
+        let mut srv_daemon =
+            IpcServer::bind(daemon_sock.clone(), secret.clone(), |req| match req {
+                ServiceRequest::Ping => ServiceResponse::Pong {
+                    pid: 1001,
+                    session_type: ServiceSessionType::Standalone,
+                    binary_sha256: None,
+                    app_version: None,
+                },
+                _ => ServiceResponse::Ok,
+            })
+            .unwrap();
+
+        // 模拟旧版 agent：携带旧 app_version 与旧 SHA-256
+        let mut srv_agent = IpcServer::bind(agent_sock.clone(), secret, |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 1002,
+                session_type: ServiceSessionType::Aqua,
+                binary_sha256: Some("sha_old".to_string()),
+                app_version: Some("0.1.12".to_string()),
+            },
+            _ => ServiceResponse::Ok,
+        })
+        .unwrap();
+
+        let (d_run, _, d_sha, d_ver) = ping_service_pong(&daemon_sock, &secret_path);
+        assert_eq!(
+            resolve_pong_version_and_outdated(
+                d_run,
+                d_ver.as_deref(),
+                d_sha.as_deref(),
+                Some("sha_new")
+            ),
+            (None, true)
+        );
+
+        let (a_run, a_sess, a_sha, a_ver) = ping_service_pong(&agent_sock, &secret_path);
+        assert_eq!(a_sess, Some(ServiceSessionType::Aqua));
+        assert_eq!(
+            resolve_pong_version_and_outdated(
+                a_run,
+                a_ver.as_deref(),
+                a_sha.as_deref(),
+                Some("sha_new")
+            ),
+            (Some("0.1.12".to_string()), true)
+        );
+
+        srv_daemon.stop();
+        srv_agent.stop();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -122,6 +122,7 @@ commands.allow = [
   "uninstall_system_service",
   "consume_tray_perm_check",
   "quit_app_completely",
+  "restart_app_for_update",
   "get_client_lock_status",
   "lock_client",
   "unlock_client",
@@ -136,4 +137,8 @@ commands.allow = [
   "create_session_virtual_display",
   "remove_session_virtual_display",
   "reconnect_last_session",
+  "get_active_controllers",
+  "disconnect_active_controllers",
+  "force_disconnect_remote_device",
+  "set_controlled_panel_collapsed",
 ]

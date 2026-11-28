@@ -51,6 +51,14 @@ pub enum InputEvent {
         /// 垂直滚动量（行，向上为正）
         dy: f64,
     },
+    /// 像素级连续滚轮（`CGScrollEventUnit::PIXEL` + `IsContinuous = 1`）。
+    /// 符号约定：`dy > 0` 向上滚动，`dx > 0` 向左滚动。
+    PointerPixelScroll {
+        /// 水平滚动量（像素，向左为正）
+        dx: i16,
+        /// 垂直滚动量（像素，向上为正）
+        dy: i16,
+    },
     /// 按下 / 抬起键盘键。修饰键也是普通按键事件（按下 Shift 表现为
     /// `Key::LeftShift` + `pressed`，本 crate 不合成修饰状态机）。
     Key {

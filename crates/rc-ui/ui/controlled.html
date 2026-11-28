@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>本机被控中 — RabbitControl</title>
+  <link rel="stylesheet" href="assets/css/tokens.css" />
+  <link rel="stylesheet" href="assets/css/base.css" />
+  <link rel="stylesheet" href="assets/css/pages/controlled.css" />
+</head>
+<body data-page="controlled">
+  <script src="assets/js/tauri-detect.js"></script>
+
+  <!-- 图标 Sprite（离线可跑，与 index.html OS 图标保持一致） -->
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+    <symbol id="i-os-macos" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M16.52 12.63c-.03-2.55 2.08-3.78 2.18-3.84-1.19-1.74-3.04-1.98-3.7-2.01-1.56-.16-3.07.93-3.87.93-.8 0-2.03-.91-3.35-.89-1.71.03-3.3 1-4.18 2.53-1.8 3.12-.46 7.73 1.28 10.26.86 1.24 1.88 2.63 3.21 2.58 1.29-.05 1.78-.83 3.34-.83 1.56 0 2 .83 3.35.8 1.39-.02 2.27-1.25 3.12-2.5.99-1.44 1.39-2.84 1.41-2.91-.03-.01-2.76-1.06-2.79-4.02zM14 5.1c.71-.86 1.19-2.05 1.06-3.25-1.02.04-2.27.68-3 1.54-.65.75-1.23 1.97-1.08 3.13 1.14.09 2.31-.58 3.02-1.42z" />
+    </symbol>
+    <symbol id="i-os-windows" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M3 5.45 10.94 4.3v7.23H3V5.45zm8.94-1.3L21 2.8v8.73h-9.06V4.15zM3 12.53h7.94v7.23L3 18.61v-6.08zm8.94 0H21v8.67l-9.06-1.35v-7.32z" />
+    </symbol>
+    <symbol id="i-os-android" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M16.12 7.25 17.28 5.24a.35.35 0 0 0-.13-.48.35.35 0 0 0-.48.13l-1.18 2.04A7.32 7.32 0 0 0 12 6.15c-1.26 0-2.46.28-3.49.78L7.33 4.89a.35.35 0 0 0-.48-.13.35.35 0 0 0-.13.48l1.16 2.01A6.85 6.85 0 0 0 4.5 13h15a6.85 6.85 0 0 0-3.38-5.75zM9 11.1a.78.78 0 1 1 0-1.56.78.78 0 0 1 0 1.56zm6 0a.78.78 0 1 1 0-1.56.78.78 0 0 1 0 1.56zM5.5 14.1v4.65c0 .69.56 1.25 1.25 1.25h1.5v1.65a1.1 1.1 0 0 0 2.2 0V20h3.1v1.65a1.1 1.1 0 0 0 2.2 0V20h1.5c.69 0 1.25-.56 1.25-1.25V14.1h-13z" />
+    </symbol>
+    <symbol id="i-smartphone" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect width="14" height="20" x="5" y="2" rx="2" ry="2" />
+      <path d="M12 18h.01" />
+    </symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z" />
+      <path d="M20.054 15.987H3.946" />
+    </symbol>
+    <symbol id="i-collapse" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="4 14 10 14 10 20" />
+      <polyline points="20 10 14 10 14 4" />
+      <line x1="14" y1="10" x2="21" y2="3" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="15 3 21 3 21 9" />
+      <polyline points="9 21 3 21 3 15" />
+      <line x1="21" y1="3" x2="14" y2="10" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </symbol>
+  </svg>
+
+  <main class="ctrl-shell" id="ctrl-shell">
+    <!-- 展开态 -->
+    <section class="ctrl-panel" id="ctrl-panel" aria-label="本机被控中状态面板">
+      <header class="ctrl-banner" data-tauri-drag-region>
+        <button type="button" class="ctrl-collapse-btn" id="ctrl-collapse-btn" aria-label="收起为悬浮胶囊" title="收起为悬浮胶囊">
+          <svg width="14" height="14" aria-hidden="true"><use href="#i-collapse"></use></svg>
+        </button>
+        <div class="ctrl-banner__row" data-tauri-drag-region>
+          <div class="ctrl-banner__left" data-tauri-drag-region>
+            <h1 class="ctrl-banner__title" data-tauri-drag-region>
+              本机被控中<span class="ctrl-banner__timer" id="ctrl-total-timer">00:00:00</span>
+            </h1>
+            <p class="ctrl-banner__sub" id="ctrl-subtitle" data-tauri-drag-region>当前有 0 台设备正在控制此电脑</p>
+          </div>
+          <button type="button" class="ctrl-disconnect-all" id="ctrl-disconnect-all">断开所有远控</button>
+        </div>
+      </header>
+
+      <div class="ctrl-body" id="ctrl-body"></div>
+    </section>
+
+    <!-- 收起态紧凑悬浮胶囊条 -->
+    <section class="ctrl-pill" id="ctrl-pill" aria-label="本机被控中悬浮胶囊" data-tauri-drag-region>
+      <span class="ctrl-pill__dot" aria-hidden="true" data-tauri-drag-region></span>
+      <span class="ctrl-pill__text" data-tauri-drag-region>
+        本机被控中 <span id="ctrl-pill-timer" data-tauri-drag-region>00:00:00</span>
+      </span>
+      <button type="button" class="ctrl-pill__expand" id="ctrl-expand-btn" aria-label="展开状态面板" title="展开状态面板">
+        <svg width="14" height="14" aria-hidden="true"><use href="#i-expand"></use></svg>
+      </button>
+      <button type="button" class="ctrl-pill__disconnect" id="ctrl-pill-disconnect">断开</button>
+    </section>
+  </main>
+
+  <script src="assets/js/bridge.js"></script>
+  <script src="assets/js/controlled.js"></script>
+</body>
+</html>

@@ -168,4 +168,26 @@
   /* ── 8. 交互动效 ───────────────────────────────────────────────── */
   --dur-fast: 140ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* ── 9. 「本机被控中」悬浮状态面板专用 Token ────────────────────── */
+  --ctrl-blue: #1677FF;
+  --ctrl-blue-ring: rgba(22, 119, 255, 0.20);
+  --ctrl-banner-bg: linear-gradient(135deg, #1677FF 0%, #2F88FF 100%);
+  --ctrl-os-bg: linear-gradient(180deg, #4B96FF 0%, #1677FF 100%);
+  --ctrl-banner-sub: rgba(255, 255, 255, 0.88);
+  --ctrl-banner-btn-bg: rgba(255, 255, 255, 0.96);
+  --ctrl-banner-btn-hover: #FFFFFF;
+  --ctrl-banner-icon-hover: rgba(255, 255, 255, 0.18);
+  --ctrl-panel-shadow: 0 12px 30px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
+  --ctrl-pill-shadow: 0 8px 24px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+
+  /* ── 10. 多控制端「被控中」同步条与接管弹窗专用 Token ────────────── */
+  --ctrl-pill-bg: rgba(51, 112, 255, 0.08);
+  --ctrl-pill-border: rgba(51, 112, 255, 0.35);
+  --p1-ctrl-banner-bg: linear-gradient(90deg, #E8F1FF 0%, #F2F7FF 100%);
+  --p1-ctrl-banner-border: rgba(51, 112, 255, 0.24);
+  --p1-ctrl-banner-btn-border: rgba(51, 112, 255, 0.28);
+  --p1-ctrl-banner-btn-hover: #F5F8FF;
+  --takeover-icon-bg: linear-gradient(180deg, #4B8BFF 0%, #2F7BFF 100%);
+  --takeover-icon-shadow: 0 6px 16px rgba(47, 123, 255, 0.26);
 }

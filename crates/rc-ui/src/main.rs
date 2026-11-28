@@ -16,7 +16,7 @@ mod commands;
 mod state;
 mod window;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,10 +30,7 @@ use rc_ui::host_bridge::HostUpdate;
 use rc_ui::lan_discovery::{self, LanDiscoveryHandle};
 use rc_ui::metal_attach::{self, DockMenuAction, Frame};
 use rc_ui::server_config::{self, ServerStatusSnapshot};
-use rc_ui::service_ipc::{
-    read_or_create_ipc_secret, AgentSnapshot, IpcClient, IpcServer, ServiceRequest,
-    ServiceResponse, ServiceSessionType,
-};
+use rc_ui::service_ipc::{AgentSnapshot, IpcClient, ServiceRequest, ServiceResponse};
 use rc_ui::service_manager;
 use rc_ui::session_bridge::{LayerLease, SessionUpdate};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
@@ -43,6 +40,127 @@ use crate::state::{AppGateState, AppState};
 /// 后台状态更新轮询粒度（低开销且保证 `Connecting`/`Negotiated`/`Ended` 与审批弹窗实时送达；
 /// HUD 本身在会话线程内已做 1s 节流）。
 const POLLER_INTERVAL: Duration = Duration::from_millis(20);
+
+/// 代理模式下「本机被控中」悬浮状态窗口的状态转移决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlledWindowAction {
+    None,
+    EnsureOpen,
+    Close { emit_empty: bool },
+}
+
+fn decide_proxy_controlled_window_action(
+    prev_empty: bool,
+    cur_empty: bool,
+    controllers_changed: bool,
+    controlled_panel_only: bool,
+    has_controlled_window: bool,
+) -> ControlledWindowAction {
+    if prev_empty && !cur_empty {
+        ControlledWindowAction::EnsureOpen
+    } else if cur_empty && (!prev_empty || controlled_panel_only || has_controlled_window) {
+        ControlledWindowAction::Close {
+            emit_empty: !controllers_changed,
+        }
+    } else {
+        ControlledWindowAction::None
+    }
+}
+
+/// 独立模式下同一轮询 tick 内收到 `HostUpdate::Stopped` 时，强制将本 tick 控制端列表收敛为空。
+fn reconcile_standalone_controllers_on_tick(
+    prev_controllers_empty: bool,
+    host_stopped: bool,
+    latest_controllers_update: Option<Vec<rc_client_core::host_bridge::ActiveControllerSession>>,
+) -> Option<Vec<rc_client_core::host_bridge::ActiveControllerSession>> {
+    if host_stopped
+        && (!prev_controllers_empty
+            || latest_controllers_update
+                .as_ref()
+                .is_some_and(|c| !c.is_empty()))
+    {
+        Some(Vec::new())
+    } else {
+        latest_controllers_update
+    }
+}
+
+fn map_control_state_event(
+    device_id: String,
+    active_controllers: Vec<rc_ui::signal_client::ActiveControllerSummary>,
+) -> rc_ui::service_ipc::DeviceControlStateEvent {
+    rc_ui::service_ipc::DeviceControlStateEvent {
+        device_id,
+        active_controllers: active_controllers
+            .into_iter()
+            .map(rc_ui::service_ipc::ActiveControllerEntry::from)
+            .collect(),
+    }
+}
+
+fn resolve_disconnect_terminal_info(
+    reason: &str,
+    preempted: bool,
+    busy_controlled: bool,
+    ui_error: Option<&rc_ui::ui_error::UiError>,
+) -> (String, Option<rc_ui::ui_error::UiError>) {
+    if preempted {
+        let ui = ui_error
+            .cloned()
+            .unwrap_or_else(|| rc_ui::ui_error::preempted_ui_error(Some(reason.to_string())));
+        return ("当前连接已被其他设备接管".to_string(), Some(ui));
+    }
+    if busy_controlled {
+        let ui = ui_error.cloned().unwrap_or_else(|| {
+            rc_ui::ui_error::target_in_session_ui_error(Some(reason.to_string()))
+        });
+        return (reason.to_string(), Some(ui));
+    }
+    (reason.to_string(), ui_error.cloned())
+}
+
+const CODE_SIGNAL_TARGET_IN_SESSION: &str = rc_ui::ui_error::codes::SIGNAL_TARGET_IN_SESSION;
+const CODE_SESSION_PREEMPTED: &str = rc_ui::ui_error::codes::SESSION_PREEMPTED;
+
+fn resolve_ended_terminal_outcome(
+    reason: &str,
+    recoverable: bool,
+    disallow_auto_reconnect: bool,
+    saw_preempted: bool,
+    saw_busy_controlled: bool,
+    ui_error: Option<&rc_ui::ui_error::UiError>,
+) -> (bool, String, Option<rc_ui::ui_error::UiError>) {
+    let is_preempted = saw_preempted
+        || ui_error.is_some_and(|e| e.code == CODE_SESSION_PREEMPTED)
+        || reason.contains("已被其他设备接管")
+        || reason.to_ascii_lowercase().contains("preempted");
+    let is_busy_controlled = !is_preempted
+        && (saw_busy_controlled
+            || ui_error.is_some_and(|e| e.code == CODE_SIGNAL_TARGET_IN_SESSION)
+            || reason.contains("target_in_session")
+            || reason.contains("HostBusyControlled"));
+    let effective_recoverable =
+        recoverable && !disallow_auto_reconnect && !is_preempted && !is_busy_controlled;
+    let rec_reason = if is_preempted {
+        "当前连接已被其他设备接管".to_string()
+    } else {
+        reason.to_string()
+    };
+    let rec_ui = ui_error.cloned().or_else(|| {
+        if is_preempted {
+            Some(rc_ui::ui_error::preempted_ui_error(Some(
+                reason.to_string(),
+            )))
+        } else if is_busy_controlled {
+            Some(rc_ui::ui_error::target_in_session_ui_error(Some(
+                reason.to_string(),
+            )))
+        } else {
+            None
+        }
+    });
+    (effective_recoverable, rec_reason, rec_ui)
+}
 
 fn sync_proxy_state_and_emit(
     app: &AppHandle,
@@ -159,6 +277,41 @@ fn sync_proxy_state_and_emit(
                 None => {}
             }
         }
+        let prev_empty = prev.map_or(true, |p| p.active_controllers.is_empty());
+        let cur_empty = cur.active_controllers.is_empty();
+        let controllers_changed = prev.map_or(!cur_empty, |p| {
+            p.active_controllers != cur.active_controllers
+        });
+        if controllers_changed {
+            let _ = app.emit("host://controllers-changed", &cur.active_controllers);
+        }
+        let has_controlled_window = app
+            .get_webview_window(window::CONTROLLED_WINDOW_LABEL)
+            .is_some();
+        match decide_proxy_controlled_window_action(
+            prev_empty,
+            cur_empty,
+            controllers_changed,
+            st.is_controlled_panel_only(),
+            has_controlled_window,
+        ) {
+            ControlledWindowAction::EnsureOpen => {
+                let app_ui = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let _ = window::ensure_controlled_window(&app_ui);
+                });
+            }
+            ControlledWindowAction::Close { emit_empty } => {
+                if emit_empty {
+                    let _ = app.emit("host://controllers-changed", &cur.active_controllers);
+                }
+                let app_ui = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    window::close_controlled_window(&app_ui);
+                });
+            }
+            ControlledWindowAction::None => {}
+        }
         *prev_agent = Some(cur);
     }
 
@@ -217,13 +370,28 @@ fn sync_proxy_state_and_emit(
             let _ = app.emit("device://wol-changed", &wol_ev);
         }
     }
+
+    if let Ok(ServiceResponse::ControlStateEvents { events }) = commands::call_agent_ipc(
+        ServiceRequest::DrainControlStateEvents,
+        Duration::from_millis(350),
+    ) {
+        for ctrl_ev in events {
+            let _ = app.emit("signal://device-control-state", &ctrl_ev);
+        }
+    }
 }
 
 /// 查询当前进程已注册平台是否具备 AV1 硬件解码能力（M3/M4 为 `true`，M1/M2 为 `false`）。
+///
+/// 使用 [`OnceLock`] 缓存探测结果：视频流期间 `rc-ui-poller` 每 20ms 轮询都可能序列化
+/// `SessionUpdate`，避免在热路径上反复枚举本机 VideoToolbox 硬件能力。
 fn local_client_supports_hardware_av1_decode() -> bool {
-    rc_pipeline::platform_decode_capabilities()
-        .iter()
-        .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware)
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        rc_pipeline::platform_decode_capabilities()
+            .iter()
+            .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware)
+    })
 }
 
 /// 将 `SessionUpdate` 序列化为发往前端 `"session://update"` 的 JSON 载荷。
@@ -251,49 +419,57 @@ fn inject_client_supports_av1_if_missing(val: &mut serde_json::Value, client_sup
     }
 }
 
+/// 启动独立的低频系统状态同步线程（与 `rc-ui-poller` 彻底解耦）：
+/// 每 500ms 执行代理状态 UDS 同步、打开权限检查信号、独立菜单栏图标刷新及无锁输入门禁镜像刷新，
+/// 避免最多 4×350ms 的 UDS IPC 超时或 TCC 探针拖卡 20ms 音视频/键鼠前端事件泵。
+fn start_status_sync_worker(app: AppHandle) {
+    let _ = thread::Builder::new()
+        .name("rc-ui-status-sync".to_string())
+        .spawn(move || {
+            let mut sync_tick: u64 = 0;
+            let mut prev_proxy_agent: Option<AgentSnapshot> = None;
+            let mut prev_proxy_server: Option<ServerStatusSnapshot> = None;
+            loop {
+                thread::sleep(Duration::from_millis(500));
+                sync_tick = sync_tick.wrapping_add(1);
+
+                let marker = config_paths::run_dir().join("open-perm-check");
+                if std::fs::remove_file(&marker).is_ok() {
+                    commands::mark_tray_perm_check_pending();
+                    let app_perm = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        commands::show_and_focus_main_window(&app_perm);
+                        let _ = app_perm.emit("tray://open-permissions", ());
+                    });
+                }
+                let st = app.state::<AppState>();
+                st.sync_input_gates();
+                if st.is_service_proxy() {
+                    sync_proxy_state_and_emit(&app, &mut prev_proxy_agent, &mut prev_proxy_server);
+                } else {
+                    prev_proxy_agent = None;
+                    prev_proxy_server = None;
+                    if sync_tick % 2 == 0 {
+                        commands::sync_standalone_status_bar(&st);
+                    }
+                }
+            }
+        });
+}
+
 /// 启动后台状态轮询线程：
 /// 1) 排空 `SessionHandle` 更新队列 → 缓存快照（M8）→ emit `"session://update"`，
 ///    并协调主线程上的 `CAMetalLayer` 挂载 / 摘除；
 /// 2) 排空 `HostHandle` 更新队列 → 折算 `HostRuntime` 状态（含断开后刷新临时验证码）
 ///    → emit `"host://update"`；
-/// 3) 排空信令状态与入站中继分发（代理模式下改为定时同步 `agent.sock` 快照）。
+/// 3) 排空信令状态与入站中继分发（代理状态与系统托盘同步由独立的 `rc-ui-status-sync` 承担）。
 fn start_background_poller(app: AppHandle) {
+    start_status_sync_worker(app.clone());
     let _ = thread::Builder::new()
         .name("rc-ui-poller".to_string())
         .spawn(move || {
-            let mut poller_tick: u64 = 0;
-            let mut prev_proxy_agent: Option<AgentSnapshot> = None;
-            let mut prev_proxy_server: Option<ServerStatusSnapshot> = None;
             loop {
                 thread::sleep(POLLER_INTERVAL);
-                poller_tick = poller_tick.wrapping_add(1);
-
-                // 每 ~500ms 检查后台菜单栏发来的「打开权限检查向导」信号，以及代理/独立托盘状态同步。
-                if poller_tick % 10 == 0 {
-                    let marker = config_paths::run_dir().join("open-perm-check");
-                    if std::fs::remove_file(&marker).is_ok() {
-                        commands::mark_tray_perm_check_pending();
-                        let app_perm = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            commands::show_and_focus_main_window(&app_perm);
-                            let _ = app_perm.emit("tray://open-permissions", ());
-                        });
-                    }
-                    let st = app.state::<AppState>();
-                    if st.is_service_proxy() {
-                        sync_proxy_state_and_emit(
-                            &app,
-                            &mut prev_proxy_agent,
-                            &mut prev_proxy_server,
-                        );
-                    } else {
-                        prev_proxy_agent = None;
-                        prev_proxy_server = None;
-                        if poller_tick % 20 == 0 {
-                            commands::sync_standalone_status_bar(&st);
-                        }
-                    }
-                }
 
                 // ── 1) 控制端会话更新 + 外围工具事件 + Metal 挂载/摘除 ──
                 let mut polled_sid: Option<u64> = None;
@@ -320,6 +496,9 @@ fn start_background_poller(app: AppHandle) {
                         let sid = active.id;
                         polled_sid = Some(sid);
                         let mut saw_ended = false;
+                        let mut disallow_auto_reconnect = false;
+                        let mut saw_preempted = false;
+                        let mut saw_busy_controlled = false;
                         while let Some(mut upd) = active.handle.try_recv_update() {
                             match upd {
                                 SessionUpdate::Connecting {
@@ -381,8 +560,7 @@ fn start_background_poller(app: AppHandle) {
                                             height: f64::from(height),
                                         };
                                         let eff = active.effective_layer_frame(fallback);
-                                        let eff_w = eff.width.round() as u32;
-                                        let eff_h = eff.height.round() as u32;
+                                        let (eff_w, eff_h) = active.capped_stage_rect_size(eff);
                                         if eff_w > 0 && eff_h > 0 {
                                             active.handle.send(
                                                 rc_ui::session_bridge::SessionCommand::StageRect {
@@ -430,8 +608,7 @@ fn start_background_poller(app: AppHandle) {
                                         height: f64::from(fallback_h),
                                     };
                                     let eff = active.effective_layer_frame(fallback);
-                                    let eff_w = eff.width.round() as u32;
-                                    let eff_h = eff.height.round() as u32;
+                                    let (eff_w, eff_h) = active.capped_stage_rect_size(eff);
                                     if eff_w > 0 && eff_h > 0 {
                                         active.handle.send(
                                             rc_ui::session_bridge::SessionCommand::StageRect {
@@ -482,8 +659,7 @@ fn start_background_poller(app: AppHandle) {
                                     }
                                     if let Some(stage_frame) = active.last_stage_frame {
                                         let eff = active.effective_layer_frame(stage_frame);
-                                        let eff_w = eff.width.round() as u32;
-                                        let eff_h = eff.height.round() as u32;
+                                        let (eff_w, eff_h) = active.capped_stage_rect_size(eff);
                                         if eff_w > 0 && eff_h > 0 {
                                             active.handle.send(
                                                 rc_ui::session_bridge::SessionCommand::StageRect {
@@ -591,13 +767,55 @@ fn start_background_poller(app: AppHandle) {
                                         }
                                     }
                                 }
+                                SessionUpdate::Disconnected {
+                                    ref reason,
+                                    preempted,
+                                    busy_controlled,
+                                    auto_reconnect_eligible,
+                                    ref ui_error,
+                                } => {
+                                    if preempted || busy_controlled || !auto_reconnect_eligible {
+                                        disallow_auto_reconnect = true;
+                                    }
+                                    if preempted {
+                                        saw_preempted = true;
+                                    }
+                                    if busy_controlled {
+                                        saw_busy_controlled = true;
+                                    }
+                                    if !active.disconnecting && (preempted || busy_controlled) {
+                                        let cur_epoch = st
+                                            .session_open_epoch
+                                            .load(std::sync::atomic::Ordering::Acquire);
+                                        let (rec_reason, rec_ui) = resolve_disconnect_terminal_info(
+                                            reason,
+                                            preempted,
+                                            busy_controlled,
+                                            ui_error.as_ref(),
+                                        );
+                                        st.record_terminal_error_with_ui_if_epoch(
+                                            cur_epoch, rec_reason, rec_ui,
+                                        );
+                                        commands::cancel_auto_reconnect(&st);
+                                        emit_active_state = true;
+                                    }
+                                }
                                 SessionUpdate::Ended {
                                     ref reason,
                                     recoverable,
                                     ref ui_error,
                                 } => {
                                     saw_ended = true;
-                                    let should_auto_reconnect = recoverable
+                                    let (effective_recoverable, rec_reason, rec_ui) =
+                                        resolve_ended_terminal_outcome(
+                                            reason,
+                                            recoverable,
+                                            disallow_auto_reconnect,
+                                            saw_preempted,
+                                            saw_busy_controlled,
+                                            ui_error.as_ref(),
+                                        );
+                                    let should_auto_reconnect = effective_recoverable
                                         && !active.disconnecting
                                         && !st.is_quitting()
                                         && st.gate_state() == AppGateState::Authenticated
@@ -609,15 +827,14 @@ fn start_background_poller(app: AppHandle) {
                                         auto_reconnect_req = Some((cur_epoch, reason.clone()));
                                         continue;
                                     }
-                                    if !active.disconnecting && !recoverable {
+                                    if !active.disconnecting && !effective_recoverable {
                                         let cur_epoch = st
                                             .session_open_epoch
                                             .load(std::sync::atomic::Ordering::Acquire);
                                         st.record_terminal_error_with_ui_if_epoch(
-                                            cur_epoch,
-                                            reason.clone(),
-                                            ui_error.clone(),
+                                            cur_epoch, rec_reason, rec_ui,
                                         );
+                                        commands::cancel_auto_reconnect(&st);
                                     }
                                     emit_active_state = true;
                                 }
@@ -638,6 +855,7 @@ fn start_background_poller(app: AppHandle) {
                             // U-H2 / U-H3：会话结束时在 `session` 锁内原子摘除并清空快照，
                             // 防止新窗口拉到过期 `Ended` 并清空 W4 映射列表；远端后台 PTY 继续由被控端保活。
                             ended_session = slot.take();
+                            st.clear_active_input_if_sid(sid);
                             state::clear_session_snapshot_locked(&st.last_session_update);
                             *st.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             portmap_update = Some(Vec::new());
@@ -658,6 +876,7 @@ fn start_background_poller(app: AppHandle) {
                                     | SessionUpdate::ToolPermissionDenied { .. }
                                     | SessionUpdate::TerminalLockState { .. }
                                     | SessionUpdate::TerminalUnlockResult { .. }
+                                    | SessionUpdate::Disconnected { .. }
                             )
                         }) {
                             // Review M8 + U-H3：在 `session` 锁内绑定 `sid` 缓存最新快照，跳过纯控制元数据帧。
@@ -824,10 +1043,15 @@ fn start_background_poller(app: AppHandle) {
                 // ── 2) 本机被控端状态更新 ──
                 let mut host_updates: Vec<HostUpdate> = Vec::new();
                 let mut stopped_host_handle = None;
+                let prev_controllers_empty;
+                let mut latest_controllers_update: Option<
+                    Vec<rc_client_core::host_bridge::ActiveControllerSession>,
+                > = None;
 
                 {
                     let st = app.state::<AppState>();
                     let mut host = st.host.lock().unwrap_or_else(|e| e.into_inner());
+                    prev_controllers_empty = host.active_controllers.is_empty();
                     let mut host_stopped = false;
                     while let Some(upd) = host.handle.as_ref().and_then(|h| h.try_recv_update()) {
                         if !host.allow_remote_assist {
@@ -838,12 +1062,20 @@ fn start_background_poller(app: AppHandle) {
                                 continue;
                             }
                         }
+                        if let HostUpdate::ActiveControllersChanged { ref controllers } = upd {
+                            latest_controllers_update = Some(controllers.clone());
+                        }
                         if host.apply_update(&upd) {
                             host_stopped = true;
                         }
                         host_updates.push(upd);
                     }
                     if host_stopped {
+                        latest_controllers_update = reconcile_standalone_controllers_on_tick(
+                            prev_controllers_empty,
+                            host_stopped,
+                            latest_controllers_update,
+                        );
                         // M8：收到 HostUpdate::Stopped 时无条件回收句柄（工作线程已先清除 running 再推送 Stopped）。
                         stopped_host_handle = host.handle.take();
                         // U-M6：在持有 `st.host` 锁期间按 `host -> lan` 锁序同步撤回广播。
@@ -856,6 +1088,27 @@ fn start_background_poller(app: AppHandle) {
                 let host_changed = !host_updates.is_empty();
                 for upd in host_updates {
                     let _ = app.emit("host://update", &upd);
+                }
+                if let Some(controllers) = latest_controllers_update {
+                    let _ = app.emit("host://controllers-changed", &controllers);
+                    if prev_controllers_empty && !controllers.is_empty() {
+                        let app_ui = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            let st_ui = app_ui.state::<AppState>();
+                            let still_active = {
+                                let host = st_ui.host.lock().unwrap_or_else(|e| e.into_inner());
+                                host.handle.is_some() && !host.active_controllers.is_empty()
+                            };
+                            if still_active {
+                                let _ = window::ensure_controlled_window(&app_ui);
+                            }
+                        });
+                    } else if controllers.is_empty() {
+                        let app_ui = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            window::close_controlled_window(&app_ui);
+                        });
+                    }
                 }
                 if host_changed {
                     let st = app.state::<AppState>();
@@ -979,6 +1232,20 @@ fn start_background_poller(app: AppHandle) {
                             break;
                         }
                         let _ = app.emit("device://wol-changed", &wol_ev);
+                    }
+
+                    for (device_id, active_controllers) in client.drain_control_state_events() {
+                        let is_current = {
+                            let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
+                            rt.signal_client
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                        };
+                        if !is_current {
+                            break;
+                        }
+                        let ctrl_ev = map_control_state_event(device_id, active_controllers);
+                        let _ = app.emit("signal://device-control-state", &ctrl_ev);
                     }
 
                     while let Some(raw_reason) = client.try_recv_kicked_reason() {
@@ -1110,6 +1377,179 @@ pub(crate) fn attach_layer_on_main_thread(
     let _ = state::complete_attach_on_main_thread(&st.session, sid, lease, fallback_frame, false);
 }
 
+/// 主窗口关闭按钮点击时的上下文输入（纯数据，便于跨平台确定性单元测试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MainWindowCloseContext {
+    /// 是否运行在 macOS 平台。
+    pub is_macos: bool,
+    /// 应用是否已进入完全退出流程（`quitting == true`）。
+    pub is_quitting: bool,
+    /// 是否处于系统服务代理模式（顶部菜单栏由后台 `rc-host-agent` 持有）。
+    pub is_service_proxy: bool,
+    /// 用户偏好「关闭窗口时隐藏到菜单栏」（独立模式下生效）。
+    pub close_to_tray: bool,
+    /// 当前是否仍有活跃出站远控会话或可见辅助子窗口（`session` / `terminal` / `transfer` / `portmap` / `settings`）。
+    pub has_active_session_or_tools: bool,
+}
+
+/// 点击主窗口关闭按钮时的动作决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MainWindowCloseAction {
+    /// 正常放行关闭（非 macOS、正在退出、或独立模式下未开启隐藏到托盘）。
+    NormalClose,
+    /// 隐藏主窗口并将前台应用切换为 `ActivationPolicy::Accessory`（仅保留顶部菜单栏图标，隐藏 Dock 图标）。
+    HideAndAccessory,
+    /// 仅隐藏主窗口并保持 `ActivationPolicy::Regular`（仍有活跃远控/工具窗口，待最后一个子窗口销毁时再收口）。
+    HideOnlyKeepDock,
+    /// 代理模式下无活跃会话/工具窗口：直接优雅退出前台 GUI 进程（不写 `manual-stop`、不停后台服务）。
+    QuitForeground,
+}
+
+/// 纯逻辑决策：计算主窗口 `WindowEvent::CloseRequested` 应执行的动作。
+pub(crate) fn decide_main_window_close_action(
+    ctx: MainWindowCloseContext,
+) -> MainWindowCloseAction {
+    if !ctx.is_macos || ctx.is_quitting {
+        return MainWindowCloseAction::NormalClose;
+    }
+    if ctx.is_service_proxy {
+        if ctx.has_active_session_or_tools {
+            MainWindowCloseAction::HideOnlyKeepDock
+        } else {
+            MainWindowCloseAction::QuitForeground
+        }
+    } else if !ctx.close_to_tray {
+        MainWindowCloseAction::NormalClose
+    } else if ctx.has_active_session_or_tools {
+        MainWindowCloseAction::HideOnlyKeepDock
+    } else {
+        MainWindowCloseAction::HideAndAccessory
+    }
+}
+
+/// 辅助子窗口（`session` / `terminal` / `transfer` / `portmap` / `settings`）销毁后的收口上下文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChildWindowDestroyedContext {
+    /// 是否运行在 macOS 平台。
+    pub is_macos: bool,
+    /// 应用是否已进入完全退出流程。
+    pub is_quitting: bool,
+    /// 是否处于系统服务代理模式。
+    pub is_service_proxy: bool,
+    /// 用户偏好「关闭窗口时隐藏到菜单栏」。
+    pub close_to_tray: bool,
+    /// 主窗口当前是否处于隐藏到托盘/菜单栏状态。
+    pub main_hidden_to_tray: bool,
+    /// 除刚销毁窗口外，是否还有其他辅助子窗口（`session` / `terminal` / `transfer` / `portmap` / `settings`）或活跃出站远控会话存在。
+    pub has_other_session_or_tool_windows: bool,
+}
+
+/// 远控/工具子窗口销毁后的 Dock / 前台收口动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildWindowDestroyedAction {
+    /// 保持现状（仍有其他子窗口、主窗口未隐藏、或未开启隐藏到托盘）。
+    NoOp,
+    /// 独立模式最后一个子窗口销毁且主窗口仍隐藏：切回 `ActivationPolicy::Accessory` 隐藏 Dock 图标。
+    SwitchToAccessory,
+    /// 代理模式最后一个子窗口销毁且主窗口仍隐藏：优雅退出前台 GUI 进程（保留后台菜单栏图标）。
+    QuitForeground,
+}
+
+/// 纯逻辑决策：当远控或工具子窗口销毁时，判断是否需要收口 Dock 图标或退出前台进程。
+pub(crate) fn decide_child_window_destroyed_action(
+    ctx: ChildWindowDestroyedContext,
+) -> ChildWindowDestroyedAction {
+    if !ctx.is_macos
+        || ctx.is_quitting
+        || !ctx.main_hidden_to_tray
+        || ctx.has_other_session_or_tool_windows
+    {
+        return ChildWindowDestroyedAction::NoOp;
+    }
+    if ctx.is_service_proxy {
+        ChildWindowDestroyedAction::QuitForeground
+    } else if ctx.close_to_tray {
+        ChildWindowDestroyedAction::SwitchToAccessory
+    } else {
+        ChildWindowDestroyedAction::NoOp
+    }
+}
+
+/// macOS `RunEvent::Reopen` 事件的上下文输入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReopenContext {
+    /// 系统报告当前是否存在可见窗口。
+    pub has_visible_windows: bool,
+    /// `"main"` 主窗口实例是否存在。
+    pub main_exists: bool,
+    /// `"main"` 主窗口当前是否可见。
+    pub main_visible: bool,
+    /// `"main"` 主窗口当前是否最小化。
+    pub main_minimized: bool,
+    /// `"main"` 主窗口是否处于隐藏到托盘/菜单栏状态。
+    pub main_hidden_to_tray: bool,
+}
+
+/// macOS `RunEvent::Reopen` 动作决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReopenAction {
+    /// 无需切回主窗口（主窗口本就可见且未最小化/隐藏）。
+    NoOp,
+    /// 恢复 `ActivationPolicy::Regular` 并显示前置主窗口。
+    ShowAndFocusMainRegular,
+}
+
+/// 纯逻辑决策：判断是否应在 `RunEvent::Reopen` 时恢复并前置主窗口。
+pub(crate) fn decide_reopen_action(ctx: ReopenContext) -> ReopenAction {
+    let main_needs_restore =
+        ctx.main_exists && (!ctx.main_visible || ctx.main_minimized || ctx.main_hidden_to_tray);
+    if !ctx.has_visible_windows || main_needs_restore {
+        ReopenAction::ShowAndFocusMainRegular
+    } else {
+        ReopenAction::NoOp
+    }
+}
+
+/// 当辅助子窗口（`session` / `terminal` / `transfer` / `portmap` / `settings`）销毁后，
+/// 若主窗口仍处于隐藏态且已无任何剩余子窗口或活跃远控会话，按当前模式执行 Dock / 前台进程收口。
+fn finalize_after_child_window_destroyed(ah: &AppHandle, destroyed_label: &str) {
+    let st = ah.state::<AppState>();
+    let close_to_tray = st
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .close_to_tray;
+    let main_win = ah.get_webview_window("main");
+    let main_exists = main_win.is_some();
+    let main_visible = main_win.is_some_and(|w| w.is_visible().unwrap_or(false));
+    let main_hidden_to_tray = main_exists && st.is_main_hidden_to_tray() && !main_visible;
+    let action = decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+        is_macos: cfg!(target_os = "macos"),
+        is_quitting: st.is_quitting(),
+        is_service_proxy: st.is_service_proxy(),
+        close_to_tray,
+        main_hidden_to_tray,
+        has_other_session_or_tool_windows: commands::has_other_auxiliary_windows(
+            ah,
+            destroyed_label,
+        ) || st.has_outbound_session_activity(),
+    });
+    match action {
+        ChildWindowDestroyedAction::NoOp => {}
+        ChildWindowDestroyedAction::SwitchToAccessory => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = ah.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+        }
+        ChildWindowDestroyedAction::QuitForeground => {
+            st.mark_quitting();
+            commands::stop_gui_ipc(&st);
+            ah.exit(0);
+        }
+    }
+}
+
 /// 构建应用原生菜单栏，确保 macOS「关于 RabbitControl」面板展示真实版本号与构建号。
 fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{
@@ -1221,27 +1661,151 @@ fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry
     )
 }
 
+/// 启动单实例守卫在探测现有 `gui.sock` 后的动作决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuiStartupProbeDecision {
+    /// 运行中实例指纹一致（或旧版拒绝升级重启）：发 `OpenMainGui` 唤起后退出。
+    WakeExistingAndExit,
+    /// 旧实例已接受升级退出（`Ok` 或 EOF 断连）：短轮询等待 `gui.sock` 释放后继续启动。
+    WaitSocketReleaseThenStartup,
+}
+
+/// 纯逻辑决策：根据 `Pong.binary_sha256` 与本进程启动指纹判断是否需要请求旧前台升级重启。
+pub(crate) fn decide_gui_ping_needs_upgrade(
+    running_sha: Option<&str>,
+    current_sha: Option<&str>,
+) -> bool {
+    match (running_sha, current_sha) {
+        (Some(r), Some(c)) => r != c,
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
+}
+
+/// 纯逻辑决策：在向指纹不一致的旧前台发送 `ExitForUpgradeTakeover` 后决定接管或退让。
+pub(crate) fn decide_gui_upgrade_takeover_action(
+    restart_resp: Result<&ServiceResponse, &str>,
+) -> GuiStartupProbeDecision {
+    match restart_resp {
+        Ok(ServiceResponse::Ok) | Err(_) => GuiStartupProbeDecision::WaitSocketReleaseThenStartup,
+        Ok(ServiceResponse::Error { message }) if message == "active_session_busy" => {
+            GuiStartupProbeDecision::WakeExistingAndExit
+        }
+        Ok(_) => GuiStartupProbeDecision::WakeExistingAndExit,
+    }
+}
+
+fn wait_for_gui_socket_release(
+    gui_sock: &std::path::Path,
+    secret_path: &std::path::Path,
+    max_wait: Duration,
+) {
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        if !gui_sock.exists() {
+            return;
+        }
+        if IpcClient::call(
+            gui_sock,
+            secret_path,
+            ServiceRequest::Ping,
+            Duration::from_millis(120),
+        )
+        .is_err()
+            && !gui_sock.exists()
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// 启动前探测 `gui.sock`：
+/// - 若存在一致指纹实例或忙碌旧实例（或旧版不识别 `ExitForUpgradeTakeover`），唤起旧实例并返回 `true`（本进程退出）；
+///   当 `controlled_panel_mode == true` 时仅下发 `ShowControlledPanel`，绝不误弹主窗口；
+/// - 若旧实例指纹不一致且空闲退出，发送 `ExitForUpgradeTakeover` 令其静默退场（不再次 `open -n`），
+///   等待 `gui.sock` 释放（最多约 1.5s）并返回 `false`（由本新版进程接管）。
+pub(crate) fn handle_existing_gui_instance(
+    gui_sock: &std::path::Path,
+    secret_path: &std::path::Path,
+    my_sha: Option<&str>,
+    controlled_panel_mode: bool,
+) -> bool {
+    if !gui_sock.exists() {
+        return false;
+    }
+
+    let ping_res = IpcClient::call(
+        gui_sock,
+        secret_path,
+        ServiceRequest::Ping,
+        Duration::from_millis(300),
+    );
+    let Ok(ping_resp) = ping_res else {
+        return false;
+    };
+
+    let needs_upgrade = match ping_resp {
+        ServiceResponse::Pong { binary_sha256, .. } => {
+            decide_gui_ping_needs_upgrade(binary_sha256.as_deref(), my_sha)
+        }
+        _ => false,
+    };
+
+    let wake_req = if controlled_panel_mode {
+        ServiceRequest::ShowControlledPanel
+    } else {
+        ServiceRequest::OpenMainGui
+    };
+
+    if !needs_upgrade {
+        return matches!(
+            IpcClient::call(gui_sock, secret_path, wake_req, Duration::from_millis(300),),
+            Ok(ServiceResponse::Ok)
+        );
+    }
+
+    let restart_res = IpcClient::call(
+        gui_sock,
+        secret_path,
+        ServiceRequest::ExitForUpgradeTakeover,
+        Duration::from_secs(2),
+    );
+    match decide_gui_upgrade_takeover_action(restart_res.as_ref().map_err(|e| e.as_str())) {
+        GuiStartupProbeDecision::WaitSocketReleaseThenStartup => {
+            wait_for_gui_socket_release(gui_sock, secret_path, Duration::from_millis(1500));
+            false
+        }
+        GuiStartupProbeDecision::WakeExistingAndExit => matches!(
+            IpcClient::call(gui_sock, secret_path, wake_req, Duration::from_millis(300),),
+            Ok(ServiceResponse::Ok)
+        ),
+    }
+}
+
 /// 应用入口：构建 Tauri 应用、启动局域网发现与信令客户端、注册全部 IPC 命令，然后进入事件循环。
 ///
 /// 本机被控端服务默认关闭，仅在用户手动开启「允许他人远程协助」并通过系统权限预检后启动。
 fn main() {
+    // 进程启动第一时间采样并固定自身 SHA-256 指纹与版本信息，防止运行中被热替换后错读磁盘新版。
+    let my_sha = rc_ui::service_ipc::current_exe_sha256();
+    let _ = rc_ui::updater_macos::resolve_current_app_version();
+    let _ = commands::resolve_app_version_info();
+    let controlled_panel_mode = std::env::args().any(|arg| arg == "--controlled-panel");
+
     rc_platform_macos::register_all();
     rc_ui::updater_macos::register_macos_update_hooks();
 
-    // 单实例守护：若已有控制端 GUI 实例正在监听 `gui.sock`，直接将其主窗口唤起到前台并退出本进程。
+    // 单实例守护：若已有控制端 GUI 实例正在监听 `gui.sock`，先校验可执行文件指纹；
+    // 一致或处于远控忙碌态时唤起旧窗口并退出，指纹过期且空闲时令旧实例退场并由本新版接管。
     let gui_sock = config_paths::gui_socket_path();
     let secret_path = config_paths::ipc_secret_path();
-    if gui_sock.exists()
-        && matches!(
-            IpcClient::call(
-                &gui_sock,
-                &secret_path,
-                ServiceRequest::OpenMainGui,
-                Duration::from_millis(300),
-            ),
-            Ok(ServiceResponse::Ok)
-        )
-    {
+    if handle_existing_gui_instance(
+        &gui_sock,
+        &secret_path,
+        my_sha.as_deref(),
+        controlled_panel_mode,
+    ) {
         return;
     }
 
@@ -1252,14 +1816,7 @@ fn main() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .menu(build_app_menu)
         .manage(AppState::new())
-        .setup(|app| {
-            // 打包 Info.plist 设置了 LSUIElement=true，使同包内后台 `rc-host-agent` 天生以 UIElement 签到、
-            // 绝不抢占第二个 Dock 图标；仅真正的前台 GUI 进程在此升格为 Regular 显示唯一 Dock 图标与菜单栏。
-            #[cfg(target_os = "macos")]
-            {
-                app.set_activation_policy(tauri::ActivationPolicy::Regular);
-            }
-            let state = app.state::<AppState>();
+        .setup(move |app| {
             let app_for_standalone_upd = app.handle().clone();
             rc_ui::updater_macos::register_standalone_pre_restart_hook(Arc::new(move || {
                 let st = app_for_standalone_upd.state::<AppState>();
@@ -1272,43 +1829,12 @@ fn main() {
                 }
             }));
 
-            // 0) 按当前显示器尺寸自适应主窗口大小并居中（兼容 13"/14" 笔记本与 2K/4K 大屏），
-            //    并启动 `gui.sock` 单实例唤醒通道供后台菜单栏与重复启动实例直接前置本窗口。
-            window::adapt_main_window_on_startup(app.handle());
-            #[cfg(target_os = "macos")]
-            {
-                metal_attach::activate_app_and_unhide();
-            }
-            if let Ok(secret) = read_or_create_ipc_secret(&config_paths::ipc_secret_path()) {
-                let app_wake = app.handle().clone();
-                if let Ok(gui_srv) = IpcServer::bind(
-                    config_paths::gui_socket_path(),
-                    secret,
-                    move |req| match req {
-                        ServiceRequest::Ping => ServiceResponse::Pong {
-                            pid: std::process::id(),
-                            session_type: ServiceSessionType::Standalone,
-                            binary_sha256: None,
-                        },
-                        ServiceRequest::OpenMainGui => {
-                            let app_ui = app_wake.clone();
-                            let _ = app_wake.run_on_main_thread(move || {
-                                commands::show_and_focus_main_window(&app_ui);
-                            });
-                            ServiceResponse::Ok
-                        }
-                        _ => ServiceResponse::Error {
-                            message: "gui.sock 仅支持 Ping 与 OpenMainGui".to_string(),
-                        },
-                    },
-                ) {
-                    *state.gui_ipc.lock().unwrap_or_else(|e| e.into_inner()) = Some(gui_srv);
-                }
-            }
-
-            // 0.5) 检测是否已安装并运行 macOS 系统后台服务：若已退出过则先唤醒，并探测 agent.sock 进入代理模式。
+            // 0) 检测是否已安装并运行 macOS 系统后台服务：若已退出过则先唤醒，并探测 agent.sock 进入代理模式。
+            let mut detected_proxy = false;
             if config_paths::is_service_managed() {
-                service_manager::wake_services_on_launch();
+                if !controlled_panel_mode {
+                    service_manager::wake_services_on_launch();
+                }
                 let mut proxy_ok = false;
                 for _ in 0..15 {
                     if matches!(
@@ -1326,7 +1852,7 @@ fn main() {
                     thread::sleep(Duration::from_millis(150));
                 }
                 let manual_stopped = config_paths::manual_stop_path().exists();
-                state.set_service_proxy(proxy_ok || !manual_stopped);
+                detected_proxy = proxy_ok || !manual_stopped;
             } else if matches!(
                 IpcClient::call(
                     &config_paths::agent_socket_path(),
@@ -1336,8 +1862,47 @@ fn main() {
                 ),
                 Ok(ServiceResponse::Pong { .. })
             ) {
-                state.set_service_proxy(true);
+                detected_proxy = true;
             }
+            app.state::<AppState>().set_service_proxy(detected_proxy);
+
+            // 0.5) 区分普通主窗口启动与代理模式 `--controlled-panel` 轻量状态浮窗启动：
+            //      打包 Info.plist 设置了 LSUIElement=true，使同包内后台 `rc-host-agent` 与轻量浮窗均以 Accessory 隐身 Dock；
+            //      仅正常打开主界面时升格为 Regular 并显示主窗口。
+            let is_headless_controlled = controlled_panel_mode && detected_proxy;
+            if is_headless_controlled {
+                #[cfg(target_os = "macos")]
+                {
+                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+                let st_ctrl = app.state::<AppState>();
+                st_ctrl.set_controlled_panel_only(true);
+                st_ctrl.set_main_hidden_to_tray(true);
+                commands::rebind_gui_ipc(app.handle());
+                let should_exit_immediately = matches!(
+                    commands::call_agent_ipc(
+                        ServiceRequest::GetSnapshot,
+                        Duration::from_millis(250),
+                    ),
+                    Ok(ServiceResponse::Snapshot(ref snap)) if snap.active_controllers.is_empty()
+                );
+                if should_exit_immediately {
+                    st_ctrl.mark_quitting();
+                    commands::stop_gui_ipc(&st_ctrl);
+                    app.handle().exit(0);
+                    return Ok(());
+                }
+                let _ = window::ensure_controlled_window(app.handle());
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                }
+                window::adapt_main_window_on_startup(app.handle());
+                commands::show_and_focus_main_window(app.handle());
+                commands::rebind_gui_ipc(app.handle());
+            }
+            let state = app.state::<AppState>();
 
             // 0.6) 仅在 GUI 主进程注册跨进程 P2P UDP 端口租约钩子：当本地未持有 UdpProbeSlot 时经 agent.sock 协调释放与续期。
             commands::register_cross_process_udp_port_hold_hook();
@@ -1370,11 +1935,7 @@ fn main() {
                 let _ =
                     metal_attach::install_dock_menu_handler(Arc::new(move |action| match action {
                         DockMenuAction::OpenMain => {
-                            if let Some(win) = app_cb.get_webview_window("main") {
-                                let _ = win.unminimize();
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
+                            commands::show_and_focus_main_window(&app_cb);
                         }
                         DockMenuAction::ConnectDevice {
                             target,
@@ -1383,11 +1944,7 @@ fn main() {
                         } => {
                             let st = app_cb.state::<AppState>();
                             if st.gate_state() != AppGateState::Authenticated {
-                                if let Some(win) = app_cb.get_webview_window("main") {
-                                    let _ = win.unminimize();
-                                    let _ = win.show();
-                                    let _ = win.set_focus();
-                                }
+                                commands::show_and_focus_main_window(&app_cb);
                                 return;
                             }
                             let info = st.active_session_info();
@@ -1395,11 +1952,7 @@ fn main() {
                                 let _ = window::focus_session_window(app_cb.clone());
                                 return;
                             }
-                            if let Some(win) = app_cb.get_webview_window("main") {
-                                let _ = win.unminimize();
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
+                            commands::show_and_focus_main_window(&app_cb);
                             let _ = app_cb.emit(
                                 "dock://connect-device",
                                 serde_json::json!({
@@ -1491,15 +2044,42 @@ fn main() {
             WindowEvent::CloseRequested { api, .. } if win.label() == "main" => {
                 let app_handle = win.app_handle();
                 let st = app_handle.state::<AppState>();
-                let close_to_tray = st.is_service_proxy()
-                    || st
-                        .prefs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .close_to_tray;
-                if cfg!(target_os = "macos") && !st.is_quitting() && close_to_tray {
-                    api.prevent_close();
-                    let _ = win.hide();
+                let close_to_tray = st
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .close_to_tray;
+                let has_active_session_or_tools = commands::has_any_auxiliary_window(app_handle)
+                    || st.has_outbound_session_activity();
+                match decide_main_window_close_action(MainWindowCloseContext {
+                    is_macos: cfg!(target_os = "macos"),
+                    is_quitting: st.is_quitting(),
+                    is_service_proxy: st.is_service_proxy(),
+                    close_to_tray,
+                    has_active_session_or_tools,
+                }) {
+                    MainWindowCloseAction::NormalClose => {}
+                    MainWindowCloseAction::HideAndAccessory => {
+                        st.set_main_hidden_to_tray(true);
+                        api.prevent_close();
+                        let _ = win.hide();
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = app_handle
+                                .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        }
+                    }
+                    MainWindowCloseAction::HideOnlyKeepDock => {
+                        st.set_main_hidden_to_tray(true);
+                        api.prevent_close();
+                        let _ = win.hide();
+                    }
+                    MainWindowCloseAction::QuitForeground => {
+                        st.mark_quitting();
+                        commands::stop_gui_ipc(&st);
+                        api.prevent_close();
+                        app_handle.exit(0);
+                    }
                 }
             }
             WindowEvent::Focused(focused) if win.label() == "session" => {
@@ -1591,32 +2171,37 @@ fn main() {
                             commands::disconnect_active_session(ah);
                         }
                     }
+                    finalize_after_child_window_destroyed(ah, "session");
                 }
-                "terminal" => {
-                    commands::detach_active_terminals(win.app_handle());
-                    let ah = win.app_handle();
-                    let no_session_or_tools = ah.get_webview_window("session").is_none()
-                        && ah.get_webview_window("transfer").is_none()
-                        && ah.get_webview_window("portmap").is_none();
-                    if no_session_or_tools {
-                        commands::disconnect_active_session(ah);
-                    }
-                }
-                "transfer" | "portmap" => {
+                "terminal" | "transfer" | "portmap" => {
                     let ah = win.app_handle();
                     let label = win.label();
-                    let no_session_or_tools = ah.get_webview_window("session").is_none()
-                        && ah.get_webview_window("terminal").is_none()
-                        && (label == "transfer" || ah.get_webview_window("transfer").is_none())
-                        && (label == "portmap" || ah.get_webview_window("portmap").is_none());
-                    if no_session_or_tools {
+                    if label == "terminal" {
+                        commands::detach_active_terminals(ah);
+                    }
+                    if !commands::has_other_session_or_tool_windows(ah, label) {
                         commands::disconnect_active_session(ah);
                     }
+                    finalize_after_child_window_destroyed(ah, label);
+                }
+                "settings" => {
+                    let ah = win.app_handle();
+                    // 关闭 W1 设置窗口绝不触发 `disconnect_active_session`（避免误断活跃的远控/无头会话），
+                    // 仅在主窗口已隐藏且已无其他辅助子窗口或活跃远控会话时收口 Dock / 前台进程。
+                    finalize_after_child_window_destroyed(ah, "settings");
+                }
+                "controlled" => {
+                    let ah = win.app_handle();
+                    // 关闭或自动销毁「本机被控中」状态小窗绝不断开当前远控；
+                    // 仅在主界面原本未打开（或已隐藏）且无其他辅助窗口时按模式收口 Dock / 轻量前台进程。
+                    finalize_after_child_window_destroyed(ah, "controlled");
                 }
                 "main" => {
                     let st = win.app_handle().state::<AppState>();
                     let keep_bg = !st.is_quitting() && st.is_service_proxy();
                     if !keep_bg {
+                        st.mark_quitting();
+                        commands::stop_gui_ipc(&st);
                         commands::shutdown_host_and_lan(win.app_handle());
                         metal_attach::remove_status_bar();
                     }
@@ -1644,6 +2229,7 @@ fn main() {
             window::toggle_session_fullscreen,
             window::focus_session_window,
             window::close_session_window,
+            window::set_controlled_panel_collapsed,
             commands::list_devices,
             commands::parse_connect_target,
             commands::open_session,
@@ -1696,6 +2282,7 @@ fn main() {
             commands::uninstall_system_service,
             commands::consume_tray_perm_check,
             commands::quit_app_completely,
+            commands::restart_app_for_update,
             commands::get_client_lock_status,
             commands::lock_client,
             commands::unlock_client,
@@ -1722,6 +2309,9 @@ fn main() {
             commands::set_host_password,
             commands::respond_approval,
             commands::disconnect_host_client,
+            commands::get_active_controllers,
+            commands::disconnect_active_controllers,
+            commands::force_disconnect_remote_device,
             commands::list_lan_devices,
             commands::get_server_config,
             commands::save_server_config,
@@ -1770,24 +2360,33 @@ fn main() {
         RunEvent::ExitRequested { .. } => {
             let st = app_handle.state::<AppState>();
             st.mark_quitting();
+            commands::stop_gui_ipc(&st);
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
             has_visible_windows,
             ..
         } => {
-            let main_not_visible = app_handle.get_webview_window("main").is_some_and(|w| {
-                !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false)
-            });
-            if !has_visible_windows || main_not_visible {
+            let st = app_handle.state::<AppState>();
+            let main_win = app_handle.get_webview_window("main");
+            let ctx = ReopenContext {
+                has_visible_windows,
+                main_exists: main_win.is_some(),
+                main_visible: main_win
+                    .as_ref()
+                    .is_some_and(|w| w.is_visible().unwrap_or(true)),
+                main_minimized: main_win
+                    .as_ref()
+                    .is_some_and(|w| w.is_minimized().unwrap_or(false)),
+                main_hidden_to_tray: st.is_main_hidden_to_tray(),
+            };
+            if decide_reopen_action(ctx) == ReopenAction::ShowAndFocusMainRegular {
                 commands::show_and_focus_main_window(app_handle);
             }
         }
         RunEvent::Exit => {
             let st = app_handle.state::<AppState>();
-            if let Some(mut srv) = st.gui_ipc.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                srv.stop();
-            }
+            commands::stop_gui_ipc(&st);
             commands::shutdown_host_and_lan(app_handle);
             metal_attach::remove_status_bar();
         }
@@ -1840,5 +2439,761 @@ mod tests {
         let media = SessionUpdate::MediaState { paused: true };
         let media_val = serialize_session_update_for_ui(&media, true).expect("应成功序列化");
         assert!(media_val["data"].get("client_supports_av1").is_none());
+    }
+
+    #[test]
+    fn main_window_close_action_proxy_mode_branches() {
+        // 代理模式 + 无活跃会话/工具窗口 -> 直接优雅退出前台进程（移除 Dock，保留后台菜单栏）。
+        for close_to_tray in [true, false] {
+            assert_eq!(
+                decide_main_window_close_action(MainWindowCloseContext {
+                    is_macos: true,
+                    is_quitting: false,
+                    is_service_proxy: true,
+                    close_to_tray,
+                    has_active_session_or_tools: false,
+                }),
+                MainWindowCloseAction::QuitForeground
+            );
+        }
+
+        // 代理模式 + 仍有活跃会话/工具窗口 -> 仅隐藏主窗口并保持 Regular Dock 图标。
+        assert_eq!(
+            decide_main_window_close_action(MainWindowCloseContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: true,
+                close_to_tray: true,
+                has_active_session_or_tools: true,
+            }),
+            MainWindowCloseAction::HideOnlyKeepDock
+        );
+    }
+
+    #[test]
+    fn main_window_close_action_standalone_mode_branches() {
+        // 独立模式 + close_to_tray=true + 无会话/工具窗口 -> 隐藏主窗口并切换 Accessory 隐藏 Dock。
+        assert_eq!(
+            decide_main_window_close_action(MainWindowCloseContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                has_active_session_or_tools: false,
+            }),
+            MainWindowCloseAction::HideAndAccessory
+        );
+
+        // 独立模式 + close_to_tray=true + 仍有会话/工具窗口 -> 仅隐藏主窗口、暂留 Dock。
+        assert_eq!(
+            decide_main_window_close_action(MainWindowCloseContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                has_active_session_or_tools: true,
+            }),
+            MainWindowCloseAction::HideOnlyKeepDock
+        );
+
+        // 独立模式 + close_to_tray=false -> 无论是否有会话，正常放行关闭。
+        for has_active in [false, true] {
+            assert_eq!(
+                decide_main_window_close_action(MainWindowCloseContext {
+                    is_macos: true,
+                    is_quitting: false,
+                    is_service_proxy: false,
+                    close_to_tray: false,
+                    has_active_session_or_tools: has_active,
+                }),
+                MainWindowCloseAction::NormalClose
+            );
+        }
+    }
+
+    #[test]
+    fn main_window_close_action_respects_quitting_and_platform() {
+        assert_eq!(
+            decide_main_window_close_action(MainWindowCloseContext {
+                is_macos: true,
+                is_quitting: true,
+                is_service_proxy: true,
+                close_to_tray: true,
+                has_active_session_or_tools: true,
+            }),
+            MainWindowCloseAction::NormalClose
+        );
+        assert_eq!(
+            decide_main_window_close_action(MainWindowCloseContext {
+                is_macos: false,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                has_active_session_or_tools: false,
+            }),
+            MainWindowCloseAction::NormalClose
+        );
+    }
+
+    #[test]
+    fn child_window_destroyed_closes_out_only_when_last_and_main_hidden() {
+        // 代理模式：仍有其他工具窗口时不退出；最后一个销毁且主窗口隐藏时退出前台。
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: true,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: true,
+            }),
+            ChildWindowDestroyedAction::NoOp
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: true,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::QuitForeground
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: true,
+                close_to_tray: true,
+                main_hidden_to_tray: false,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::NoOp
+        );
+
+        // 独立模式：仍有其他工具窗口时保留 Regular；最后一个销毁且主窗口隐藏时切回 Accessory。
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: true,
+            }),
+            ChildWindowDestroyedAction::NoOp
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::SwitchToAccessory
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                main_hidden_to_tray: false,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::NoOp
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: false,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::NoOp
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: true,
+                is_service_proxy: false,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::NoOp
+        );
+    }
+
+    #[test]
+    fn reopen_restores_regular_policy_and_main_window_when_hidden_or_minimized() {
+        // 独立模式处于 Accessory（无可见窗口、主窗口隐藏）时 Reopen 必须恢复 Regular 并前置主窗口。
+        assert_eq!(
+            decide_reopen_action(ReopenContext {
+                has_visible_windows: false,
+                main_exists: true,
+                main_visible: false,
+                main_minimized: false,
+                main_hidden_to_tray: true,
+            }),
+            ReopenAction::ShowAndFocusMainRegular
+        );
+
+        // 仍有会话窗口可见但主窗口被隐藏到托盘，点 Dock 图标触发 Reopen 时恢复主窗口。
+        assert_eq!(
+            decide_reopen_action(ReopenContext {
+                has_visible_windows: true,
+                main_exists: true,
+                main_visible: false,
+                main_minimized: false,
+                main_hidden_to_tray: true,
+            }),
+            ReopenAction::ShowAndFocusMainRegular
+        );
+
+        // 主窗口最小化到 Dock 时 Reopen 恢复前置。
+        assert_eq!(
+            decide_reopen_action(ReopenContext {
+                has_visible_windows: true,
+                main_exists: true,
+                main_visible: true,
+                main_minimized: true,
+                main_hidden_to_tray: false,
+            }),
+            ReopenAction::ShowAndFocusMainRegular
+        );
+
+        // 主窗口本身已可见且未最小化/隐藏时不打断当前聚焦窗口。
+        assert_eq!(
+            decide_reopen_action(ReopenContext {
+                has_visible_windows: true,
+                main_exists: true,
+                main_visible: true,
+                main_minimized: false,
+                main_hidden_to_tray: false,
+            }),
+            ReopenAction::NoOp
+        );
+    }
+
+    #[test]
+    fn settings_window_keeps_dock_and_foreground_alive_until_last_child_destroyed() {
+        // 场景 A（代理模式）：仅打开 `"settings"` 设置窗口时点主窗红叉 -> 隐藏主窗保 Dock，绝不强杀设置窗口；
+        // 随后关闭 `"settings"`（无其他子窗/活跃会话）-> 收口退出前台进程。
+        assert_eq!(
+            decide_main_window_close_action(MainWindowCloseContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: true,
+                close_to_tray: true,
+                has_active_session_or_tools: true,
+            }),
+            MainWindowCloseAction::HideOnlyKeepDock
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: true,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::QuitForeground
+        );
+
+        // 场景 B（独立模式 close_to_tray = true）：仅打开 `"settings"` 时点主窗红叉 -> 暂留 Regular Dock；
+        // 关闭 `"settings"` 时若仍有活跃无头会话/其他工具窗 -> 不收口；最后一个收口时 -> 切回 Accessory。
+        assert_eq!(
+            decide_main_window_close_action(MainWindowCloseContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                has_active_session_or_tools: true,
+            }),
+            MainWindowCloseAction::HideOnlyKeepDock
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: true,
+            }),
+            ChildWindowDestroyedAction::NoOp
+        );
+        assert_eq!(
+            decide_child_window_destroyed_action(ChildWindowDestroyedContext {
+                is_macos: true,
+                is_quitting: false,
+                is_service_proxy: false,
+                close_to_tray: true,
+                main_hidden_to_tray: true,
+                has_other_session_or_tool_windows: false,
+            }),
+            ChildWindowDestroyedAction::SwitchToAccessory
+        );
+    }
+
+    #[test]
+    fn gui_ping_and_takeover_decision_matrix() {
+        assert!(!decide_gui_ping_needs_upgrade(
+            Some("sha_same"),
+            Some("sha_same")
+        ));
+        assert!(decide_gui_ping_needs_upgrade(
+            Some("sha_old"),
+            Some("sha_new")
+        ));
+        assert!(decide_gui_ping_needs_upgrade(None, Some("sha_new")));
+        assert!(!decide_gui_ping_needs_upgrade(Some("sha_old"), None));
+        assert!(!decide_gui_ping_needs_upgrade(None, None));
+
+        assert_eq!(
+            decide_gui_upgrade_takeover_action(Ok(&ServiceResponse::Ok)),
+            GuiStartupProbeDecision::WaitSocketReleaseThenStartup
+        );
+        assert_eq!(
+            decide_gui_upgrade_takeover_action(Err("eof")),
+            GuiStartupProbeDecision::WaitSocketReleaseThenStartup
+        );
+        let busy_err = ServiceResponse::Error {
+            message: "active_session_busy".to_string(),
+        };
+        assert_eq!(
+            decide_gui_upgrade_takeover_action(Ok(&busy_err)),
+            GuiStartupProbeDecision::WakeExistingAndExit
+        );
+        let legacy_err = ServiceResponse::Error {
+            message: "unknown op".to_string(),
+        };
+        assert_eq!(
+            decide_gui_upgrade_takeover_action(Ok(&legacy_err)),
+            GuiStartupProbeDecision::WakeExistingAndExit
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handle_existing_gui_instance_upgrades_idle_and_wakes_same_or_busy() {
+        use rc_ui::service_ipc::{read_or_create_ipc_secret, IpcServer, ServiceSessionType};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let mut b = [0u8; 8];
+        OsRng.fill_bytes(&mut b);
+        let hex: String = b.iter().map(|v| format!("{v:02x}")).collect();
+        let root = std::env::temp_dir().join(format!("rc-gui-guard-{hex}"));
+        let run = root.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let sock = run.join("gui.sock");
+        let secret_path = run.join("ipc.secret");
+        let secret = read_or_create_ipc_secret(&secret_path).unwrap();
+
+        // 1) 同指纹：发送 OpenMainGui 并返回 true（新版退出）。
+        let opened = Arc::new(AtomicUsize::new(0));
+        let opened_flag = Arc::clone(&opened);
+        let mut srv_same = IpcServer::bind(sock.clone(), secret.clone(), move |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 1,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: Some("sha_new".to_string()),
+                app_version: Some("0.2.7".to_string()),
+            },
+            ServiceRequest::OpenMainGui => {
+                opened_flag.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Ok
+            }
+            _ => ServiceResponse::Error {
+                message: "unexpected".to_string(),
+            },
+        })
+        .unwrap();
+        assert!(handle_existing_gui_instance(
+            &sock,
+            &secret_path,
+            Some("sha_new"),
+            false
+        ));
+        assert_eq!(opened.load(Ordering::Acquire), 1);
+        srv_same.stop();
+
+        // 1.5) 同指纹但以 --controlled-panel 启动：只下发 ShowControlledPanel，绝不误发 OpenMainGui。
+        let shown_ctrl = Arc::new(AtomicUsize::new(0));
+        let shown_ctrl_flag = Arc::clone(&shown_ctrl);
+        let opened_ctrl = Arc::new(AtomicUsize::new(0));
+        let opened_ctrl_flag = Arc::clone(&opened_ctrl);
+        let mut srv_ctrl = IpcServer::bind(sock.clone(), secret.clone(), move |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 10,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: Some("sha_new".to_string()),
+                app_version: Some("0.2.7".to_string()),
+            },
+            ServiceRequest::ShowControlledPanel => {
+                shown_ctrl_flag.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Ok
+            }
+            ServiceRequest::OpenMainGui => {
+                opened_ctrl_flag.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Ok
+            }
+            _ => ServiceResponse::Error {
+                message: "unexpected".to_string(),
+            },
+        })
+        .unwrap();
+        assert!(handle_existing_gui_instance(
+            &sock,
+            &secret_path,
+            Some("sha_new"),
+            true
+        ));
+        assert_eq!(shown_ctrl.load(Ordering::Acquire), 1);
+        assert_eq!(opened_ctrl.load(Ordering::Acquire), 0);
+        srv_ctrl.stop();
+
+        // 2) 指纹不一致且旧实例忙碌：发送 ExitForUpgradeTakeover 被 active_session_busy 拒绝后，转而发 OpenMainGui 唤起并退出。
+        let opened2 = Arc::new(AtomicUsize::new(0));
+        let opened2_flag = Arc::clone(&opened2);
+        let restart_busy_hits = Arc::new(AtomicUsize::new(0));
+        let busy_flag = Arc::clone(&restart_busy_hits);
+        let mut srv_busy = IpcServer::bind(sock.clone(), secret.clone(), move |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 2,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: Some("sha_old".to_string()),
+                app_version: Some("0.2.6".to_string()),
+            },
+            ServiceRequest::ExitForUpgradeTakeover => {
+                busy_flag.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Error {
+                    message: "active_session_busy".to_string(),
+                }
+            }
+            ServiceRequest::OpenMainGui => {
+                opened2_flag.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Ok
+            }
+            _ => ServiceResponse::Error {
+                message: "unexpected".to_string(),
+            },
+        })
+        .unwrap();
+        assert!(handle_existing_gui_instance(
+            &sock,
+            &secret_path,
+            Some("sha_new"),
+            false
+        ));
+        assert_eq!(restart_busy_hits.load(Ordering::Acquire), 1);
+        assert_eq!(opened2.load(Ordering::Acquire), 1);
+        srv_busy.stop();
+
+        // 3) 旧版本 GUI（binary_sha256: None 且拒绝 ExitForUpgradeTakeover）：回退 OpenMainGui 并退出。
+        let opened3 = Arc::new(AtomicUsize::new(0));
+        let opened3_flag = Arc::clone(&opened3);
+        let mut srv_legacy = IpcServer::bind(sock.clone(), secret.clone(), move |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 3,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: None,
+                app_version: None,
+            },
+            ServiceRequest::ExitForUpgradeTakeover => ServiceResponse::Error {
+                message: "gui.sock 仅支持 Ping 与 OpenMainGui".to_string(),
+            },
+            ServiceRequest::OpenMainGui => {
+                opened3_flag.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Ok
+            }
+            _ => ServiceResponse::Error {
+                message: "unexpected".to_string(),
+            },
+        })
+        .unwrap();
+        assert!(handle_existing_gui_instance(
+            &sock,
+            &secret_path,
+            Some("sha_new"),
+            false
+        ));
+        assert_eq!(opened3.load(Ordering::Acquire), 1);
+        srv_legacy.stop();
+
+        // 4) 指纹不一致且旧实例空闲退出：必须发送 ExitForUpgradeTakeover（而非 RestartForUpgrade），等待 gui.sock 释放后返回 false（由新版接管启动）。
+        let stop_trigger = Arc::new(AtomicBool::new(false));
+        let stop_trigger_srv = Arc::clone(&stop_trigger);
+        let takeover_hits = Arc::new(AtomicUsize::new(0));
+        let takeover_hits_srv = Arc::clone(&takeover_hits);
+        let restart_relaunch_hits = Arc::new(AtomicUsize::new(0));
+        let restart_relaunch_hits_srv = Arc::clone(&restart_relaunch_hits);
+        let srv_idle = Arc::new(std::sync::Mutex::new(Some(
+            IpcServer::bind(sock.clone(), secret, move |req| match req {
+                ServiceRequest::Ping => ServiceResponse::Pong {
+                    pid: 4,
+                    session_type: ServiceSessionType::Standalone,
+                    binary_sha256: Some("sha_old".to_string()),
+                    app_version: Some("0.2.6".to_string()),
+                },
+                ServiceRequest::ExitForUpgradeTakeover => {
+                    takeover_hits_srv.fetch_add(1, Ordering::AcqRel);
+                    stop_trigger_srv.store(true, Ordering::Release);
+                    ServiceResponse::Ok
+                }
+                ServiceRequest::RestartForUpgrade => {
+                    restart_relaunch_hits_srv.fetch_add(1, Ordering::AcqRel);
+                    ServiceResponse::Error {
+                        message: "takeover must not request relaunch".to_string(),
+                    }
+                }
+                _ => ServiceResponse::Ok,
+            })
+            .unwrap(),
+        )));
+        let srv_idle_bg = Arc::clone(&srv_idle);
+        let stop_trigger_bg = Arc::clone(&stop_trigger);
+        let bg = thread::spawn(move || {
+            for _ in 0..100 {
+                if stop_trigger_bg.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(30));
+                    if let Some(mut s) = srv_idle_bg.lock().unwrap().take() {
+                        s.stop();
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert!(!handle_existing_gui_instance(
+            &sock,
+            &secret_path,
+            Some("sha_new"),
+            false
+        ));
+        assert_eq!(takeover_hits.load(Ordering::Acquire), 1);
+        assert_eq!(restart_relaunch_hits.load(Ordering::Acquire), 0);
+        assert!(!sock.exists());
+        bg.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_commands_are_permitted_in_acl_manifest() {
+        let main_src = include_str!("main.rs");
+        let marker = "tauri::generate_handler![";
+        let start = main_src
+            .find(marker)
+            .expect("main.rs must contain tauri::generate_handler![")
+            + marker.len();
+        let end = main_src[start..]
+            .find("])")
+            .expect("generate_handler! must be closed");
+        let registered: Vec<String> = main_src[start..start + end]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(|line| {
+                line.trim_end_matches(',')
+                    .rsplit("::")
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            registered.iter().any(|c| c == "restart_app_for_update"),
+            "restart_app_for_update must be registered in generate_handler!"
+        );
+
+        let default_toml = include_str!("../permissions/default.toml");
+        let mut perm_allowed = std::collections::BTreeSet::new();
+        let mut in_allow = false;
+        for line in default_toml.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("commands.allow") {
+                in_allow = true;
+            }
+            if in_allow {
+                let mut rest = trimmed;
+                while let Some(q1) = rest.find('"') {
+                    let after = &rest[q1 + 1..];
+                    if let Some(q2) = after.find('"') {
+                        perm_allowed.insert(after[..q2].to_string());
+                        rest = &after[q2 + 1..];
+                    } else {
+                        break;
+                    }
+                }
+                if trimmed.contains(']') {
+                    in_allow = false;
+                }
+            }
+        }
+
+        let acl_json: serde_json::Value =
+            serde_json::from_str(include_str!("../gen/schemas/acl-manifests.json"))
+                .expect("acl-manifests.json must be valid JSON");
+        let mut acl_allowed = std::collections::BTreeSet::new();
+        if let Some(perms) = acl_json["__app-acl__"]["permissions"].as_object() {
+            for perm in perms.values() {
+                if let Some(arr) = perm["commands"]["allow"].as_array() {
+                    for cmd in arr {
+                        if let Some(s) = cmd.as_str() {
+                            acl_allowed.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let missing_perm: Vec<&str> = registered
+            .iter()
+            .filter(|cmd| !perm_allowed.contains(cmd.as_str()))
+            .map(String::as_str)
+            .collect();
+        assert!(
+            missing_perm.is_empty(),
+            "commands missing from permissions/default.toml: {missing_perm:?}"
+        );
+
+        let missing_acl: Vec<&str> = registered
+            .iter()
+            .filter(|cmd| !acl_allowed.contains(cmd.as_str()))
+            .map(String::as_str)
+            .collect();
+        assert!(
+            missing_acl.is_empty(),
+            "commands missing from gen/schemas/acl-manifests.json: {missing_acl:?}"
+        );
+    }
+
+    #[test]
+    fn proxy_controlled_window_action_closes_orphaned_window_after_quick_disconnect() {
+        assert_eq!(
+            decide_proxy_controlled_window_action(true, false, true, false, false),
+            ControlledWindowAction::EnsureOpen
+        );
+        assert_eq!(
+            decide_proxy_controlled_window_action(false, true, true, false, true),
+            ControlledWindowAction::Close { emit_empty: false }
+        );
+        // 前台 GUI 已打开（controlled_panel_only == false），两次 GetSnapshot 轮询之间控制端闪连闪断：
+        // gui.sock 的 ShowControlledPanel 已创建了 "controlled" 窗，即使 prev_empty 与 cur_empty 同为 true，
+        // 也必须检测到 has_controlled_window == true 并关闭残留窗口。
+        assert_eq!(
+            decide_proxy_controlled_window_action(true, true, false, false, true),
+            ControlledWindowAction::Close { emit_empty: true }
+        );
+        assert_eq!(
+            decide_proxy_controlled_window_action(true, true, false, true, false),
+            ControlledWindowAction::Close { emit_empty: true }
+        );
+        assert_eq!(
+            decide_proxy_controlled_window_action(true, true, false, false, false),
+            ControlledWindowAction::None
+        );
+    }
+
+    #[test]
+    fn standalone_poller_resets_non_empty_controllers_when_host_stopped_in_same_tick() {
+        let sample = rc_client_core::host_bridge::ActiveControllerSession {
+            session_id: "sess-race".to_string(),
+            controller_device_id: "604928235".to_string(),
+            controller_device_name: "MacBook Pro".to_string(),
+            controller_os: "macos".to_string(),
+            is_owner: true,
+            mode: "remote_control".to_string(),
+            connected_at_ms: 1_760_000_000_000,
+        };
+        assert_eq!(
+            reconcile_standalone_controllers_on_tick(true, true, Some(vec![sample.clone()])),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            reconcile_standalone_controllers_on_tick(false, true, Some(vec![sample.clone()])),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            reconcile_standalone_controllers_on_tick(false, true, None),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            reconcile_standalone_controllers_on_tick(true, true, None),
+            None
+        );
+        assert_eq!(
+            reconcile_standalone_controllers_on_tick(true, false, Some(vec![sample])),
+            Some(vec![rc_client_core::host_bridge::ActiveControllerSession {
+                session_id: "sess-race".to_string(),
+                controller_device_id: "604928235".to_string(),
+                controller_device_name: "MacBook Pro".to_string(),
+                controller_os: "macos".to_string(),
+                is_owner: true,
+                mode: "remote_control".to_string(),
+                connected_at_ms: 1_760_000_000_000,
+            }])
+        );
+    }
+
+    #[test]
+    fn controlled_css_panel_disables_flex_shrink_and_js_avoids_inner_html() {
+        let css = include_str!("../ui/assets/css/pages/controlled.css");
+        let panel_start = css
+            .find(".ctrl-panel {")
+            .expect("controlled.css must define .ctrl-panel");
+        let panel_end = css[panel_start..]
+            .find('}')
+            .expect(".ctrl-panel rule must be closed");
+        let panel_rule = &css[panel_start..panel_start + panel_end];
+        assert!(
+            panel_rule.contains("flex-shrink: 0;"),
+            ".ctrl-panel must specify `flex-shrink: 0;` so it does not shrink to .ctrl-shell height"
+        );
+
+        let js = include_str!("../ui/assets/js/controlled.js");
+        assert!(!js.contains(".innerHTML"));
+        assert!(!js.contains(".insertAdjacentHTML"));
+    }
+
+    #[test]
+    fn preempted_and_busy_controlled_forbid_auto_reconnect_and_map_control_state_event() {
+        let (rec, reason, ui) =
+            resolve_ended_terminal_outcome("ByeReceived(Preempted)", true, true, true, false, None);
+        assert!(!rec, "preempted 必须严格禁止自动重连");
+        assert_eq!(reason, "当前连接已被其他设备接管");
+        assert_eq!(ui.expect("preempted ui error").code, CODE_SESSION_PREEMPTED);
+
+        let (busy_rec, _, busy_ui) =
+            resolve_ended_terminal_outcome("HostBusyControlled", true, true, false, true, None);
+        assert!(!busy_rec, "busy_controlled 必须严格禁止自动重连");
+        assert_eq!(
+            busy_ui.expect("busy ui error").code,
+            CODE_SIGNAL_TARGET_IN_SESSION
+        );
+
+        let ev = map_control_state_event(
+            "604928235".to_string(),
+            vec![rc_ui::signal_client::ActiveControllerSummary {
+                session_id: "s-1".to_string(),
+                controller_device_id: "111222333".to_string(),
+                controller_device_name: "Test Mac".to_string(),
+                controller_os: "macos".to_string(),
+                is_owner: true,
+                mode: "remote_control".to_string(),
+                connected_at_ms: 1234,
+            }],
+        );
+        let ev_json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(ev_json["deviceId"], "604928235");
+        assert_eq!(ev_json["activeControllers"][0]["sessionId"], "s-1");
     }
 }

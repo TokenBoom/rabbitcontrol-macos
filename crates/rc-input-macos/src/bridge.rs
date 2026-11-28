@@ -137,6 +137,10 @@ impl<P: EventPoster + Send> InputBridge<P> {
                 };
                 Ok(Some(MacEvent::PointerScroll { dx, dy }))
             }
+            InputEvent::MouseWheelPixel { dx, dy } => {
+                // MouseWheelPixel 与 CGEvent PIXEL 坐标系一致（dy>0 向上、dx>0 向左），直传。
+                Ok(Some(MacEvent::PointerPixelScroll { dx: *dx, dy: *dy }))
+            }
             InputEvent::Key {
                 scancode, pressed, ..
             } => {
@@ -435,6 +439,21 @@ mod tests {
         let posted = recorded.lock().expect("posted");
         assert_eq!(posted[0], PlannedEvent::Scroll { dx: 0, dy: 3 });
         assert_eq!(posted[1], PlannedEvent::Scroll { dx: -3, dy: 0 });
+    }
+
+    /// 像素滚轮直传：`MouseWheelPixel { dx, dy }` 原样映射为 `PlannedEvent::PixelScroll { dx, dy }`。
+    #[test]
+    fn bridge_forwards_pixel_wheel_without_sign_flip() {
+        let (mut bridge, recorded) = bridge_with(ScreenBounds::new(0.0, 0.0, 100.0, 100.0));
+        bridge
+            .inject(&[
+                InputEvent::MouseWheelPixel { dx: -4, dy: -12 },
+                InputEvent::MouseWheelPixel { dx: 6, dy: 9 },
+            ])
+            .unwrap();
+        let posted = recorded.lock().expect("posted");
+        assert_eq!(posted[0], PlannedEvent::PixelScroll { dx: -4, dy: -12 });
+        assert_eq!(posted[1], PlannedEvent::PixelScroll { dx: 6, dy: 9 });
     }
 
     /// 扫描码 → 逻辑键 → macOS 虚拟键码全链；未知扫描码显式报错。

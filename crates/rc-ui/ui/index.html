@@ -33,6 +33,15 @@
       <rect width="16" height="20" x="4" y="2" rx="2" ry="2" />
       <line x1="12" x2="12.01" y1="18" y2="18" />
     </symbol>
+    <symbol id="i-os-macos" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M16.52 12.63c-.03-2.55 2.08-3.78 2.18-3.84-1.19-1.74-3.04-1.98-3.7-2.01-1.56-.16-3.07.93-3.87.93-.8 0-2.03-.91-3.35-.89-1.71.03-3.3 1-4.18 2.53-1.8 3.12-.46 7.73 1.28 10.26.86 1.24 1.88 2.63 3.21 2.58 1.29-.05 1.78-.83 3.34-.83 1.56 0 2 .83 3.35.8 1.39-.02 2.27-1.25 3.12-2.5.99-1.44 1.39-2.84 1.41-2.91-.03-.01-2.76-1.06-2.79-4.02zM14 5.1c.71-.86 1.19-2.05 1.06-3.25-1.02.04-2.27.68-3 1.54-.65.75-1.23 1.97-1.08 3.13 1.14.09 2.31-.58 3.02-1.42z" />
+    </symbol>
+    <symbol id="i-os-windows" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M3 5.45 10.94 4.3v7.23H3V5.45zm8.94-1.3L21 2.8v8.73h-9.06V4.15zM3 12.53h7.94v7.23L3 18.61v-6.08zm8.94 0H21v8.67l-9.06-1.35v-7.32z" />
+    </symbol>
+    <symbol id="i-os-android" viewBox="0 0 24 24">
+      <path fill="currentColor" stroke="none" d="M16.12 7.25 17.28 5.24a.35.35 0 0 0-.13-.48.35.35 0 0 0-.48.13l-1.18 2.04A7.32 7.32 0 0 0 12 6.15c-1.26 0-2.46.28-3.49.78L7.33 4.89a.35.35 0 0 0-.48-.13.35.35 0 0 0-.13.48l1.16 2.01A6.85 6.85 0 0 0 4.5 13h15a6.85 6.85 0 0 0-3.38-5.75zM9 11.1a.78.78 0 1 1 0-1.56.78.78 0 0 1 0 1.56zm6 0a.78.78 0 1 1 0-1.56.78.78 0 0 1 0 1.56zM5.5 14.1v4.65c0 .69.56 1.25 1.25 1.25h1.5v1.65a1.1 1.1 0 0 0 2.2 0V20h3.1v1.65a1.1 1.1 0 0 0 2.2 0V20h1.5c.69 0 1.25-.56 1.25-1.25V14.1h-13z" />
+    </symbol>
     <symbol id="i-monitor-smartphone" viewBox="0 0 24 24">
       <path d="M18 8V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h8" />
       <path d="M10 19v-3.96 3.15" />
@@ -177,6 +186,15 @@
       <path d="M12 2v10" />
       <path d="M18.4 6.6a9 9 0 1 1-12.77.04" />
     </symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24">
+      <rect width="20" height="14" x="2" y="3" rx="2" />
+      <line x1="8" x2="16" y1="21" y2="21" />
+      <line x1="12" x2="12" y1="17" y2="21" />
+    </symbol>
+    <symbol id="i-exclamation" viewBox="0 0 24 24">
+      <line x1="12" x2="12" y1="7" y2="14" />
+      <line x1="12" x2="12.01" y1="17.5" y2="17.5" />
+    </symbol>
   </svg>
 
   <!-- ────────────────────────────────────────────────────────────────
@@ -267,18 +285,39 @@
         </div>
       </div>
 
+      <!-- 后台升级就绪但存在活跃远控会话时的非阻断重启提醒横幅 -->
+      <div class="perm-banner perm-banner--update" id="updateRestartBanner" role="status" aria-live="polite" hidden>
+        <div class="perm-banner__main">
+          <svg class="ic ic--16 perm-banner__icon" aria-hidden="true" focusable="false"><use href="#i-refresh-cw"></use></svg>
+          <span class="perm-banner__text" id="updateRestartBannerText">应用已在后台更新至新版，当前远控结束后重启即可生效</span>
+        </div>
+        <div class="perm-banner__actions">
+          <button type="button" class="rc-btn rc-btn--primary perm-banner__btn" id="btnRestartForUpdate">立即重启</button>
+          <button type="button" class="rc-btn rc-btn--ghost perm-banner__close" id="btnDismissUpdateRestart" aria-label="暂不提醒">
+            <svg class="ic ic--14" aria-hidden="true" focusable="false"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+      </div>
+
       <!-- 内容区：三页互斥（侧栏路由） -->
       <main class="content" id="content">
         <!-- ══════════════ P1 设备主页 ══════════════ -->
         <section class="page page--p1" id="page-p1" aria-label="设备主页">
-          <div class="p1__banner" id="p1SessionBanner" hidden>
-            <span class="p1__banner-info">
-              <svg class="ic ic--16 p1__banner-icon" aria-hidden="true" focusable="false"><use href="#i-cast"></use></svg>
-              <span class="p1__banner-tag">控制中</span>
-              <span class="p1__banner-sep" aria-hidden="true"></span>
-              <span class="p1__banner-text">本机正在控制此电脑</span>
-            </span>
-            <button type="button" class="rc-btn rc-btn--secondary p1__banner-btn" id="p1BannerDisconnect">断开远控</button>
+          <div class="p1__banner-wrap" id="p1BannerWrap" hidden>
+            <div class="p1__banner" id="p1SessionBanner" hidden>
+              <span class="p1__banner-info">
+                <svg class="ic ic--16 p1__banner-icon" aria-hidden="true" focusable="false"><use href="#i-monitor"></use></svg>
+                <span class="p1__banner-tag" id="p1BannerTag">被控中</span>
+                <span class="p1__banner-text" id="p1BannerText">当前有 1 台本账号设备正在控制此电脑</span>
+              </span>
+              <div class="p1__banner-actions">
+                <button type="button" class="rc-btn rc-btn--secondary p1__banner-btn" id="p1BannerDisconnect">断开所有远控</button>
+                <button type="button" class="rc-btn rc-btn--ghost p1__banner-expand" id="p1BannerExpand" aria-expanded="false" aria-controls="p1ControllersPanel" aria-label="展开控制端列表" hidden>
+                  <svg class="ic ic--14" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg>
+                </button>
+              </div>
+            </div>
+            <div class="p1__controllers-panel" id="p1ControllersPanel" hidden></div>
           </div>
           <div class="p1__stack">
             <!-- 预览卡：内容区−2×48、高 480、距标题栏 48、水平居中 -->

@@ -358,8 +358,6 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   border: 1px solid var(--hud-border);
   border-radius: var(--r-card);
   background: var(--hud-bg);
-  -webkit-backdrop-filter: blur(20px);
-  backdrop-filter: blur(20px);
   box-shadow: var(--shadow-hud);
 }
 
@@ -526,8 +524,6 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   border: 1px solid var(--hud-border);
   border-radius: 10px;
   background: var(--hud-bg);
-  -webkit-backdrop-filter: blur(16px);
-  backdrop-filter: blur(16px);
   box-shadow: var(--shadow-hud);
   color: var(--terminal-muted);
   font-family: var(--font-mono);
@@ -854,6 +850,10 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
 
 .sn-submenu--res {
   width: 276px;
+}
+
+.sn-submenu--fps-more {
+  width: 176px;
 }
 
 .sn-submenu--nested {

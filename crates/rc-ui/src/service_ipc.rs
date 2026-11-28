@@ -5,7 +5,8 @@
 //! 防止同机低权限进程冒充控制指令。非 Unix 平台提供零开销编译占位桩。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,8 @@ use crate::host_bridge::HostApprovalPrompt;
 use crate::permissions::PermissionSnapshot;
 use crate::server_config::ServerStatusSnapshot;
 use crate::signal_client::{
-    ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent, WolAckResult,
+    ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
+    WolAckResult,
 };
 use crate::ui_error::UiError;
 
@@ -37,6 +39,57 @@ pub enum ServiceSessionType {
 
 fn default_true_bool() -> bool {
     true
+}
+
+/// 活跃控制端会话摘要 DTO（用于 `MyDeviceEntry.activeControllers` 与 `"signal://device-control-state"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveControllerEntry {
+    /// 控制端会话唯一标识。
+    pub session_id: String,
+    /// 控制端 9 位设备 ID（未知时为空串）。
+    #[serde(default)]
+    pub controller_device_id: String,
+    /// 控制端显示名称 / 主机名。
+    #[serde(default)]
+    pub controller_device_name: String,
+    /// 控制端操作系统标识。
+    #[serde(default)]
+    pub controller_os: String,
+    /// 是否为同账号本人自控。
+    #[serde(default)]
+    pub is_owner: bool,
+    /// 当前会话模式（`"remote_control"` / `"watch_only"` / `"tools"`）。
+    #[serde(default)]
+    pub mode: String,
+    /// 建立连接的 Unix 毫秒时间戳。
+    #[serde(default)]
+    pub connected_at_ms: u64,
+}
+
+impl From<ActiveControllerSummary> for ActiveControllerEntry {
+    fn from(s: ActiveControllerSummary) -> Self {
+        Self {
+            session_id: s.session_id,
+            controller_device_id: s.controller_device_id,
+            controller_device_name: s.controller_device_name,
+            controller_os: s.controller_os,
+            is_owner: s.is_owner,
+            mode: s.mode,
+            connected_at_ms: s.connected_at_ms,
+        }
+    }
+}
+
+/// 同账号设备控制状态变更事件载荷（对应 `"signal://device-control-state"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceControlStateEvent {
+    /// 目标被控设备 9 位设备 ID。
+    pub device_id: String,
+    /// 该设备当前活跃控制端会话列表。
+    #[serde(default)]
+    pub active_controllers: Vec<ActiveControllerEntry>,
 }
 
 /// 后台 `rc-host-agent` 暴露给前台 GUI 与状态栏菜单的状态快照。
@@ -77,6 +130,9 @@ pub struct AgentSnapshot {
     /// 后台信令当前 UPnP / NAT-PMP 自动端口映射状态（旧版本快照缺省为 `None`）。
     #[serde(default)]
     pub upnp_status: Option<rc_client_core::upnp::UpnpStatus>,
+    /// 当前正在控制本机的活跃控制端会话摘要列表（旧版本快照缺省为空）。
+    #[serde(default)]
+    pub active_controllers: Vec<rc_client_core::host_bridge::ActiveControllerSession>,
 }
 
 /// 前台 GUI 或状态栏发往后台服务的请求消息。
@@ -133,15 +189,33 @@ pub enum ServiceRequest {
         /// 是否强制走纯中继（`relay_alloc` → `relay_ready`，跳过双方 LAN 宽限与 UDP P2P 打洞）。
         #[serde(default)]
         force_relay: bool,
+        /// 是否显式接管正在控制目标设备的同账号其他控制端会话（`takeover`）。
+        #[serde(default)]
+        takeover: bool,
+    },
+    /// 请求同账号目标被控端远程断开指定控制端会话或全部活跃控制端会话（`force_disconnect_request`）。
+    ForceDisconnectRemoteDevice {
+        /// 目标 9 位设备 ID。
+        device_id: String,
+        /// 可选指定断开的控制端设备 ID。
+        #[serde(default)]
+        controller_device_id: Option<String>,
+        /// 可选指定断开的会话 ID。
+        #[serde(default)]
+        session_id: Option<String>,
     },
     /// 查询后台信令服务实时状态快照。
     GetServerStatus,
     /// 排空后台信令连接收到的设备状态变更事件队列（供代理模式 GUI 实时刷新侧栏与 P3）。
     DrainDeviceStatusEvents,
+    /// 排空后台信令连接收到的同账号设备控制状态变更事件队列（`device_control_state_changed`）。
+    DrainControlStateEvents,
     /// 执行「整体退出」：写 `manual-stop` 标记并优雅关闭 agent 与 daemon。
     QuitAll,
-    /// 检测到磁盘二进制已更新时请求平滑重启：不写 `manual-stop` 优雅退出，由 `launchd` 拉起新版。
+    /// 检测到磁盘二进制已更新时请求平滑重启：不写 `manual-stop` 优雅退出，由 `launchd` 拉起新版（或前台主窗可见时自拉起）。
     RestartForUpgrade,
+    /// 新版本前台控制端已启动并接管 `gui.sock` 时，通知旧版本前台优雅退场（绝不再次拉起新进程）。
+    ExitForUpgradeTakeover,
     /// 请求 root `rc-daemon` 独立复核 DMG 的 SHA-256 与代码签名证书钉扎，并原子替换已安装的 `RabbitControl.app`。
     InstallVerifiedUpdate {
         /// 本地待验证安装的 DMG 路径。
@@ -183,6 +257,14 @@ pub enum ServiceRequest {
         /// `AcquireP2pUdpPort` 返回的租约 ID。
         lease_id: u64,
     },
+    /// 主动断开指定或全部活跃控制端远控连接。
+    DisconnectControllers {
+        /// 目标会话 ID；`None` 表示断开当前全部活跃远控连接。
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// 通知已运行的前台 GUI（仅限 Aqua 桌面会话）弹出/刷新「本机被控中」悬浮状态窗口。
+    ShowControlledPanel,
 }
 
 /// 后台服务返回的 IPC 响应消息。
@@ -200,6 +282,9 @@ pub enum ServiceResponse {
         /// 服务端进程启动时自身可执行文件的 SHA-256 十六进制指纹（旧版本后台缺省为 `None`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         binary_sha256: Option<String>,
+        /// 服务端进程启动时缓存的应用版本号（旧版本进程缺省为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
     },
     /// 状态快照应答。
     Snapshot(Box<AgentSnapshot>),
@@ -216,6 +301,11 @@ pub enum ServiceResponse {
     ServerStatus(Box<ServerStatusSnapshot>),
     /// 后台信令连接收到的设备状态变更事件批次。
     DeviceStatusEvents(Vec<DeviceStatusEvent>),
+    /// 后台信令连接收到的同账号设备控制状态变更事件批次。
+    ControlStateEvents {
+        /// 增量事件列表。
+        events: Vec<DeviceControlStateEvent>,
+    },
     /// 后台信令连接收到的设备 Wake-on-LAN 能力增量事件批次。
     DeviceWolEvents {
         /// 增量事件列表。
@@ -301,11 +391,25 @@ pub fn compute_file_sha256(path: &Path) -> Option<String> {
     Some(encode_hex_lower(&hasher.finalize()))
 }
 
-/// 计算当前进程可执行文件在启动时的 SHA-256 指纹；无法定位或读取时返回 `None`。
+static CURRENT_EXE_SHA256: OnceLock<Option<String>> = OnceLock::new();
+
+/// 在指定 `OnceLock` 槽位中首次采样并固定可执行文件 SHA-256（供启动期缓存与单测验证快照不可变性）。
+pub fn resolve_cached_exe_sha256_in<F>(
+    slot: &OnceLock<Option<String>>,
+    resolve_exe: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<PathBuf>,
+{
+    slot.get_or_init(|| resolve_exe().and_then(|p| compute_file_sha256(&p)))
+        .clone()
+}
+
+/// 返回当前进程可执行文件在启动期首次采样并固定的 SHA-256 指纹；无法定位或读取时返回 `None`。
+///
+/// 使用 `OnceLock` 锁定启动期快照，防止 `.app` 被热替换后错算磁盘新文件的哈希。
 pub fn current_exe_sha256() -> Option<String> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| compute_file_sha256(&p))
+    resolve_cached_exe_sha256_in(&CURRENT_EXE_SHA256, || std::env::current_exe().ok())
 }
 
 /// 读取现有 IPC 共享密钥，或以安全随机源生成新密钥并写入 `path`。
@@ -774,6 +878,7 @@ mod tests {
                 pid: 42,
                 session_type: ServiceSessionType::Aqua,
                 binary_sha256: Some("abcd".repeat(16)),
+                app_version: Some("0.2.6".to_string()),
             },
             ServiceRequest::SetRemoteAssist { enabled } => {
                 ServiceResponse::Snapshot(Box::new(AgentSnapshot {
@@ -793,6 +898,7 @@ mod tests {
                     degraded_permissions: false,
                     permissions: PermissionSnapshot::from_flags(true, true, true, true, None),
                     upnp_status: Some(rc_client_core::upnp::UpnpStatus::Disabled),
+                    active_controllers: Vec::new(),
                 }))
             }
             ServiceRequest::SetAssistFileTransfer { enabled } => {
@@ -813,6 +919,7 @@ mod tests {
                     degraded_permissions: false,
                     permissions: PermissionSnapshot::from_flags(true, true, true, true, None),
                     upnp_status: Some(rc_client_core::upnp::UpnpStatus::Disabled),
+                    active_controllers: Vec::new(),
                 }))
             }
             _ => ServiceResponse::Ok,
@@ -832,6 +939,7 @@ mod tests {
                 pid: 42,
                 session_type: ServiceSessionType::Aqua,
                 binary_sha256: Some("abcd".repeat(16)),
+                app_version: Some("0.2.6".to_string()),
             }
         );
 
@@ -918,6 +1026,7 @@ mod tests {
                 pid: 99,
                 session_type: ServiceSessionType::Aqua,
                 binary_sha256: None,
+                app_version: None,
             }
         })
         .unwrap();
@@ -941,6 +1050,7 @@ mod tests {
                 pid: 99,
                 session_type: ServiceSessionType::Aqua,
                 binary_sha256: None,
+                app_version: None,
             }
         );
 
@@ -977,6 +1087,17 @@ mod tests {
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
 
+        // OnceLock 缓存测试：首次采样后磁盘二进制被热替换为新版内容，仍须返回启动期 SHA-256 快照。
+        let slot = OnceLock::new();
+        let snap1 = resolve_cached_exe_sha256_in(&slot, || Some(sample.clone()));
+        assert_eq!(
+            snap1.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        std::fs::write(&sample, b"upgraded-binary-payload").unwrap();
+        let snap2 = resolve_cached_exe_sha256_in(&slot, || Some(sample.clone()));
+        assert_eq!(snap2, snap1);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -988,7 +1109,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        // 1) 无 binary_sha256 字段的旧版本 Pong JSON 必须能兼容反序列化为 None。
+        // 1) 无 binary_sha256 / app_version 字段的旧版本 Pong JSON 必须能兼容反序列化为 None。
         let legacy_json = r#"{"kind":"pong","pid":123,"session_type":"aqua"}"#;
         let parsed: ServiceResponse = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(
@@ -997,8 +1118,33 @@ mod tests {
                 pid: 123,
                 session_type: ServiceSessionType::Aqua,
                 binary_sha256: None,
+                app_version: None,
             }
         );
+
+        // 1b) 带 binary_sha256 但缺省 app_version 的 Pong JSON 亦必须兼容反序列化为 app_version: None，
+        // 且带 app_version 的新版本 Pong 正常往返序列化。
+        let mid_json =
+            r#"{"kind":"pong","pid":124,"session_type":"standalone","binary_sha256":"deadbeef"}"#;
+        let parsed_mid: ServiceResponse = serde_json::from_str(mid_json).unwrap();
+        assert_eq!(
+            parsed_mid,
+            ServiceResponse::Pong {
+                pid: 124,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: Some("deadbeef".to_string()),
+                app_version: None,
+            }
+        );
+        let v_new = ServiceResponse::Pong {
+            pid: 125,
+            session_type: ServiceSessionType::Standalone,
+            binary_sha256: Some("cafebabe".to_string()),
+            app_version: Some("0.2.7".to_string()),
+        };
+        let encoded_new = serde_json::to_string(&v_new).unwrap();
+        let decoded_new: ServiceResponse = serde_json::from_str(&encoded_new).unwrap();
+        assert_eq!(decoded_new, v_new);
 
         // 2) RestartForUpgrade 经 IpcServer/IpcClient 正常往返，且由服务端标记升级退出。
         let mut b = [0u8; 8];
@@ -1098,17 +1244,18 @@ mod tests {
     }
 
     #[test]
-    fn request_connect_force_relay_defaults_false_and_roundtrips_true() {
+    fn request_connect_force_relay_and_takeover_default_false_and_roundtrip_true() {
         let legacy: ServiceRequest = serde_json::from_str(
             r#"{"op":"request_connect","target_id":"604928235","timeout_ms":10000}"#,
         )
-        .expect("deserialize legacy RequestConnect without force_relay");
+        .expect("deserialize legacy RequestConnect without force_relay/takeover");
         assert!(matches!(
             legacy,
             ServiceRequest::RequestConnect {
                 ref target_id,
                 timeout_ms: 10000,
-                force_relay: false
+                force_relay: false,
+                takeover: false,
             } if target_id == "604928235"
         ));
 
@@ -1116,6 +1263,7 @@ mod tests {
             target_id: "604928235".to_string(),
             timeout_ms: 10_000,
             force_relay: true,
+            takeover: true,
         };
         let encoded = serde_json::to_string(&relay_req).expect("serialize force_relay request");
         let decoded: ServiceRequest =
@@ -1125,9 +1273,53 @@ mod tests {
             ServiceRequest::RequestConnect {
                 ref target_id,
                 timeout_ms: 10000,
-                force_relay: true
+                force_relay: true,
+                takeover: true,
             } if target_id == "604928235"
         ));
+    }
+
+    #[test]
+    fn control_state_and_force_disconnect_ipc_roundtrip() {
+        let req = ServiceRequest::ForceDisconnectRemoteDevice {
+            device_id: "604928235".to_string(),
+            controller_device_id: Some("111222333".to_string()),
+            session_id: Some("sess-9".to_string()),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let decoded: ServiceRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, req);
+
+        let drain_json = serde_json::to_string(&ServiceRequest::DrainControlStateEvents).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ServiceRequest>(&drain_json).unwrap(),
+            ServiceRequest::DrainControlStateEvents
+        );
+
+        let entry = ActiveControllerEntry::from(ActiveControllerSummary {
+            session_id: "sess-9".to_string(),
+            controller_device_id: "111222333".to_string(),
+            controller_device_name: "Alice MacBook".to_string(),
+            controller_os: "macos".to_string(),
+            is_owner: true,
+            mode: "remote_control".to_string(),
+            connected_at_ms: 1_700_000_000_000,
+        });
+        let resp = ServiceResponse::ControlStateEvents {
+            events: vec![DeviceControlStateEvent {
+                device_id: "604928235".to_string(),
+                active_controllers: vec![entry],
+            }],
+        };
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_val["kind"], "control_state_events");
+        assert_eq!(resp_val["events"][0]["deviceId"], "604928235");
+        assert_eq!(
+            resp_val["events"][0]["activeControllers"][0]["controllerDeviceName"],
+            "Alice MacBook"
+        );
+        let decoded_resp: ServiceResponse = serde_json::from_value(resp_val).unwrap();
+        assert_eq!(decoded_resp, resp);
     }
 
     #[test]
@@ -1152,6 +1344,7 @@ mod tests {
                 external_addr: "203.0.113.5:54321".to_string(),
                 protocol: "upnp_igd_v2".to_string(),
             }),
+            active_controllers: Vec::new(),
         };
 
         // 1) 移除 upnpStatus 与 allowAssistFileTransfer 模拟旧版本快照 JSON，反序列化必须兼容默认 None / true。
@@ -1254,5 +1447,89 @@ mod tests {
         let dec_resp: ServiceResponse =
             serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
         assert_eq!(dec_resp, resp);
+    }
+
+    #[test]
+    fn exit_for_upgrade_takeover_roundtrips_distinct_from_restart_for_upgrade() {
+        let takeover_json = serde_json::to_string(&ServiceRequest::ExitForUpgradeTakeover).unwrap();
+        let restart_json = serde_json::to_string(&ServiceRequest::RestartForUpgrade).unwrap();
+        assert_ne!(takeover_json, restart_json);
+        assert_eq!(
+            serde_json::from_str::<ServiceRequest>(&takeover_json).unwrap(),
+            ServiceRequest::ExitForUpgradeTakeover
+        );
+        assert_eq!(
+            serde_json::from_str::<ServiceRequest>(&restart_json).unwrap(),
+            ServiceRequest::RestartForUpgrade
+        );
+    }
+
+    #[test]
+    fn disconnect_controllers_and_show_controlled_panel_roundtrip() {
+        let reqs = [
+            ServiceRequest::DisconnectControllers { session_id: None },
+            ServiceRequest::DisconnectControllers {
+                session_id: Some("sess-42".to_string()),
+            },
+            ServiceRequest::ShowControlledPanel,
+        ];
+        for req in reqs {
+            let encoded = serde_json::to_string(&req).unwrap();
+            let decoded: ServiceRequest = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        // 缺少 session_id 字段的 JSON 也应默认反序列化为 None。
+        let legacy_disc: ServiceRequest =
+            serde_json::from_str(r#"{"op":"disconnect_controllers"}"#).unwrap();
+        assert_eq!(
+            legacy_disc,
+            ServiceRequest::DisconnectControllers { session_id: None }
+        );
+    }
+
+    #[test]
+    fn agent_snapshot_active_controllers_defaults_empty_and_roundtrips() {
+        let ctrl = rc_client_core::host_bridge::ActiveControllerSession {
+            session_id: "sess-1".to_string(),
+            controller_device_id: "123456789".to_string(),
+            controller_device_name: "Alice MacBook Pro".to_string(),
+            controller_os: "macos".to_string(),
+            is_owner: true,
+            mode: "remote_control".to_string(),
+            connected_at_ms: 1_760_000_000_000,
+        };
+        let snap = AgentSnapshot {
+            enabled: true,
+            allow_assist_file_transfer: true,
+            host_running: true,
+            listen_addr: Some("0.0.0.0:9901".to_string()),
+            display_addr: Some("192.168.1.10:9901".to_string()),
+            password: "ABCD2345".to_string(),
+            custom_password: false,
+            backend: "sck+videotoolbox".to_string(),
+            connected_peer: Some("Alice MacBook Pro".to_string()),
+            pending_approval: None,
+            device_id: Some("604928235".to_string()),
+            signal_online: true,
+            session_type: ServiceSessionType::Aqua,
+            degraded_permissions: false,
+            permissions: PermissionSnapshot::from_flags(true, true, true, true, None),
+            upnp_status: None,
+            active_controllers: vec![ctrl.clone()],
+        };
+
+        let mut legacy_val = serde_json::to_value(&snap).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        assert!(obj.remove("activeControllers").is_some());
+        let legacy: AgentSnapshot = serde_json::from_value(legacy_val).unwrap();
+        assert!(
+            legacy.active_controllers.is_empty(),
+            "旧快照缺少 activeControllers 时必须默认为空向量"
+        );
+
+        let encoded = serde_json::to_string(&snap).unwrap();
+        let decoded: AgentSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.active_controllers, vec![ctrl]);
     }
 }

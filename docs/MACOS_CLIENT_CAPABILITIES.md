@@ -8,10 +8,11 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.6`（发版基线，workspace `0.2.6`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.7`（`CORE_ABI_VERSION = 2`） | 18 个纯跨平台 Rust crate（协议、P2P v2.1 单向内网与跨进程端口租约钩子 / `SwitchableTransport`、QUIC/mTLS、Relay/LAN 码率对称与突发平滑、帧调度、工具引擎、通用客户端内核 `rc-client-core`） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.5`（`6109cc4`） | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配 |
-| `rabbitcontrol-spec` | Tag `v1.0.0` | 统一错误目录（116 个规范错误码、127 个线协议别名、17 个域、4 端平台覆写）与多语言代码生成 |
+| `rabbitcontrol-macos` | Tag `v0.2.7`（发版基线，workspace `0.2.7`，合入 `#1`–`#4`、`#6`–`#8`、`#11`、Dock 收口与 S1 远程升级修复） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.8`（`74f4f8f`，`CORE_ABI_VERSION = 2`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 降延迟、默认系统分辨率、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.6`（`a08188a`） | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配 |
+| `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
 
@@ -24,7 +25,7 @@
 1. `rc_pipeline::register_platform_provider(...)`（`PlatformMediaProvider`）：采集、编码、解码、硬件渲染器、主机单调时钟、线程 QoS、编解码与静帧细化能力上报；
 2. `rc_audio::register_audio_provider(...)`（`AudioBackendProvider`）：系统音频采集与静音播控；
 3. `rc_session::register_clipboard_provider(...)`：剪贴板读写与变更监听；
-4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、QoS 活动声明等。
+4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等。
 
 ### 1.2 进程与可执行文件角色（前后台分离 + 独立被控托盘 + 诊断 CLI）
 
@@ -36,9 +37,9 @@
 | `rc-host-macos`（托盘与审批弹窗） | 状态栏（`NSStatusItem`）：展示当前状态、**「断开当前会话」**（仅会话中启用）、**「退出」**；非阻塞模态连接审批弹窗（支持拒绝/放行与超时自动撤窗） | Windows 托盘与来电审批气泡/弹窗须提供对等控制权 |
 | `rc-cli`（诊断 CLI） | 提供 `probe`（权限与后端 JSON 探测）、`version`、`host`、`client`、`loopback`、`bench` 等命令行能力，便于自动化回归与排障 | 桌面端建议保留轻量无头诊断子命令 |
 
-### 1.3 六大 UI 窗口与前端 IPC 契约
+### 1.3 七大 UI 窗口与前端 IPC 契约
 
-macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::command]`）与 **15 个实时推送事件**，支撑 6 个独立 HTML 视图：
+macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::command]`）与 **18 个实时推送事件**，支撑 7 个独立 HTML 视图：
 
 | 窗口 / 视图 | 文件路径 | 核心用途 |
 |---|---|---|
@@ -48,11 +49,12 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
 | 远程终端窗口（W3） | `terminal.html` | 浅色会话列表首屏 + `xterm.js` 多会话终端、字体设置、锁屏系统口令验证弹窗 |
 | 端口映射窗口（W4） | `portmap.html` | 本地 TCP 端口转发规则列表与启停/增删弹窗 |
 | 设置窗口（W1） | `settings.html` | 「常规 / 安全 / 键盘 / 网络」四栏配置中心 |
+| 「本机被控中」状态悬浮窗 | `controlled.html` | 展开态展示蓝色渐变计时横幅（`HH:MM:SS` + `断开所有远控`）及按「本账号设备 / 远程协助设备」分组的控制端卡片与单连接断开按钮；支持收起为顶部紧凑悬浮胶囊条，仅限 `Aqua` 桌面会话自动弹出并在全部断开后自动收口 |
 
-**15 个核心实时事件通道**：
-- 门禁与设备：`gate://status`、`server://status`、`service://status`、`client://lock-changed`、`device://status-changed`、`device://snapshots`、`device://wol-changed`、`tray://open-permissions`
-- 会话与被控：`session://active-state`、`session://update`、`host://update`
-- 工具与更新：`file://event`、`terminal://event`、`portmap://update`、`updater://progress`
+**18 个核心实时事件通道**：
+- 门禁与设备：`gate://status`、`server://status`、`service://status`、`client://lock-changed`、`device://status-changed`、`device://snapshots`、`device://wol-changed`、`signal://device-control-state`、`tray://open-permissions`
+- 会话与被控：`session://active-state`、`session://update`、`host://update`、`host://controllers-changed`
+- 工具与更新：`file://event`、`terminal://event`、`portmap://update`、`updater://progress`、`app://update-restart-required`
 
 ---
 
@@ -89,17 +91,31 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
   - **桌面控制态**：叠加磨砂半透明遮罩与「本机正在控制此电脑」，主按钮为**「显示远控窗口」**与**「断开远控」**；
   - **快捷工具栏**：在设备页即可秒开「文件传输 / 观看模式 / 终端 / 端口映射」，无需先开桌面视频窗口；
   - **离线远程开机（#7 WoL）**：设备离线且 `wol_capable == true`（由信令快照 + `MyDeviceInfo` REST 兜底实时同步 `device://wol-changed`）时展示**「远程开机」**按钮。
+- **多控制端「被控中」全端同步、远程断开与弹窗接管（`#8`）**：
+  - **全端实时同步**：`MyDeviceEntry.activeControllers`（映射自 `MyDeviceInfo.active_controllers`）与独立/代理双模式实时事件 `signal://device-control-state`（轮询排空 `signal_client.drain_control_state_events()`，代理模式下经 `ServiceRequest::DrainControlStateEvents` 转发）共同驱动主界面状态更新；在线且 `activeControllers.length > 0` 的设备在侧栏行最右侧展示淡蓝描边胶囊徽标 `[📺 N]`（离线自动清零隐藏）；
+  - **P1「被控中」横幅与远程断开**：选中设备 `activeControllers.length > 0` 时，在 P1 预览图上方渲染淡蓝渐变「被控中」横幅（汇总本账号/访客控制端数量）+ 白色描边按钮**「断开所有远控」** + 展开箭头 `v`；展开下拉面板列出每个控制端设备名、操作系统、模式（远程控制 / 观看模式 / 工具连接）与单条**「断开」**按钮，分别调用 `force_disconnect_remote_device(deviceId, controllerDeviceId, sessionId)` / `force_disconnect_remote_device(deviceId, null, null)`（代理模式下经 `ServiceRequest::ForceDisconnectRemoteDevice` 下发信令 `force_disconnect_request`）；
+  - **弹窗确认接管与异步忙拒收（`takeover` & `5.1b` 终审闭环）**：从设备主页或工具栏发起连接（进入桌面 / 文件传输 / 远程终端 / 端口映射 / 观看模式）时，若已知 `activeControllers.length > 0` 或信令/握手返回 `signal.target_in_session` / `HostBusyControlled`，弹出居中圆角**「接管当前设备」**确认框（蓝色 `!` 图标 +「当前设备正在被控中，接管设备后可进行远控。」+「取消 / 接管设备」），确认后以 `open_session { takeover: true }`（透传 `request_connect_with_takeover(..., true)`）抢占进入桌面；被控端 `host_bridge` 将忙时 LAN 拒收异步卸出至 `BusyLanRejectWorker` 防止阻塞媒体主循环，并对 `same_active_peer || pending_takeover_or_same` 显式回发 `Bye(Refresh)`、`HostSession::stop_with` 通过 `send_bye_and_drain`（`50ms` 排空）消除快速切连竞争；
+  - **被接管方（`session.preempted`）禁自动重连**：被其他设备接管断开时（统一经 `rabbitcontrol-spec v1.0.1` 的 `session.preempted` 解析），后端 `main.rs` 轮询器与前端 `session.js` 立即停止并禁止一切自动重连，在 S1 控制端窗口常驻展示**「当前远控连接已被其他设备接管」**及**「返回主页 / 重新接管」**（点击「重新接管」调用 `trigger_reconnect_now(true)` / `reconnect_last_session(true)`）。
 
 ### 3.2 P2「远程协助」
 - **本机被控身份与策略**：展示永久 9 位设备码（`9ZGQ30ES` 样式，支持重置 `refresh_device_id`）与一键「复制并分享」；
 - **协助开关与验证方式**：`允许他人远程协助`（`set_host_enabled`，独立于同账号自控策略）；访问验证支持 **8 位临时验证码定时/手动轮换**、**固定自定义密码**、**仅机主弹窗审批** 三种模式（`set_host_password`）；
 - **主动连接伙伴**：输入 9 位设备码或直连 `ip:port`（`parse_connect_target` + 验证码），可选「开始协助」桌面连接或快速工具入口；
 - **来电审批弹窗 & 踢出**：`HostApprovalPrompt`（带代次校验防旧弹出确认，超时/断连自动撤销），已连入可显示对端描述并一键「断开客户端」（`disconnect_host_client`）。
+- **「本机被控中」悬浮状态面板与实时提示（`#7`）**：
+  - `get_active_controllers` / `disconnect_active_controllers(session_id)` / `set_controlled_panel_collapsed(collapsed)` 及 `host://controllers-changed` 事件；`AgentSnapshot.active_controllers`、`ServiceRequest::DisconnectControllers`、`ServiceRequest::ShowControlledPanel`；
+  - `Aqua` 桌面会话下检测到活跃控制端从空变为非空时自动置顶弹出 `controlled.html`（由 `compute_controlled_panel_geometry` 计算右上角展开尺寸与收起胶囊几何；代理模式前台未开时经 `--controlled-panel` + `ActivationPolicy::Accessory` 隐身 Dock 拉起，绝不在 `LoginWindow` 弹窗）；支持按「本账号设备 / 远程协助设备」分组展示系统图标、模式与实时 `HH:MM:SS` 计时、单连接/全部断开，以及折叠为紧凑悬浮胶囊条；全部断开、登出、卸载后台服务（`complete_uninstall_to_standalone_with`）或 `rc-host-agent` 权限降级停止后自动清空活跃列表并收口状态窗。
 
-### 3.3 P3「全部设备」
-- 展示同账号下**全部设备**（含 `allow_remote_control == false` 的 iOS/Android 设备）；
-- 对未开启远控的设备：呈现**「未开启远控」**徽标、隐藏进入详情箭头 `>`、禁用点击连接与右键远控菜单，但保留信息展示与设备管理操作；
-- 通用设备管理：**修改设备备注名**（`rename_my_device`）与**移除设备**（`remove_my_device`）。
+### 3.3 P3「全部设备」（#6 重做）
+- 展示同账号下**全部设备**，按设备类型分组为 **`电脑 N`**（macOS / Windows / Linux）与 **`手机/平板 M`**（iOS / Android）；
+- **极简列表行**：左侧蓝色圆角设备图标（macOS 苹果标 / Windows 窗格标 / Android / iOS 手机平板标）+ 在线状态点 + 设备名称 + 本机 `本机` 蓝底标签（非移动端电脑未开启远控显示 `未开启远控` 标签）；行内不再堆砌设备码、版本号、「连接桌面」、铅笔或垃圾桶图标；
+- **右侧操作与防误跳转红线**：
+  - 非本机可控电脑行右侧显示 `(i)` 信息按钮与 `>` 进入详情箭头；点击整行或 `>` 进入 P1 控制详情页，点击 `(i)` 弹出设备信息弹窗（`stopPropagation`）；
+  - **本机设备（`isLocal`）、移动端（即使 `allowRemoteControl === true`）及未开启远控电脑**统一由 `canEnterDeviceControlPage` 收口：右侧仅显示 `(i)` 按钮且绝不显示 `>` 箭头、不收录至侧栏「我的设备」、右键菜单不展示远控项且拦截 `openSession`/`openTool`；点击 `(i)`、点击整行或按回车均仅打开设备信息弹窗，绝不跳转至 P1 控制界面（且移动端不显示「未开启远控」徽标或误导提示）；
+- **设备信息弹窗（`openDeviceInfoModal`）**：
+  - 上半白底分组卡片展示 `名称` 与右对齐灰底圆角 `重命名` 按钮（`rename_my_device`）；
+  - 下半白底分组卡片展示 `处理器`（`cpuModel`）、`网卡`（`macAddress`）、`总内存`（`<totalMemoryMb> MB`）、`系统版本`（`osVersion`）与 `显卡`（`gpuModel`），缺失或为 `0` 时统一展示 `—`；由 `rc-platform-macos` `OnceLock` 采集并通过 `Register` / `UpdateAssistState` 上报服务端落库（本机缺少服务端回填字段时由 `rc_client_core::platform::device_hardware_info()` 自动兜底补齐）；
+  - 底部右下角为蓝色主按钮 `完成`（点击或 `ESC` 关闭），非本机设备在左下角保留低干扰 `移除设备` 次要按钮（`remove_my_device`）。
 
 ---
 
@@ -134,23 +150,23 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
 
 ## 五、远控桌面（S1）与低延迟媒体/显示/音频/剪贴板
 
-1. **零拷贝硬件媒体管线与色彩/画质/帧节拍调优（含 `v0.2.4` / `core v0.2.5` 平滑与对称升级）**
-   - 零拷贝链路：`ScreenCaptureKit` → `VideoToolbox`（2-deep 流水线编码与解码）→ `Metal`（`CAMetalLayer`，`vsync: false` / `maximumDrawableCount = 3` / 呈现队列 = 1）；
-   - **BT.709 色彩空间对齐** + H.264 **High Profile** + 内容自适应码率控制（静态零编码 + 局域变化降码率）+ **真实脏区提取**（`SCStreamFrameInfoDirtyRects`）；
-   - **VT `2.0× DataRateLimits` 突发裕度（`rc-encode-vt`）**：将 `try_set_data_rate_limits` 上限由 `1.4× AverageBitRate` 放宽至 **`2.0× AverageBitRate`**（`>= 32_768 B/s`，先放宽上限再提码率、先降码率再收紧上限），避免 `ContentAdaptiveRateController` 动态突升期间触发 `kVTEncodeInfo_FrameDropped`；
-   - **Relay vs LAN 码率对称性与路径切换同步（`core v0.2.5`）**：初始粗带宽探测仅在 `P2p` 路径启用（`Lan`/`MtlsLan`/`Relay` 跳过，消除冷启动 QUIC 窗口误判导致的 LAN 永久低码率钳制）；`SwitchPathEvent` 切换路径时同步更新 `RelayRttController`，切出 Relay 时调用 `clear_remote_probe_bitrate` 解除探针码率钳位；
-   - **静屏 IDR 风暴抑制与突发平滑（`core v0.2.5` + `server v0.1.10`）**：距上次发帧 `>= 450ms` 且无发送丢弃增量时抑制 `IdrRequest(WatchdogStall)`，并对齐实时 `ProbeSnapshot` RTT；TCP 中继采用 `32 KiB` TLS 读缓冲、单轮 `RxQueue::poll <= 2` 完整帧出队、在途 IDR 队列优先保活、无锁心跳锚点、`HostSession::tick` 先零等待收包再尾部休眠、`Pacer::poll_coalesced` 合并窗口与 `rc-net`/`rc-relay-*` 线程 QoS 提升（协同服务端 `128 KiB` 双向让渡）；
-   - **无阻塞 `StageRect` 缩放**：控制端窗口尺寸变更通过 `try_lock` + `pending_resize: AtomicU64` 避免被 `nextDrawable()` 持锁阻塞 UI 会话线程，由解码线程在同步 `SharedRenderer::present()` 内原子消费并先 `resize` 再上屏；
-   - 核心指标遵循 Q1–Q6（高起始帧率、不对称降升收敛、接收端极小队列避免帧积压）。
+1. **零拷贝硬件媒体管线与色彩/画质/帧节拍调优（含 `#4` 流畅度专项、`v0.2.5` 平滑升级）**
+   - 零拷贝链路：`ScreenCaptureKit` → `VideoToolbox`（`<= 144fps` 严格 2-deep / `145..=240fps` 3-deep / `> 240fps` 4-deep 流水线编码，2-deep 解码）→ `Metal`（`CAMetalLayer`，`vsync: false` / `maximumDrawableCount = 3` / 呈现队列 = 1；移除空转 `120Hz CADisplayLink` 与 `.sn-hud`/遮罩永久 `backdrop-filter: blur`，并将 `StageRect`/`drawableSize` 上限钳制到远端视频源分辨率，避免 Retina 屏按 2x 放大低清远端画面造成 4x GPU 填充开销）；
+   - **BT.709 色彩空间对齐** + H.264 **High Profile** + 内容自适应码率控制（静态零编码 + 局域变化降码率；`>= 15%` 脏区单帧即时拉满 `100% ceiling`，`AverageBitRate` 局部降载不收紧 `DataRateLimits` 且仅在 VT 无在途帧时向下生效，`SCStreamFrameInfoDirtyRects` 使用栈定容 `DirtyRectBuf` 实现零堆分配）+ 编码超时截止监控（队首超预算主动淘汰并请求 IDR 重建参考链）；
+   - **VT `2.0× DataRateLimits` 突发裕度（`rc-encode-vt`）**：将 `try_set_data_rate_limits` 上限保持在 **`2.0×` ceiling_bps**（`>= 32_768 B/s`，先放宽上限再提码率、先降码率再收紧上限），避免 `ContentAdaptiveRateController` 动态突升期间触发 `kVTEncodeInfo_FrameDropped`；
+   - **Relay vs LAN 码率对称性与传输/接收链路零卡顿（`core` + `#4`）**：初始粗带宽探测仅在 `P2p` 路径启用；`SwitchPathEvent` 切换路径时同步更新 `RelayRttController`（采用 2 探针滞回防抖、10s `min_rtt` 滑窗与 +1/3 阶跃恢复），主机 `RelayBitrateController` 同步放宽连续丢包滞回（>=2 周期或突发 >=12 包）与快速回升；QUIC 清除 200 Mbps 硬底限并按码率自适应合并窗（`< 60 Mbps` 关闭 250µs 合并）、修复 `pacer_worker` 空队唤醒丢失、`send_reliable` 异步化（128 槽有界写入）、启用 BBR 拥塞控制与 `30ms initial_rtt`、`Pacer` 原子整帧 P 帧优先淘汰并准确上报 backlog/drops；TCP 中继 `RxQueue::poll` 单 pass 完整排空到帧（不拆延第 2 帧 FEC 冗余包、不人工截断第 3..N 帧）并跳过过期 IDR 前方旧 P 帧、`TxQueue` O(1) 计数淘汰，且支持输入队列空转非空即时唤醒传输 `poll()`；
+   - **静屏 IDR 风暴抑制与快速丢包恢复**：距上次发帧 `>= 450ms` 且无发送丢弃增量时抑制 `IdrRequest(WatchdogStall)`，并优先使用实时传输/最近一次探针 RTT；`IdrController` `AwaitFrame` 基础等待从 `500ms` 收缩为 `120ms -> 300ms -> 600ms` 指数退避，单次丢 IDR 在 ~170ms 内快速自愈；
+   - **无阻塞 `StageRect` 缩放与低频系统态解耦**：控制端窗口尺寸变更通过 `pending_resize: AtomicU64` 与 `pending_cursor: try_lock()` 消除解码线程持渲染锁造成的会话线程阻塞；独立 `rc-ui-status-sync` 线程承接 500ms UDS IPC / TCC 权限标记轮询与状态栏同步，`OnceLock` 缓存 AV1 硬解探测结果，保证 20ms `rc-ui-poller` 永不阻塞；
+   - 核心指标遵循 Q1–Q6（默认均衡起始 `60fps`、`14 Mbps`，不对称降升收敛，接收端极小队列避免帧积压）。
 2. **非对称编解码协商与画质/帧率实时调控**
    - 能力真实上报：支持硬件端到端协商（例：macOS 上报 H.264/HEVC 硬编 + M3+ AV1/HEVC/H.264 硬解，**绝不虚报未支持的编码格式**；Windows NVENC/QSV/AMF 或 Android MediaCodec 可按实际硬编/硬解能力上报）；
    - 内置**会话级编解码熔断器**（解码失败或过载按 `(Codec, ResolutionTier)` 自动降级并锁定不闪烁）；
    - 控制中心「画质」子菜单提供：
-     - **6 档码率预设**：极致 `150M` / 旗舰 `100M` / 臻享 `60M` / 原画 `30M` / 超清 `14M` / 高清 `8M`；
-     - **7 档帧率预设**：`380` / `240` / `144` / `120` / `90` / `60` / `30` 帧；
+     - **6 档码率预设**：极致 `150M` / 旗舰 `100M` / 臻享 `60M` / 原画 `30M` / 超清 `14M`（默认）/ 高清 `8M`；
+     - **7 档帧率预设（两级收起，`#11`）**：外层仅展示常用 `120` / `90` / `60`（默认）/ `30` 帧，`144` / `240` / `380` 帧收起至二级「更多帧率（`#menu-fps-more`）」悬浮菜单（选中高刷档时外层「更多帧率」与内层档位同步勾选回显）；
      - **编解码器选择**：`AV1（高清省流）`（按本机解码能力 fail-closed）/ `HEVC (H.265)（高刷推荐）` / `H.264（兼容）`。
-3. **多显示器、虚拟屏与分辨率匹配**
-   - 顶栏屏幕 Tab 切换 + 快捷键 **「切换下一个屏幕（`⌥⌘N`）」** + 右键菜单切被控端逻辑/HiDPI 分辨率（支持**会话结束自动恢复原分辨率** `DisplayModeSessionGuard`）；
+3. **多显示器、虚拟屏与分辨率匹配（`#11`）**
+   - 顶栏屏幕 Tab 切换 + 快捷键 **「切换下一个屏幕（`⌥⌘N`）」** + 右键菜单与控制中心屏幕菜单切被控端分辨率：**建连、`SetCodec`、`SetStream(0,0,fps)`、`SwitchDisplay`、`RemoveVirtualDisplay` 全路径默认严格采用被控端当前系统分辨率**（移除自动 HiDPI 放大与 `2464×1600` 虚拟分辨率自动注入）；`partitionPresetsForMenu(..., 4)` 在当前分辨率未命中预设时优先前置当前分辨率并在外层保留最多 **4 档**常用分辨率，其余收起至二级「更多」菜单；支持**会话结束自动恢复原分辨率** `DisplayModeSessionGuard`（回归测试见 `stream_menus_ui.rs`）；
    - **「一键消除黑边」**：按远端当前纵横比智能匹配缩放与自适应窗口比例；
    - **虚拟屏管理**（`list_session_displays` / `switch_session_display` / `create_session_virtual_display` / `remove_session_virtual_display`）：支持在无实体副屏或熄屏无头 Mac 上创建/销毁虚拟显示器；
    - **全屏模式**：一键进入/退出原生全屏。
@@ -170,8 +186,9 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
 
 ## 六、输入、外设、安全防窥与权限门控
 
-1. **高精度鼠标与三种光标模式**
-   - 按 `aspect-fit` 视口做归一化亚像素坐标映射；`InputBatcher` 支持高频（1 kHz）移动包合批 + 首包前沿零延迟直发；
+1. **高精度鼠标、连续平滑滚轮与三种光标模式**
+   - 按 `aspect-fit` 视口做归一化亚像素坐标映射；前端 `session.js` 缓存 `stage` 尺寸并做 `pointermove` 前沿 0ms + 4ms rAF 合批（按钮/键盘事件前强制 flush），后端 `send_input_event` 通过原子门禁镜像与独立 `ActiveInputTarget`、`SessionInputHandle` 彻底解耦 `session`/`prefs`/`server`/`auth` 与滚轮状态锁，配合 `BoundedInputQueue` 空转非空唤醒传输与 `InputBatcher` 高频（1 kHz）合批实现零卡顿直通注入；
+   - **像素级连续平滑滚轮与向后兼容回退**：`session.js` 透传 `delta_mode`（`0=像素`/`1=行`/`2=页`）并在 rAF/6ms 微批中前沿 0ms 放行合并；`rc-client-core::WheelAccumulator` 跨事件累积亚像素/亚行余数，当被控端通过 `HostFlags::SUPPORTS_PIXEL_SCROLL` 协商支持时发送 `InputEvent::MouseWheelPixel`（`rc-input-macos` 通过 `ScrollEventUnit::PIXEL` + `kCGScrollWheelEventIsContinuous = 1` 注入），连接旧版被控端或收到 `delta_mode = 1/2` 时自动无损累积并回退至 `MouseWheel` 行单位；
    - **三种鼠标模式**：`智能鼠标` / `使用被控端鼠标` / `使用主控端鼠标`。
 2. **键盘与快捷键映射**
    - 无粘滞修饰键注入（完整跟踪并释放 `Shift`/`Option`/`Control`/`Command`）；
@@ -216,11 +233,11 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
 
 ---
 
-## 八、统一错误回显规范（`rabbitcontrol-spec v1.0.0`）
+## 八、统一错误回显规范（`rabbitcontrol-spec v1.0.1`）
 
 1. **统一结构化模型 `UiError`（10 个 camelCase 字段）**：
    `code` / `title` / `message` / `suggestion` / `severity`（`info|warning|error|critical`） / `presentation`（`inline|toast|banner|modal`） / `action` / `retryable` / `status?` / `detail?`。
-2. **目录与平台覆写**：所有 REST、信令、中继、工具、代理、WoL 与本地系统权限错误统一走 `rabbitcontrol-spec v1.0.0`（116 错误码），各端不得再维护分散硬编码错误文案表；各端自带 `ErrorPlatform` 专属提示（如 macOS TCC / Windows DXGI-UAC / iOS Keychain / Android MediaProjection）。
+2. **目录与平台覆写**：所有 REST、信令、中继、工具、代理、WoL 与本地系统权限错误统一走 `rabbitcontrol-spec v1.0.1`（**118 错误码 / 130 线协议别名**，含 `#8` 新增 `signal.target_in_session` 与 `session.preempted`），各端不得再维护分散硬编码错误文案表；各端自带 `ErrorPlatform` 专属提示（如 macOS TCC / Windows DXGI-UAC / iOS Keychain / Android MediaProjection）。
 3. **四级无 XSS 渲染器（`error-display.js`）**：按 `presentation` 自动路由至表单行内提示（`inline`）、浮层轻提示（`toast`）、顶部告警横幅（`banner`）或阻塞模态弹窗（`modal`，自带焦点捕获并在 S1 会话窗口弹窗期间暂停远程键鼠输入防穿透）。
 
 ---
@@ -228,17 +245,20 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
 ## 九、自更新、远程升级被控端、版本诊断与后台服务
 
 1. **本机应用自更新与镜像加速**
-   - `check_for_updates` / `get_cached_release` / `get_update_mirror_url` / `save_update_mirror_url` / `start_self_update` / `cancel_self_update`；
+   - `check_for_updates` / `get_cached_release` / `get_update_mirror_url` / `save_update_mirror_url` / `start_self_update` / `cancel_self_update` / `restart_app_for_update`；
    - 支持 HTTPS 更新镜像前缀、遵循代理配置、下载进度实时事件（`updater://progress`）、**防降级 SemVer 校验 + `SHA256SUMS` 校验 + 代码签名/证书钉扎复核 + 守护进程提权原子替换**；
+   - 启动期通过 `OnceLock` 固定缓存自身可执行文件 SHA-256 与版本快照（`AppVersionInfo` / `resolve_current_app_version`），`ServiceResponse::Pong` 返回 `binary_sha256` 与 `app_version`；`gui.sock` 的 `Ping` 与 `OpenMainGui` 零主线程事件循环阻塞，单实例守卫启动比对 `gui.sock` 指纹，发现旧版且空闲时下发 `ExitForUpgradeTakeover` 令旧前台直接退场（不二次拉起新进程）并平滑接管。
    - 主窗口静默更新检查采用 **10 分钟成功 TTL + 60 秒失败重试退避** 缓存（`runSilentUpdateCheckIfStale`），并在窗口回前台时按冷却节流刷新，避免进程期一次性锁死导致设备升级标识滞后。
-2. **远程升级同账号被控端（Owner-Only，含 `v0.2.3` 主窗自动收口修复）**
-   - S1 顶栏与「更多」菜单及主窗口设备卡片在检测到对端版本落后时亮起「升级被控端」（`get_session_host_version` / `trigger_remote_update` / `cancel_remote_update`），支持仅同账号归属者触发，弱网下可由控制端直接通过工具通道中转推送安装包分片；
-   - 主窗口远程升级弹窗完善了重启后版本与在线态轮询（`restarting` / `restarting_timeout` 手动复查 + `isVersionAtLeast` 判定），升级达标上线后自动清理定时器、刷新设备版本号与在线状态并完成弹窗收口。
-3. **版本与构建元数据透出（#8-1）**
-   - `get_app_info` 统一暴露 `CoreBuildInfo`（`coreVersion`、`gitCommit`、`buildTimestamp`、`sessionProtocolVersion`、`punchVersion`、`beaconVersion`、`abiVersion`），供「关于」与排障报告消费。
-4. **系统后台服务生命周期（macOS 系统服务 / Windows Service 对标）**
+2. **远程升级同账号被控端（Owner-Only，含 `v0.2.3` 主窗自动收口与 `#2` 残留旧前台收口）**
+   - S1 顶栏、「控制中心 → 更多 → 升级被控端」及主窗口设备卡片在检测到对端版本落后时亮起「升级被控端」（`get_session_host_version` / `trigger_remote_update` / `cancel_remote_update`），支持仅同账号归属者触发，弱网下可由控制端直接通过工具通道中转推送安装包分片；已修复 `session.js` 点击「控制中心 → 更多 → 升级被控端」误调不存在函数 `closeAllPopovers()` 导致的无响应 bug（改用 `closePopover()`）、补充 `refreshLatestReleaseForModal()`（优先 `getCachedRelease`，缺失时 `checkForUpdates` 回退补齐发布说明 `notes`）并允许仅凭 `targetVersion` 展示确认弹窗与发起升级（回归测试见 `remote_update_ui.rs`）；
+   - 主窗口远程升级弹窗完善了重启后版本与在线态轮询（`restarting` / `restarting_timeout` 手动复查 + `isVersionAtLeast` 判定），升级达标上线后自动清理定时器、刷新设备版本号与在线状态并完成弹窗收口；
+   - 远端无头升级重启阶段同步探测 `gui.sock` 并按指纹下发 `RestartForUpgrade`（`is_busy` 与 `is_main_visible` 仅在此分支按需延迟查询）：空闲且主窗可见时重启至新版、隐藏托盘时静默退出、存在活跃出站会话或工具窗口时拒绝强杀并向前端推送 `app://update-restart-required` 横幅/Toast（附「立即重启」操作）。
+3. **版本与构建元数据透出（#8-1 / `#3` 前后台双端运行版本）**
+   - `get_app_info` 统一暴露 `CoreBuildInfo`（`coreVersion`、`gitCommit`、`buildTimestamp`、`sessionProtocolVersion`、`punchVersion`、`beaconVersion`、`abiVersion`）以及系统服务实际运行版本字段（`serviceInstalled`、`daemonRunning`、`daemonVersion`、`daemonOutdated`、`agentRunning`、`agentVersion`、`agentOutdated`）；`ServiceStatusReport` 通过 `daemon.sock` / `agent.sock` 的 `Pong.app_version` 如实上报后台版本（旧版本进程缺失 `app_version` 时保持 `None` 不误填新版号）；「关于」弹窗（`overlay.js::openAbout`）与「复制版本信息」同步展示前台 GUI、后台 `rc-daemon` 与 `rc-host-agent` 实际运行版本、未安装/未运行状态及版本不一致/旧进程「需重启更新」提示。
+4. **系统后台服务、多窗口生命周期与 Dock 隐身收口（macOS 系统服务 / Windows Service 对标）**
    - `get_service_status` / `install_system_service` / `uninstall_system_service` / `quit_app_completely`；
-   - 自动探测 FileVault 全盘加密状态并给出提示（冷重启磁盘解锁后免登录即可被控）；检测到磁盘可执行文件 SHA-256 升级后触发 `RestartForUpgrade` 平滑重启接管；`LaunchDaemon` 与 `LaunchAgent` plist（运行时生成及打包模板）均显式配置 `SoftResourceLimits.NumberOfFiles = 4096` 与 `HardResourceLimits.NumberOfFiles = 8192`。
+   - 自动探测 FileVault 全盘加密状态并给出提示（冷重启磁盘解锁后免登录即可被控）；检测到磁盘可执行文件 SHA-256 升级后触发 `RestartForUpgrade` 平滑重启接管；`LaunchDaemon` 与 `LaunchAgent` plist（运行时生成及打包模板）均显式配置 `SoftResourceLimits.NumberOfFiles = 4096` 与 `HardResourceLimits.NumberOfFiles = 8192`；
+   - **主/子窗口收口与 Dock 状态协同**：`main.rs` 统一由 `decide_main_window_close_action`、`decide_child_window_destroyed_action`、`decide_reopen_action` 与 `finalize_after_child_window_destroyed` 驱动，区分会话/工具窗（`SESSION_AND_TOOL_LABELS`）与辅助子窗（`AUXILIARY_WINDOW_LABELS` 含 `"settings"` / `"controlled"`）；主窗关闭到托盘后，待最后一扇辅助或会话子窗销毁（`!has_any_open_child_window`）时独立模式切为 `ActivationPolicy::Accessory` 彻底隐去 Dock 图标，代理模式调用 `QuitForeground` 仅退出前台进程并保留 `rc-host-agent` 顶部状态栏图标；点击 Dock / `Reopen` 自动恢复 `Regular` 与主窗显示；`quit_app_completely`、应用锁 `lock_client` 与 `complete_uninstall_to_standalone_with` 通过 `close_all_child_windows` 统一收口清理全部子窗。
 
 ---
 
@@ -248,7 +268,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
 |---|---|---|
 | **常规** | 开机自启动 | 本地偏好 + 系统启动项 |
 | **常规** | 让这台 Mac 保持唤醒状态（永不 / 10m / 30m / 1h） | 防休眠断言设置 |
-| **常规** | 关闭窗口时（隐藏到菜单栏 / 退出程序） | `AppPrefs.close_to_tray`（启用后台服务时自动锁定为隐藏菜单栏） |
+| **常规** | 关闭窗口时（隐藏到菜单栏 / 退出程序） | `AppPrefs.close_to_tray`（独立模式隐藏主窗并切 `Accessory` 隐去 Dock 图标，启用后台服务时锁定为仅留 `rc-host-agent` 菜单栏图标；若仍有活跃会话/工具窗则延后收口） |
 | **常规** | 允许通过远程开机启动（WoL） | `AppPrefs.allow_wol`（实时开关主网卡 MAC 采集与上报） |
 | **常规** | 系统级后台被控服务（安装 / 卸载 / 状态 / FileVault 说明） | `launchd` Daemon/Agent + 整体退出 `quit_app_completely` |
 | **常规** | 被控时拖拽文件显示发送浮窗 | 本地设置 |
@@ -284,8 +304,10 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **118 个 IPC 命令**（`#[tauri::
 | **W2 文件传输 + #6 权限硬闸门** | ✅ 已落地 | ✅ 全量对齐 | ✅ 全量对齐（`tool_permissions` 实时禁用 + Files 导入导出） | ✅ 全量对齐（SAF/下载目录 + 权限门控） |
 | **W3 远程终端（8 PTY / 256KiB / 本机+远端字体缓存 / 横幅修复 / 锁屏验证）** | ✅ 已落地（`v0.2.3`） | ✅ 全量对齐（ConPTY 被控 + xterm + DPAPI 凭据） | ✅ 远程终端主控面板 + 锁屏口令弹窗 | ✅ 远程终端主控面板 + 锁屏口令弹窗 |
 | **W4 端口映射 + 纯工具热升级（`tools_only`）** | ✅ 已落地 | ✅ 全量对齐 | ✅ 工具页秒开 + 热切全屏桌面 | ✅ 工具页秒开 + 热切全屏桌面 |
-| **统一 `UiError` 4 级 Presenter（`spec v1.0.0`）** | ✅ 已落地 | ⬜ `#1` 跟进中（替换 `format_auth_error`） | ⬜ `#3` 跟进中（`RCErrorModels.swift` + 4 级 Presenter） | ✅ 已合入 `47b476a` |
+| **统一 `UiError` 4 级 Presenter（`spec v1.0.1`）** | ✅ 已落地（`118 codes / 130 aliases`） | ⬜ `#1` 跟进中（替换 `format_auth_error`） | ⬜ `#3` 跟进中（`RCErrorModels.swift` + 4 级 Presenter） | ✅ 已合入 `47b476a` |
 | **系统后台开机服务（FD 4096/8192）+ 提权自更新 + 远程升级自动收口** | ✅ `launchd` + 证书钉扎 | ✅ Windows Service + 签名校验 MSI/NSIS | 🔵 受 App Store 2.5.2 限制，CI 绑定 `core` 发布静态版本 | ✅ 运行期 `release-manifest.json` + `.sig` 热更新 `.so` + APK 自更新 |
+| **被控端「本机被控中」悬浮状态面板与胶囊折叠（`#7`）** | ✅ 已落地（`controlled.html` + `--controlled-panel` 仅 Aqua） | ⬜ 待对齐（悬浮窗 + 胶囊态） | 🟡 平台不适用（仅协助被控时展示状态通知/横幅） | 🟡 协助被控时前台通知栏/悬浮条提示与一键断开 |
+| **多控制端「被控中」全端同步、远程断开与弹窗接管（`#8`）** | ✅ 已落地（侧栏徽标 + P1 横幅/下拉断开 + 接管弹窗 + S1 被踢提示） | ⬜ 待对齐 | ⬜ 待对齐 | ⬜ 待对齐 |
 
 ---
 

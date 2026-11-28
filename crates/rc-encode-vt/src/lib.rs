@@ -219,6 +219,17 @@ impl ContentAdaptiveRateController {
         frame_ts_us: u32,
         force_idr: bool,
     ) -> Option<u32> {
+        self.on_frame_with_decay(dirty, frame_ts_us, force_idr, true)
+    }
+
+    /// 异步流水线版：允许在仍有在途帧时推迟向下衰减、仅放行上升/IDR 即时攻击，确保状态与 VT 实际码率严格同步。
+    pub(crate) fn on_frame_with_decay(
+        &mut self,
+        dirty: Option<rc_types::Rect>,
+        frame_ts_us: u32,
+        force_idr: bool,
+        allow_decay: bool,
+    ) -> Option<u32> {
         let prev_ts = self.last_frame_ts_us;
         let dt_us = prev_ts
             .map(|prev| frame_ts_us.wrapping_sub(prev))
@@ -235,18 +246,16 @@ impl ContentAdaptiveRateController {
             None => 1.0,
         };
 
-        let mut desired_scale: f64 = if force_idr || dirty_ratio >= 0.35 {
+        let mut desired_scale: f64 = if force_idr || dirty_ratio >= 0.15 {
             1.0
-        } else if dirty_ratio >= 0.15 {
-            0.60
         } else if dirty_ratio >= 0.04 {
-            0.35
+            0.65
         } else {
             0.18
         };
 
         // 低频稀疏更新（<= 12.5 fps，例如文档阅读/慢速打字）：适当再降一档避免合成 PTS 过量分配码率。
-        if !force_idr && dirty_ratio < 0.35 && (80_000..10_000_000).contains(&dt_us) {
+        if !force_idr && dirty_ratio < 0.15 && (80_000..10_000_000).contains(&dt_us) {
             desired_scale = (desired_scale * 0.75).max(0.15);
         }
 
@@ -271,6 +280,9 @@ impl ContentAdaptiveRateController {
         }
 
         // 2) 平滑衰减：连续低变动帧达标、持续时间 >= 250ms 且经过冷却窗口后逐步回落。
+        if !allow_decay {
+            return None;
+        }
         if desired_bps < self.active_bps {
             if self.low_demand_streak == 0 {
                 self.low_demand_since_ts_us = Some(frame_ts_us);
@@ -597,7 +609,7 @@ impl Encoder for VtEncoder {
             .rate_ctrl
             .on_frame(frame.dirty, frame.timestamp.0, force)
         {
-            let _ = self.session.set_bitrate(next_bps);
+            let _ = self.session.set_average_bitrate_only(next_bps);
         }
         let started = Instant::now();
         let output =
@@ -655,9 +667,9 @@ impl Encoder for VtEncoder {
             ));
         }
         let (next_active, need_vt_update) = self.rate_ctrl.plan_ceiling_change(bps);
-        if need_vt_update {
+        if need_vt_update || bps != self.cfg.bitrate_bps {
             self.session
-                .set_bitrate(next_active)
+                .set_bitrate_with_ceiling(next_active, bps)
                 .map_err(Error::Encoder)?;
         }
         self.cfg.bitrate_bps = bps;
@@ -697,11 +709,12 @@ impl Encoder for VtEncoder {
             ));
         }
         let force = force_idr || self.idr_requested || self.first_frame_pending;
-        if let Some(next_bps) = self
-            .rate_ctrl
-            .on_frame(frame.dirty, frame.timestamp.0, force)
+        let allow_decay = self.session.in_flight_count() == 0;
+        if let Some(next_bps) =
+            self.rate_ctrl
+                .on_frame_with_decay(frame.dirty, frame.timestamp.0, force, allow_decay)
         {
-            let _ = self.session.set_bitrate(next_bps);
+            let _ = self.session.set_average_bitrate_only(next_bps);
         }
         self.session
             .submit_encode(
@@ -709,6 +722,7 @@ impl Encoder for VtEncoder {
                 frame.timestamp.0,
                 buffer,
                 force,
+                budget_us,
                 frame.resource_guard.clone(),
             )
             .map_err(|e| match e {
@@ -939,6 +953,27 @@ mod tests {
             "expected saturated-ts fallback decay, got {}",
             hi_ctrl.active_bps()
         );
+
+        // 8) 16% 脏区（典型代码编辑器局部滚屏/面板切换）应单帧即时恢复 100% 满码率；
+        // 且 allow_decay = false 时不触发向下衰减，仅放行即时拉升。
+        let scroll_16_pct = Some(rc_types::Rect::new(0, 0, 1000, 640)); // ~16.2% of 2464x1600
+        assert_eq!(
+            hi_ctrl.on_frame_with_decay(scroll_16_pct, 1_000_000, false, false),
+            Some(14_000_000)
+        );
+        assert_eq!(hi_ctrl.active_bps(), 14_000_000);
+        for i in 0..80u32 {
+            assert_eq!(
+                hi_ctrl.on_frame_with_decay(
+                    small_dirty,
+                    1_000_000 + (i + 1) * 16_667,
+                    false,
+                    false
+                ),
+                None
+            );
+        }
+        assert_eq!(hi_ctrl.active_bps(), 14_000_000);
     }
 
     /// 与 FakeEncoder 的 trait 一致性对照：两条管线的码流形态一致

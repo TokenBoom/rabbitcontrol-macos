@@ -1099,6 +1099,58 @@ pub(crate) fn wake_display_if_asleep(
 // 最新帧优先单槽邮箱、事件与像素缓冲句柄
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// 栈上定容真实脏区列表（上限 [`MAX_DIRTY_RECTS`]）：在 ScreenCaptureKit 回调与邮箱合并路径实现零堆分配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirtyRectBuf {
+    rects: [Rect; MAX_DIRTY_RECTS],
+    len: u8,
+}
+
+impl DirtyRectBuf {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            rects: [Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }; MAX_DIRTY_RECTS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_single(r: Rect) -> Self {
+        let mut out = Self::empty();
+        if !r.is_empty() {
+            out.rects[0] = r;
+            out.len = 1;
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Rect] {
+        &self.rects[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(crate) fn push_unique(&mut self, r: Rect) -> bool {
+        let len = usize::from(self.len);
+        if self.rects[..len].contains(&r) {
+            return true;
+        }
+        if len < MAX_DIRTY_RECTS {
+            self.rects[len] = r;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// 单帧视频载荷。
 ///
 /// 泛型参数 `B` 默认为 [`PixelBufferHandle`]，仅在纯 Rust 单测中替换为轻量桩类型，
@@ -1112,7 +1164,7 @@ pub(crate) struct FramePayload<B = PixelBufferHandle> {
     pub(crate) dirty_ratio: Option<f32>,
     /// 本帧经坐标映射与边界裁剪后的真实脏区列表（上限 [`MAX_DIRTY_RECTS`]，超限时收敛为精确包围盒；
     /// 缺失或存在无法解析元素时为 `None`，供上层保守按全帧失效处理）。
-    pub(crate) dirty_rects: Option<Vec<Rect>>,
+    pub(crate) dirty_rects: Option<DirtyRectBuf>,
     /// 帧回调入口采样时刻（微秒，与 PTS 同域；仅 `bench-metrics` 启用）。
     #[cfg(feature = "bench-metrics")]
     pub(crate) callback_us: u64,
@@ -1131,6 +1183,7 @@ pub(crate) enum ControlEvent {
 }
 
 /// 帧回调 → `next_frame` 的事件。
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum FrameEvent<B = PixelBufferHandle> {
     /// 一帧最新内容：retain 过的 CVPixelBuffer + 内容变化时刻（PTS，微秒）。
     Frame(FramePayload<B>),
@@ -1585,17 +1638,17 @@ pub(crate) fn map_raw_rect_to_output(
 /// - 两帧均有精确脏区时去重并集；若总数不超过 [`MAX_DIRTY_RECTS`] 则逐项保留，
 ///   超限时收敛为包含全部脏区的精确最小包围盒，绝不退回 `(0, 0)` 假矩形。
 pub(crate) fn merge_dirty_rects(
-    prev: Option<Vec<Rect>>,
-    next: Option<Vec<Rect>>,
-) -> Option<Vec<Rect>> {
+    prev: Option<DirtyRectBuf>,
+    next: Option<DirtyRectBuf>,
+) -> Option<DirtyRectBuf> {
     let (prev, next) = match (prev, next) {
-        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => (a, b),
+        (Some(a), Some(b)) if !a.as_slice().is_empty() && !b.as_slice().is_empty() => (a, b),
         _ => return None,
     };
-    let mut merged = Vec::with_capacity(prev.len().saturating_add(next.len()).min(MAX_DIRTY_RECTS));
+    let mut merged = DirtyRectBuf::empty();
     let mut overflowed = false;
     let mut bbox: Option<Rect> = None;
-    for r in prev.into_iter().chain(next) {
+    for &r in prev.as_slice().iter().chain(next.as_slice().iter()) {
         if r.is_empty() {
             continue;
         }
@@ -1603,17 +1656,13 @@ pub(crate) fn merge_dirty_rects(
             Some(acc) => acc.union(&r),
             None => r,
         });
-        if !overflowed && !merged.contains(&r) {
-            if merged.len() < MAX_DIRTY_RECTS {
-                merged.push(r);
-            } else {
-                overflowed = true;
-            }
+        if !overflowed && !merged.push_unique(r) {
+            overflowed = true;
         }
     }
     if overflowed {
-        bbox.map(|b| vec![b])
-    } else if merged.is_empty() {
+        bbox.map(DirtyRectBuf::from_single)
+    } else if merged.as_slice().is_empty() {
         None
     } else {
         Some(merged)
@@ -1633,7 +1682,7 @@ fn compute_dirty_info(
     output_res: Resolution,
     backing_res: Resolution,
     dirty_in_backing_space: &AtomicBool,
-) -> (Option<f32>, Option<Vec<Rect>>) {
+) -> (Option<f32>, Option<DirtyRectBuf>) {
     let Some(stats) = stats else {
         return (None, None);
     };
@@ -1677,17 +1726,15 @@ fn compute_dirty_info(
             .and_then(|(x0, y0, x1, y1)| {
                 map_raw_rect_to_output(x0, y0, x1, y1, src_res, output_res)
             })
-            .map(|bbox| vec![bbox])
+            .map(DirtyRectBuf::from_single)
     } else {
-        let mut rects = Vec::with_capacity(stats.raw_rect_count);
+        let mut rects = DirtyRectBuf::empty();
         for &(x0, y0, x1, y1) in &stats.raw_rects[..stats.raw_rect_count] {
             if let Some(mapped) = map_raw_rect_to_output(x0, y0, x1, y1, src_res, output_res) {
-                if !rects.contains(&mapped) {
-                    rects.push(mapped);
-                }
+                let _ = rects.push_unique(mapped);
             }
         }
-        (!rects.is_empty()).then_some(rects)
+        (!rects.as_slice().is_empty()).then_some(rects)
     };
     (ratio, dirty_rects)
 }
@@ -3033,11 +3080,8 @@ mod tests {
         assert!(latched.load(Ordering::Relaxed));
         assert!(ratio.is_some_and(|r| r > 0.0 && r < 0.05));
         assert_eq!(
-            rects,
-            Some(vec![
-                Rect::new(800, 500, 200, 100),
-                Rect::new(100, 150, 50, 40),
-            ])
+            rects.as_ref().map(DirtyRectBuf::as_slice),
+            Some([Rect::new(800, 500, 200, 100), Rect::new(100, 150, 50, 40),].as_slice())
         );
 
         // 2) 锁存后左上象限局部脏区（max_extent <= out）仍按 backing 映射为输出坐标
@@ -3055,7 +3099,10 @@ mod tests {
             backing,
             &latched,
         );
-        assert_eq!(rects_tl, Some(vec![Rect::new(100, 150, 50, 40)]));
+        assert_eq!(
+            rects_tl.as_ref().map(DirtyRectBuf::as_slice),
+            Some([Rect::new(100, 150, 50, 40)].as_slice())
+        );
 
         // 3) 超过 MAX_DIRTY_RECTS (16) 个不重合脏区且远离 (0,0)：必须收敛为精确包围盒，绝不回落 (0,0) 假矩形
         let many_rects: Vec<Retained<NSValue>> = (0..20)
@@ -3075,8 +3122,8 @@ mod tests {
         // backing 包围盒: x in [800, 800+19*20+20 = 1200], y in [600, 600+19*10+20 = 810]
         // 映射到 out (0.5x): x in [400, 600] (w=200), y in [300, 405] (h=105)
         let collapsed = collapsed.expect("over-limit dirty rects must collapse to exact bbox");
-        assert_eq!(collapsed, vec![Rect::new(400, 300, 200, 105)]);
-        assert!(collapsed[0].x > 0 && collapsed[0].y > 0);
+        assert_eq!(collapsed.as_slice(), &[Rect::new(400, 300, 200, 105)]);
+        assert!(collapsed.as_slice()[0].x > 0 && collapsed.as_slice()[0].y > 0);
     }
 
     #[test]
@@ -3090,7 +3137,7 @@ mod tests {
             buffer: 1,
             pts_us: 100,
             dirty_ratio: Some(0.05),
-            dirty_rects: Some(vec![r1]),
+            dirty_rects: Some(DirtyRectBuf::from_single(r1)),
             #[cfg(feature = "bench-metrics")]
             callback_us: 100,
         });
@@ -3098,30 +3145,35 @@ mod tests {
             buffer: 2,
             pts_us: 200,
             dirty_ratio: Some(0.08),
-            dirty_rects: Some(vec![r2]),
+            dirty_rects: Some(DirtyRectBuf::from_single(r2)),
             #[cfg(feature = "bench-metrics")]
             callback_us: 200,
         });
         match mb.recv_timeout(Duration::from_millis(20)) {
             Some(FrameEvent::Frame(p)) => {
                 assert_eq!(p.buffer, 2);
-                assert_eq!(p.dirty_rects, Some(vec![r1, r2]));
+                assert_eq!(
+                    p.dirty_rects.as_ref().map(DirtyRectBuf::as_slice),
+                    Some([r1, r2].as_slice())
+                );
             }
             _ => panic!("expected merged frame 2"),
         }
 
         // 2) 两帧合计超过 MAX_DIRTY_RECTS (16) 个远离 (0,0) 的脏区：合并为覆盖两帧全部脏区的精确包围盒
-        let frame1_rects: Vec<Rect> = (0..10)
-            .map(|i| Rect::new(300 + i * 20, 200 + i * 10, 15, 15))
-            .collect();
-        let frame2_rects: Vec<Rect> = (0..10)
-            .map(|i| Rect::new(600 + i * 20, 400 + i * 10, 25, 20))
-            .collect();
+        let mut frame1_buf = DirtyRectBuf::empty();
+        for i in 0..10 {
+            assert!(frame1_buf.push_unique(Rect::new(300 + i * 20, 200 + i * 10, 15, 15)));
+        }
+        let mut frame2_buf = DirtyRectBuf::empty();
+        for i in 0..10 {
+            assert!(frame2_buf.push_unique(Rect::new(600 + i * 20, 400 + i * 10, 25, 20)));
+        }
         mb.push_frame(FramePayload {
             buffer: 3,
             pts_us: 300,
             dirty_ratio: Some(0.05),
-            dirty_rects: Some(frame1_rects),
+            dirty_rects: Some(frame1_buf),
             #[cfg(feature = "bench-metrics")]
             callback_us: 300,
         });
@@ -3129,7 +3181,7 @@ mod tests {
             buffer: 4,
             pts_us: 400,
             dirty_ratio: Some(0.05),
-            dirty_rects: Some(frame2_rects),
+            dirty_rects: Some(frame2_buf),
             #[cfg(feature = "bench-metrics")]
             callback_us: 400,
         });
@@ -3137,7 +3189,10 @@ mod tests {
             Some(FrameEvent::Frame(p)) => {
                 assert_eq!(p.buffer, 4);
                 // min=(300,200), max=(600+9*20+25=805, 400+9*10+20=510) => w=505, h=310
-                assert_eq!(p.dirty_rects, Some(vec![Rect::new(300, 200, 505, 310)]));
+                assert_eq!(
+                    p.dirty_rects.as_ref().map(DirtyRectBuf::as_slice),
+                    Some([Rect::new(300, 200, 505, 310)].as_slice())
+                );
             }
             _ => panic!("expected collapsed frame 4"),
         }
@@ -3155,7 +3210,7 @@ mod tests {
             buffer: 6,
             pts_us: 600,
             dirty_ratio: Some(0.02),
-            dirty_rects: Some(vec![Rect::new(10, 10, 20, 20)]),
+            dirty_rects: Some(DirtyRectBuf::from_single(Rect::new(10, 10, 20, 20))),
             #[cfg(feature = "bench-metrics")]
             callback_us: 600,
         });

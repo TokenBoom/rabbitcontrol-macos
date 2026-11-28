@@ -142,6 +142,19 @@ pub(crate) fn new_line_scroll_event(
     CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, dy, dx, 0)
 }
 
+/// 构造**像素单位连续**滚轮 CGEvent：wheel1 = `dy`（垂直，向上为正），
+/// wheel2 = `dx`（水平，向左为正），wheel_count=2，并置
+/// `kCGScrollWheelEventIsContinuous = 1` 触发 macOS 原生平滑像素滚动。
+pub(crate) fn new_pixel_scroll_event(
+    source: CGEventSource,
+    dy: i32,
+    dx: i32,
+) -> std::result::Result<CGEvent, ()> {
+    let event = CGEvent::new_scroll_event(source, ScrollEventUnit::PIXEL, 2, dy, dx, 0)?;
+    event.set_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS, 1);
+    Ok(event)
+}
+
 /// 双击/三击判定时间窗（微秒：500ms）与空间容差（逻辑点：4pt）。
 const CLICK_CHAIN_TIMEOUT_US: u64 = 500_000;
 const CLICK_CHAIN_RADIUS_PT: f64 = 4.0;
@@ -483,6 +496,13 @@ impl CgPoster {
                 apply_modifier_flags(&event, self.modifiers.cg_flags());
                 Ok(event)
             }
+            PlannedEvent::PixelScroll { dx, dy } => {
+                let event =
+                    new_pixel_scroll_event(self.source.clone(), i32::from(*dy), i32::from(*dx))
+                        .map_err(|_| InputError::EventCreateFailed("pixel_scroll"))?;
+                apply_modifier_flags(&event, self.modifiers.cg_flags());
+                Ok(event)
+            }
             PlannedEvent::Key { keycode, pressed } => {
                 if let Some(tracked_flags) = self.modifiers.update(*keycode, *pressed) {
                     new_flags_changed_event(self.source.clone(), *keycode, *pressed, tracked_flags)
@@ -584,6 +604,53 @@ mod tests {
             h.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
             0
         );
+    }
+
+    /// 像素单位连续滚轮事件构造级验证：`kCGScrollWheelEventIsContinuous == 1` 且
+    /// `POINT_DELTA_AXIS_1/2` 准确记录 `dy`/`dx` 符号与数值。
+    #[test]
+    fn pixel_scroll_event_sets_continuous_and_point_deltas() {
+        let source =
+            CGEventSource::new(CGEventSourceStateID::HIDSystemState).expect("构造事件源无需授权");
+        let ev = new_pixel_scroll_event(source, -12, 5).expect("pixel scroll event");
+        assert_eq!(
+            ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
+            1,
+            "像素滚轮必须置 kCGScrollWheelEventIsContinuous = 1"
+        );
+        assert_eq!(
+            ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
+            -12
+        );
+        assert_eq!(
+            ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2),
+            5
+        );
+
+        let mut poster = CgPoster::new().expect("Private CGEventSource 无需辅助功能权限");
+        poster
+            .build_cg_event(&PlannedEvent::Key {
+                keycode: 55, // LeftCommand down
+                pressed: true,
+            })
+            .unwrap();
+        let built = poster
+            .build_cg_event(&PlannedEvent::PixelScroll { dx: -4, dy: 9 })
+            .unwrap();
+        assert_eq!(
+            built.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
+            1
+        );
+        assert_eq!(
+            built.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
+            9
+        );
+        assert_eq!(
+            built.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2),
+            -4
+        );
+        let lcmd = CGEventFlags::CGEventFlagCommand.bits() | NX_DEVICELCMDKEYMASK;
+        assert_eq!(built.get_flags().bits() & TRACKED_MODIFIER_MASK, lcmd);
     }
 
     #[test]

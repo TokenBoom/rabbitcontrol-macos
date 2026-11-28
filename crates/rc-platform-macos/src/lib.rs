@@ -9,13 +9,13 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use rc_capture::CaptureBackend;
 use rc_client_core::platform::{
-    ClientPlatformHooks, DisplayModeSessionGuard, HardwareRendererOutput, PlatformDisplayInfo,
-    PlatformDisplayMode, PreallocatedRenderSurface,
+    ClientPlatformHooks, DeviceHardwareInfo, DisplayModeSessionGuard, HardwareRendererOutput,
+    PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
 };
 use rc_client_core::proxy::{ProxyConfig, ProxyMode, ProxyProtocol};
 use rc_decode::Decoder;
@@ -619,44 +619,176 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
     fn primary_mac_address(&self) -> Option<String> {
         #[cfg(target_os = "macos")]
         {
-            let default_if = std::process::Command::new("/sbin/route")
-                .args(["-n", "get", "default"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| parse_default_route_interface(&String::from_utf8_lossy(&o.stdout)));
-
-            if let Some(ref iface) = default_if {
-                if let Ok(out) = std::process::Command::new("/sbin/ifconfig")
-                    .arg(iface)
-                    .output()
-                {
-                    if out.status.success() {
-                        if let Some(mac) = parse_ifconfig_mac(&String::from_utf8_lossy(&out.stdout))
-                        {
-                            return Some(mac);
-                        }
-                    }
-                }
-            }
-
-            let all_out = std::process::Command::new("/sbin/ifconfig")
-                .arg("-a")
-                .output()
-                .ok()?;
-            if !all_out.status.success() {
-                return None;
-            }
-            parse_ifconfig_all_primary_mac(
-                &String::from_utf8_lossy(&all_out.stdout),
-                default_if.as_deref(),
-            )
+            resolve_primary_mac_address()
         }
         #[cfg(not(target_os = "macos"))]
         {
             None
         }
     }
+
+    fn device_hardware_info(&self) -> DeviceHardwareInfo {
+        #[cfg(target_os = "macos")]
+        {
+            static DEVICE_HARDWARE_INFO_CACHE: OnceLock<DeviceHardwareInfo> = OnceLock::new();
+            DEVICE_HARDWARE_INFO_CACHE
+                .get_or_init(collect_macos_device_hardware_info)
+                .clone()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            DeviceHardwareInfo::default()
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_stdout_trimmed(bin: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(bin).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_primary_mac_address() -> Option<String> {
+    let default_if = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_default_route_interface(&String::from_utf8_lossy(&o.stdout)));
+
+    if let Some(ref iface) = default_if {
+        if let Ok(out) = std::process::Command::new("/sbin/ifconfig")
+            .arg(iface)
+            .output()
+        {
+            if out.status.success() {
+                if let Some(mac) = parse_ifconfig_mac(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(mac);
+                }
+            }
+        }
+    }
+
+    let all_out = std::process::Command::new("/sbin/ifconfig")
+        .arg("-a")
+        .output()
+        .ok()?;
+    if !all_out.status.success() {
+        return None;
+    }
+    parse_ifconfig_all_primary_mac(
+        &String::from_utf8_lossy(&all_out.stdout),
+        default_if.as_deref(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn collect_macos_device_hardware_info() -> DeviceHardwareInfo {
+    let cpu_model = run_stdout_trimmed("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"])
+        .map(|s| parse_sysctl_cpu_brand(&s))
+        .unwrap_or_default();
+    let total_memory_mb = run_stdout_trimmed("/usr/sbin/sysctl", &["-n", "hw.memsize"])
+        .map(|s| parse_sysctl_memsize_mb(&s))
+        .unwrap_or(0);
+    let os_version = run_stdout_trimmed("/usr/bin/sw_vers", &["-productVersion"])
+        .map(|s| parse_sw_vers_product_version(&s))
+        .unwrap_or_default();
+    let profiler_json = run_stdout_trimmed(
+        "/usr/sbin/system_profiler",
+        &["SPDisplaysDataType", "-json"],
+    );
+    let gpu_model = resolve_macos_gpu_model(profiler_json.as_deref(), &cpu_model);
+    let mac_address = resolve_primary_mac_address().unwrap_or_default();
+
+    DeviceHardwareInfo {
+        cpu_model,
+        mac_address,
+        total_memory_mb,
+        os_version,
+        gpu_model,
+    }
+    .sanitized()
+}
+
+/// 清洗并解析 `sysctl -n machdep.cpu.brand_string` 输出的 CPU 型号字符串。
+pub fn parse_sysctl_cpu_brand(output: &str) -> String {
+    output
+        .chars()
+        .filter(|&ch| !ch.is_control() && ch != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 解析 `sysctl -n hw.memsize` 输出的字节数并换算为 MiB（除以 `1048576`）。
+pub fn parse_sysctl_memsize_mb(output: &str) -> u64 {
+    output
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|bytes| bytes / 1_048_576)
+        .unwrap_or(0)
+}
+
+/// 清洗并解析 `sw_vers -productVersion` 输出的 macOS 版本号（如 `"27.2"` / `"15.3"`）。
+pub fn parse_sw_vers_product_version(output: &str) -> String {
+    output
+        .chars()
+        .filter(|&ch| !ch.is_control() && ch != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 解析 `system_profiler SPDisplaysDataType -json` 输出中的 GPU Chipset Model（优先 `sppci_model`，回退 `_name`）。
+pub fn parse_system_profiler_gpu_model(json_output: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json_output).ok()?;
+    let displays = val.get("SPDisplaysDataType")?.as_array()?;
+    let mut models: Vec<String> = Vec::new();
+
+    for entry in displays {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(dev_type) = obj.get("sppci_device_type").and_then(|v| v.as_str()) {
+            if dev_type != "spdisplays_gpu" {
+                continue;
+            }
+        }
+        let raw_model = obj
+            .get("sppci_model")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("_name").and_then(|v| v.as_str()));
+        if let Some(model) = raw_model {
+            let cleaned = parse_sysctl_cpu_brand(model);
+            if !cleaned.is_empty() && !models.contains(&cleaned) {
+                models.push(cleaned);
+            }
+        }
+    }
+
+    if models.is_empty() {
+        None
+    } else {
+        Some(models.join(" / "))
+    }
+}
+
+/// 结合 `system_profiler` JSON 与 CPU 型号推导 macOS 显卡型号：
+/// 优先采用 `system_profiler` 提取的 Chipset Model；失败时仅对 Apple Silicon（统一内存 GPU）回落至 `cpu_model`，其余返回空串。
+pub fn resolve_macos_gpu_model(profiler_json: Option<&str>, cpu_model: &str) -> String {
+    if let Some(gpu) = profiler_json.and_then(parse_system_profiler_gpu_model) {
+        return gpu;
+    }
+    let trimmed_cpu = parse_sysctl_cpu_brand(cpu_model);
+    if trimmed_cpu.to_ascii_lowercase().starts_with("apple ") {
+        return trimmed_cpu;
+    }
+    String::new()
 }
 
 /// 解析 macOS `scutil --proxy` 标准输出中的系统代理设置。
@@ -1170,5 +1302,111 @@ awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             parse_ifconfig_all_primary_mac(ifcfg_all, Some("en0")).as_deref(),
             Some("02:11:22:33:44:55")
         );
+    }
+
+    #[test]
+    fn device_hardware_info_parsers_and_gpu_fallback_work() {
+        assert_eq!(
+            parse_sysctl_cpu_brand("  Apple M4 Pro\n\0 "),
+            "Apple M4 Pro"
+        );
+        assert_eq!(parse_sysctl_cpu_brand("\n  \t"), "");
+
+        assert_eq!(parse_sysctl_memsize_mb("17179869184\n"), 16384);
+        assert_eq!(parse_sysctl_memsize_mb("34359738368"), 32768);
+        assert_eq!(parse_sysctl_memsize_mb("not-a-number"), 0);
+
+        assert_eq!(parse_sw_vers_product_version("27.2\n"), "27.2");
+        assert_eq!(parse_sw_vers_product_version(" 15.3 \r\n"), "15.3");
+
+        let apple_profiler = r#"{
+          "SPDisplaysDataType": [
+            {
+              "_name": "Apple M1 Pro",
+              "sppci_device_type": "spdisplays_gpu",
+              "sppci_model": "Apple M1 Pro"
+            }
+          ]
+        }"#;
+        assert_eq!(
+            parse_system_profiler_gpu_model(apple_profiler).as_deref(),
+            Some("Apple M1 Pro")
+        );
+        assert_eq!(
+            resolve_macos_gpu_model(Some(apple_profiler), "Apple M1 Pro"),
+            "Apple M1 Pro"
+        );
+
+        let dual_gpu_profiler = r#"{
+          "SPDisplaysDataType": [
+            {
+              "_name": "Intel UHD Graphics 630",
+              "sppci_device_type": "spdisplays_gpu",
+              "sppci_model": "Intel UHD Graphics 630"
+            },
+            {
+              "_name": "Radeon Pro 5500M",
+              "sppci_device_type": "spdisplays_gpu",
+              "sppci_model": "AMD Radeon Pro 5500M"
+            },
+            {
+              "_name": "Non-GPU",
+              "sppci_device_type": "spdisplays_other",
+              "sppci_model": "Ignored"
+            }
+          ]
+        }"#;
+        assert_eq!(
+            parse_system_profiler_gpu_model(dual_gpu_profiler).as_deref(),
+            Some("Intel UHD Graphics 630 / AMD Radeon Pro 5500M")
+        );
+
+        assert_eq!(parse_system_profiler_gpu_model("{invalid json"), None);
+        assert_eq!(
+            parse_system_profiler_gpu_model(r#"{"SPDisplaysDataType": []}"#),
+            None
+        );
+
+        // system_profiler 失败时：Apple Silicon 回落 cpu_model，Intel 回落空串。
+        assert_eq!(
+            resolve_macos_gpu_model(None, "Apple M4 Pro"),
+            "Apple M4 Pro"
+        );
+        assert_eq!(
+            resolve_macos_gpu_model(Some("bad"), "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz"),
+            ""
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let hooks = MacosClientPlatformHooks;
+            let first = hooks.device_hardware_info();
+            let second = hooks.device_hardware_info();
+            assert_eq!(first, second);
+            assert!(
+                !first.cpu_model.is_empty(),
+                "macOS 真机 cpu_model 不应为空: {first:?}"
+            );
+            assert!(
+                first.total_memory_mb > 0,
+                "macOS 真机 total_memory_mb 应大于 0: {first:?}"
+            );
+            assert!(
+                !first.os_version.is_empty(),
+                "macOS 真机 os_version 不应为空: {first:?}"
+            );
+            assert!(
+                !first.gpu_model.is_empty(),
+                "macOS 真机 gpu_model 不应为空: {first:?}"
+            );
+            if !first.mac_address.is_empty() {
+                assert!(
+                    rc_client_core::wol::normalize_mac_addr(&first.mac_address).as_deref()
+                        == Some(first.mac_address.as_str()),
+                    "mac_address 应为规范小写冒号格式: {}",
+                    first.mac_address
+                );
+            }
+        }
     }
 }

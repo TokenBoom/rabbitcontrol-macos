@@ -65,6 +65,11 @@ body {
   stroke-linejoin: round;
 }
 
+.ic--fill {
+  fill: currentColor;
+  stroke: none;
+}
+
 .ic--14 { width: 14px; height: 14px; }
 .ic--16 { width: 16px; height: 16px; }
 .ic--18 { width: 18px; height: 18px; }

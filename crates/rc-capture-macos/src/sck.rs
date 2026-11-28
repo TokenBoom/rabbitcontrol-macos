@@ -383,8 +383,11 @@ impl CaptureBackend for SckBackend {
                 // 无法解析或接近全屏（>= 99.5%）时返回 None（按全帧处理）。SCK 不会重复交同一帧：is_repeat 恒 false。
                 let dirty =
                     dirty_ratio.and_then(|r| dirty_ratio_to_rect(r, self.display.resolution));
-                // 同步缓存映射并裁剪后的真实脏区坐标列表供 CaptureBackend::last_dirty_rects 上报。
-                self.last_dirty_rects = dirty_rects.unwrap_or_default();
+                // 同步缓存映射并裁剪后的真实脏区坐标列表供 CaptureBackend::last_dirty_rects 上报（复用 Vec 容量避免每帧堆分配）。
+                self.last_dirty_rects.clear();
+                if let Some(buf) = dirty_rects {
+                    self.last_dirty_rects.extend_from_slice(buf.as_slice());
+                }
                 Ok(Some(CapturedFrame {
                     texture,
                     timestamp,

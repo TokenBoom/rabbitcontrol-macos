@@ -1,0 +1,346 @@
+/* controlled.css —— 「本机被控中」独立悬浮状态窗口样式
+ *
+ * 严格遵循设计令牌约束：本文件禁止裸写十六进制或函数色值，一律引用 tokens.css 的 var(--*)。
+ */
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ctrl-shell {
+  width: 100%;
+  height: 100%;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  background: transparent;
+}
+
+/* ── 展开态大面板 ─────────────────────────────────────────────── */
+.ctrl-panel {
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  border: 1px solid var(--stroke-soft);
+  border-radius: var(--r-modal);
+  overflow: hidden;
+  box-shadow: var(--ctrl-panel-shadow);
+}
+
+.ctrl-banner {
+  position: relative;
+  background: var(--ctrl-banner-bg);
+  color: var(--on-accent);
+  padding: 15px 16px 14px 18px;
+  cursor: grab;
+}
+
+.ctrl-banner:active {
+  cursor: grabbing;
+}
+
+.ctrl-collapse-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.ctrl-collapse-btn:hover {
+  background: var(--ctrl-banner-icon-hover);
+}
+
+.ctrl-collapse-btn:active {
+  opacity: 0.85;
+}
+
+.ctrl-banner__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-right: 22px;
+}
+
+.ctrl-banner__left {
+  min-width: 0;
+  flex: 1;
+}
+
+.ctrl-banner__title {
+  margin: 0;
+  font-size: 16.5px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.ctrl-banner__timer {
+  font-variant-numeric: tabular-nums;
+  margin-left: 5px;
+}
+
+.ctrl-banner__sub {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ctrl-banner-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctrl-disconnect-all {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: var(--r-row);
+  background: var(--ctrl-banner-btn-bg);
+  color: var(--ctrl-blue);
+  padding: 7px 13px;
+  font-size: 12.5px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+
+.ctrl-disconnect-all:hover {
+  background: var(--ctrl-banner-btn-hover);
+}
+
+.ctrl-disconnect-all:active {
+  transform: scale(0.98);
+}
+
+.ctrl-disconnect-all:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ── 控制端分组与列表 ─────────────────────────────────────────── */
+.ctrl-body {
+  padding: 10px 14px 12px;
+  max-height: 360px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ctrl-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ctrl-group__title {
+  margin: 0 2px;
+  font-size: var(--size-caption);
+  font-weight: var(--font-weight-medium);
+  color: var(--text-secondary);
+  line-height: 1.3;
+}
+
+.ctrl-group__list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ctrl-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--bg-window);
+  border: 1px solid var(--stroke-soft);
+  border-radius: 10px;
+  padding: 10px 12px;
+  box-shadow: var(--shadow-row);
+}
+
+.ctrl-item__os {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--ctrl-os-bg);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ctrl-item__os svg {
+  width: 20px;
+  height: 20px;
+}
+
+.ctrl-item__info {
+  flex: 1;
+  min-width: 0;
+}
+
+.ctrl-item__name {
+  font-size: var(--size-body);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctrl-item__meta {
+  margin-top: 2px;
+  font-size: var(--size-caption);
+  color: var(--text-secondary);
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctrl-item__btn {
+  flex-shrink: 0;
+  border: 0;
+  border-radius: var(--r-control);
+  background: var(--fill-disabled);
+  color: var(--text-primary);
+  padding: 6px 11px;
+  font-size: var(--size-caption);
+  font-weight: var(--font-weight-medium);
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.ctrl-item__btn:hover {
+  background: var(--fill-off);
+}
+
+.ctrl-item__btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ctrl-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: var(--size-secondary);
+  color: var(--text-secondary);
+}
+
+/* ── 收起态紧凑悬浮胶囊条 ─────────────────────────────────────── */
+.ctrl-pill {
+  display: none;
+  width: 100%;
+  height: 44px;
+  padding: 0 7px 0 13px;
+  border-radius: var(--r-pill);
+  background: var(--bg-window);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--ctrl-pill-shadow);
+  align-items: center;
+  gap: 8px;
+  cursor: grab;
+}
+
+.ctrl-pill:active {
+  cursor: grabbing;
+}
+
+.ctrl-shell.is-collapsed .ctrl-panel {
+  display: none;
+}
+
+.ctrl-shell.is-collapsed .ctrl-pill {
+  display: flex;
+}
+
+.ctrl-pill__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ctrl-blue);
+  box-shadow: 0 0 0 3px var(--ctrl-blue-ring);
+  flex-shrink: 0;
+}
+
+.ctrl-pill__text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--size-secondary);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-primary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ctrl-pill__expand {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.ctrl-pill__expand:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ctrl-pill__disconnect {
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--danger-soft);
+  color: var(--danger);
+  padding: 5px 10px;
+  font-size: var(--size-caption);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.2;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.ctrl-pill__disconnect:hover {
+  background: var(--danger);
+  color: var(--on-accent);
+}
+
+.ctrl-pill__disconnect:disabled {
+  opacity: 0.6;
+  cursor: default;
+}

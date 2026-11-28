@@ -89,6 +89,13 @@ pub enum PlannedEvent {
         /// 垂直滚动量（行，向上为正）。
         dy: i32,
     },
+    /// 像素级连续滚轮（`CGScrollEventUnit::PIXEL` + `IsContinuous = 1`）。
+    PixelScroll {
+        /// 水平滚动量（像素，向左为正）。
+        dx: i16,
+        /// 垂直滚动量（像素，向上为正）。
+        dy: i16,
+    },
     /// 键盘事件（虚拟键码，来自 [`virtual_keycode`]）。
     Key {
         /// macOS 虚拟键码。
@@ -145,6 +152,9 @@ pub fn plan(event: &InputEvent, screen: ScreenBounds) -> Result<PlannedEvent, In
             dx: scroll_to_i32(*dx),
             dy: scroll_to_i32(*dy),
         }),
+        InputEvent::PointerPixelScroll { dx, dy } => {
+            Ok(PlannedEvent::PixelScroll { dx: *dx, dy: *dy })
+        }
         InputEvent::Key { key, pressed } => match virtual_keycode(*key) {
             Some(keycode) => Ok(PlannedEvent::Key {
                 keycode,
@@ -273,6 +283,12 @@ mod tests {
             )
             .unwrap(),
             PlannedEvent::Scroll { dx: 0, dy: 0 }
+        );
+
+        // 像素级滚轮：原样保留 i16 增量
+        assert_eq!(
+            plan(&InputEvent::PointerPixelScroll { dx: -7, dy: 14 }, screen).unwrap(),
+            PlannedEvent::PixelScroll { dx: -7, dy: 14 }
         );
 
         // 键盘：Key::Return = kVK_Return = 0x24

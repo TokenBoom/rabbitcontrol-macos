@@ -155,6 +155,10 @@
     var screenMoreResListEl = document.getElementById('screen-more-res-list');
     var qualityEl = document.getElementById('quality-menu');
     var qualityItem = document.getElementById('menu-quality');
+    var fpsMoreMenuItem = document.getElementById('menu-fps-more');
+    var fpsMoreCheckEl = document.getElementById('menu-fps-more-check');
+    var fpsMoreValEl = document.getElementById('menu-fps-more-val');
+    var fpsMoreEl = document.getElementById('fps-more-menu');
     var codecAv1Btn = document.getElementById('opt-codec-av1');
     var codecHevcBtn = document.getElementById('opt-codec-hevc');
     var codecH264Btn = document.getElementById('opt-codec-h264');
@@ -258,7 +262,15 @@
     var stageUiErrEl = document.getElementById('stage-uierr');
     var stageReconnectingActionsEl = document.getElementById('stage-reconnecting-actions');
     var stageEndedPanelEl = document.getElementById('stage-ended-panel');
+    var stageEndedModeWrapEl = stageEndedPanelEl
+      ? stageEndedPanelEl.querySelector('.sn-stage__mode-wrap')
+      : null;
     var ErrorDisplay = window.RCErrorDisplay || null;
+    var endedVariant = 'normal';
+    var pendingDisconnectFlags = {
+      preempted: false,
+      busyControlled: false
+    };
     var toolPermissions = {
       allowFileTransfer: true,
       allowTerminal: true,
@@ -383,13 +395,30 @@
       });
     }
 
+    function getAllFpsOptions() {
+      var list = [];
+      if (qualityEl) {
+        list = list.concat(
+          Array.prototype.slice.call(
+            qualityEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')
+          )
+        );
+      }
+      if (fpsMoreEl) {
+        list = list.concat(
+          Array.prototype.slice.call(
+            fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')
+          )
+        );
+      }
+      return list;
+    }
+
     function syncFpsMenuUi(fps) {
-      if (!qualityEl) return;
+      if (!qualityEl && !fpsMoreEl) return;
       var target = Number(fps);
       if (!isFinite(target) || target <= 0) return;
-      var fpsOpts = Array.prototype.slice.call(
-        qualityEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')
-      );
+      var fpsOpts = getAllFpsOptions();
       if (!fpsOpts.length) return;
       var matchedOpt = null;
       var closestOpt = null;
@@ -413,6 +442,19 @@
         var check = opt.querySelector('.sn-check');
         if (check) check.hidden = !checked;
       });
+      var inMore = Boolean(fpsMoreEl && activeOpt && fpsMoreEl.contains(activeOpt));
+      if (fpsMoreCheckEl) {
+        fpsMoreCheckEl.hidden = !inMore;
+      }
+      if (fpsMoreValEl) {
+        if (inMore && activeOpt) {
+          fpsMoreValEl.textContent = activeOpt.getAttribute('data-value') + ' 帧';
+          fpsMoreValEl.hidden = false;
+        } else {
+          fpsMoreValEl.textContent = '';
+          fpsMoreValEl.hidden = true;
+        }
+      }
     }
 
     /* 屏幕 tab 文案以 §6.0 为准（HTML 已内联，保持一致） */
@@ -511,7 +553,27 @@
       stage.classList.toggle('has-video', on);
     }
 
-    function showStageOverlay(stateKind, title, desc, uiError) {
+    function syncStageEndedPanelVariant(variant) {
+      endedVariant = variant || 'normal';
+      var isTakeoverMode = endedVariant === 'preempted' || endedVariant === 'busy_controlled';
+      if (stageEndedModeWrapEl) {
+        stageEndedModeWrapEl.hidden = isTakeoverMode;
+      }
+      if (btnStageReconnect) {
+        if (endedVariant === 'preempted') {
+          btnStageReconnect.textContent = '重新接管';
+        } else if (endedVariant === 'busy_controlled') {
+          btnStageReconnect.textContent = '接管设备';
+        } else {
+          btnStageReconnect.textContent = '重新连接';
+        }
+      }
+      if (btnStageClose) {
+        btnStageClose.textContent = isTakeoverMode ? '返回主页' : '关闭窗口';
+      }
+    }
+
+    function showStageOverlay(stateKind, title, desc, uiError, variant) {
       if (!stageOverlayEl) return;
       var kind = stateKind || 'connecting';
       stageOverlayEl.setAttribute('data-state', kind);
@@ -547,7 +609,10 @@
         stageEndedPanelEl.hidden = kind !== 'ended';
       }
       if (kind === 'ended') {
+        syncStageEndedPanelVariant(variant || 'normal');
         syncConnectionModeUi(currentConnectionMode);
+      } else {
+        syncStageEndedPanelVariant('normal');
       }
     }
 
@@ -676,7 +741,7 @@
     var streamState = {
       width: IS_TAURI ? 0 : 1512,
       height: IS_TAURI ? 0 : 982,
-      fps: 144,
+      fps: 60,
       nativeWidth: IS_TAURI ? 0 : 1512,
       nativeHeight: IS_TAURI ? 0 : 982,
       maxFps: 144,
@@ -977,14 +1042,63 @@
       });
     }
 
+    var PRIMARY_RESOLUTION_LIMIT = 4;
+    var COMMON_RES_TIERS = [
+      [
+        { w: 2560, h: 1440 },
+        { w: 2560, h: 1600 }
+      ],
+      [
+        { w: 1920, h: 1080 },
+        { w: 1920, h: 1200 }
+      ],
+      [
+        { w: 1280, h: 720 },
+        { w: 1280, h: 800 }
+      ],
+      [
+        { w: 3840, h: 2160 },
+        { w: 3024, h: 1964 }
+      ]
+    ];
+
+    function getMenuPresets() {
+      var list = Array.isArray(streamState.presets) ? streamState.presets.slice() : [];
+      if (streamState.width > 0 && streamState.height > 0) {
+        var hasActive = list.some(isPresetActive);
+        if (!hasActive) {
+          var matchesNative =
+            streamState.nativeWidth > 0 &&
+            streamState.nativeHeight > 0 &&
+            Math.abs(streamState.width - streamState.nativeWidth) <= 2 &&
+            Math.abs(streamState.height - streamState.nativeHeight) <= 2;
+          var hasNativeInList = list.some(function (p) {
+            return Boolean(p && p.is_native);
+          });
+          list.unshift({
+            width: streamState.width,
+            height: streamState.height,
+            label: streamState.width + ' × ' + streamState.height,
+            is_native: matchesNative || !hasNativeInList,
+            is_hidpi: false,
+            is_current_unlisted: true
+          });
+        }
+      }
+      return list;
+    }
+
     function partitionPresetsForMenu(presets, primaryLimit) {
       var list = Array.isArray(presets) ? presets : [];
-      var limit = Math.max(1, Number(primaryLimit) || 5);
-      if (list.length <= limit + 1) {
+      var limit = Math.max(1, Number(primaryLimit) || PRIMARY_RESOLUTION_LIMIT);
+      if (list.length <= limit) {
         var smallPrimary = list.slice();
         smallPrimary.sort(function (a, b) {
           if (Boolean(a.is_native) !== Boolean(b.is_native)) {
             return a.is_native ? -1 : 1;
+          }
+          if (Boolean(a.is_current_unlisted) !== Boolean(b.is_current_unlisted)) {
+            return a.is_current_unlisted ? -1 : 1;
           }
           var dh = (Number(b.height) || 0) - (Number(a.height) || 0);
           if (dh !== 0) return dh;
@@ -1007,15 +1121,61 @@
           break;
         }
       }
-      if (nativeIdx >= 0) pick(nativeIdx);
-
-      if (streamState.width > 0 && streamState.height > 0) {
-        for (var j = 0; j < list.length; j += 1) {
-          if (isPresetActive(list[j])) {
-            pick(j);
+      if (nativeIdx < 0 && streamState.nativeWidth > 0 && streamState.nativeHeight > 0) {
+        for (var ni = 0; ni < list.length; ni += 1) {
+          var nw = Number(list[ni] && list[ni].width) || 0;
+          var nh = Number(list[ni] && list[ni].height) || 0;
+          if (
+            Math.abs(nw - streamState.nativeWidth) <= 2 &&
+            Math.abs(nh - streamState.nativeHeight) <= 2
+          ) {
+            nativeIdx = ni;
             break;
           }
         }
+      }
+      if (nativeIdx >= 0) pick(nativeIdx);
+
+      for (var ui = 0; ui < list.length; ui += 1) {
+        if (list[ui] && list[ui].is_current_unlisted) {
+          pick(ui);
+          break;
+        }
+      }
+
+      var refW =
+        (nativeIdx >= 0 && Number(list[nativeIdx].width)) ||
+        Number(streamState.nativeWidth) ||
+        Number(streamState.width) ||
+        16;
+      var refH =
+        (nativeIdx >= 0 && Number(list[nativeIdx].height)) ||
+        Number(streamState.nativeHeight) ||
+        Number(streamState.height) ||
+        9;
+      var refAspect = refW > 0 && refH > 0 ? refW / refH : 16 / 9;
+
+      for (var ti = 0; ti < COMMON_RES_TIERS.length && primary.length < limit; ti += 1) {
+        var tier = COMMON_RES_TIERS[ti];
+        var bestTierIdx = -1;
+        var bestAspectDiff = Infinity;
+        for (var ci = 0; ci < tier.length; ci += 1) {
+          var cand = tier[ci];
+          for (var li = 0; li < list.length; li += 1) {
+            if (chosen[li] || !list[li]) continue;
+            var pw = Number(list[li].width) || 0;
+            var ph = Number(list[li].height) || 0;
+            if (Math.abs(pw - cand.w) <= 2 && Math.abs(ph - cand.h) <= 2) {
+              var aspectDiff = ph > 0 ? Math.abs(pw / ph - refAspect) : Infinity;
+              if (aspectDiff < bestAspectDiff - 0.02) {
+                bestAspectDiff = aspectDiff;
+                bestTierIdx = li;
+              }
+              break;
+            }
+          }
+        }
+        if (bestTierIdx >= 0) pick(bestTierIdx);
       }
 
       var rec = selectRecommendedPreset(list, streamState.fps, effectiveCodec());
@@ -1032,11 +1192,11 @@
       var maxW = -1;
       var maxH = -1;
       for (var m = 0; m < list.length; m += 1) {
-        var pw = Number(list[m] && list[m].width) || 0;
-        var ph = Number(list[m] && list[m].height) || 0;
-        if (pw > maxW || (pw === maxW && ph > maxH)) {
-          maxW = pw;
-          maxH = ph;
+        var mw = Number(list[m] && list[m].width) || 0;
+        var mh = Number(list[m] && list[m].height) || 0;
+        if (mw > maxW || (mw === maxW && mh > maxH)) {
+          maxW = mw;
+          maxH = mh;
           maxIdx = m;
         }
       }
@@ -1053,6 +1213,9 @@
         if (Boolean(a.is_native) !== Boolean(b.is_native)) {
           return a.is_native ? -1 : 1;
         }
+        if (Boolean(a.is_current_unlisted) !== Boolean(b.is_current_unlisted)) {
+          return a.is_current_unlisted ? -1 : 1;
+        }
         var dh = (Number(b.height) || 0) - (Number(a.height) || 0);
         if (dh !== 0) return dh;
         return (Number(b.width) || 0) - (Number(a.width) || 0);
@@ -1062,6 +1225,11 @@
       for (var rIdx = 0; rIdx < list.length; rIdx += 1) {
         if (!chosen[rIdx]) rest.push(list[rIdx]);
       }
+      rest.sort(function (a, b) {
+        var dh = (Number(b.height) || 0) - (Number(a.height) || 0);
+        if (dh !== 0) return dh;
+        return (Number(b.width) || 0) - (Number(a.width) || 0);
+      });
       return { primary: primary, rest: rest };
     }
 
@@ -1194,7 +1362,7 @@
     function selectResolutionPreset(w, h) {
       var targetW = Number(w);
       var targetH = Number(h);
-      var targetFps = Number(streamState.fps || 144);
+      var targetFps = Number(streamState.fps || 60);
       var prevWidth = streamState.width;
       var prevHeight = streamState.height;
       var prevRawCodec = streamState.codec;
@@ -1340,9 +1508,9 @@
       while (container.firstChild) {
         container.removeChild(container.firstChild);
       }
-      var presets = Array.isArray(streamState.presets) ? streamState.presets : [];
+      var presets = getMenuPresets();
       var recSweetSpot = selectRecommendedPreset(presets, streamState.fps, effectiveCodec());
-      var split = partitionPresetsForMenu(presets, 5);
+      var split = partitionPresetsForMenu(presets, PRIMARY_RESOLUTION_LIMIT);
       var primary = split.primary;
       var rest = split.rest;
       if (!rest.length) {
@@ -1356,7 +1524,14 @@
         appendResolutionButton(container, preset, false, recSweetSpot);
       });
 
-      var moreActive = rest.some(isPresetActive);
+      var activeRestPreset = null;
+      for (var ai = 0; ai < rest.length; ai += 1) {
+        if (isPresetActive(rest[ai])) {
+          activeRestPreset = rest[ai];
+          break;
+        }
+      }
+      var moreActive = Boolean(activeRestPreset);
       var moreBtn = document.createElement('button');
       moreBtn.type = 'button';
       moreBtn.className = 'sn-submenu__item';
@@ -1372,8 +1547,16 @@
 
       var label = document.createElement('span');
       label.className = 'sn-res-label';
-      label.textContent = '其他分辨率';
+      label.textContent = '更多';
       moreBtn.appendChild(label);
+
+      if (activeRestPreset) {
+        var activeHint = document.createElement('span');
+        activeHint.className = 'sn-menu__shortcut';
+        activeHint.textContent =
+          Number(activeRestPreset.width) + '×' + Number(activeRestPreset.height);
+        moreBtn.appendChild(activeHint);
+      }
 
       var chevronWrap = document.createElement('span');
       chevronWrap.className = 'sn-menu__chevron';
@@ -1401,9 +1584,9 @@
       renderResolutionList(screenMainResListEl);
       renderResolutionList(screenResListEl);
       if (screenMoreEl && !screenMoreEl.hidden) {
-        var presets = Array.isArray(streamState.presets) ? streamState.presets : [];
+        var presets = getMenuPresets();
         var recSweetSpot = selectRecommendedPreset(presets, streamState.fps, effectiveCodec());
-        var split = partitionPresetsForMenu(presets, 5);
+        var split = partitionPresetsForMenu(presets, PRIMARY_RESOLUTION_LIMIT);
         if (split.rest.length) {
           renderMoreResolutionList(split.rest, recSweetSpot);
         } else if (typeof closeNestedMenu === 'function') {
@@ -1430,6 +1613,7 @@
     }
 
     syncCodecMenuUi();
+    syncFpsMenuUi(streamState.fps);
     renderAllResolutionLists();
 
     /* ── S4 HUD 显隐（控制中心 → 更多 → 显示网络状态）─────────────── */
@@ -1808,7 +1992,7 @@
       var targetVer = (rel && rel.version) || remoteUpdateState.targetVersion || '';
       /* 安全红线（A3）：非本人自控会话严禁展示任何升级图标与入口 */
       var isOwnerCapable = Boolean(hv && hv.isOwnerSession === true && hv.updateCapable === true);
-      var hasNewer = Boolean(isOwnerCapable && rel && rel.version && isNewerSemver(rel.version, hv.version));
+      var hasNewer = Boolean(isOwnerCapable && targetVer && isNewerSemver(targetVer, hv.version));
       var visible = isOwnerCapable && (hasNewer || remoteUpdateState.inProgress);
 
       if (btnRemoteUpdate) {
@@ -1847,6 +2031,61 @@
       remoteUpdateModalBackdrop.hidden = true;
     }
 
+    var remoteUpdateReleaseLookupInFlight = false;
+
+    function refreshLatestReleaseForModal() {
+      if (remoteUpdateState.latestRelease && remoteUpdateState.latestRelease.version) return;
+      if (!IS_TAURI || !Bridge || remoteUpdateReleaseLookupInFlight) return;
+      remoteUpdateReleaseLookupInFlight = true;
+
+      function applyRelease(candidate) {
+        if (!candidate || !candidate.version) return false;
+        remoteUpdateState.latestRelease = candidate;
+        if (!remoteUpdateState.targetVersion) {
+          remoteUpdateState.targetVersion = String(candidate.version);
+        }
+        var hvNow = remoteUpdateState.hostVersion;
+        if (remoteUpdateVerPill && hvNow && hvNow.version) {
+          remoteUpdateVerPill.textContent = 'v' + hvNow.version + ' → v' + candidate.version;
+        }
+        if (remoteUpdateNotes && candidate.notes && String(candidate.notes).trim()) {
+          remoteUpdateNotes.hidden = false;
+          remoteUpdateNotes.textContent = String(candidate.notes).trim();
+        }
+        syncRemoteUpdateUi();
+        return true;
+      }
+
+      var cachedPromise =
+        typeof Bridge.getCachedRelease === 'function'
+          ? Bridge.getCachedRelease().catch(function () {
+              return null;
+            })
+          : Promise.resolve(null);
+
+      cachedPromise
+        .then(function (cached) {
+          if (applyRelease(cached)) return;
+          if (typeof Bridge.checkForUpdates === 'function') {
+            return Bridge.checkForUpdates()
+              .then(function (res) {
+                if (res && res.release) {
+                  applyRelease(res.release);
+                }
+              })
+              .catch(function () {});
+          }
+        })
+        .then(
+          function () {
+            remoteUpdateReleaseLookupInFlight = false;
+          },
+          function () {
+            remoteUpdateReleaseLookupInFlight = false;
+          }
+        );
+    }
+
     function openRemoteUpdateModal() {
       if (!remoteUpdateModalBackdrop) return;
       var hv = remoteUpdateState.hostVersion;
@@ -1856,14 +2095,15 @@
         !hv ||
         hv.isOwnerSession !== true ||
         !hv.updateCapable ||
-        !targetVer ||
-        (!rel && !remoteUpdateState.inProgress)
+        (!targetVer && !remoteUpdateState.inProgress)
       ) {
         return;
       }
-      closeAllPopovers();
+      closePopover();
       if (remoteUpdateVerPill) {
-        remoteUpdateVerPill.textContent = 'v' + hv.version + ' → v' + targetVer;
+        remoteUpdateVerPill.textContent = targetVer
+          ? 'v' + hv.version + ' → v' + targetVer
+          : 'v' + hv.version + ' → 最新版';
       }
       if (remoteUpdateArch) {
         remoteUpdateArch.textContent = (hv.os || 'macos') + ' · ' + (hv.arch || '');
@@ -1881,19 +2121,8 @@
           remoteUpdateNotes.hidden = true;
         }
       }
-      if (!rel && IS_TAURI && typeof Bridge.getCachedRelease === 'function') {
-        Bridge.getCachedRelease()
-          .then(function (cached) {
-            if (cached && cached.version) {
-              remoteUpdateState.latestRelease = cached;
-              if (remoteUpdateNotes && cached.notes && String(cached.notes).trim()) {
-                remoteUpdateNotes.hidden = false;
-                remoteUpdateNotes.textContent = String(cached.notes).trim();
-              }
-              syncRemoteUpdateUi();
-            }
-          })
-          .catch(function () {});
+      if (!rel) {
+        refreshLatestReleaseForModal();
       }
       if (!remoteUpdateState.inProgress) {
         if (remoteUpdateProgress) remoteUpdateProgress.hidden = true;
@@ -2000,12 +2229,16 @@
     }
 
     if (btnRemoteUpdate) {
-      btnRemoteUpdate.addEventListener('click', function () {
+      btnRemoteUpdate.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
         openRemoteUpdateModal();
       });
     }
     if (btnMenuRemoteUpdate) {
-      btnMenuRemoteUpdate.addEventListener('click', function () {
+      btnMenuRemoteUpdate.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
         openRemoteUpdateModal();
       });
     }
@@ -2033,12 +2266,13 @@
     if (remoteUpdateConfirmBtn) {
       remoteUpdateConfirmBtn.addEventListener('click', function () {
         var rel = remoteUpdateState.latestRelease;
-        if (!Bridge || typeof Bridge.triggerRemoteUpdate !== 'function' || !rel || !rel.version) {
+        var targetVer = (rel && rel.version) || remoteUpdateState.targetVersion || '';
+        if (!Bridge || typeof Bridge.triggerRemoteUpdate !== 'function' || !targetVer) {
           return;
         }
         remoteUpdateState.inProgress = true;
         remoteUpdateState.stage = 'downloading';
-        remoteUpdateState.targetVersion = String(rel.version);
+        remoteUpdateState.targetVersion = String(targetVer);
         remoteUpdateState.lastError = '';
         if (remoteUpdateError) remoteUpdateError.hidden = true;
         if (remoteUpdateProgress) remoteUpdateProgress.hidden = false;
@@ -2050,7 +2284,7 @@
         if (remoteUpdateCancelBtn) remoteUpdateCancelBtn.textContent = '取消升级';
         syncRemoteUpdateUi();
 
-        Bridge.triggerRemoteUpdate(rel.version).catch(function (err) {
+        Bridge.triggerRemoteUpdate(targetVer).catch(function (err) {
           applyRemoteUpdateStatus({
             stage: 'failed',
             progressPct: 0,
@@ -2961,6 +3195,9 @@
       fitWindowBtn.addEventListener('click', handleFitSessionWindow);
     }
     if (tabFitWindowBtn) {
+      tabFitWindowBtn.addEventListener('pointerenter', function () {
+        if (typeof scheduleNestedClose === 'function') scheduleNestedClose();
+      });
       tabFitWindowBtn.addEventListener('click', handleFitSessionWindow);
     }
     if (windowFullscreenBtn) {
@@ -2992,6 +3229,7 @@
         activeNestedEl = null;
       }
       if (screenMoreEl) screenMoreEl.hidden = true;
+      if (fpsMoreEl) fpsMoreEl.hidden = true;
       if (privacyModeMenuEl) privacyModeMenuEl.hidden = true;
       if (mouseModeMenuEl) mouseModeMenuEl.hidden = true;
       if (nestedAnchorItem) {
@@ -3012,6 +3250,21 @@
 
     if (screenMoreEl) {
       screenMoreEl.addEventListener('pointerenter', cancelNestedClose);
+    }
+    if (fpsMoreEl) {
+      fpsMoreEl.addEventListener('pointerenter', cancelNestedClose);
+    }
+    if (fpsMoreMenuItem && fpsMoreEl) {
+      var openFpsMore = function () {
+        cancelNestedClose();
+        openNestedMenu(fpsMoreMenuItem, fpsMoreEl);
+      };
+      fpsMoreMenuItem.addEventListener('pointerenter', openFpsMore);
+      fpsMoreMenuItem.addEventListener('focus', openFpsMore);
+      fpsMoreMenuItem.addEventListener('click', function (e) {
+        e.preventDefault();
+        openFpsMore();
+      });
     }
 
     function closeSubmenu() {
@@ -3300,12 +3553,36 @@
       });
     }
 
-    if (qualityEl) {
-      var options = Array.prototype.slice.call(qualityEl.querySelectorAll('.sn-submenu__item'));
+    if (qualityEl || fpsMoreEl) {
+      if (qualityEl) {
+        Array.prototype.forEach.call(
+          qualityEl.querySelectorAll('.sn-submenu__item'),
+          function (item) {
+            if (item === fpsMoreMenuItem) return;
+            item.addEventListener('pointerenter', scheduleNestedClose);
+          }
+        );
+        var qualityBlock = qualityEl.querySelector('.sn-submenu__block');
+        if (qualityBlock) {
+          qualityBlock.addEventListener('pointerenter', scheduleNestedClose);
+        }
+      }
+      var options = [];
+      if (qualityEl) {
+        options = options.concat(
+          Array.prototype.slice.call(qualityEl.querySelectorAll('.sn-submenu__item[data-group]'))
+        );
+      }
+      if (fpsMoreEl) {
+        options = options.concat(
+          Array.prototype.slice.call(fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group]'))
+        );
+      }
       options.forEach(function (opt) {
         opt.addEventListener('click', function () {
           var group = opt.getAttribute('data-group');
           var val = opt.getAttribute('data-value');
+          if (!group) return;
           if (opt.getAttribute('aria-disabled') === 'true') {
             if (group === 'codec' && val === 'hevc') {
               toast('当前主机或本机解码端暂不支持 HEVC 硬件编解码');
@@ -3384,6 +3661,7 @@
             var prevCodec = effectiveCodec();
             if (isFinite(fpsNum) && fpsNum > 0) {
               streamState.fps = fpsNum;
+              syncFpsMenuUi(fpsNum);
             }
             var fpsFeedback = buildHighRefreshSwitchToast(
               streamState.width,
@@ -3502,20 +3780,44 @@
         });
     }
 
-    function triggerStageReconnectNow() {
+    function isBusyControlledError(err) {
+      if (!err) return false;
+      if (typeof err === 'object') {
+        var ui = err.uiError || err.ui_error || (err.code ? err : null);
+        if (ui && ui.code === 'signal.target_in_session') return true;
+      }
+      var text = String((err && err.message) || err || '');
+      var lower = text.toLowerCase();
+      return (
+        lower.indexOf('target_in_session') !== -1 ||
+        lower.indexOf('hostbusycontrolled') !== -1 ||
+        lower.indexOf('host_busy_controlled') !== -1
+      );
+    }
+
+    function triggerStageReconnectNow(takeover) {
       if (!IS_TAURI) {
         toast('正在重新连接…（预览）');
         return;
       }
+      var useTakeover = Boolean(takeover);
       sessionSwitchingPending = false;
       sessionSwitchAttempts = 0;
       cancelSessionSwitchTimer();
+      pendingDisconnectFlags.preempted = false;
+      pendingDisconnectFlags.busyControlled = false;
       var modeLabel = formatConnectionModeLabel(currentConnectionMode);
       sessionLifecycleState = 'connecting';
       hasHardwareVideo = false;
       setHasVideo(false);
       realSessionActive = false;
-      showStageOverlay('connecting', '正在按「' + modeLabel + '」模式重新连接…', '');
+      showStageOverlay(
+        'connecting',
+        useTakeover
+          ? '正在接管设备并重新连接…'
+          : '正在按「' + modeLabel + '」模式重新连接…',
+        ''
+      );
       var fn =
         typeof Bridge.triggerReconnectNow === 'function'
           ? Bridge.triggerReconnectNow
@@ -3526,9 +3828,19 @@
         showStageOverlay('ended', '连接失败', '当前版本暂不支持手动重连');
         return;
       }
-      fn().catch(function (err) {
+      fn(useTakeover).catch(function (err) {
         var errMsg = String(err || '重新连接失败');
         sessionLifecycleState = 'ended';
+        if (!useTakeover && isBusyControlledError(err)) {
+          showStageOverlay(
+            'ended',
+            '接管当前设备',
+            '当前设备正在被控中，接管设备后可进行远控。',
+            null,
+            'busy_controlled'
+          );
+          return;
+        }
         showStageOverlay('ended', '连接失败', errMsg);
         toast(errMsg);
       });
@@ -3566,7 +3878,9 @@
       btnStageReconnect.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
-        triggerStageReconnectNow();
+        triggerStageReconnectNow(
+          endedVariant === 'preempted' || endedVariant === 'busy_controlled'
+        );
       });
     }
     if (btnStageClose) {
@@ -3684,6 +3998,9 @@
     /* ── 快捷键（§7.3）────────────────────────────────────────── */
     var swallowEscapeKeyup = false;
     var swallowNextScreenKeyup = false;
+    var flushStageWheel = function () {};
+    var flushStagePointerMove = function () {};
+    var invalidateStageRectCache = function () {};
     document.addEventListener('keydown', function (e) {
       var target = e.target;
       var typing =
@@ -3763,6 +4080,8 @@
       /* Tauri 真实控制会话：转发键盘按下（含单键 f/F 与未消费的 Esc） */
       if (Bridge && Bridge.isTauri && realSessionActive && !watchMode && !open) {
         e.preventDefault();
+        flushStagePointerMove();
+        flushStageWheel();
         Bridge.sendInputEvent({
           kind: 'key',
           code: e.code || '',
@@ -3797,6 +4116,8 @@
             target.isContentEditable);
         if (typing) return;
         e.preventDefault();
+        flushStagePointerMove();
+        flushStageWheel();
         Bridge.sendInputEvent({
           kind: 'key',
           code: e.code || '',
@@ -3809,9 +4130,37 @@
       });
 
       /* Stage ResizeObserver → Rust stage_rect（CSS 像素，由 Rust 乘以 scale_factor） */
+      var cachedStageLineHeight = 16;
+      var cachedStageRect = { left: 0, top: 0, width: 0, height: 0 };
+      invalidateStageRectCache = function () {
+        cachedStageRect.width = 0;
+        cachedStageRect.height = 0;
+      };
+      function getStageRectFast() {
+        if (cachedStageRect.width > 0 && cachedStageRect.height > 0) {
+          return cachedStageRect;
+        }
+        var r = stage.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          cachedStageRect.left = r.left;
+          cachedStageRect.top = r.top;
+          cachedStageRect.width = r.width;
+          cachedStageRect.height = r.height;
+        }
+        return r;
+      }
+      function updateCachedStageLineHeight() {
+        var lh = parseFloat(window.getComputedStyle(stage).lineHeight);
+        if (isFinite(lh) && lh > 0) cachedStageLineHeight = lh;
+      }
       function reportStageRect() {
+        updateCachedStageLineHeight();
         var r = stage.getBoundingClientRect();
         if (!(r.width > 0 && r.height > 0)) return;
+        cachedStageRect.left = r.left;
+        cachedStageRect.top = r.top;
+        cachedStageRect.width = r.width;
+        cachedStageRect.height = r.height;
         Bridge.stageRect({
           x: r.left,
           y: r.top,
@@ -3908,6 +4257,9 @@
         return reason === '用户主动断开' || reason === '已主动断开远控会话';
       }
       function resetSessionControlsForNewSession(preserveHostScreenState) {
+        pendingDisconnectFlags.preempted = false;
+        pendingDisconnectFlags.busyControlled = false;
+        syncStageEndedPanelVariant('normal');
         remoteAudioMuted = false;
         displaysRequested = false;
         initialSessionPrefsApplied = false;
@@ -4381,12 +4733,95 @@
           }
           return;
         }
+        if (upd.kind === 'disconnected') {
+          var discUi = ErrorDisplay ? ErrorDisplay.extractUiError(data) : null;
+          var discReason = data && data.reason ? String(data.reason) : '';
+          var discPreempted = Boolean(
+            (data && data.preempted) ||
+              (discUi && discUi.code === 'session.preempted') ||
+              discReason.indexOf('已被其他设备接管') !== -1 ||
+              discReason.toLowerCase().indexOf('preempted') !== -1
+          );
+          var discBusy = Boolean(
+            !discPreempted &&
+              ((data && (data.busy_controlled || data.busyControlled)) ||
+                (discUi && discUi.code === 'signal.target_in_session') ||
+                discReason.indexOf('target_in_session') !== -1 ||
+                discReason.indexOf('HostBusyControlled') !== -1)
+          );
+          if (discPreempted) {
+            sessionSwitchingPending = false;
+            sessionSwitchAttempts = 0;
+            cancelSessionSwitchTimer();
+            stopLocalTicker();
+            pendingDisconnectFlags.preempted = true;
+            pendingDisconnectFlags.busyControlled = false;
+            sessionLifecycleState = 'ended';
+            seenNegotiated = false;
+            hasHardwareVideo = false;
+            hostScreenLocked = false;
+            hostCaptureSuspended = false;
+            hostScreenStateReceivedWhilePending = false;
+            degradedVideoNotice = false;
+            setHasVideo(false);
+            realSessionActive = false;
+            if (endedVariant !== 'preempted') {
+              toast('当前远控连接已被其他设备接管');
+            }
+            showStageOverlay(
+              'ended',
+              '当前远控连接已被其他设备接管',
+              '当前连接已被其他设备接管，如需继续控制可点击「重新接管」。',
+              null,
+              'preempted'
+            );
+          } else if (discBusy) {
+            sessionSwitchingPending = false;
+            sessionSwitchAttempts = 0;
+            cancelSessionSwitchTimer();
+            stopLocalTicker();
+            pendingDisconnectFlags.preempted = false;
+            pendingDisconnectFlags.busyControlled = true;
+            sessionLifecycleState = 'ended';
+            seenNegotiated = false;
+            hasHardwareVideo = false;
+            setHasVideo(false);
+            realSessionActive = false;
+            showStageOverlay(
+              'ended',
+              '接管当前设备',
+              '当前设备正在被控中，接管设备后可进行远控。',
+              null,
+              'busy_controlled'
+            );
+          }
+          return;
+        }
         if (upd.kind === 'ended') {
           var endedUi = ErrorDisplay ? ErrorDisplay.extractUiError(data) : null;
           var reason =
             (endedUi && endedUi.message) ||
             (data.reason ? String(data.reason) : '连接已断开');
           var rawReason = data.reason ? String(data.reason) : reason;
+          var isPreempted = Boolean(
+            pendingDisconnectFlags.preempted ||
+              (data && data.preempted) ||
+              (endedUi && endedUi.code === 'session.preempted') ||
+              (typeof rawReason === 'string' &&
+                (rawReason.indexOf('已被其他设备接管') !== -1 ||
+                  rawReason.toLowerCase().indexOf('preempted') !== -1))
+          );
+          var isBusyControlled = Boolean(
+            !isPreempted &&
+              (pendingDisconnectFlags.busyControlled ||
+                (data && (data.busy_controlled || data.busyControlled)) ||
+                (endedUi && endedUi.code === 'signal.target_in_session') ||
+                (typeof rawReason === 'string' &&
+                  (rawReason.indexOf('target_in_session') !== -1 ||
+                    rawReason.indexOf('HostBusyControlled') !== -1)))
+          );
+          pendingDisconnectFlags.preempted = false;
+          pendingDisconnectFlags.busyControlled = false;
           var prevEndedSameReason =
             sessionLifecycleState === 'ended' &&
             stageDescEl &&
@@ -4406,6 +4841,35 @@
             sessionSwitchAttempts = 0;
             cancelSessionSwitchTimer();
             closeSessionWindow();
+            return;
+          }
+          if (isPreempted) {
+            sessionSwitchingPending = false;
+            sessionSwitchAttempts = 0;
+            cancelSessionSwitchTimer();
+            if (endedVariant !== 'preempted') {
+              toast('当前远控连接已被其他设备接管');
+            }
+            showStageOverlay(
+              'ended',
+              '当前远控连接已被其他设备接管',
+              '当前连接已被其他设备接管，如需继续控制可点击「重新接管」。',
+              null,
+              'preempted'
+            );
+            return;
+          }
+          if (isBusyControlled) {
+            sessionSwitchingPending = false;
+            sessionSwitchAttempts = 0;
+            cancelSessionSwitchTimer();
+            showStageOverlay(
+              'ended',
+              '接管当前设备',
+              '当前设备正在被控中，接管设备后可进行远控。',
+              null,
+              'busy_controlled'
+            );
             return;
           }
           if (
@@ -4459,6 +4923,16 @@
         sessionUpdateListenPromise.then(fetchInitialSessionSnapshot, fetchInitialSessionSnapshot);
       } else {
         fetchInitialSessionSnapshot();
+      }
+      if (typeof Bridge.onUpdateRestartRequired === 'function') {
+        Bridge.onUpdateRestartRequired(function (payload) {
+          var ver = payload && payload.latestVersion ? String(payload.latestVersion).trim() : '';
+          toast(
+            ver
+              ? '应用已在后台更新至 v' + ver + '，当前远控结束后重启即可生效'
+              : '应用已在后台更新至新版，当前远控结束后重启即可生效'
+          );
+        });
       }
       if (typeof Bridge.getActiveSessionInfo === 'function') {
         Bridge.getActiveSessionInfo()
@@ -4529,21 +5003,150 @@
         return true;
       }
 
-      function sendStagePointerMove(e) {
-        var r = stage.getBoundingClientRect();
-        if (!(r.width > 0 && r.height > 0)) return;
+      var MOVE_COALESCE_WINDOW_MS = 4;
+      var moveBatch = {
+        pending: false,
+        x: 0,
+        y: 0,
+        stageW: 0,
+        stageH: 0,
+        rafId: 0,
+        timerId: 0,
+        lastEmitMs: null
+      };
+
+      function cancelPointerMoveSchedule() {
+        if (moveBatch.rafId && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(moveBatch.rafId);
+        }
+        moveBatch.rafId = 0;
+        if (moveBatch.timerId) {
+          window.clearTimeout(moveBatch.timerId);
+          moveBatch.timerId = 0;
+        }
+      }
+
+      function emitPointerMovePayload(x, y, stageW, stageH) {
+        if (!(stageW > 0 && stageH > 0)) return;
+        moveBatch.lastEmitMs = clock.nowMs();
         Bridge.sendInputEvent({
           kind: 'mouse_move',
-          x: e.clientX - r.left,
-          y: e.clientY - r.top,
-          stage_w: r.width,
-          stage_h: r.height
+          x: x,
+          y: y,
+          stage_w: stageW,
+          stage_h: stageH
         }).catch(function () {});
       }
 
+      function flushPointerMoveBatch() {
+        cancelPointerMoveSchedule();
+        if (!moveBatch.pending) return;
+        var x = moveBatch.x;
+        var y = moveBatch.y;
+        var sw = moveBatch.stageW;
+        var sh = moveBatch.stageH;
+        moveBatch.pending = false;
+        emitPointerMovePayload(x, y, sw, sh);
+      }
+
+      function schedulePointerMoveFlush() {
+        if (moveBatch.rafId || moveBatch.timerId) return;
+        if (typeof window.requestAnimationFrame === 'function') {
+          moveBatch.rafId = window.requestAnimationFrame(flushPointerMoveBatch);
+        }
+        moveBatch.timerId = window.setTimeout(flushPointerMoveBatch, MOVE_COALESCE_WINDOW_MS);
+      }
+
+      flushStagePointerMove = flushPointerMoveBatch;
+
+      function sendStagePointerMoveNow(e) {
+        cancelPointerMoveSchedule();
+        moveBatch.pending = false;
+        var r = getStageRectFast();
+        if (!(r.width > 0 && r.height > 0)) return;
+        emitPointerMovePayload(e.clientX - r.left, e.clientY - r.top, r.width, r.height);
+      }
+
+      function enqueueStagePointerMove(e) {
+        var r = getStageRectFast();
+        if (!(r.width > 0 && r.height > 0)) return;
+        var x = e.clientX - r.left;
+        var y = e.clientY - r.top;
+        var now = clock.nowMs();
+        if (
+          !moveBatch.pending &&
+          (moveBatch.lastEmitMs === null || now - moveBatch.lastEmitMs >= MOVE_COALESCE_WINDOW_MS)
+        ) {
+          emitPointerMovePayload(x, y, r.width, r.height);
+          return;
+        }
+        moveBatch.x = x;
+        moveBatch.y = y;
+        moveBatch.stageW = r.width;
+        moveBatch.stageH = r.height;
+        moveBatch.pending = true;
+        schedulePointerMoveFlush();
+      }
+
+      var WHEEL_COALESCE_WINDOW_MS = 6;
+      var wheelBatch = {
+        dx: 0,
+        dy: 0,
+        mode: 0,
+        active: false,
+        rafId: 0,
+        timerId: 0,
+        lastEmitMs: null
+      };
+
+      function emitWheelPayload(dx, dy, mode) {
+        if ((!dx && !dy) || !isFinite(dx) || !isFinite(dy)) return;
+        wheelBatch.lastEmitMs = clock.nowMs();
+        Bridge.sendInputEvent({
+          kind: 'mouse_wheel',
+          delta_y_px: dy,
+          line_height_px: cachedStageLineHeight,
+          delta_x_px: dx,
+          delta_mode: mode
+        }).catch(function () {});
+      }
+
+      function cancelWheelSchedule() {
+        if (wheelBatch.rafId && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(wheelBatch.rafId);
+        }
+        wheelBatch.rafId = 0;
+        if (wheelBatch.timerId) {
+          window.clearTimeout(wheelBatch.timerId);
+          wheelBatch.timerId = 0;
+        }
+      }
+
+      function flushWheelBatch() {
+        cancelWheelSchedule();
+        if (!wheelBatch.active) return;
+        var dx = wheelBatch.dx;
+        var dy = wheelBatch.dy;
+        var mode = wheelBatch.mode;
+        wheelBatch.dx = 0;
+        wheelBatch.dy = 0;
+        wheelBatch.active = false;
+        emitWheelPayload(dx, dy, mode);
+      }
+
+      function scheduleWheelFlush() {
+        if (wheelBatch.rafId || wheelBatch.timerId) return;
+        if (typeof window.requestAnimationFrame === 'function') {
+          wheelBatch.rafId = window.requestAnimationFrame(flushWheelBatch);
+        }
+        wheelBatch.timerId = window.setTimeout(flushWheelBatch, WHEEL_COALESCE_WINDOW_MS);
+      }
+
+      flushStageWheel = flushWheelBatch;
+
       stage.addEventListener('pointermove', function (e) {
         if (!realSessionActive || watchMode || !isStageInputTarget(e.target)) return;
-        sendStagePointerMove(e);
+        enqueueStagePointerMove(e);
       });
 
       stage.addEventListener('pointerdown', function (e) {
@@ -4551,7 +5154,8 @@
           e.preventDefault();
         }
         if (!realSessionActive || watchMode || !isStageInputTarget(e.target)) return;
-        sendStagePointerMove(e);
+        flushWheelBatch();
+        sendStagePointerMoveNow(e);
         Bridge.sendInputEvent({
           kind: 'mouse_button',
           button: e.button,
@@ -4561,7 +5165,8 @@
 
       stage.addEventListener('pointerup', function (e) {
         if (!realSessionActive || watchMode || !isStageInputTarget(e.target)) return;
-        sendStagePointerMove(e);
+        flushWheelBatch();
+        sendStagePointerMoveNow(e);
         Bridge.sendInputEvent({
           kind: 'mouse_button',
           button: e.button,
@@ -4569,26 +5174,46 @@
         }).catch(function () {});
       });
 
+      function flushAllStageInputBatches() {
+        flushPointerMoveBatch();
+        flushWheelBatch();
+      }
+      stage.addEventListener('pointerleave', flushAllStageInputBatches);
+      window.addEventListener('blur', flushAllStageInputBatches);
+
       stage.addEventListener(
         'wheel',
         function (e) {
           if (!realSessionActive || watchMode || !isStageInputTarget(e.target)) return;
           e.preventDefault();
-          var lh = parseFloat(window.getComputedStyle(stage).lineHeight);
-          if (!isFinite(lh) || lh <= 0) lh = 16;
-          Bridge.sendInputEvent({
-            kind: 'mouse_wheel',
-            delta_y_px: e.deltaY,
-            line_height_px: lh,
-            delta_x_px: e.deltaX || 0
-          }).catch(function () {});
+          var dx = Number(e.deltaX) || 0;
+          var dy = Number(e.deltaY) || 0;
+          if (!dx && !dy) return;
+          var mode = e.deltaMode || 0;
+          var now = clock.nowMs();
+          if (wheelBatch.active && wheelBatch.mode !== mode) {
+            flushWheelBatch();
+          }
+          if (
+            !wheelBatch.active &&
+            (wheelBatch.lastEmitMs === null || now - wheelBatch.lastEmitMs >= WHEEL_COALESCE_WINDOW_MS)
+          ) {
+            emitWheelPayload(dx, dy, mode);
+            return;
+          }
+          wheelBatch.dx += dx;
+          wheelBatch.dy += dy;
+          wheelBatch.mode = mode;
+          wheelBatch.active = true;
+          scheduleWheelFlush();
         },
         { passive: false }
       );
     }
 
-    /* 窗口尺寸变化：重新定位当前浮层（§3.6 定位跟随锚点） */
+    /* 窗口尺寸变化：刷新舞台缓存与浮层定位（§3.6 定位跟随锚点） */
     window.addEventListener('resize', function () {
+      invalidateStageRectCache();
       if (open) place(open.el, open.anchor, open.align);
       if (activeSubmenuEl && !activeSubmenuEl.hidden && submenuAnchorItem) {
         placeSubmenu(submenuAnchorItem, activeSubmenuEl);

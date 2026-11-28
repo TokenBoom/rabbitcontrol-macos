@@ -25,7 +25,8 @@ use rc_ui::auth_client::{self, AuthSessionManager};
 use rc_ui::cert_manager::{self, CertManager, RcOwnerTicketVerifier};
 use rc_ui::config_paths;
 use rc_ui::host_bridge::{
-    self, HostApprovalPrompt, HostHandle, HostUpdate, SessionMtlsBundle, UiHostConfig,
+    self, ActiveControllerSession, HostApprovalPrompt, HostHandle, HostUpdate, SessionMtlsBundle,
+    UiHostConfig,
 };
 use rc_ui::lan_discovery::{self, LanDiscoveryHandle};
 use rc_ui::metal_attach::{self, StatusBarAction, StatusBarDisplay};
@@ -33,8 +34,9 @@ use rc_ui::network_monitor::NetworkMonitorHandle;
 use rc_ui::permissions::{self, PermissionSnapshot};
 use rc_ui::server_config::{self, ServerConfig, ServerConnectionState};
 use rc_ui::service_ipc::{
-    current_exe_sha256, read_or_create_ipc_secret, AgentSnapshot, IpcClient, IpcServer,
-    ServiceRequest, ServiceResponse, ServiceSessionType,
+    current_exe_sha256, read_or_create_ipc_secret, ActiveControllerEntry, AgentSnapshot,
+    DeviceControlStateEvent, IpcClient, IpcServer, ServiceRequest, ServiceResponse,
+    ServiceSessionType,
 };
 #[cfg(target_os = "macos")]
 use rc_ui::service_manager;
@@ -305,10 +307,8 @@ fn format_display_addr(actual: SocketAddr) -> String {
 fn launch_main_gui() {
     #[cfg(target_os = "macos")]
     {
-        use std::sync::OnceLock;
-
         // 防抖：短时间内连续点击菜单或 Dock Reopen 时避免重复触发唤醒/拉起线程。
-        static LAST_SPAWN: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+        static LAST_SPAWN: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
         let guard_slot = LAST_SPAWN.get_or_init(|| Mutex::new(None));
         {
             let mut last = guard_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,6 +363,76 @@ fn launch_main_gui() {
     }
 }
 
+/// 仅当处于已登录桌面 `Aqua` 会话且活跃控制端列表从空变为非空时，才允许唤起「本机被控中」悬浮面板。
+fn should_trigger_controlled_panel(
+    session_type: ServiceSessionType,
+    was_empty: bool,
+    now_empty: bool,
+) -> bool {
+    session_type == ServiceSessionType::Aqua && was_empty && !now_empty
+}
+
+/// 非阻塞唤起或拉起「本机被控中」独立状态窗（仅限 `Aqua` 会话）：
+/// 优先经 `gui.sock` 下发 `ShowControlledPanel`，若前台 GUI 未启动则带 `--controlled-panel` 参数拉起轻量实例。
+fn launch_or_show_controlled_panel() {
+    #[cfg(target_os = "macos")]
+    {
+        static LAST_SPAWN: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
+        let guard_slot = LAST_SPAWN.get_or_init(|| Mutex::new(None));
+        {
+            let mut last = guard_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+
+        let _ = std::thread::Builder::new()
+            .name("rc-agent-open-controlled".to_string())
+            .spawn(|| {
+                let gui_sock = config_paths::gui_socket_path();
+                let secret_path = config_paths::ipc_secret_path();
+                if gui_sock.exists()
+                    && matches!(
+                        IpcClient::call(
+                            &gui_sock,
+                            &secret_path,
+                            ServiceRequest::ShowControlledPanel,
+                            Duration::from_millis(350),
+                        ),
+                        Ok(ServiceResponse::Ok)
+                    )
+                {
+                    return;
+                }
+
+                if let Some(bundle) = service_manager::locate_app_bundle() {
+                    let _ = std::process::Command::new("open")
+                        .arg("-n")
+                        .arg("-a")
+                        .arg(&bundle)
+                        .arg("--args")
+                        .arg("--controlled-panel")
+                        .status();
+                    return;
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        for candidate in ["RabbitControl", "rc-ui"] {
+                            let bin = dir.join(candidate);
+                            if bin.is_file() {
+                                let _ = std::process::Command::new(bin)
+                                    .arg("--controlled-panel")
+                                    .spawn();
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+    }
+}
+
 fn resolve_host_password_mode(
     session_type: ServiceSessionType,
     custom_host_password: Option<String>,
@@ -398,6 +468,7 @@ struct AgentInner {
     allow_owner_control: bool,
     pending_device_events: VecDeque<DeviceStatusEvent>,
     pending_device_wol_events: VecDeque<DeviceWolCapabilityEvent>,
+    pending_control_state_events: VecDeque<DeviceControlStateEvent>,
     password: String,
     custom_password: bool,
     listen_addr: Option<String>,
@@ -405,6 +476,7 @@ struct AgentInner {
     backend: String,
     connected_peer: Option<String>,
     pending_approval: Option<HostApprovalPrompt>,
+    active_controllers: Vec<ActiveControllerSession>,
     device_id: Option<String>,
     signal_online: bool,
     permissions: PermissionSnapshot,
@@ -447,6 +519,7 @@ impl AgentInner {
             allow_owner_control: true,
             pending_device_events: VecDeque::new(),
             pending_device_wol_events: VecDeque::new(),
+            pending_control_state_events: VecDeque::new(),
             password,
             custom_password,
             listen_addr: None,
@@ -454,6 +527,7 @@ impl AgentInner {
             backend: String::new(),
             connected_peer: None,
             pending_approval: None,
+            active_controllers: Vec::new(),
             device_id,
             signal_online: false,
             permissions,
@@ -683,7 +757,14 @@ impl AgentInner {
     }
 
     fn try_ensure_host_state(&mut self) -> Result<Option<HostHandle>, String> {
-        self.permissions = permissions::check_permissions();
+        self.try_ensure_host_state_with_permissions(permissions::check_permissions())
+    }
+
+    fn try_ensure_host_state_with_permissions(
+        &mut self,
+        perms: permissions::PermissionSnapshot,
+    ) -> Result<Option<HostHandle>, String> {
+        self.permissions = perms;
         let owner_verifier = self.build_owner_verifier();
         let allow_remote_assist = self.effective_allow_remote_assist();
         let _ = (owner_verifier.is_some(), allow_remote_assist);
@@ -696,6 +777,7 @@ impl AgentInner {
             self.backend.clear();
             self.connected_peer = None;
             self.pending_approval = None;
+            self.active_controllers.clear();
             self.degraded_permissions = false;
             self.sync_lan_advertising();
             return Ok(old);
@@ -710,6 +792,7 @@ impl AgentInner {
             self.backend = "degraded".to_string();
             self.connected_peer = None;
             self.pending_approval = None;
+            self.active_controllers.clear();
             self.degraded_permissions = true;
             self.sync_lan_advertising();
             return Ok(old);
@@ -944,6 +1027,11 @@ impl AgentInner {
             degraded_permissions: self.degraded_permissions,
             permissions: self.permissions.clone(),
             upnp_status: self.signal.as_ref().map(|s| s.upnp_status()),
+            active_controllers: self
+                .host
+                .as_ref()
+                .map(|h| h.active_controllers())
+                .unwrap_or_else(|| self.active_controllers.clone()),
         }
     }
 
@@ -994,7 +1082,14 @@ impl AgentInner {
         self.pending_device_wol_events.push_back(ev);
     }
 
-    fn pump_events(&mut self) -> (bool, RetiredHandles) {
+    fn enqueue_control_state_event(&mut self, ev: DeviceControlStateEvent) {
+        if self.pending_control_state_events.len() >= MAX_PENDING_DEVICE_EVENTS {
+            self.pending_control_state_events.pop_front();
+        }
+        self.pending_control_state_events.push_back(ev);
+    }
+
+    fn pump_events(&mut self) -> (bool, bool, RetiredHandles) {
         self.prune_expired_p2p_port_leases(Instant::now());
         let mut changed = false;
         let mut retired_host = None;
@@ -1052,6 +1147,18 @@ impl AgentInner {
                 self.enqueue_device_wol_event(wol_ev);
             }
 
+            if revoked_reason.is_none() {
+                for (device_id, active_controllers) in sig.drain_control_state_events() {
+                    self.enqueue_control_state_event(DeviceControlStateEvent {
+                        device_id,
+                        active_controllers: active_controllers
+                            .into_iter()
+                            .map(ActiveControllerEntry::from)
+                            .collect(),
+                    });
+                }
+            }
+
             let reject_mtls = if revoked_reason.is_some() || self.host.is_none() {
                 self.build_mtls_bundle()
                     .map(|b| b.to_relay_mtls_config(None))
@@ -1097,13 +1204,15 @@ impl AgentInner {
             self.allow_owner_control = true;
             self.pending_device_events.clear();
             self.pending_device_wol_events.clear();
+            self.pending_control_state_events.clear();
             self.listen_addr = None;
             self.display_addr = None;
             self.backend.clear();
             self.connected_peer = None;
             self.pending_approval = None;
+            self.active_controllers.clear();
             self.degraded_permissions = false;
-            return (true, retired_all);
+            return (true, false, retired_all);
         }
 
         // 离线启动恢复兜底：若开机时无网且本地 access token 已过期，rc-daemon 恢复网络后会在后台静默刷新写入 auth.json；
@@ -1160,13 +1269,14 @@ impl AgentInner {
                             }
                         }
                         self.sync_lan_advertising();
-                        return (true, retired_all);
+                        return (true, false, retired_all);
                     }
                 }
             }
         }
 
         let allow_assist = self.effective_allow_remote_assist();
+        let was_controllers_empty = self.active_controllers.is_empty();
         let mut host_stopped = false;
         let mut lan_dirty = false;
         if let Some(ref host) = self.host {
@@ -1181,6 +1291,7 @@ impl AgentInner {
                         self.listen_addr = Some(listen_addr);
                         self.display_addr = Some(display_addr);
                         self.backend = backend;
+                        self.active_controllers.clear();
                         lan_dirty = true;
                     }
                     HostUpdate::ApprovalRequested(prompt) => {
@@ -1217,12 +1328,16 @@ impl AgentInner {
                             self.password = password;
                         }
                     }
+                    HostUpdate::ActiveControllersChanged { controllers } => {
+                        self.active_controllers = controllers;
+                    }
                     HostUpdate::Stopped => {
                         self.listen_addr = None;
                         self.display_addr = None;
                         self.backend.clear();
                         self.connected_peer = None;
                         self.pending_approval = None;
+                        self.active_controllers.clear();
                         host_stopped = true;
                         lan_dirty = true;
                         break;
@@ -1251,8 +1366,14 @@ impl AgentInner {
         if lan_dirty {
             self.sync_lan_advertising();
         }
+        let show_controlled_panel = should_trigger_controlled_panel(
+            self.session_type,
+            was_controllers_empty,
+            self.active_controllers.is_empty(),
+        );
         (
             changed,
+            show_controlled_panel,
             RetiredHandles {
                 host: retired_host,
                 signal: None,
@@ -1448,6 +1569,7 @@ impl AgentInner {
     #[must_use]
     fn take_all_handles(&mut self) -> RetiredHandles {
         self.p2p_port_leases.clear();
+        self.active_controllers.clear();
         if let Some(ref s) = self.signal {
             s.request_stop();
         }
@@ -1487,6 +1609,7 @@ fn main() {
     let _ = rc_client_core::codec_selector::trigger_default_hardware_caps_probe();
 
     let binary_sha256 = current_exe_sha256();
+    let app_version = Some(rc_ui::updater_macos::resolve_current_app_version());
     let session_type = detect_session_type();
     if session_type == ServiceSessionType::Aqua {
         // 在任何权限检测、WindowServer/CoreGraphics 初始化与 NSStatusItem 安装之前，
@@ -1526,6 +1649,7 @@ fn main() {
     let stop_ipc = Arc::clone(&stop_flag);
     let secret_ipc = ipc_secret.clone();
     let binary_sha_ipc = binary_sha256.clone();
+    let app_ver_ipc = app_version.clone();
     let mut ipc_server = match IpcServer::bind(
         config_paths::agent_socket_path(),
         ipc_secret.clone(),
@@ -1534,6 +1658,7 @@ fn main() {
                 pid: std::process::id(),
                 session_type,
                 binary_sha256: binary_sha_ipc.clone(),
+                app_version: app_ver_ipc.clone(),
             },
             ServiceRequest::GetSnapshot => {
                 let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1609,6 +1734,13 @@ fn main() {
                 }
                 ServiceResponse::Ok
             }
+            ServiceRequest::DisconnectControllers { session_id } => {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref host) = guard.host {
+                    let _ = host.disconnect_controller(session_id);
+                }
+                ServiceResponse::Ok
+            }
             ServiceRequest::RefreshAuthAndCerts => {
                 // 磁盘与认证恢复在无锁上下文完成，避免阻塞 AppKit 主循环或 GetSnapshot IPC。
                 let ctx = load_reloaded_context();
@@ -1673,6 +1805,40 @@ fn main() {
                     guard.pending_device_wol_events.drain(..).collect();
                 ServiceResponse::DeviceWolEvents { events }
             }
+            ServiceRequest::DrainControlStateEvents => {
+                let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                let events: Vec<DeviceControlStateEvent> =
+                    guard.pending_control_state_events.drain(..).collect();
+                ServiceResponse::ControlStateEvents { events }
+            }
+            ServiceRequest::ForceDisconnectRemoteDevice {
+                device_id,
+                controller_device_id,
+                session_id,
+            } => {
+                let sig_opt = {
+                    let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.signal.as_ref().cloned()
+                };
+                let Some(sig) = sig_opt else {
+                    return ServiceResponse::Error {
+                        message: "请先在「设置 → 网络」配置并连接服务器".to_string(),
+                    };
+                };
+                if sig.status().state != ServerConnectionState::Connected {
+                    return ServiceResponse::Error {
+                        message: "请先在「设置 → 网络」配置并连接服务器".to_string(),
+                    };
+                }
+                match sig.force_disconnect_device(
+                    &device_id,
+                    controller_device_id.as_deref(),
+                    session_id.as_deref(),
+                ) {
+                    Ok(()) => ServiceResponse::Ok,
+                    Err(message) => ServiceResponse::Error { message },
+                }
+            }
             ServiceRequest::GetWolCapableSnapshot => {
                 let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
                 let devices = guard
@@ -1718,6 +1884,7 @@ fn main() {
                 target_id,
                 timeout_ms,
                 force_relay,
+                takeover,
             } => {
                 let sig_opt = {
                     let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1735,9 +1902,9 @@ fn main() {
                 }
                 let timeout = resolve_request_connect_timeout(timeout_ms);
                 let res = if force_relay {
-                    sig.request_relay(&target_id, timeout)
+                    sig.request_relay_with_takeover(&target_id, timeout, takeover)
                 } else {
-                    sig.request_connect(&target_id, timeout)
+                    sig.request_connect_with_takeover(&target_id, timeout, takeover)
                 };
                 match res {
                     Ok(grant) => ServiceResponse::ConnectGrant(Box::new(grant)),
@@ -1772,6 +1939,11 @@ fn main() {
             | ServiceRequest::InstallVerifiedUpdate { .. } => ServiceResponse::Error {
                 message: "该请求仅由 rc-daemon 处理".to_string(),
             },
+            ServiceRequest::ExitForUpgradeTakeover | ServiceRequest::ShowControlledPanel => {
+                ServiceResponse::Error {
+                    message: "该请求仅由前台 gui.sock 处理".to_string(),
+                }
+            }
         },
     ) {
         Ok(srv) => srv,
@@ -1838,15 +2010,22 @@ fn main() {
                 stop_tick.store(true, Ordering::Release);
                 return;
             }
-            let (tray_snap, retired) = {
+            let (tray_snap, show_controlled_panel, retired) = {
                 let mut guard = agent_tick.lock().unwrap_or_else(|e| e.into_inner());
-                let (changed, retired) = guard.pump_events();
-                (changed.then(|| guard.status_bar_display()), retired)
+                let (changed, show_controlled, retired) = guard.pump_events();
+                (
+                    changed.then(|| guard.status_bar_display()),
+                    show_controlled,
+                    retired,
+                )
             };
             if !retired.is_empty() {
                 let _ = std::thread::Builder::new()
                     .name("rc-agent-retire".to_string())
                     .spawn(move || retired.stop_all(ByeReason::Normal));
+            }
+            if show_controlled_panel {
+                launch_or_show_controlled_panel();
             }
             if let Some(snap) = tray_snap {
                 metal_attach::update_status_bar(snap);
@@ -1861,7 +2040,7 @@ fn main() {
             }
             let retired = {
                 let mut guard = agent.lock().unwrap_or_else(|e| e.into_inner());
-                let (_, retired) = guard.pump_events();
+                let (_, _, retired) = guard.pump_events();
                 retired
             };
             if !retired.is_empty() {
@@ -2058,6 +2237,7 @@ mod tests {
             allow_owner_control: true,
             pending_device_events: VecDeque::new(),
             pending_device_wol_events: VecDeque::new(),
+            pending_control_state_events: VecDeque::new(),
             password: String::new(),
             custom_password: false,
             listen_addr: None,
@@ -2065,6 +2245,7 @@ mod tests {
             backend: String::new(),
             connected_peer: None,
             pending_approval: None,
+            active_controllers: Vec::new(),
             device_id: None,
             signal_online: false,
             permissions: permissions::check_permissions(),
@@ -2210,6 +2391,7 @@ mod tests {
             allow_owner_control: true,
             pending_device_events: VecDeque::new(),
             pending_device_wol_events: VecDeque::new(),
+            pending_control_state_events: VecDeque::new(),
             password: String::new(),
             custom_password: false,
             listen_addr: None,
@@ -2217,6 +2399,7 @@ mod tests {
             backend: String::new(),
             connected_peer: None,
             pending_approval: None,
+            active_controllers: Vec::new(),
             device_id: None,
             signal_online: false,
             permissions: permissions::check_permissions(),
@@ -2319,6 +2502,182 @@ mod tests {
         let _ = udp_jh.join();
         let retired = inner.take_all_handles();
         retired.stop_all(ByeReason::Normal);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn controlled_panel_triggers_only_in_aqua_empty_to_nonempty() {
+        assert!(should_trigger_controlled_panel(
+            ServiceSessionType::Aqua,
+            true,
+            false
+        ));
+        assert!(!should_trigger_controlled_panel(
+            ServiceSessionType::Aqua,
+            false,
+            false
+        ));
+        assert!(!should_trigger_controlled_panel(
+            ServiceSessionType::Aqua,
+            false,
+            true
+        ));
+        assert!(!should_trigger_controlled_panel(
+            ServiceSessionType::Aqua,
+            true,
+            true
+        ));
+        assert!(!should_trigger_controlled_panel(
+            ServiceSessionType::LoginWindow,
+            true,
+            false
+        ));
+        assert!(!should_trigger_controlled_panel(
+            ServiceSessionType::Standalone,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_logout() {
+        let base = std::env::temp_dir().join(format!(
+            "rc-agent-clear-ctrl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let certs_dir = base.join("certs");
+        let auth_path = base.join("auth.json");
+        std::fs::create_dir_all(&certs_dir).unwrap();
+
+        let server_cfg = ServerConfig {
+            enabled: true,
+            server_host: "127.0.0.1".to_string(),
+            signal_port: 21116,
+            relay_port: 21117,
+            use_https: false,
+            ..ServerConfig::default()
+        };
+        let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).unwrap());
+        let auth = Arc::new(AuthSessionManager::new(
+            server_cfg.clone(),
+            auth_path,
+            cert_mgr,
+        ));
+        let future_exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            + 3600;
+        auth.apply_external_session(rc_ui::auth_client::StoredAuthSession {
+            user_id: "00000000-0000-0000-0000-000000000002".to_string(),
+            email: "agent-ctrl@example.com".to_string(),
+            display_name: "Agent".to_string(),
+            role: "user".to_string(),
+            must_change_password: false,
+            access_token: "tok-agent".to_string(),
+            refresh_token: "ref-agent".to_string(),
+            access_expires_at_unix_sec: future_exp,
+            server_host: "127.0.0.1".to_string(),
+            api_port: 21118,
+        });
+
+        let sample = ActiveControllerSession {
+            session_id: "sess-tcc-1".to_string(),
+            controller_device_id: "604928235".to_string(),
+            controller_device_name: "MacBook Pro".to_string(),
+            controller_os: "macos".to_string(),
+            is_owner: true,
+            mode: "remote_control".to_string(),
+            connected_at_ms: 1_760_000_000_000,
+        };
+
+        let host1 = HostHandle::spawn(UiHostConfig {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            prefer_hardware: false,
+            require_approval: false,
+            signal_client: None,
+            ..UiHostConfig::default()
+        })
+        .expect("spawn test host 1");
+
+        let mut inner = AgentInner {
+            session_type: ServiceSessionType::Aqua,
+            ipc_secret: "secret".to_string(),
+            server_cfg,
+            prefs: AppPrefs::default(),
+            auth: Arc::new(RwLock::new(auth)),
+            signal: None,
+            lan: None,
+            host: Some(host1),
+            allow_owner_control: true,
+            pending_device_events: VecDeque::new(),
+            pending_device_wol_events: VecDeque::new(),
+            pending_control_state_events: VecDeque::new(),
+            password: String::new(),
+            custom_password: false,
+            listen_addr: None,
+            display_addr: None,
+            backend: String::new(),
+            connected_peer: None,
+            pending_approval: None,
+            active_controllers: vec![sample.clone()],
+            device_id: None,
+            signal_online: false,
+            permissions: permissions::PermissionSnapshot::from_flags(true, true, true, true, None),
+            degraded_permissions: false,
+            last_offline_disk_check: std::time::Instant::now(),
+            p2p_port_leases: HashMap::new(),
+            next_p2p_lease_id: 1,
+            signal_sync_log: None,
+        };
+
+        assert!(inner.is_authenticated());
+
+        // 1) Aqua 下 TCC 权限被撤销 -> 进入 degraded_permissions 分支停止 host，必须同步清空 active_controllers。
+        let missing_tcc =
+            permissions::PermissionSnapshot::from_flags(true, false, false, false, None);
+        let retired1 = inner
+            .try_ensure_host_state_with_permissions(missing_tcc)
+            .expect("degraded branch succeeds");
+        assert!(retired1.is_some());
+        if let Some(mut h) = retired1 {
+            h.stop();
+        }
+        assert!(inner.host.is_none());
+        assert!(inner.degraded_permissions);
+        assert!(inner.active_controllers.is_empty());
+        assert!(inner.snapshot().active_controllers.is_empty());
+
+        // 2) 未登录 (!want_host) 分支停止 host 时，同样必须清空 active_controllers。
+        let host2 = HostHandle::spawn(UiHostConfig {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            prefer_hardware: false,
+            require_approval: false,
+            signal_client: None,
+            ..UiHostConfig::default()
+        })
+        .expect("spawn test host 2");
+        inner.host = Some(host2);
+        inner.active_controllers = vec![sample];
+        inner.current_auth().wipe_local_credentials();
+
+        let granted_tcc = permissions::PermissionSnapshot::from_flags(true, true, true, true, None);
+        let retired2 = inner
+            .try_ensure_host_state_with_permissions(granted_tcc)
+            .expect("!want_host branch succeeds");
+        assert!(retired2.is_some());
+        if let Some(mut h) = retired2 {
+            h.stop();
+        }
+        assert!(inner.host.is_none());
+        assert!(!inner.degraded_permissions);
+        assert!(inner.active_controllers.is_empty());
+        assert!(inner.snapshot().active_controllers.is_empty());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

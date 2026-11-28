@@ -17,12 +17,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use rc_ui::app_prefs::{self, AppPrefs, ConnectionMode};
 use rc_ui::auth_client::{self, AuthMaintainerHandle, AuthSessionManager};
 use rc_ui::cert_manager::{self, CertManager};
-use rc_ui::host_bridge::{self, HostApprovalPrompt, HostHandle, HostUpdate};
+use rc_ui::host_bridge::{
+    self, ActiveControllerSession, HostApprovalPrompt, HostHandle, HostUpdate,
+};
+use rc_ui::input_bridge::UiInputEvent;
 use rc_ui::lan_discovery::{self, LanDiscoveryHandle};
 use rc_ui::metal_attach::Frame;
 use rc_ui::server_config::{self, ServerConfig, ServerStatusSnapshot};
 use rc_ui::service_ipc::AgentSnapshot;
-use rc_ui::session_bridge::{LayerLease, SessionHandle, SessionUpdate};
+use rc_ui::session_bridge::{LayerLease, SessionHandle, SessionInputHandle, SessionUpdate};
 use rc_ui::signal_client::SignalClientHandle;
 use rc_ui::ui_error::UiError;
 
@@ -345,6 +348,8 @@ pub struct ActiveSession<H = SessionHandle> {
     pub last_stage_frame: Option<Frame>,
     /// 握手裁定的远端视频分辨率 `(width, height)`；用于 aspect-fit 视口与指针归一化对齐。
     pub video_size: Option<(u32, u32)>,
+    /// 无锁打包的远端视频分辨率 `(width << 32) | height`，供输入快路径读取。
+    pub video_size_packed: Arc<AtomicU64>,
     /// 当前活动会话是否已触发过 W4 持久化端口映射自动恢复。
     pub portmaps_restored: bool,
     /// 最近一次收到的被控端锁屏与采集挂起状态 `(locked, capture_suspended)`（供晚挂载 S1 窗口同步）。
@@ -375,6 +380,7 @@ impl<H> ActiveSession<H> {
             layer_state: LayerAttachment::None,
             last_stage_frame: None,
             video_size: None,
+            video_size_packed: Arc::new(AtomicU64::new(0)),
             portmaps_restored: false,
             host_screen_state: None,
             terminal_lock_state: TerminalLockStateSnapshot::default(),
@@ -453,6 +459,8 @@ impl<H> ActiveSession<H> {
     pub fn set_video_size(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.video_size = Some((width, height));
+            self.video_size_packed
+                .store(pack_video_size(width, height), Ordering::Release);
         }
     }
 
@@ -463,6 +471,14 @@ impl<H> ActiveSession<H> {
             Some((vw, vh)) if vw > 0 && vh > 0 => stage.fit_aspect(vw, vh),
             _ => stage,
         }
+    }
+
+    /// 计算传给 `SessionCommand::StageRect`（进而设置 `CAMetalLayer.drawableSize`）的上界裁剪尺寸：
+    /// 当窗口物理分辨率超过远端视频分辨率时按视频宽高钳制，避免 Retina 屏按 2x 放大低清远端纹理（4x GPU 填充开销）。
+    pub fn capped_stage_rect_size(&self, effective: Frame) -> (u32, u32) {
+        let phys_w = effective.width.round() as u32;
+        let phys_h = effective.height.round() as u32;
+        cap_drawable_size_to_video(phys_w, phys_h, self.video_size)
     }
 
     /// 在收到 `Negotiated` 且持有硬件 `LayerLease` 时进入 `Attaching` 态，返回主线程挂载参数。
@@ -544,8 +560,78 @@ pub fn complete_attach_on_main_thread<H>(
     CompleteAttachOutcome::MustDetachNow
 }
 
+/// 将 `drawableSize` 上限钳制到远端视频源分辨率，保持长宽比。
+///
+/// Cocoa `NSView.frame` 仍使用 `effective` 逻辑/物理视口（由 `CAMetalLayer` 合成拉伸填充视口），
+/// 仅 `MetalRenderer::resize` 所需的底层 `drawableSize` 不需要超过源视频像素数。
+pub fn cap_drawable_size_to_video(
+    width: u32,
+    height: u32,
+    video_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let Some((vw, vh)) = video_size else {
+        return (width, height);
+    };
+    if vw == 0 || vh == 0 || (width <= vw && height <= vh) {
+        return (width, height);
+    }
+    let scale = (f64::from(vw) / f64::from(width)).min(f64::from(vh) / f64::from(height));
+    let capped_w = (f64::from(width) * scale).round().max(1.0) as u32;
+    let capped_h = (f64::from(height) * scale).round().max(1.0) as u32;
+    (capped_w.min(vw), capped_h.min(vh))
+}
+
+#[inline]
+pub fn pack_video_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+#[inline]
+pub fn unpack_video_size(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 {
+        return None;
+    }
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// 独立于 `AppState::session` 的高频键鼠输入快路径目标句柄（供 `send_input_event` 无锁/低锁直达队列）。
+#[derive(Clone)]
+pub struct ActiveInputTarget {
+    /// 对应活动会话代际号 `ActiveSession::id`。
+    pub sid: u64,
+    /// 轻量可克隆会话输入句柄（内部直接推入 `BoundedInputQueue` 并按需唤醒发送传输）。
+    pub input: SessionInputHandle,
+    /// 无锁打包的远端视频分辨率 `(width << 32) | height`。
+    pub video_size_packed: Arc<AtomicU64>,
+}
+
+impl ActiveInputTarget {
+    /// 读取最新远端视频分辨率。
+    #[inline]
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        unpack_video_size(self.video_size_packed.load(Ordering::Acquire))
+    }
+}
+
+impl ActiveSession<SessionHandle> {
+    /// 提取用于高频键鼠输入的轻量目标句柄（脱离 `AppState::session` 锁）。
+    pub fn input_target(&self) -> ActiveInputTarget {
+        ActiveInputTarget {
+            sid: self.id,
+            input: self.handle.input_handle(),
+            video_size_packed: Arc::clone(&self.video_size_packed),
+        }
+    }
+}
+
 /// 处理 `stage_rect`：更新 `last_stage_frame`、按视频宽高比算出等比居中视口并转发会话命令，
 /// 在已确认挂载时返回 `(sid, LayerLease, effective_frame)` 供主线程安全同步 `CALayer` frame。
+#[cfg(test)]
 pub fn prepare_stage_rect<H>(
     slot: &Mutex<Option<ActiveSession<H>>>,
     frame: Frame,
@@ -559,6 +645,27 @@ pub fn prepare_stage_rect<H>(
     active.last_stage_frame = Some(frame);
     let effective = active.effective_layer_frame(frame);
     send_stage_rect(&active.handle, effective);
+    active
+        .layer_state
+        .attached_lease()
+        .map(|lease| (active.id, lease, effective))
+}
+
+/// 与 [`prepare_stage_rect`] 语义相同，但回调直接接收按远端视频分辨率钳制后的 `(cap_w, cap_h)` 供 `SessionCommand::StageRect` 使用。
+pub fn prepare_stage_rect_capped<H>(
+    slot: &Mutex<Option<ActiveSession<H>>>,
+    frame: Frame,
+    send_stage_rect: impl FnOnce(&H, u32, u32),
+) -> Option<(u64, LayerLease, Frame)> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard.as_mut()?;
+    if active.disconnecting {
+        return None;
+    }
+    active.last_stage_frame = Some(frame);
+    let effective = active.effective_layer_frame(frame);
+    let (cap_w, cap_h) = active.capped_stage_rect_size(effective);
+    send_stage_rect(&active.handle, cap_w, cap_h);
     active
         .layer_state
         .attached_lease()
@@ -786,6 +893,8 @@ pub struct HostRuntime {
     pub connected_peer: Option<String>,
     /// 当前待机主审批的连接请求。
     pub pending_approval: Option<HostApprovalPrompt>,
+    /// 当前正在控制本机的活跃控制端会话摘要列表。
+    pub active_controllers: Vec<ActiveControllerSession>,
 }
 
 impl HostRuntime {
@@ -802,6 +911,7 @@ impl HostRuntime {
             backend: String::new(),
             connected_peer: None,
             pending_approval: None,
+            active_controllers: Vec::new(),
         }
     }
 
@@ -844,6 +954,7 @@ impl HostRuntime {
                 self.backend = backend.clone();
                 self.connected_peer = None;
                 self.pending_approval = None;
+                self.active_controllers.clear();
                 false
             }
             HostUpdate::ApprovalRequested(prompt) => {
@@ -886,12 +997,17 @@ impl HostRuntime {
                 }
                 false
             }
+            HostUpdate::ActiveControllersChanged { controllers } => {
+                self.active_controllers = controllers.clone();
+                false
+            }
             HostUpdate::Stopped => {
                 self.allow_remote_assist = false;
                 self.listen_addr = None;
                 self.display_addr = None;
                 self.connected_peer = None;
                 self.pending_approval = None;
+                self.active_controllers.clear();
                 self.backend.clear();
                 true
             }
@@ -1032,6 +1148,12 @@ pub struct GateStatusSnapshot {
 pub struct AppState {
     /// 当前唯一活动会话。
     pub session: Mutex<Option<ActiveSession>>,
+    /// 高频键鼠输入快路径目标（与 `AppState::session`、`prefs`、`server`、`auth` 锁解耦）。
+    pub active_input: Mutex<Option<ActiveInputTarget>>,
+    /// `prefs.client_lock_enabled` 的无锁镜像，供输入快路径零锁校验安全锁定状态。
+    pub client_locked: AtomicBool,
+    /// `gate_state() == Authenticated` 的无锁镜像，供输入快路径避免每次鼠标移动争用 `server`/`auth` 锁。
+    pub input_gate_ok: AtomicBool,
     /// 最近一次会话状态更新快照，附带会话代际号 `sid`（Review M8 + U-H2 / U-H3：
     /// 锁序恒为 `session -> last_session_update`，防旧会话快照串台或泄露过期 `Ended`）。
     pub last_session_update: Mutex<Option<(u64, SessionUpdate)>>,
@@ -1068,6 +1190,10 @@ pub struct AppState {
     pub service_transition_lock: Mutex<()>,
     /// 用户是否主动触发「整体退出 / 彻底退出」（为 `true` 时关闭主窗口不再隐藏到菜单栏）。
     pub quitting: AtomicBool,
+    /// 主窗口当前是否因点击关闭按钮而处于隐藏到托盘/菜单栏状态（区别于最小化到 Dock）。
+    pub main_hidden_to_tray: AtomicBool,
+    /// 当前是否由 `--controlled-panel` 轻量拉起且主窗口尚未被用户主动打开（远控全断开后自动退出收口）。
+    pub controlled_panel_only: AtomicBool,
     /// 前台 GUI 单实例唤醒用 `gui.sock` IPC 服务句柄（供 `rc-host-agent` 直接唤起已运行主窗口）。
     pub gui_ipc: Mutex<Option<rc_ui::service_ipc::IpcServer>>,
     /// macOS 系统快捷键主动拦截器（开启「发送系统快捷键到被控端」且 S1 窗口获焦时生效）。
@@ -1201,8 +1327,16 @@ impl AppState {
             auth_path,
             cert_mgr,
         ));
+        let initial_locked = initial_prefs.client_lock_enabled;
+        let initial_gate_ok = initial_server_cfg.is_configured()
+            && auth
+                .current_session()
+                .is_some_and(|sess| !sess.must_change_password);
         Self {
             session: Mutex::new(None),
+            active_input: Mutex::new(None),
+            client_locked: AtomicBool::new(initial_locked),
+            input_gate_ok: AtomicBool::new(initial_gate_ok),
             last_session_update: Mutex::new(None),
             last_terminal_error: Mutex::new(None),
             session_open_epoch: AtomicU64::new(0),
@@ -1220,6 +1354,8 @@ impl AppState {
             service_proxy_active: AtomicBool::new(false),
             service_transition_lock: Mutex::new(()),
             quitting: AtomicBool::new(false),
+            main_hidden_to_tray: AtomicBool::new(false),
+            controlled_panel_only: AtomicBool::new(false),
             gui_ipc: Mutex::new(None),
             #[cfg(target_os = "macos")]
             shortcut_tap: Mutex::new(None),
@@ -1283,6 +1419,36 @@ impl AppState {
         self.quitting.store(true, Ordering::Release);
     }
 
+    /// 判断主窗口当前是否处于点击红叉后隐藏到托盘/菜单栏的状态。
+    pub fn is_main_hidden_to_tray(&self) -> bool {
+        self.main_hidden_to_tray.load(Ordering::Acquire)
+    }
+
+    /// 更新主窗口「隐藏到托盘/菜单栏」状态标记。
+    pub fn set_main_hidden_to_tray(&self, hidden: bool) {
+        self.main_hidden_to_tray.store(hidden, Ordering::Release);
+    }
+
+    /// 判断当前是否为仅展示「本机被控中」悬浮窗的轻量前台进程模式。
+    pub fn is_controlled_panel_only(&self) -> bool {
+        self.controlled_panel_only.load(Ordering::Acquire)
+    }
+
+    /// 设置或清除「仅展示被控状态浮窗」轻量前台模式标志。
+    pub fn set_controlled_panel_only(&self, only: bool) {
+        self.controlled_panel_only.store(only, Ordering::Release);
+    }
+
+    /// 判断当前是否存在活跃出站远控会话（已建立、协商中或自动重连中）。
+    pub fn has_outbound_session_activity(&self) -> bool {
+        let has_session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        has_session || self.is_connecting_current_epoch() || self.is_auto_reconnect_active()
+    }
+
     /// 切换用户态/系统托管模式后，同步将认证存储、证书目录、服务器配置与偏好切换至当前激活目录。
     pub fn rebind_storage_to_active_paths(&self) {
         let cfg_dir_cfg = server_config::load_from_path(&server_config::default_config_path());
@@ -1317,7 +1483,9 @@ impl AppState {
             rc_ui::proxy::set_global_proxy_config(loaded_prefs.proxy.clone());
             let custom_pw = loaded_prefs.custom_host_password.clone();
             let allow_assist = loaded_prefs.allow_remote_assist;
+            let locked = loaded_prefs.client_lock_enabled;
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded_prefs;
+            self.client_locked.store(locked, Ordering::Release);
             let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
             if host.handle.is_none() {
                 host.allow_remote_assist = allow_assist;
@@ -1329,6 +1497,64 @@ impl AppState {
                 }
             }
         }
+        self.sync_input_gates();
+    }
+
+    /// 设置当前高频输入快路径目标。
+    pub fn set_active_input(&self, target: ActiveInputTarget) {
+        *self.active_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+    }
+
+    /// 清空高频输入快路径目标。
+    pub fn clear_active_input(&self) {
+        *self.active_input.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 若当前输入快路径目标仍绑定指定会话 `sid`，则原子清空（避免误伤新建会话）。
+    pub fn clear_active_input_if_sid(&self, sid: u64) {
+        let mut guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|t| t.sid == sid) {
+            *guard = None;
+        }
+    }
+
+    /// 同步刷新无锁输入门禁镜像原子位（从状态切换边界与后台同步线程调用，绝不在鼠标热路径调用）。
+    pub fn sync_input_gates(&self) {
+        let locked = self
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client_lock_enabled;
+        self.client_locked.store(locked, Ordering::Release);
+        let authed = self.gate_state() == AppGateState::Authenticated;
+        self.input_gate_ok.store(authed, Ordering::Release);
+    }
+
+    /// 高频键鼠输入快路径：
+    /// 1) 原子检查 `client_locked` 与 `input_gate_ok`（零 `prefs`/`server`/`auth` 锁争用；仅在门禁未就绪时回退慢路径给出准确报错）；
+    /// 2) 仅短持独立 `active_input` 锁克隆 [`ActiveInputTarget`] 并立即放锁（与 `AppState::session` 彻底解耦）；
+    /// 3) 直接投递至 [`SessionInputHandle`] 并按需计数未收录键码。
+    pub fn send_input_fast(&self, ev: &UiInputEvent) -> Result<(), String> {
+        if self.client_locked.load(Ordering::Acquire) {
+            return Err("客户端已锁定，请先输入安全密码解锁".to_string());
+        }
+        if !self.input_gate_ok.load(Ordering::Acquire) {
+            self.require_unlocked()?;
+            self.require_authenticated()?;
+            self.input_gate_ok.store(true, Ordering::Release);
+        }
+        let target = {
+            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let unmapped_key = target.input.send_ui_input(ev, target.video_size());
+        if unmapped_key {
+            let _ = self.record_dropped_key();
+        }
+        Ok(())
     }
 
     /// 计算当前门禁阶段。
@@ -2453,5 +2679,65 @@ mod tests {
                 .retry_after_secs,
             0
         );
+    }
+
+    #[test]
+    fn cap_drawable_size_to_video_caps_hi_dpi_stage_rect_to_video_resolution() {
+        // Retina 2x 物理容器 (3024x1890) 渲染 1920x1080 等比视口（16:9 fit => 3024x1701）
+        // 必须上限钳制至远端源分辨率 (1920, 1080)，避免 2.48x~4x 浪费 GPU 填充。
+        assert_eq!(
+            cap_drawable_size_to_video(3024, 1701, Some((1920, 1080))),
+            (1920, 1080)
+        );
+        // 窗口小于视频源分辨率时不放大（保持实际物理像素尺寸）。
+        assert_eq!(
+            cap_drawable_size_to_video(1280, 720, Some((1920, 1080))),
+            (1280, 720)
+        );
+        // 未协商视频尺寸时原样透传。
+        assert_eq!(cap_drawable_size_to_video(2560, 1440, None), (2560, 1440));
+    }
+
+    #[test]
+    fn send_input_fast_dispatches_without_blocking_on_session_prefs_or_server_locks() {
+        let state = AppState::new_for_test();
+        state.client_locked.store(false, Ordering::Release);
+        state.input_gate_ok.store(true, Ordering::Release);
+
+        let handle = SessionHandle::spawn(rc_ui::session_bridge::UiSessionConfig {
+            connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+            tools_only: true,
+            ..Default::default()
+        });
+        let active = ActiveSession::new(77, handle, false);
+        state.set_active_input(active.input_target());
+        active.handle.set_watch_only(true);
+        drop(active);
+
+        // 模拟其他后台线程/IPC 正在长期占用 session、prefs、server 三把锁：
+        // send_input_fast 仍必须在零阻塞下完成门禁检查与分发。
+        let _sess_g = state.session.lock().unwrap();
+        let _prefs_g = state.prefs.lock().unwrap();
+        let _srv_g = state.server.lock().unwrap();
+
+        let res = state.send_input_fast(&UiInputEvent::MouseMove {
+            x: 100.0,
+            y: 100.0,
+            stage_w: 800.0,
+            stage_h: 600.0,
+        });
+        assert!(res.is_ok());
+
+        // 锁定时原子快路径立即拦截，不回落慢路径触碰 prefs 锁。
+        state.client_locked.store(true, Ordering::Release);
+        let locked_err = state
+            .send_input_fast(&UiInputEvent::MouseMove {
+                x: 10.0,
+                y: 10.0,
+                stage_w: 800.0,
+                stage_h: 600.0,
+            })
+            .expect_err("client_locked=true 必须拒收输入");
+        assert!(locked_err.contains("已锁定"));
     }
 }

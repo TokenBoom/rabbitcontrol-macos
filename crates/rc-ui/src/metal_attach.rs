@@ -346,9 +346,6 @@ std::thread_local! {
     static HOST_VIEWS: std::cell::RefCell<
         std::collections::HashMap<usize, objc2::rc::Retained<objc2::runtime::AnyObject>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
-    static DISPLAY_LINKS: std::cell::RefCell<
-        std::collections::HashMap<usize, DisplayLinkEntry>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
     // MSRV 1.75 尚不支持 `const { ... }` 内联常量语法。
     #[allow(clippy::missing_const_for_thread_local)]
     static DOCK_TARGETS: std::cell::RefCell<
@@ -356,155 +353,13 @@ std::thread_local! {
     > = std::cell::RefCell::new(Vec::new());
 }
 
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct CaFrameRateRange {
-    minimum: f32,
-    maximum: f32,
-    preferred: f32,
-}
-
-// SAFETY: 布局与 QuartzCore `CAFrameRateRange`（三个 `float` 字段）及 ObjC `@encode(CAFrameRateRange)` 严格一致。
-#[cfg(target_os = "macos")]
-unsafe impl objc2::Encode for CaFrameRateRange {
-    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
-        "CAFrameRateRange",
-        &[
-            <f32 as objc2::Encode>::ENCODING,
-            <f32 as objc2::Encode>::ENCODING,
-            <f32 as objc2::Encode>::ENCODING,
-        ],
-    );
-}
-
-#[cfg(target_os = "macos")]
-objc2::define_class!(
-    // SAFETY:
-    // - 父类 `NSObject` 无额外子类化约束；
-    // - `#[thread_kind = MainThreadOnly]` 将该 ObjC 类的分配与回调限定在主线程；
-    // - 无自定义 ivars，不涉及跨线程共享或 Drop 副作用。
-    #[unsafe(super(objc2::runtime::NSObject))]
-    #[thread_kind = objc2::MainThreadOnly]
-    struct DisplayLinkTarget;
-
-    impl DisplayLinkTarget {
-        #[unsafe(method(onDisplayLink:))]
-        fn on_display_link(&self, _link: Option<&objc2::runtime::AnyObject>) {}
-    }
-);
-
-#[cfg(target_os = "macos")]
-impl DisplayLinkTarget {
-    fn new(mtm: objc2::MainThreadMarker) -> objc2::rc::Retained<Self> {
-        use objc2::{msg_send, MainThreadOnly};
-
-        let this = Self::alloc(mtm).set_ivars(());
-        // SAFETY: `this` 为刚分配并初始化 ivars 的 `DisplayLinkTarget`，向父类 `NSObject` 发送 `init` 返回 +1 强引用。
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
-#[cfg(target_os = "macos")]
-struct DisplayLinkEntry {
-    link: objc2::rc::Retained<objc2::runtime::AnyObject>,
-    _target: objc2::rc::Retained<DisplayLinkTarget>,
-}
-
-/// 在 macOS 14+ 窗口上绑定 ProMotion 120Hz `CADisplayLink` 提示系统拉高合成刷新率。
-///
-/// # Safety
-/// 必须在 macOS 主线程调用，且 `ns_win` 为存活的 `NSWindow` 指针。
-#[cfg(target_os = "macos")]
-unsafe fn attach_display_link_for_layer(
-    mtm: objc2::MainThreadMarker,
-    ns_win: *mut objc2::runtime::AnyObject,
-    layer_key: usize,
-) {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::{msg_send, sel};
-
-    if ns_win.is_null() {
-        return;
-    }
-
-    #[link(name = "Foundation", kind = "framework")]
-    extern "C" {
-        static NSRunLoopCommonModes: *const AnyObject;
-    }
-
-    // SAFETY: 主线程检测 macOS 14+ `-[NSWindow displayLinkWithTarget:selector:]` 后创建 `CADisplayLink`，
-    // 设置 `preferredFrameRateRange = {60.0, 120.0, 120.0}` 并注册到 `NSRunLoop.mainRunLoop`；
-    // 强引用与目标一起保存在主线程 `DISPLAY_LINKS` 表中，并在 `remove_host_view_for_layer` 时成对 `invalidate`。
-    unsafe {
-        let responds_dl: bool = msg_send![
-            ns_win,
-            respondsToSelector: sel!(displayLinkWithTarget:selector:)
-        ];
-        if !responds_dl {
-            return;
-        }
-        let target = DisplayLinkTarget::new(mtm);
-        let link: Option<Retained<AnyObject>> = msg_send![
-            ns_win,
-            displayLinkWithTarget: &*target,
-            selector: sel!(onDisplayLink:)
-        ];
-        let Some(link) = link else {
-            return;
-        };
-        let responds_range: bool = msg_send![
-            &*link,
-            respondsToSelector: sel!(setPreferredFrameRateRange:)
-        ];
-        if responds_range {
-            let range = CaFrameRateRange {
-                minimum: 60.0,
-                maximum: 120.0,
-                preferred: 120.0,
-            };
-            let _: () = msg_send![&*link, setPreferredFrameRateRange: range];
-        }
-        if let Some(ns_run_loop_cls) = AnyClass::get(cstr!("NSRunLoop")) {
-            let main_run_loop: *mut AnyObject = msg_send![ns_run_loop_cls, mainRunLoop];
-            let common_modes = NSRunLoopCommonModes;
-            if !main_run_loop.is_null() && !common_modes.is_null() {
-                let _: () = msg_send![
-                    &*link,
-                    addToRunLoop: main_run_loop,
-                    forMode: common_modes
-                ];
-            }
-        }
-        DISPLAY_LINKS.with(|map| {
-            map.borrow_mut().insert(
-                layer_key,
-                DisplayLinkEntry {
-                    link,
-                    _target: target,
-                },
-            );
-        });
-    }
-}
-
-/// 清理并摘除先前为该 `CAMetalLayer` 创建的宿主 `NSView` 与 `CADisplayLink`（须在 macOS 主线程调用）。
+/// 清理并摘除先前为该 `CAMetalLayer` 创建的宿主 `NSView`（须在 macOS 主线程调用）。
 ///
 /// # Safety
 /// 必须在 macOS 主线程调用（调用方已通过 `MainThreadMarker::new()` 校验）。
 #[cfg(target_os = "macos")]
 unsafe fn remove_host_view_for_layer(layer_key: usize) {
     use objc2::msg_send;
-
-    let removed_link = DISPLAY_LINKS.with(|map| map.borrow_mut().remove(&layer_key));
-    if let Some(entry) = removed_link {
-        // SAFETY: `entry.link` 为此前在主线程注册到 `NSRunLoop.mainRunLoop` 的存活 `CADisplayLink`；
-        // 先调用 `invalidate` 解绑 RunLoop 与 target，再随 `Retained` 释放。
-        unsafe {
-            let _: () = msg_send![&*entry.link, invalidate];
-        }
-    }
 
     let removed = HOST_VIEWS.with(|map| map.borrow_mut().remove(&layer_key));
     if let Some(metal_view) = removed {
@@ -547,7 +402,7 @@ pub unsafe fn attach_layer(
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_quartz_core::CALayer;
 
-    let Some(mtm) = MainThreadMarker::new() else {
+    if MainThreadMarker::new().is_none() {
         return Err("metal_attach::attach_layer 必须在主线程调用".to_string());
     };
     if ns_view.is_null() {
@@ -663,8 +518,6 @@ pub unsafe fn attach_layer(
         HOST_VIEWS.with(|map| {
             map.borrow_mut().insert(layer_key, metal_view);
         });
-
-        attach_display_link_for_layer(mtm, ns_win, layer_key);
     }
 
     Ok(())

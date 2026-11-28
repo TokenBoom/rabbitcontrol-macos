@@ -154,10 +154,11 @@ pub fn read_app_bundle_version(app_path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 解析当前运行进程所属应用包的真实语义版本号（`Info.plist` → `RC_APP_VERSION` → `CARGO_PKG_VERSION`）。
-pub fn resolve_current_app_version() -> String {
-    let plist_ver = std::env::current_exe()
-        .ok()
+static CURRENT_APP_VERSION: OnceLock<String> = OnceLock::new();
+
+/// 从指定可执行文件路径旁的 `../Info.plist` 读取并回退解析版本号（无缓存，供启动期采样及单测使用）。
+pub fn resolve_app_version_for_exe(exe_path: Option<&Path>) -> String {
+    let plist_ver = exe_path
         .and_then(|exe| {
             exe.parent()?
                 .parent()
@@ -171,18 +172,22 @@ pub fn resolve_current_app_version() -> String {
     if let Some(v) = plist_ver {
         return v;
     }
-    let compile_v = env!("RC_APP_VERSION")
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .trim();
-    if !compile_v.is_empty() {
-        return compile_v.to_string();
-    }
-    env!("CARGO_PKG_VERSION")
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .trim()
-        .to_string()
+    compiled_app_version()
+}
+
+fn resolve_cached_app_version_in<F>(slot: &OnceLock<String>, resolve_exe: F) -> String
+where
+    F: FnOnce() -> Option<PathBuf>,
+{
+    slot.get_or_init(|| resolve_app_version_for_exe(resolve_exe().as_deref()))
+        .clone()
+}
+
+/// 返回当前运行进程在启动期首次解析并固定缓存的真实语义版本号（`Info.plist` → `RC_APP_VERSION` → `CARGO_PKG_VERSION`）。
+///
+/// 进程生命周期内仅采样一次，避免 `.app` 热替换后旧进程错读磁盘新版 `Info.plist`。
+pub fn resolve_current_app_version() -> String {
+    resolve_cached_app_version_in(&CURRENT_APP_VERSION, || std::env::current_exe().ok())
 }
 
 /// 返回规范化 CPU 架构（`"arm64"` / `"x86_64"`）。
@@ -1481,6 +1486,55 @@ fn install_verified_dmg_via_osascript(
     Ok(())
 }
 
+/// 定位目标 `.app` Bundle 内的前台 GUI 主二进制路径（优先 `RabbitControl`，开发期回退 `rc-ui`）。
+pub fn resolve_gui_binary_in_bundle(target_app_path: &Path) -> Option<PathBuf> {
+    let macos_dir = target_app_path.join("Contents/MacOS");
+    for name in ["RabbitControl", "rc-ui"] {
+        let candidate = macos_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 探测运行中的前台 `gui.sock`，若其启动指纹与磁盘新版 GUI 不一致则下发 `RestartForUpgrade`。
+///
+/// - 若 `gui.sock` 不存在、未运行或指纹已一致，则静默返回 `false`。
+/// - 若已向旧前台下发升级重启通知（含返回 `Ok` / `active_session_busy` / 退出断连），返回 `true`。
+pub fn notify_gui_restart_if_outdated(
+    gui_sock: &Path,
+    secret_path: &Path,
+    disk_gui_sha: Option<&str>,
+) -> bool {
+    let Some(disk_sha) = disk_gui_sha.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if !gui_sock.exists() {
+        return false;
+    }
+    let Ok(ServiceResponse::Pong { binary_sha256, .. }) = IpcClient::call(
+        gui_sock,
+        secret_path,
+        ServiceRequest::Ping,
+        Duration::from_millis(350),
+    ) else {
+        return false;
+    };
+
+    if !service_manager::needs_binary_upgrade(binary_sha256.as_deref(), disk_sha) {
+        return false;
+    }
+
+    let _ = IpcClient::call(
+        gui_sock,
+        secret_path,
+        ServiceRequest::RestartForUpgrade,
+        Duration::from_secs(2),
+    );
+    true
+}
+
 /// 异步触发升级后重启（先短暂等待 650ms，确保 `UpdateStatus(Restarting)` 线帧送达控制端或 UI）。
 fn schedule_post_install_restart(
     target_app_path: PathBuf,
@@ -1505,6 +1559,42 @@ fn schedule_post_install_restart(
                         Duration::from_secs(2),
                     );
                 }
+                if is_remote_headless {
+                    let gui_sock = config_paths::gui_socket_path();
+                    let disk_gui_sha = resolve_gui_binary_in_bundle(&target_app_path)
+                        .and_then(|p| crate::service_ipc::compute_file_sha256(&p));
+                    if is_running_as_host_agent() {
+                        // 在 rc-host-agent 进程内先通知 gui.sock 收口旧前台，再令自身退出重起，防止自我退出打断 IPC。
+                        let _ = notify_gui_restart_if_outdated(
+                            &gui_sock,
+                            &secret_path,
+                            disk_gui_sha.as_deref(),
+                        );
+                        if agent_sock.exists() {
+                            let _ = IpcClient::call(
+                                &agent_sock,
+                                &secret_path,
+                                ServiceRequest::RestartForUpgrade,
+                                Duration::from_secs(2),
+                            );
+                        }
+                    } else {
+                        if agent_sock.exists() {
+                            let _ = IpcClient::call(
+                                &agent_sock,
+                                &secret_path,
+                                ServiceRequest::RestartForUpgrade,
+                                Duration::from_secs(2),
+                            );
+                        }
+                        let _ = notify_gui_restart_if_outdated(
+                            &gui_sock,
+                            &secret_path,
+                            disk_gui_sha.as_deref(),
+                        );
+                    }
+                    return;
+                }
                 if agent_sock.exists() {
                     let _ = IpcClient::call(
                         &agent_sock,
@@ -1513,17 +1603,24 @@ fn schedule_post_install_restart(
                         Duration::from_secs(2),
                     );
                 }
-                if !is_remote_headless {
-                    spawn_detached_relaunch(&target_app_path);
-                    std::process::exit(0);
-                }
-                return;
+                spawn_detached_relaunch(&target_app_path);
+                std::process::exit(0);
             }
 
-            // 若由 rc-host-agent 直接执行（daemon.sock 异常缺席），只重启 agent 自身，绝不弹出前台 GUI 窗口。
+            // 若由 rc-host-agent 直接执行（daemon.sock 异常缺席），先收口旧前台 GUI（如有），再重启 agent 自身。
             if is_running_as_host_agent() {
                 let secret_path = config_paths::ipc_secret_path();
                 let agent_sock = config_paths::agent_socket_path();
+                if is_remote_headless {
+                    let gui_sock = config_paths::gui_socket_path();
+                    let disk_gui_sha = resolve_gui_binary_in_bundle(&target_app_path)
+                        .and_then(|p| crate::service_ipc::compute_file_sha256(&p));
+                    let _ = notify_gui_restart_if_outdated(
+                        &gui_sock,
+                        &secret_path,
+                        disk_gui_sha.as_deref(),
+                    );
+                }
                 if agent_sock.exists() {
                     let _ = IpcClient::call(
                         &agent_sock,
@@ -1544,7 +1641,8 @@ fn schedule_post_install_restart(
         });
 }
 
-fn spawn_detached_relaunch(target_app_path: &Path) {
+/// 分离拉起指定 `.app` Bundle（`sleep 0.7; open -n`），供当前进程退出后交接窗口与进程。
+pub fn spawn_detached_relaunch(target_app_path: &Path) {
     #[cfg(target_os = "macos")]
     {
         let q_app = service_manager::shell_quote_posix(&target_app_path.to_string_lossy());
@@ -1828,5 +1926,135 @@ mod tests {
         let err = build_curl_proxy_config(Some(&colon_user)).unwrap_err();
         assert!(!err.contains("TopSecret999"));
         assert!(!err.contains("corp:alice"));
+    }
+
+    #[test]
+    fn resolve_current_app_version_snapshot_stays_immutable_after_plist_replacement() {
+        let root = std::env::temp_dir().join(format!("rc-upd-ver-snap-{}", random_hex8()));
+        let contents = root.join("RabbitControl.app/Contents");
+        let macos = contents.join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("RabbitControl");
+        fs::write(&exe, b"old-bin").unwrap();
+        let plist = contents.join("Info.plist");
+        fs::write(
+            &plist,
+            "<dict><key>CFBundleShortVersionString</key><string>0.2.6</string></dict>",
+        )
+        .unwrap();
+
+        let slot = OnceLock::new();
+        let v1 = resolve_cached_app_version_in(&slot, || Some(exe.clone()));
+        assert_eq!(v1, "0.2.6");
+
+        // 模拟后台热替换 .app 后磁盘 Info.plist 变为新版 0.2.7
+        fs::write(
+            &plist,
+            "<dict><key>CFBundleShortVersionString</key><string>0.2.7</string></dict>",
+        )
+        .unwrap();
+        let v2 = resolve_cached_app_version_in(&slot, || Some(exe.clone()));
+        assert_eq!(v2, "0.2.6");
+        assert_eq!(resolve_app_version_for_exe(Some(&exe)), "0.2.7");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notify_gui_restart_if_outdated_checks_fingerprint_and_skips_when_absent_or_up_to_date() {
+        use crate::service_ipc::{read_or_create_ipc_secret, IpcServer, ServiceSessionType};
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!("rc-upd-gui-probe-{}", random_hex8()));
+        let run_dir = root.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        let sock = run_dir.join("gui.sock");
+        let secret_path = run_dir.join("ipc.secret");
+        let secret = read_or_create_ipc_secret(&secret_path).unwrap();
+
+        // 1) gui.sock 不存在时静默跳过。
+        assert!(!notify_gui_restart_if_outdated(
+            &sock,
+            &secret_path,
+            Some("sha_new")
+        ));
+
+        // 2) 指纹一致时不发 RestartForUpgrade。
+        let restart_hits = Arc::new(AtomicUsize::new(0));
+        let hits_same = Arc::clone(&restart_hits);
+        let mut srv_same = IpcServer::bind(sock.clone(), secret.clone(), move |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 10,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: Some("sha_new".to_string()),
+                app_version: Some("0.2.7".to_string()),
+            },
+            ServiceRequest::RestartForUpgrade => {
+                hits_same.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Ok
+            }
+            _ => ServiceResponse::Ok,
+        })
+        .unwrap();
+        assert!(!notify_gui_restart_if_outdated(
+            &sock,
+            &secret_path,
+            Some("sha_new")
+        ));
+        assert_eq!(restart_hits.load(Ordering::Acquire), 0);
+        srv_same.stop();
+
+        // 3) 指纹不一致时发送 RestartForUpgrade。
+        let hits_diff = Arc::clone(&restart_hits);
+        let mut srv_diff = IpcServer::bind(sock.clone(), secret.clone(), move |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 11,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: Some("sha_old".to_string()),
+                app_version: Some("0.2.6".to_string()),
+            },
+            ServiceRequest::RestartForUpgrade => {
+                hits_diff.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Ok
+            }
+            _ => ServiceResponse::Ok,
+        })
+        .unwrap();
+        assert!(notify_gui_restart_if_outdated(
+            &sock,
+            &secret_path,
+            Some("sha_new")
+        ));
+        assert_eq!(restart_hits.load(Ordering::Acquire), 1);
+        srv_diff.stop();
+
+        // 4) 旧前台返回 busy 时仍安全返回 true 且不 panic。
+        let hits_busy = Arc::clone(&restart_hits);
+        let mut srv_busy = IpcServer::bind(sock.clone(), secret, move |req| match req {
+            ServiceRequest::Ping => ServiceResponse::Pong {
+                pid: 12,
+                session_type: ServiceSessionType::Standalone,
+                binary_sha256: Some("sha_old".to_string()),
+                app_version: Some("0.2.6".to_string()),
+            },
+            ServiceRequest::RestartForUpgrade => {
+                hits_busy.fetch_add(1, Ordering::AcqRel);
+                ServiceResponse::Error {
+                    message: "active_session_busy".to_string(),
+                }
+            }
+            _ => ServiceResponse::Ok,
+        })
+        .unwrap();
+        assert!(notify_gui_restart_if_outdated(
+            &sock,
+            &secret_path,
+            Some("sha_new")
+        ));
+        assert_eq!(restart_hits.load(Ordering::Acquire), 2);
+        srv_busy.stop();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

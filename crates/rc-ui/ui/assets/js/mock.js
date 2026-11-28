@@ -22,25 +22,43 @@ window.RCMock = (function () {
       id: 'desktop-q5q8e8r',
       name: 'DESKTOP-Q5Q8E8R',
       kind: 'windows',
+      os: 'windows',
       icon: 'app-window',
       online: true,
-      isLocal: false
+      isLocal: false,
+      cpuModel: 'AMD Ryzen 9 7950X 16-Core Processor',
+      macAddress: 'd8:5e:d3:12:4a:90',
+      totalMemoryMb: 65536,
+      osVersion: 'Windows 11 24H2',
+      gpuModel: 'NVIDIA GeForce RTX 4080'
     },
     {
       id: 'yii-mbp',
       name: "yii's MacBook Pro",
       kind: 'mac',
+      os: 'macos',
       icon: 'laptop',
       online: true,
-      isLocal: false
+      isLocal: false,
+      cpuModel: 'Apple M4 Pro',
+      macAddress: 'a4:83:e7:2c:91:04',
+      totalMemoryMb: 24576,
+      osVersion: '15.3',
+      gpuModel: 'Apple M4 Pro'
     },
     {
       id: 'yii-mac-mini',
       name: 'Y 的 Mac mini',
       kind: 'mac',
+      os: 'macos',
       icon: 'laptop',
       online: true,
-      isLocal: false
+      isLocal: false,
+      cpuModel: 'Apple M2 Pro',
+      macAddress: '3c:22:fb:68:10:b2',
+      totalMemoryMb: 16384,
+      osVersion: '15.1',
+      gpuModel: 'Apple M2 Pro'
     }
   ];
 
@@ -49,9 +67,15 @@ window.RCMock = (function () {
     id: 'y-local-mbp',
     name: 'Y的 MacBook Pro',
     kind: 'mac',
+    os: 'macos',
     icon: 'laptop',
     online: true,
-    isLocal: true
+    isLocal: true,
+    cpuModel: 'Apple M1 Pro',
+    macAddress: 'f0:18:98:4b:7d:12',
+    totalMemoryMb: 16384,
+    osVersion: '27.2',
+    gpuModel: 'Apple M1 Pro'
   };
 
   var p3 = {
@@ -61,30 +85,49 @@ window.RCMock = (function () {
         id: 'iphone-17-pro-max',
         name: 'iPhone 17 Pro Max',
         kind: 'phone',
+        os: 'ios',
         icon: 'smartphone',
         online: true,
-        isLocal: false
+        isLocal: false,
+        cpuModel: 'Apple A19 Pro',
+        macAddress: '',
+        totalMemoryMb: 12288,
+        osVersion: 'iOS 19.2',
+        gpuModel: 'Apple A19 Pro GPU'
       },
       {
         id: 'iqoo-pad2-pro',
         name: 'iQOO Pad2 Pro',
         kind: 'tablet',
+        os: 'android',
         icon: 'tablet',
         online: true,
-        isLocal: false
+        isLocal: false,
+        cpuModel: 'MediaTek Dimensity 9300+',
+        macAddress: '64:9e:31:5a:20:c8',
+        totalMemoryMb: 12288,
+        osVersion: 'Android 15',
+        gpuModel: 'Immortalis-G720'
       },
       {
         id: 'oneplus-pgp110',
         name: 'OnePlusPGP110',
         kind: 'phone',
+        os: 'android',
         icon: 'smartphone',
         online: true,
-        isLocal: false
+        isLocal: false,
+        cpuModel: 'Qualcomm Snapdragon 8 Gen 3',
+        macAddress: '',
+        totalMemoryMb: 16384,
+        osVersion: 'Android 15',
+        gpuModel: 'Adreno 750'
       },
       {
         id: 'oneplus-ace-pro',
         name: '一加 Ace Pro 全网通版',
         kind: 'phone',
+        os: 'android',
         icon: 'smartphone',
         online: true,
         isLocal: false
