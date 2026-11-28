@@ -3,8 +3,16 @@ name: macOS CI
 on:
   push:
     branches: ["**"]
+    paths-ignore: ["**/*.md", "docs/**"]
   pull_request:
+    paths-ignore: ["**/*.md", "docs/**"]
   workflow_dispatch:
+    inputs:
+      full_rust_checks:
+        description: "Run full macOS Rust clippy and tests"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -18,17 +26,14 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  macos-client:
-    name: macOS Client (fmt + JS + clippy + test)
-    runs-on: macos-latest
+  static-checks:
+    name: Static Checks (fmt + JS + scripts)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: macos-client
+          components: rustfmt
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -46,11 +51,30 @@ jobs:
             if (v.validateTargetAddr('127.0.0.1') !== '') process.exit(1);
             if (v.validateTargetAddr('127.0.0.1 bad') === '') process.exit(1);
           "
-          if grep -nE '\.innerHTML|\.insertAdjacentHTML' crates/rc-ui/ui/assets/js/terminal.js; then
-            echo "terminal.js must not use .innerHTML" >&2
+          if grep -nE '\.innerHTML|\.insertAdjacentHTML' \
+            crates/rc-ui/ui/assets/js/terminal.js \
+            crates/rc-ui/ui/assets/js/markdown.js \
+            crates/rc-ui/ui/assets/js/local-controlled.js; then
+            echo "UI security-sensitive scripts must not use .innerHTML or .insertAdjacentHTML" >&2
             exit 1
           fi
           bash -n scripts/package-macos.sh
+
+  macos-full:
+    name: macOS Client (clippy + test)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.full_rust_checks)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-client
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
