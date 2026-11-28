@@ -2413,6 +2413,9 @@ mod tests {
             supported_codecs: vec!["av1".to_string(), "hevc".to_string(), "h264".to_string()],
             client_supports_hevc: true,
             advisory: rc_ui::display_ctrl::HighRefreshAdvisory::default(),
+            display_width: 1920,
+            display_height: 1080,
+            display_hidpi: false,
         };
 
         let val_false = serialize_session_update_for_ui(&upd, false).expect("应成功序列化");

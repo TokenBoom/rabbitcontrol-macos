@@ -115,6 +115,20 @@ pub fn new_encoder(config: EncoderConfig) -> Result<VtEncoder> {
     VtEncoder::new(config)
 }
 
+/// 判断给定分辨率与帧率是否启用 VideoToolbox `EnableLowLatencyRateControl`（LLRC）。
+///
+/// 作为 LLRC 门控规则的唯一公开真源（供 `rc-cli` 基准等调用方复用）：
+/// - 仅当 `fps < 90` 且像素总数 `width * height <= 2_600_000`（覆盖 `1920×1080` 与
+///   `1920×1200`）时返回 `true`；
+/// - 当 `fps >= 90` 或像素数超过 `2.6M px` 的高分流（如 `2560×1440`、`3024×1964`、
+///   `3456×2234`、`3840×2160`）时返回 `false`，避免媒体引擎限速；
+/// - `RealTime = true`、`AllowFrameReordering = false`、`MaxFrameDelayCount = 0` 等其余
+///   低延迟红线属性在所有分支中均保持不变。
+#[cfg(target_os = "macos")]
+pub fn uses_low_latency_rate_control(width: u32, height: u32, fps: u32) -> bool {
+    ffi::use_low_latency_rate_control(width, height, fps)
+}
+
 /// 内容自适应码率控制器（纯 Rust，零堆分配）。
 ///
 /// 结合 SCK `dirty` 脏区面积占比与真实帧到达间隔（`frame.timestamp`），在用户/网络设定的
@@ -416,7 +430,11 @@ fn e6_cache_key(cfg: &EncoderConfig) -> E6CacheKey {
     E6CacheKey {
         codec: cfg.codec,
         high_profile,
-        llrc: ffi::use_low_latency_rate_control(cfg.fps),
+        llrc: ffi::use_low_latency_rate_control(
+            cfg.resolution.width,
+            cfg.resolution.height,
+            cfg.fps,
+        ),
         speed_over_quality: speed_over_quality_for(cfg),
         width: cfg.resolution.width,
         height: cfg.resolution.height,

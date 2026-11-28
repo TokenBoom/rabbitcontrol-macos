@@ -25,7 +25,7 @@ pub struct CodecBenchCfg {
     pub matrix: bool,
     /// 单场景分辨率（非 `--matrix` 时生效）。
     pub resolution: Resolution,
-    /// 单场景目标帧率（60 开启 LLRC，120 关闭 LLRC）。
+    /// 单场景目标帧率（LLRC 开关由 `rc_encode_vt::uses_low_latency_rate_control` 决定）。
     pub fps: u32,
     /// 单场景码率（bps），省略时自动按分辨率与帧率计算。
     pub bitrate_bps: Option<u32>,
@@ -661,11 +661,12 @@ pub fn execute_codec_bench(cfg: CodecBenchCfg) -> Result<(), String> {
         let dec_res = bench_decode_vt(codec, &sync_res.frames)?;
         let dec_pipe2_res = bench_decode_vt_pipelined(codec, &sync_res.frames, 2)?;
 
+        let llrc = rc_encode_vt::uses_low_latency_rate_control(even.width, even.height, fps);
         println!(
             "{:<15} {:<5} {:<4} {:>6.1}ms | {:>5.2}/{:<5.2}ms {:>6.1} | {:>5.2}/{:<5.2}ms {:>6.1} | {:>5.2}/{:<5.2}ms {:>6.1} | {:>5.2}/{:<5.2}ms {:>6.1}",
             format!("{}x{}@{}", even.width, even.height, fps),
             codec.as_str(),
-            if fps < 90 { "on" } else { "off" },
+            if llrc { "on" } else { "off" },
             sync_res.init_ms,
             sync_res.lat.p50_ms,
             sync_res.lat.p95_ms,
@@ -685,7 +686,7 @@ pub fn execute_codec_bench(cfg: CodecBenchCfg) -> Result<(), String> {
             "resolution": format!("{}x{}", even.width, even.height),
             "fps": fps,
             "codec": codec.as_str(),
-            "llrc": fps < 90,
+            "llrc": llrc,
             "target_mbps": r2(f64::from(bps) / 1e6),
             "actual_mbps": r2(sync_res.actual_mbps),
             "idr_kb": r2(sync_res.idr_kb),

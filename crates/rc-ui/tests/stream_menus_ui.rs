@@ -362,3 +362,390 @@ vm.runInNewContext(js, sandbox);
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn hidpi_display_matching_auto_bitrate_and_fps_switch_work_in_node_dom_harness() {
+    let ui = ui_dir();
+    let script = r#"
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiDir = process.env.RC_UI_DIR;
+const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
+const js = fs.readFileSync(path.join(uiDir, "assets/js/session.js"), "utf8");
+
+// 1) session.html 默认勾选 auto，14m 为未勾选
+const autoBtnMatch = html.match(/<button[^>]*data-group="bitrate"\s+data-value="auto"[^>]*>[\s\S]*?<\/button>/);
+const m14BtnMatch = html.match(/<button[^>]*data-group="bitrate"\s+data-value="14m"[^>]*>[\s\S]*?<\/button>/);
+assert(autoBtnMatch && m14BtnMatch, "Missing auto or 14m bitrate option");
+assert(autoBtnMatch[0].includes('aria-checked="true"'), "auto should default to aria-checked=true");
+assert(!autoBtnMatch[0].includes('<span class="sn-check" hidden>'), "auto check should not be hidden");
+assert(m14BtnMatch[0].includes('aria-checked="false"'), "14m should default to aria-checked=false");
+assert(m14BtnMatch[0].includes('<span class="sn-check" hidden>'), "14m check should be hidden");
+
+class MockEl {
+  constructor(tag = "div") {
+    this.tagName = tag.toUpperCase();
+    this.attributes = {};
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.style = {};
+    this.listeners = {};
+    this._text = "";
+    this.classList = {
+      _set: new Set(),
+      add: (c) => this.classList._set.add(c),
+      remove: (c) => this.classList._set.delete(c),
+      toggle: (c, f) =>
+        f === undefined
+          ? this.classList._set.has(c)
+            ? this.classList._set.delete(c)
+            : this.classList._set.add(c)
+          : f
+            ? this.classList._set.add(c)
+            : this.classList._set.delete(c),
+      contains: (c) => this.classList._set.has(c),
+    };
+  }
+  get id() { return this.attributes.id || ""; }
+  set id(v) { this.attributes.id = v; }
+  get className() { return Array.from(this.classList._set).join(" "); }
+  set className(v) { this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get firstChild() { return this.children[0] || null; }
+  get textContent() { return this._text || this.children.map((c) => c.textContent).join(""); }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  setAttribute(k, v) { this.attributes[k] = String(v); if (k === "class") this.className = v; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); }
+  removeAttribute(k) { delete this.attributes[k]; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    c.parentNode = null;
+    return c;
+  }
+  addEventListener(t, fn) { (this.listeners[t] ||= []).push(fn); }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    ev.preventDefault = ev.preventDefault || (() => {});
+    ev.stopPropagation = ev.stopPropagation || (() => {});
+    for (const fn of this.listeners[ev.type] || []) fn(ev);
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+    return false;
+  }
+  closest(sel) {
+    if (!sel.startsWith(".")) return null;
+    const cls = sel.slice(1);
+    let cur = this;
+    while (cur) { if (cur.classList.contains(cls)) return cur; cur = cur.parentNode; }
+    return null;
+  }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 }; }
+  get offsetWidth() { return 220; }
+  get offsetHeight() { return 200; }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = (el) => {
+      if (sel === '.sn-submenu__item[data-group="fps"]') return el.classList.contains("sn-submenu__item") && el.getAttribute("data-group") === "fps";
+      if (sel === '.sn-submenu__item[data-group="bitrate"]') return el.classList.contains("sn-submenu__item") && el.getAttribute("data-group") === "bitrate";
+      if (sel === ".sn-submenu__item[data-group]") return el.classList.contains("sn-submenu__item") && el.hasAttribute("data-group");
+      if (sel === ".sn-submenu__item") return el.classList.contains("sn-submenu__item");
+      if (sel === ".sn-check") return el.classList.contains("sn-check");
+      if (sel === ".sn-menu__item") return el.classList.contains("sn-menu__item");
+      if (sel === ".sn-submenu__block") return el.classList.contains("sn-submenu__block");
+      return false;
+    };
+    const walk = (n) => { for (const c of n.children) { if (match(c)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const byId = new Map();
+const root = new MockEl("body");
+function reg(id, tag = "div", cls = "", attrs = {}) {
+  const el = new MockEl(tag);
+  if (id) { el.id = id; byId.set(id, el); }
+  if (cls) el.className = cls;
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+}
+
+const winEl = reg("session-window");
+const stageEl = reg("session-stage");
+const toastEl = reg("session-toast");
+const hudEl = reg("session-hud");
+for (let i = 0; i < 8; i++) hudEl.appendChild(new MockEl("span"));
+const screenMainResList = reg("screen-main-res-list");
+const screenResList = reg("screen-res-list");
+const screenMoreEl = reg("screen-more-menu", "section", "sn-popover sn-submenu sn-submenu--res sn-submenu--nested");
+screenMoreEl.hidden = true;
+const screenMoreResList = reg("screen-more-res-list");
+screenMoreEl.appendChild(screenMoreResList);
+const qualityAdvisoryHintEl = reg("quality-advisory-hint");
+qualityAdvisoryHintEl.hidden = true;
+const screenAdvisoryHintEl = reg("screen-advisory-hint");
+screenAdvisoryHintEl.hidden = true;
+const screenResAdvisoryHintEl = reg("screen-res-advisory-hint");
+screenResAdvisoryHintEl.hidden = true;
+
+const qualityEl = reg("quality-menu", "section", "sn-popover sn-submenu");
+qualityEl.hidden = true;
+for (const brVal of ["auto", "150m", "100m", "60m", "30m", "14m", "8m"]) {
+  const b = reg(null, "button", "sn-submenu__item", {
+    "data-group": "bitrate",
+    "data-value": brVal,
+    "aria-checked": brVal === "auto" ? "true" : "false",
+  });
+  const ck = reg(null, "span", "sn-check");
+  ck.hidden = brVal !== "auto";
+  b.appendChild(ck);
+  qualityEl.appendChild(b);
+}
+for (const fpsVal of ["120", "90", "60", "30"]) {
+  const b = reg(null, "button", "sn-submenu__item", {
+    "data-group": "fps",
+    "data-value": fpsVal,
+    "aria-checked": fpsVal === "60" ? "true" : "false",
+  });
+  const ck = reg(null, "span", "sn-check");
+  ck.hidden = fpsVal !== "60";
+  b.appendChild(ck);
+  qualityEl.appendChild(b);
+}
+const menuFpsMore = reg("menu-fps-more", "button", "sn-submenu__item", { "aria-expanded": "false" });
+const menuFpsMoreCheck = reg("menu-fps-more-check", "span", "sn-check");
+menuFpsMoreCheck.hidden = true;
+const menuFpsMoreVal = reg("menu-fps-more-val", "span", "sn-menu__shortcut");
+menuFpsMoreVal.hidden = true;
+menuFpsMore.appendChild(menuFpsMoreCheck);
+menuFpsMore.appendChild(menuFpsMoreVal);
+qualityEl.appendChild(menuFpsMore);
+
+const fpsMoreEl = reg("fps-more-menu", "section", "sn-popover sn-submenu sn-submenu--nested sn-submenu--fps-more");
+fpsMoreEl.hidden = true;
+for (const fpsVal of ["380", "240", "144"]) {
+  const b = reg(null, "button", "sn-submenu__item", {
+    "data-group": "fps",
+    "data-value": fpsVal,
+    "aria-checked": "false",
+  });
+  const ck = reg(null, "span", "sn-check");
+  ck.hidden = true;
+  b.appendChild(ck);
+  fpsMoreEl.appendChild(b);
+}
+
+[
+  winEl, stageEl, toastEl, hudEl,
+  screenMainResList, screenResList, screenMoreEl,
+  qualityAdvisoryHintEl, screenAdvisoryHintEl, screenResAdvisoryHintEl,
+  qualityEl, fpsMoreEl
+].forEach((e) => root.appendChild(e));
+
+let sessionUpdateCb = null;
+const sentCommands = [];
+const savedPrefs = [];
+const sandbox = {
+  window: {
+    location: { search: "", hash: "" },
+    addEventListener: () => {},
+    getComputedStyle: () => ({ lineHeight: "20px" }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    RCBridge: {
+      isTauri: true,
+      onSessionUpdate: (cb) => { sessionUpdateCb = cb; return Promise.resolve(); },
+      sessionSnapshot: () => Promise.resolve(null),
+      getAppPrefs: () => Promise.resolve({ bitratePreset: "auto", bitrateBps: 30000000, fps: 60 }),
+      saveStreamPrefs: (patch) => { savedPrefs.push(patch); return Promise.resolve({}); },
+      sessionCommand: (cmd) => { sentCommands.push(cmd); return Promise.resolve(); },
+      stageRect: () => Promise.resolve(),
+      listSessionDisplays: () => Promise.resolve(),
+      sendInputEvent: () => Promise.resolve(),
+    },
+  },
+  document: {
+    readyState: "complete",
+    body: root,
+    title: "",
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    createElement: (tag) => new MockEl(tag),
+    createElementNS: (_ns, tag) => new MockEl(tag),
+    addEventListener: () => {},
+  },
+  URLSearchParams,
+  console,
+};
+sandbox.window.window = sandbox.window;
+vm.runInNewContext(js, sandbox);
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 2) HiDPI 物理流 3024x1964@60，OS 显示模式 1512x982 (HiDPI)
+  //    高亮 1512x982 (HiDPI)，不注入第 5 项；同时存在同宽高非 HiDPI 项时只勾选 HiDPI 项
+  //    并自动下发 auto 推荐码率 50 Mbps，且无误告警
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 3024,
+      height: 1964,
+      display_width: 1512,
+      display_height: 982,
+      display_hidpi: true,
+      fps: 60,
+      native_width: 1512,
+      native_height: 982,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 3024, height: 1964, label: "3024 × 1964", is_native: false, is_hidpi: false },
+        { width: 1920, height: 1200, label: "1920 × 1200", is_native: false, is_hidpi: false },
+        { width: 1512, height: 982, label: "1512 × 982 (HiDPI)", is_native: true, is_hidpi: true },
+        { width: 1512, height: 982, label: "1512 × 982", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
+  assert.strictEqual(screenMainResList.children.length, 4, "must not inject 5th unlisted item");
+  const checkedItems = screenMainResList.children.filter((el) => el.getAttribute("aria-checked") === "true");
+  assert.strictEqual(checkedItems.length, 1);
+  assert(checkedItems[0].textContent.includes("1512 × 982 (HiDPI)"));
+  assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "3024x1964@60 HEVC should be optimal");
+
+  const bitratesAfter60 = sentCommands.filter((c) => c.type === "set_bitrate");
+  assert.strictEqual(bitratesAfter60.length, 1);
+  assert.strictEqual(bitratesAfter60[0].bps, 50000000);
+
+  // 3) 3024x1964@90 HEVC 也判定为 optimal
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 3024,
+      height: 1964,
+      display_width: 1512,
+      display_height: 982,
+      display_hidpi: true,
+      fps: 90,
+      native_width: 1512,
+      native_height: 982,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 3024, height: 1964, label: "3024 × 1964", is_native: false, is_hidpi: false },
+        { width: 1512, height: 982, label: "1512 × 982 (HiDPI)", is_native: true, is_hidpi: true },
+      ],
+    },
+  });
+  assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "3024x1964@90 HEVC should be optimal");
+
+  // 4) 切帧率至 120fps 时必须发送 width:0, height:0, fps:120（不可传 3024x1964）
+  const fps120Btn = qualityEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')[0];
+  fps120Btn.dispatchEvent({ type: "click" });
+  const streamParamsAfterFps = sentCommands.filter((c) => c.type === "set_stream_params");
+  assert.strictEqual(streamParamsAfterFps.length, 1);
+  assert.strictEqual(streamParamsAfterFps[0].type, "set_stream_params");
+  assert.strictEqual(streamParamsAfterFps[0].width, 0);
+  assert.strictEqual(streamParamsAfterFps[0].height, 0);
+  assert.strictEqual(streamParamsAfterFps[0].fps, 120);
+
+  // 5) 2774x1802@120 HEVC 回传：auto 码率应更新为 80 Mbps，且无误告警
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 2774,
+      height: 1802,
+      display_width: 1512,
+      display_height: 982,
+      display_hidpi: true,
+      fps: 120,
+      native_width: 1512,
+      native_height: 982,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 1512, height: 982, label: "1512 × 982 (HiDPI)", is_native: true, is_hidpi: true },
+        { width: 1920, height: 1200, label: "1920 × 1200", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
+  assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "2774x1802@120 HEVC should be optimal");
+  const bitratesAfter120 = sentCommands.filter((c) => c.type === "set_bitrate");
+  assert.strictEqual(bitratesAfter120[bitratesAfter120.length - 1].bps, 80000000);
+
+  // 6) 主动切分辨率至 1512x982 后收到 HiDPI 物理超采 DisplayConfig，应弹出双尺寸确认 Toast
+  toastEl.textContent = "";
+  const hidpiResBtn = screenMainResList.children.find((el) => el.textContent.includes("1512 × 982 (HiDPI)"));
+  assert(hidpiResBtn, "1512x982 HiDPI button must exist");
+  hidpiResBtn.dispatchEvent({ type: "click" });
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 2774,
+      height: 1802,
+      display_width: 1512,
+      display_height: 982,
+      display_hidpi: true,
+      fps: 120,
+      native_width: 1512,
+      native_height: 982,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 1512, height: 982, label: "1512 × 982 (HiDPI)", is_native: true, is_hidpi: true },
+        { width: 1920, height: 1200, label: "1920 × 1200", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
+  assert.strictEqual(toastEl.textContent, "当前分辨率：1512×982（物理输出 2774×1802）");
+
+  // 7) 切到固定档 14m 后再切回 auto，应即时按当前流尺寸计算并保存 bitrateBps=80000000
+  const brOpts = qualityEl.querySelectorAll('.sn-submenu__item[data-group="bitrate"]');
+  const autoBrOpt = brOpts.find((el) => el.getAttribute("data-value") === "auto");
+  const m14BrOpt = brOpts.find((el) => el.getAttribute("data-value") === "14m");
+  m14BrOpt.dispatchEvent({ type: "click" });
+  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 14000000);
+  autoBrOpt.dispatchEvent({ type: "click" });
+  const lastSavedPref = savedPrefs[savedPrefs.length - 1];
+  assert.strictEqual(lastSavedPref.bitratePreset, "auto");
+  assert.strictEqual(lastSavedPref.bitrateBps, 80000000);
+  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 80000000);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .env("RC_UI_DIR", &ui)
+        .output()
+        .expect("执行 node 校验脚本失败（需安装 Node.js）");
+    assert!(
+        out.status.success(),
+        "Node HiDPI/AutoBitrate DOM 行为测试失败:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

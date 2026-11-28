@@ -16,7 +16,7 @@
 //! | 契约 | 属性 |
 //! |---|---|
 //! | 硬件路径 | 编码器规格 `kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder = true`（显式要求硬件编码器；null 规格下 VT 只是「优先硬件」，落回软编会在构造期变成失败而不是静默上线） |
-//! | 低延迟码控 | 编码器规格 `kVTVideoEncoderSpecification_EnableLowLatencyRateControl`：当 `fps < 90` 时为 `true`（与 `RealTime`、`ExpectedFrameRate`、`PrioritizeEncodingSpeedOverQuality` 构成 Apple 官方低延迟 4 件套，维持 60fps 及以下路径不变）；当 `fps >= 90` 时设为 `false`（M1 Pro `1512x982@120` 30s loopback 实测 LLRC=`true` 约 3s 后跌至 ~84fps、LLRC=`false` 且保持 `RealTime=true` 时稳态 **118.0fps**） |
+//! | 低延迟码控 | 编码器规格 `kVTVideoEncoderSpecification_EnableLowLatencyRateControl`：当 `fps < 90 && width * height <= LLRC_MAX_PIXELS`（`2_600_000` 像素）时为 `true`（与 `RealTime`、`ExpectedFrameRate`、`PrioritizeEncodingSpeedOverQuality` 构成 Apple 官方低延迟 4 件套，维持 1080p/1200p@60fps 及以下路径不变）；当 `fps >= 90` 或像素数超过 `2.6M px`（HiDPI/QHD/3K/4K）时设为 `false`（M1 Pro `1512x982@120` 30s loopback 实测 LLRC=`true` 约 3s 后跌至 ~84fps、LLRC=`false` 且保持 `RealTime=true` 时稳态 **118.0fps**；`3024×1964@60` HEVC 实测 LLRC=`true` 仅 `Sync P50=20.58ms (49.1fps)` / `Pipe2=36.09ms (54.7fps)`，LLRC=`false` 且保持 `RealTime=true` 时可达 `Sync P50=12.55ms` / `Pipe2=17.07ms (113.9fps)`） |
 //! | M6 / E2 | `kVTCompressionPropertyKey_RealTime = true`（未设时 VT 按文件转码优化，缓冲 20–40ms；同时关掉 look-ahead 类优化。VT 无独立 2-pass 开关，实时路径不存在 2-pass） |
 //! | E1 | `kVTCompressionPropertyKey_AllowFrameReordering = false`（禁 B 帧/重排） |
 //! | E3 | `kVTCompressionPropertyKey_MaxFrameDelayCount = 0`（输出零延迟） |
@@ -675,11 +675,25 @@ pub(crate) struct SessionParams {
     pub speed_over_quality: bool,
 }
 
-/// fps >= 90 时关闭 VT 低延迟码控：真机实测（M1 Pro，1512x982@120，30s loopback）LLRC 开启时
-/// 媒体引擎 ~3s 后降速至 ~84fps（encode 19.3ms），关闭后稳态 118fps（encode 12.8ms）；
-/// `RealTime`(M6) 保持开启，60fps 及以下维持 Apple 低延迟 4 件套不变。
-pub(crate) fn use_low_latency_rate_control(fps: u32) -> bool {
-    fps < 90
+/// 启用 VideoToolbox `EnableLowLatencyRateControl` 的像素上限（2.6M 像素）。
+///
+/// 覆盖 `1920×1080`（`2.07M px`）与 `1920×1200`（`2.30M px`）；超过 `2.6M px` 的
+/// HiDPI / QHD / 3K / 4K 流（如 `2560×1440`、`3024×1964`、`3456×2234`、`3840×2160`）
+/// 自动关闭 LLRC 限速（仍保持 `RealTime = true` / `AllowFrameReordering = false` / `MaxFrameDelayCount = 0`）。
+pub(crate) const LLRC_MAX_PIXELS: u64 = 2_600_000;
+
+/// 判断是否启用 VT 低延迟码控（LLRC）：仅当 `fps < 90` 且像素数 `<= LLRC_MAX_PIXELS` 时开启。
+///
+/// 真机实测：
+/// - M1 Pro `1512x982@120` 30s loopback：LLRC 开启时 ~3s 后降速至 ~84fps（encode 19.3ms），
+///   关闭后稳态 118fps（encode 12.8ms）；
+/// - `3024×1964@60` HEVC：LLRC 开启时 `Sync P50=20.58ms (49.1fps)` / `Pipe2 P50=36.09ms (54.7fps)`
+///   跑不满 60fps，关闭后 `Sync P50=12.55ms` / `Pipe2 P50=17.07ms (113.9fps)`；
+/// - 1080p@60（`2.07M px`）维持开启不变（`9.41ms / 111.5fps`）。
+///
+/// `RealTime`(M6) 等低延迟红线属性在所有分支均保持开启。
+pub(crate) fn use_low_latency_rate_control(width: u32, height: u32, fps: u32) -> bool {
+    fps < 90 && u64::from(width).saturating_mul(u64::from(height)) <= LLRC_MAX_PIXELS
 }
 
 /// 计算 1 秒硬峰值码率上限（`2.0× AverageBitRate`，即 `2.0 * bps / 8` 字节/秒，最低 `32_768` B/s）。
@@ -703,15 +717,18 @@ impl CompressionSession {
         let force_keyframe_dict = force_keyframe_dictionary().map_err(|e| e.to_string())?;
 
         let mut session_out: *mut c_void = std::ptr::null_mut();
-        // 显式要求硬件编码器 + 按帧率门控低延迟码控（VTVideoEncoder.h / VTCompressionProperties.h：
+        // 显式要求硬件编码器 + 按帧率与像素上限门控低延迟码控（VTVideoEncoder.h / VTCompressionProperties.h：
         // kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder = true、
-        // kVTVideoEncoderSpecification_EnableLowLatencyRateControl = (fps < 90)）。
+        // kVTVideoEncoderSpecification_EnableLowLatencyRateControl = (fps < 90 && px <= LLRC_MAX_PIXELS)）。
         // null 规格下 VT「优先硬件」仍可能在个别系统状态下落回软件编码器，
-        // 显式 true 把落回变成构造失败（E6 前就能暴露）；60fps 及以下维持 Apple
-        // 低延迟 4 件套，90fps+ 关闭 LLRC 避免媒体引擎长时降速（见 use_low_latency_rate_control）。
+        // 显式 true 把落回变成构造失败（E6 前就能暴露）；1080p/1200p@60fps 及以下维持 Apple
+        // 低延迟 4 件套，90fps+ 或 >2.6M px 高分流关闭 LLRC 避免媒体引擎限速（见 use_low_latency_rate_control）。
         // dict 在 Create 同步返回前存活。
-        let encoder_spec =
-            encoder_specification_dictionary(use_low_latency_rate_control(params.fps))?;
+        let encoder_spec = encoder_specification_dictionary(use_low_latency_rate_control(
+            params.width,
+            params.height,
+            params.fps,
+        ))?;
         // SAFETY: 出参 session_out 合法；encoder_spec 指向栈上存活的
         // CFDictionary（Create 同步读取）；其余可空参数传 null = 系统默认；
         // refcon 指向 shared 的稳定堆分配。
@@ -2046,12 +2063,26 @@ mod tests {
 
     #[test]
     fn use_low_latency_rate_control_enables_only_below_90fps() {
-        assert!(use_low_latency_rate_control(30));
-        assert!(use_low_latency_rate_control(60));
-        assert!(use_low_latency_rate_control(89));
-        assert!(!use_low_latency_rate_control(90));
-        assert!(!use_low_latency_rate_control(120));
-        assert!(!use_low_latency_rate_control(144));
+        // 1920x1080 (2.07M px) & 1920x1200 (2.30M px): <90fps 开启，>=90fps 关闭
+        for (w, h) in [(1920, 1080), (1920, 1200)] {
+            assert!(use_low_latency_rate_control(w, h, 30));
+            assert!(use_low_latency_rate_control(w, h, 60));
+            assert!(use_low_latency_rate_control(w, h, 89));
+            assert!(!use_low_latency_rate_control(w, h, 90));
+            assert!(!use_low_latency_rate_control(w, h, 120));
+            assert!(!use_low_latency_rate_control(w, h, 144));
+        }
+
+        // >2.6M px 的 HiDPI/QHD/3K/4K：即使 <=60fps 也关闭 LLRC 避免媒体引擎限速
+        for (w, h) in [(2560, 1440), (3024, 1964), (3456, 2234), (3840, 2160)] {
+            assert!(!use_low_latency_rate_control(w, h, 30));
+            assert!(!use_low_latency_rate_control(w, h, 60));
+            assert!(!use_low_latency_rate_control(w, h, 120));
+        }
+
+        // 精确边界：2_600_000 px 允许，2_600_001 px 关闭
+        assert!(use_low_latency_rate_control(2_600_000, 1, 60));
+        assert!(!use_low_latency_rate_control(2_600_001, 1, 60));
     }
 
     #[test]

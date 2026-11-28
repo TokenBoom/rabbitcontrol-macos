@@ -223,9 +223,12 @@ fn real_hardware_aspect_and_pointer_accuracy() {
                 SessionUpdate::DisplayConfig {
                     width,
                     height,
+                    display_width,
+                    display_height,
                     fps: 120,
                     ..
-                } if *width == alt.width && *height == alt.height
+                } if (*width == alt.width && *height == alt.height)
+                    || (*display_width == alt.width && *display_height == alt.height)
             )
         })
     });
@@ -234,9 +237,12 @@ fn real_hardware_aspect_and_pointer_accuracy() {
         SessionUpdate::DisplayConfig {
             width,
             height,
+            display_width,
+            display_height,
             fps: 120,
             ..
-        } if *width == alt.width && *height == alt.height
+        } if (*width == alt.width && *height == alt.height)
+            || (*display_width == alt.width && *display_height == alt.height)
     )));
 
     session.send(SessionCommand::Disconnect);

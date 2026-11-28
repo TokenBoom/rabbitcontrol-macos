@@ -345,8 +345,10 @@
       }
     }
 
+    var currentBitratePreset = 'auto';
+    var lastAutoBitrateSentBps = 0;
+
     var BITRATE_BPS = {
-      auto: 14000000,
       '150m': 150000000,
       '100m': 100000000,
       '60m': 60000000,
@@ -354,6 +356,44 @@
       '14m': 14000000,
       '8m': 8000000
     };
+
+    function recommendedAutoBitrateBps(w, h, fps) {
+      var wn = Math.max(640, Math.round(Number(w) || 0));
+      var hn = Math.max(360, Math.round(Number(h) || 0));
+      var fn = Math.max(15, Math.round(Number(fps) || 0));
+      var pixelRate = wn * hn * fn;
+      if (pixelRate >= 700000000) return 120000000;
+      if (pixelRate >= 450000000) return 80000000;
+      if (pixelRate >= 250000000) return 50000000;
+      if (pixelRate >= 150000000) return 30000000;
+      return 14000000;
+    }
+
+    function maybeSyncAutoBitrate() {
+      if (
+        !IS_TAURI ||
+        !prefsLoaded ||
+        currentBitratePreset !== 'auto' ||
+        !realSessionActive ||
+        sessionLifecycleState !== 'active' ||
+        watchMode ||
+        !(streamState.width > 0 && streamState.height > 0)
+      ) {
+        return;
+      }
+      var bps = recommendedAutoBitrateBps(
+        streamState.width,
+        streamState.height,
+        streamState.fps
+      );
+      if (bps === lastAutoBitrateSentBps) return;
+      lastAutoBitrateSentBps = bps;
+      Bridge.sessionCommand({ type: 'set_bitrate', bps: bps }).catch(function () {
+        if (lastAutoBitrateSentBps === bps) {
+          lastAutoBitrateSentBps = 0;
+        }
+      });
+    }
 
     function syncBitrateMenuUi(presetOrBps) {
       if (!qualityEl || presetOrBps == null || presetOrBps === '') return;
@@ -387,6 +427,10 @@
         });
       }
       if (!activeOpt) return;
+      var matchedPreset = activeOpt.getAttribute('data-value');
+      if (matchedPreset) {
+        currentBitratePreset = matchedPreset;
+      }
       bitrateOpts.forEach(function (opt) {
         var checked = opt === activeOpt;
         opt.setAttribute('aria-checked', checked ? 'true' : 'false');
@@ -741,6 +785,9 @@
     var streamState = {
       width: IS_TAURI ? 0 : 1512,
       height: IS_TAURI ? 0 : 982,
+      displayWidth: 0,
+      displayHeight: 0,
+      displayHidpi: false,
       fps: 60,
       nativeWidth: IS_TAURI ? 0 : 1512,
       nativeHeight: IS_TAURI ? 0 : 982,
@@ -1067,20 +1114,27 @@
       if (streamState.width > 0 && streamState.height > 0) {
         var hasActive = list.some(isPresetActive);
         if (!hasActive) {
+          var useDisplayMode =
+            streamState.displayWidth > 0 &&
+            streamState.displayHeight > 0 &&
+            streamState.hasServerPresets;
+          var curW = useDisplayMode ? streamState.displayWidth : streamState.width;
+          var curH = useDisplayMode ? streamState.displayHeight : streamState.height;
+          var curHidpi = useDisplayMode ? Boolean(streamState.displayHidpi) : false;
           var matchesNative =
             streamState.nativeWidth > 0 &&
             streamState.nativeHeight > 0 &&
-            Math.abs(streamState.width - streamState.nativeWidth) <= 2 &&
-            Math.abs(streamState.height - streamState.nativeHeight) <= 2;
+            Math.abs(curW - streamState.nativeWidth) <= 2 &&
+            Math.abs(curH - streamState.nativeHeight) <= 2;
           var hasNativeInList = list.some(function (p) {
             return Boolean(p && p.is_native);
           });
           list.unshift({
-            width: streamState.width,
-            height: streamState.height,
-            label: streamState.width + ' × ' + streamState.height,
+            width: curW,
+            height: curH,
+            label: curW + ' × ' + curH + (curHidpi ? ' (HiDPI)' : ''),
             is_native: matchesNative || !hasNativeInList,
-            is_hidpi: false,
+            is_hidpi: curHidpi,
             is_current_unlisted: true
           });
         }
@@ -1282,9 +1336,38 @@
     }
 
     function isPresetActive(preset) {
-      if (!preset || !(streamState.width > 0 && streamState.height > 0)) return false;
+      if (!preset) return false;
       var w = Number(preset.width) || 0;
       var h = Number(preset.height) || 0;
+      if (!(w > 0 && h > 0)) return false;
+      if (
+        streamState.displayWidth > 0 &&
+        streamState.displayHeight > 0 &&
+        streamState.hasServerPresets
+      ) {
+        if (
+          Math.abs(streamState.displayWidth - w) > 2 ||
+          Math.abs(streamState.displayHeight - h) > 2
+        ) {
+          return false;
+        }
+        var presets = Array.isArray(streamState.presets) ? streamState.presets : [];
+        var hasOppositeHidpi = presets.some(function (other) {
+          if (!other) return false;
+          var ow = Number(other.width) || 0;
+          var oh = Number(other.height) || 0;
+          return (
+            Math.abs(ow - w) <= 2 &&
+            Math.abs(oh - h) <= 2 &&
+            Boolean(other.is_hidpi) !== Boolean(preset.is_hidpi)
+          );
+        });
+        if (hasOppositeHidpi) {
+          return Boolean(preset.is_hidpi) === Boolean(streamState.displayHidpi);
+        }
+        return true;
+      }
+      if (!(streamState.width > 0 && streamState.height > 0)) return false;
       return Math.abs(streamState.width - w) <= 2 && Math.abs(streamState.height - h) <= 2;
     }
 
@@ -1365,6 +1448,9 @@
       var targetFps = Number(streamState.fps || 60);
       var prevWidth = streamState.width;
       var prevHeight = streamState.height;
+      var prevDisplayWidth = streamState.displayWidth;
+      var prevDisplayHeight = streamState.displayHeight;
+      var prevDisplayHidpi = streamState.displayHidpi;
       var prevRawCodec = streamState.codec;
       var prevPreferred = preferredResolution;
       var prevCodec = effectiveCodec();
@@ -1377,6 +1463,9 @@
       );
       streamState.width = targetW;
       streamState.height = targetH;
+      streamState.displayWidth = 0;
+      streamState.displayHeight = 0;
+      streamState.displayHidpi = false;
       if (feedback.autoHevc) {
         streamState.codec = 'hevc';
         syncCodecMenuUi();
@@ -1409,6 +1498,9 @@
           pendingUserResTarget = null;
           streamState.width = prevWidth;
           streamState.height = prevHeight;
+          streamState.displayWidth = prevDisplayWidth;
+          streamState.displayHeight = prevDisplayHeight;
+          streamState.displayHidpi = prevDisplayHidpi;
           streamState.codec = prevRawCodec;
           preferredResolution = prevPreferred;
           syncCodecMenuUi();
@@ -1679,6 +1771,8 @@
           applyLockOnExit(Boolean(prefs.lockOnExit), false, false);
           if (prefs.bitratePreset || prefs.bitrateBps) {
             syncBitrateMenuUi(prefs.bitratePreset || prefs.bitrateBps);
+          } else {
+            syncBitrateMenuUi('auto');
           }
           var savedFps = Number(prefs.fps);
           if (isFinite(savedFps) && savedFps > 0 && !seenNegotiated) {
@@ -1727,6 +1821,7 @@
           syncPrivacyAndHostAudioUi();
           syncPeripheralsUi();
           applySavedSessionPrefsIfReady();
+          maybeSyncAutoBitrate();
         })
         .catch(function () {});
     }
@@ -3686,8 +3781,8 @@
               }
               Bridge.sessionCommand({
                 type: 'set_stream_params',
-                width: Number(streamState.width || 0),
-                height: Number(streamState.height || 0),
+                width: 0,
+                height: 0,
                 fps: Number(val)
               }).catch(function (err) {
                 streamState.fps = prevFpsVal;
@@ -3706,18 +3801,50 @@
             toast(fpsFeedback.text || '已切换目标帧率至 ' + val + ' fps');
             return;
           }
-          if (IS_TAURI && group === 'bitrate' && BITRATE_BPS[val]) {
-            if (typeof Bridge.saveStreamPrefs === 'function') {
-              Bridge.saveStreamPrefs({
-                bitratePreset: val,
-                bitrateBps: BITRATE_BPS[val]
-              }).catch(function () {});
+          if (group === 'bitrate') {
+            if (val === 'auto') {
+              currentBitratePreset = 'auto';
+              var autoBps =
+                streamState.width > 0 && streamState.height > 0
+                  ? recommendedAutoBitrateBps(
+                      streamState.width,
+                      streamState.height,
+                      streamState.fps
+                    )
+                  : 30000000;
+              if (IS_TAURI) {
+                lastAutoBitrateSentBps = autoBps;
+                if (typeof Bridge.saveStreamPrefs === 'function') {
+                  Bridge.saveStreamPrefs({
+                    bitratePreset: 'auto',
+                    bitrateBps: autoBps
+                  }).catch(function () {});
+                }
+                Bridge.sessionCommand({ type: 'set_bitrate', bps: autoBps }).catch(function () {
+                  if (lastAutoBitrateSentBps === autoBps) {
+                    lastAutoBitrateSentBps = 0;
+                  }
+                });
+                toast('已切换码率：自动 (' + Math.round(autoBps / 1000000) + ' Mbps)');
+                return;
+              }
+            } else if (BITRATE_BPS[val]) {
+              currentBitratePreset = val;
+              lastAutoBitrateSentBps = 0;
+              if (IS_TAURI) {
+                if (typeof Bridge.saveStreamPrefs === 'function') {
+                  Bridge.saveStreamPrefs({
+                    bitratePreset: val,
+                    bitrateBps: BITRATE_BPS[val]
+                  }).catch(function () {});
+                }
+                Bridge.sessionCommand({ type: 'set_bitrate', bps: BITRATE_BPS[val] }).catch(
+                  function () {}
+                );
+                toast('已切换码率');
+                return;
+              }
             }
-            Bridge.sessionCommand({ type: 'set_bitrate', bps: BITRATE_BPS[val] }).catch(
-              function () {}
-            );
-            toast('已切换码率');
-            return;
           }
           /* 浏览器预览码率切换：仅改勾选态 + Toast（§6 S3 / T21 U3） */
           toast('画质将在下次连接生效');
@@ -4293,9 +4420,13 @@
         pendingUserCodecTarget = null;
         prevDisplayWidth = 0;
         prevDisplayHeight = 0;
+        lastAutoBitrateSentBps = 0;
         syncConnectionModeUi(currentConnectionMode);
         streamState.width = 0;
         streamState.height = 0;
+        streamState.displayWidth = 0;
+        streamState.displayHeight = 0;
+        streamState.displayHidpi = false;
         streamState.nativeWidth = 0;
         streamState.nativeHeight = 0;
         streamState.codec = '';
@@ -4579,6 +4710,8 @@
           var cfgFps = Number(data.fps);
           var natW = Number(data.native_width);
           var natH = Number(data.native_height);
+          var dispW = Number(data.display_width);
+          var dispH = Number(data.display_height);
           var maxFps = Number(data.max_fps);
           var hasValidCfgDims = isFinite(cfgW) && cfgW > 0 && isFinite(cfgH) && cfgH > 0;
           var dimsChanged =
@@ -4591,6 +4724,15 @@
           if (isFinite(cfgH) && cfgH > 0) {
             streamState.height = cfgH;
             prevDisplayHeight = cfgH;
+          }
+          if (isFinite(dispW) && dispW > 0 && isFinite(dispH) && dispH > 0) {
+            streamState.displayWidth = dispW;
+            streamState.displayHeight = dispH;
+            streamState.displayHidpi = Boolean(data.display_hidpi);
+          } else {
+            streamState.displayWidth = 0;
+            streamState.displayHeight = 0;
+            streamState.displayHidpi = false;
           }
           if (isFinite(cfgFps) && cfgFps > 0) {
             streamState.fps = cfgFps;
@@ -4640,9 +4782,15 @@
             }
           }
           if (pendingUserResTarget && hasValidCfgDims) {
-            var matchedTarget =
+            var matchedStreamTarget =
               Math.abs(cfgW - pendingUserResTarget.width) <= 2 &&
               Math.abs(cfgH - pendingUserResTarget.height) <= 2;
+            var matchedDisplayTarget =
+              streamState.displayWidth > 0 &&
+              streamState.displayHeight > 0 &&
+              Math.abs(streamState.displayWidth - pendingUserResTarget.width) <= 2 &&
+              Math.abs(streamState.displayHeight - pendingUserResTarget.height) <= 2;
+            var matchedTarget = matchedStreamTarget || matchedDisplayTarget;
             var suppressConfirm = Boolean(pendingUserResTarget.suppressConfirmToast);
             if (matchedTarget || dimsChanged) {
               pendingUserResTarget = null;
@@ -4653,13 +4801,30 @@
                 effectiveCodec()
               );
               if (confirmedAdv.level === 'optimal' && !(matchedTarget && suppressConfirm)) {
-                toast('当前分辨率：' + cfgW + '×' + cfgH);
+                var isHidpiOversampled =
+                  streamState.displayWidth > 0 &&
+                  streamState.displayHeight > 0 &&
+                  (cfgW !== streamState.displayWidth || cfgH !== streamState.displayHeight);
+                toast(
+                  isHidpiOversampled
+                    ? '当前分辨率：' +
+                        streamState.displayWidth +
+                        '×' +
+                        streamState.displayHeight +
+                        '（物理输出 ' +
+                        cfgW +
+                        '×' +
+                        cfgH +
+                        '）'
+                    : '当前分辨率：' + cfgW + '×' + cfgH
+                );
               }
             }
           }
           sessionLifecycleState = 'active';
           realSessionActive = true;
           applySavedSessionPrefsIfReady();
+          maybeSyncAutoBitrate();
           requestSessionDisplaysOnce();
           return;
         }

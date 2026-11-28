@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.7`（发版基线，workspace `0.2.7`，合入 `#1`–`#4`、`#6`–`#8`、`#11`、Dock 收口与 S1 远程升级修复） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.8`（`74f4f8f`，`CORE_ABI_VERSION = 2`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 降延迟、默认系统分辨率、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.8`（发版基线，workspace `0.2.8`，合入 Retina 1:1 物理清晰度、`auto` 码率自适应、`LLRC_MAX_PIXELS` 守卫、`#1`–`#4`、`#6`–`#8`、`#11`、Dock 收口与 S1 远程升级修复） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.9`（`CORE_ABI_VERSION = 2`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 降延迟、HiDPI 1:1 物理采集与 `display_width/display_height/display_hidpi` 协议分离、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.6`（`a08188a`） | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配 |
+| `rabbitcontrol-apple-media` | Tag `v0.2.7` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配 |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -157,16 +157,17 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
    - **Relay vs LAN 码率对称性与传输/接收链路零卡顿（`core` + `#4`）**：初始粗带宽探测仅在 `P2p` 路径启用；`SwitchPathEvent` 切换路径时同步更新 `RelayRttController`（采用 2 探针滞回防抖、10s `min_rtt` 滑窗与 +1/3 阶跃恢复），主机 `RelayBitrateController` 同步放宽连续丢包滞回（>=2 周期或突发 >=12 包）与快速回升；QUIC 清除 200 Mbps 硬底限并按码率自适应合并窗（`< 60 Mbps` 关闭 250µs 合并）、修复 `pacer_worker` 空队唤醒丢失、`send_reliable` 异步化（128 槽有界写入）、启用 BBR 拥塞控制与 `30ms initial_rtt`、`Pacer` 原子整帧 P 帧优先淘汰并准确上报 backlog/drops；TCP 中继 `RxQueue::poll` 单 pass 完整排空到帧（不拆延第 2 帧 FEC 冗余包、不人工截断第 3..N 帧）并跳过过期 IDR 前方旧 P 帧、`TxQueue` O(1) 计数淘汰，且支持输入队列空转非空即时唤醒传输 `poll()`；
    - **静屏 IDR 风暴抑制与快速丢包恢复**：距上次发帧 `>= 450ms` 且无发送丢弃增量时抑制 `IdrRequest(WatchdogStall)`，并优先使用实时传输/最近一次探针 RTT；`IdrController` `AwaitFrame` 基础等待从 `500ms` 收缩为 `120ms -> 300ms -> 600ms` 指数退避，单次丢 IDR 在 ~170ms 内快速自愈；
    - **无阻塞 `StageRect` 缩放与低频系统态解耦**：控制端窗口尺寸变更通过 `pending_resize: AtomicU64` 与 `pending_cursor: try_lock()` 消除解码线程持渲染锁造成的会话线程阻塞；独立 `rc-ui-status-sync` 线程承接 500ms UDS IPC / TCC 权限标记轮询与状态栏同步，`OnceLock` 缓存 AV1 硬解探测结果，保证 20ms `rc-ui-poller` 永不阻塞；
-   - 核心指标遵循 Q1–Q6（默认均衡起始 `60fps`、`14 Mbps`，不对称降升收敛，接收端极小队列避免帧积压）。
+   - **高分 HiDPI `LLRC_MAX_PIXELS` 守卫（`rc-encode-vt`）**：仅对 `fps < 90 && width × height <= 2_600_000`（如 `1080p`/`1920×1200`）开启 `EnableLowLatencyRateControl`；高于 `2.6M px` 的 Retina/3K/4K 流（如 `3024×1964`、`3456×2234`、`3840×2160`）保持 `RealTime = true` / `AllowFrameReordering = false` / `MaxFrameDelayCount = 0` / 无限 GOP 但关闭 `LLRC`，避免 Apple Silicon VT 在 `3024×1964@60` 降速至 54.7 fps（关闭后可达 **113.9 fps** / `Sync P50 = 12.53 ms`）。
+   - 核心指标遵循 Q1–Q6（默认均衡起始 `60fps`、`auto` 动态码率按分辨率×帧率自适应 `14–120 Mbps`，不对称降升收敛，接收端极小队列避免帧积压）。
 2. **非对称编解码协商与画质/帧率实时调控**
    - 能力真实上报：支持硬件端到端协商（例：macOS 上报 H.264/HEVC 硬编 + M3+ AV1/HEVC/H.264 硬解，**绝不虚报未支持的编码格式**；Windows NVENC/QSV/AMF 或 Android MediaCodec 可按实际硬编/硬解能力上报）；
    - 内置**会话级编解码熔断器**（解码失败或过载按 `(Codec, ResolutionTier)` 自动降级并锁定不闪烁）；
    - 控制中心「画质」子菜单提供：
-     - **6 档码率预设**：极致 `150M` / 旗舰 `100M` / 臻享 `60M` / 原画 `30M` / 超清 `14M`（默认）/ 高清 `8M`；
+     - **7 档码率预设**：**自动 `auto`（默认，按实时流分辨率与帧率经 `recommended_auto_bitrate_bps` 动态调节，如 3K Retina `3024×1964@60` 自动调至 `50M`）** / 极致 `150M` / 旗舰 `100M` / 臻享 `60M` / 原画 `30M` / 超清 `14M` / 高清 `8M`；
      - **7 档帧率预设（两级收起，`#11`）**：外层仅展示常用 `120` / `90` / `60`（默认）/ `30` 帧，`144` / `240` / `380` 帧收起至二级「更多帧率（`#menu-fps-more`）」悬浮菜单（选中高刷档时外层「更多帧率」与内层档位同步勾选回显）；
      - **编解码器选择**：`AV1（高清省流）`（按本机解码能力 fail-closed）/ `HEVC (H.265)（高刷推荐）` / `H.264（兼容）`。
-3. **多显示器、虚拟屏与分辨率匹配（`#11`）**
-   - 顶栏屏幕 Tab 切换 + 快捷键 **「切换下一个屏幕（`⌥⌘N`）」** + 右键菜单与控制中心屏幕菜单切被控端分辨率：**建连、`SetCodec`、`SetStream(0,0,fps)`、`SwitchDisplay`、`RemoveVirtualDisplay` 全路径默认严格采用被控端当前系统分辨率**（移除自动 HiDPI 放大与 `2464×1600` 虚拟分辨率自动注入）；`partitionPresetsForMenu(..., 4)` 在当前分辨率未命中预设时优先前置当前分辨率并在外层保留最多 **4 档**常用分辨率，其余收起至二级「更多」菜单；支持**会话结束自动恢复原分辨率** `DisplayModeSessionGuard`（回归测试见 `stream_menus_ui.rs`）；
+3. **多显示器、虚拟屏与 Retina 1:1 物理清晰度匹配（`#11` + `v0.2.8`）**
+   - 顶栏屏幕 Tab 切换 + 快捷键 **「切换下一个屏幕（`⌥⌘N`）」** + 右键菜单与控制中心屏幕菜单切被控端分辨率：**建连、`SetCodec`、`SetStream(0,0,fps)`、`SwitchDisplay`、`RemoveVirtualDisplay` 全路径绝不调用 `CGDisplaySetDisplayMode` 改写被控端系统显示布局**；同时对 HiDPI 屏由 `compute_hidpi_stream_target` 按 1:1 物理 `backing` 分辨率（封顶 `3840×2400` 且严守编解码高刷像素率预算，如 14" MBP `1512×982 (HiDPI)` @60/90fps HEVC 直出 **`3024×1964`**、@120fps 自适应 **`~2774×1802`**，H.264 严守 `280M px/s`）采编传输，`Capabilities` / `DisplayConfig` 新增前向兼容字段 `display_width` / `display_height` / `display_hidpi` 将「OS 显示模式」与「物理流尺寸」解耦，使 `#11` 菜单准确高亮 `1512 × 982 (HiDPI) [原生]` 而不注入虚假分辨率项；`partitionPresetsForMenu(..., 4)` 外层保留最多 **4 档**常用分辨率，其余收起至二级「更多」菜单，切 FPS 时发送 `(0, 0, fps)` 防误切系统模式；支持**会话结束自动恢复原分辨率** `DisplayModeSessionGuard`（回归测试见 `stream_menus_ui.rs`）；
    - **「一键消除黑边」**：按远端当前纵横比智能匹配缩放与自适应窗口比例；
    - **虚拟屏管理**（`list_session_displays` / `switch_session_display` / `create_session_virtual_display` / `remove_session_virtual_display`）：支持在无实体副屏或熄屏无头 Mac 上创建/销毁虚拟显示器；
    - **全屏模式**：一键进入/退出原生全屏。

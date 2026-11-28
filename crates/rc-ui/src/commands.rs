@@ -741,6 +741,24 @@ pub(crate) fn still_refinement_command_for_desktop_open(
     (!enabled).then_some(SessionCommand::SetStillRefinementEnabled { enabled: false })
 }
 
+/// 解析新开/重连会话的初始请求码率（bps）：
+/// - 若请求显式指定 `cfg_bps`，优先采用（保底 `>= 1`）；
+/// - 否则若偏好预设为 `"auto"`，至少以 `30_000_000` bps 起步（避免旧配置残余低码率拖累 HiDPI 首帧清晰度）；
+/// - 其他预设沿用持久化 `prefs.bitrate_bps`（保底 `>= 1`）。
+fn resolve_session_initial_bitrate_bps(cfg_bps: Option<u32>, prefs: &AppPrefs) -> u32 {
+    if let Some(bps) = cfg_bps {
+        return bps.max(1);
+    }
+    if prefs
+        .bitrate_preset
+        .eq_ignore_ascii_case(app_prefs::DEFAULT_BITRATE_PRESET)
+    {
+        prefs.bitrate_bps.max(30_000_000)
+    } else {
+        prefs.bitrate_bps.max(1)
+    }
+}
+
 fn activate_session_with_cfg(
     app: &AppHandle,
     state: &AppState,
@@ -1439,7 +1457,7 @@ pub async fn open_session(
         _ => (DEFAULT_SESSION_WIDTH, DEFAULT_SESSION_HEIGHT),
     };
     let req_fps = cfg.fps.unwrap_or(prefs_snap.fps).max(1);
-    let req_bitrate_bps = cfg.bitrate_bps.unwrap_or(prefs_snap.bitrate_bps).max(1);
+    let req_bitrate_bps = resolve_session_initial_bitrate_bps(cfg.bitrate_bps, &prefs_snap);
     let password = cfg.password.filter(|p| !p.is_empty());
     let encrypt_connection = cfg
         .encrypt_connection
@@ -1731,7 +1749,7 @@ pub async fn set_session_connection_mode(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     meta.fps = prefs_snap.fps.max(1);
-    meta.bitrate_bps = prefs_snap.bitrate_bps.max(1);
+    meta.bitrate_bps = resolve_session_initial_bitrate_bps(None, &prefs_snap);
     meta.connection_mode = parsed_mode;
     meta.force_relay = force_relay;
     meta.phase = "connecting".to_string();
@@ -2006,7 +2024,7 @@ pub async fn set_session_mtls_mode(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     meta.fps = prefs_snap.fps.max(1);
-    meta.bitrate_bps = prefs_snap.bitrate_bps.max(1);
+    meta.bitrate_bps = resolve_session_initial_bitrate_bps(None, &prefs_snap);
     meta.encrypt_connection = enabled;
     meta.phase = "connecting".to_string();
     meta.mtls_active = false;
@@ -8841,6 +8859,13 @@ pub async fn reconnect_last_session(
     cancel_auto_reconnect(&state);
     state.clear_terminal_error();
 
+    let prefs_snap = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    meta.fps = prefs_snap.fps.max(1);
+    meta.bitrate_bps = resolve_session_initial_bitrate_bps(None, &prefs_snap);
     meta.phase = "connecting".to_string();
     meta.connected = false;
     meta.transport = None;
@@ -10501,6 +10526,44 @@ mod tests {
         assert_eq!(req.height, None);
         assert_eq!(req.fps, None);
         assert_eq!(req.bitrate_bps, None);
+    }
+
+    #[test]
+    fn resolve_session_initial_bitrate_bps_handles_auto_explicit_and_custom_presets() {
+        let mut prefs = AppPrefs::default();
+        assert_eq!(prefs.bitrate_preset, app_prefs::DEFAULT_BITRATE_PRESET);
+
+        // 默认 auto 预设，若存量持久化 bitrate_bps 偏低（如旧默认值 14M），至少抬升至 30M 起步
+        prefs.bitrate_bps = 14_000_000;
+        assert_eq!(
+            resolve_session_initial_bitrate_bps(None, &prefs),
+            30_000_000
+        );
+
+        // auto 预设且已保存更高推荐码率（如 80M）时保留更高值
+        prefs.bitrate_bps = 80_000_000;
+        assert_eq!(
+            resolve_session_initial_bitrate_bps(None, &prefs),
+            80_000_000
+        );
+
+        // 显式 cfg_bps 始终优先生效（且保底 >= 1）
+        assert_eq!(
+            resolve_session_initial_bitrate_bps(Some(12_000_000), &prefs),
+            12_000_000
+        );
+        assert_eq!(resolve_session_initial_bitrate_bps(Some(0), &prefs), 1);
+
+        // 非 auto 固定档位直接沿用 prefs.bitrate_bps（保底 >= 1）
+        prefs.bitrate_preset = "14m".to_string();
+        prefs.bitrate_bps = 14_000_000;
+        assert_eq!(
+            resolve_session_initial_bitrate_bps(None, &prefs),
+            14_000_000
+        );
+
+        prefs.bitrate_bps = 0;
+        assert_eq!(resolve_session_initial_bitrate_bps(None, &prefs), 1);
     }
 
     #[test]
