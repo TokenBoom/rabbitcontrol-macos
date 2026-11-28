@@ -1,0 +1,815 @@
+//! UPnP 状态、出站网络代理、Wake-on-LAN 与自动重连 IPC 命令。
+
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rc_tools::PortMapRuleSnapshot;
+use rc_ui::app_prefs::{self, ConnectionMode};
+use rc_ui::config_paths;
+use rc_ui::model::{self, ConnectTarget};
+use rc_ui::proxy::{self, ProxyConfig, ProxyMode, ProxyProtocol};
+use rc_ui::server_config::{self, ServerConnectionState};
+use rc_ui::service_ipc::{ServiceRequest, ServiceResponse};
+use rc_ui::session_bridge::{SessionUpdate, UiSessionConfig};
+use rc_ui::signal_client::WolAckResult;
+use rc_ui::ui_error::{self, codes, ErrorPlatform, IntoUiError};
+use rc_ui::upnp::UpnpStatus;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::state::{self, ActiveSessionInfo, ActiveSessionMeta, AppGateState, AppState};
+
+use super::error::{
+    classify_macos_session_or_signal_error, session_ended_with_error, UiCommandError,
+    CODE_SESSION_PREEMPTED, CODE_SIGNAL_TARGET_IN_SESSION,
+};
+use super::host::{
+    local_controller_identity, persist_prefs_mutation, sync_prefs_from_disk_if_proxy,
+};
+use super::service_lifecycle::{
+    call_agent_ipc, has_any_session_or_tool_window, notify_background_services_reload_sync,
+};
+use super::session::{
+    activate_session_with_cfg, cancel_auto_reconnect, resolve_session_initial_bitrate_bps,
+    save_last_session_params, teardown_session_and_wait, ConnectingEpochGuard,
+};
+use super::session_routing::{
+    effective_target_for_mode, prepare_session_security, resolve_endpoint_and_grant,
+    resolve_session_target_meta,
+};
+
+/// 前端「设置 → 网络」UPnP / NAT-PMP 自动端口映射开关与实时状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpnpStatusPayload {
+    /// 是否已开启 UPnP / NAT-PMP 自动端口映射。
+    pub enabled: bool,
+    /// 当前实时端口映射状态。
+    pub status: UpnpStatus,
+}
+
+fn query_upnp_status_payload(state: &AppState) -> UpnpStatusPayload {
+    let enabled = sync_prefs_from_disk_if_proxy(state).upnp_enabled;
+    if !enabled {
+        return UpnpStatusPayload {
+            enabled: false,
+            status: UpnpStatus::Disabled,
+        };
+    }
+    let status = if state.is_service_proxy() {
+        match call_agent_ipc(ServiceRequest::GetSnapshot, Duration::from_millis(500)) {
+            Ok(ServiceResponse::Snapshot(snap)) => {
+                snap.upnp_status.unwrap_or(UpnpStatus::Discovering)
+            }
+            _ => UpnpStatus::Unavailable {
+                reason: "后台服务暂未响应".to_string(),
+            },
+        }
+    } else {
+        let client = {
+            let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+            rt.signal_client.as_ref().cloned()
+        };
+        match client {
+            Some(c) => c.upnp_status(),
+            None => UpnpStatus::Unavailable {
+                reason: "信令服务器未连接".to_string(),
+            },
+        }
+    };
+    UpnpStatusPayload { enabled, status }
+}
+
+pub(super) fn save_upnp_enabled_to_path(
+    state: &AppState,
+    enabled: bool,
+    path: &Path,
+) -> Result<(), String> {
+    persist_prefs_mutation(state, path, |prefs| {
+        prefs.upnp_enabled = enabled;
+    })
+}
+
+/// IPC 命令：查询 UPnP / NAT-PMP 自动端口映射开关与当前状态。
+#[tauri::command]
+pub async fn get_upnp_status(app: AppHandle) -> Result<UpnpStatusPayload, String> {
+    app.state::<AppState>().require_authenticated()?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        query_upnp_status_payload(&st)
+    })
+    .await
+    .map_err(|e| format!("查询 UPnP 状态任务异常：{e}"))
+}
+
+/// IPC 命令：持久化开关 UPnP / NAT-PMP 自动端口映射并立即生效。
+#[tauri::command]
+pub async fn save_upnp_enabled(enabled: bool, app: AppHandle) -> Result<UpnpStatusPayload, String> {
+    {
+        let st = app.state::<AppState>();
+        st.require_unlocked()?;
+        st.require_authenticated()?;
+    }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        save_upnp_enabled_to_path(&st, enabled, &app_prefs::default_prefs_path())?;
+        if st.is_service_proxy() {
+            notify_background_services_reload_sync(&st, false);
+        } else {
+            let client = {
+                let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
+                rt.signal_client.as_ref().cloned()
+            };
+            if let Some(c) = client {
+                c.set_upnp_enabled(enabled);
+            }
+        }
+        Ok(query_upnp_status_payload(&st))
+    })
+    .await
+    .map_err(|e| format!("保存 UPnP 设置任务异常：{e}"))?
+}
+
+/// 面向前端渲染层的脱敏网络代理配置视图（绝不回传代理密码明文）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPrefsView {
+    /// 代理模式（`"none"` / `"system"` / `"manual"`）。
+    pub mode: ProxyMode,
+    /// 手动代理协议（`"socks5"` / `"http"`）。
+    pub protocol: Option<ProxyProtocol>,
+    /// 代理服务器主机名或 IP。
+    pub host: String,
+    /// 代理服务器端口。
+    pub port: u16,
+    /// 可选代理认证用户名。
+    pub username: Option<String>,
+    /// 是否已在本地保存了代理认证密码（用于 UI 展示脱敏占位，绝不回传明文）。
+    pub has_password: bool,
+}
+
+/// 保存出站网络代理配置请求（自定义 `Debug` 对密码字段脱敏，防日志泄露）。
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SaveProxyPrefsRequest {
+    /// 代理模式（`"none"` / `"system"` / `"manual"`）。
+    pub mode: ProxyMode,
+    /// 手动代理协议（`"socks5"` / `"http"`）。
+    pub protocol: Option<ProxyProtocol>,
+    /// 代理服务器主机名或 IP。
+    pub host: String,
+    /// 代理服务器端口。
+    pub port: u16,
+    /// 可选代理认证用户名。
+    pub username: Option<String>,
+    /// 可选新代理认证密码（留空且 `clear_password == false` 时保留已保存密码）。
+    pub password: Option<String>,
+    /// 为 `true` 时显式清空已保存密码。
+    pub clear_password: bool,
+}
+
+impl fmt::Debug for SaveProxyPrefsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = self.password.as_ref().map(|_| "<redacted>");
+        f.debug_struct("SaveProxyPrefsRequest")
+            .field("mode", &self.mode)
+            .field("protocol", &self.protocol)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redacted)
+            .field("clear_password", &self.clear_password)
+            .finish()
+    }
+}
+
+fn proxy_prefs_view_from_config(cfg: &ProxyConfig) -> ProxyPrefsView {
+    ProxyPrefsView {
+        mode: cfg.mode,
+        protocol: cfg.protocol,
+        host: cfg.host.clone(),
+        port: cfg.port,
+        username: cfg.username.clone(),
+        has_password: cfg.password.as_deref().is_some_and(|p| !p.is_empty()),
+    }
+}
+
+pub(super) fn save_proxy_prefs_to_path(
+    state: &AppState,
+    req: SaveProxyPrefsRequest,
+    prefs_path: &Path,
+) -> Result<(ProxyPrefsView, ProxyConfig, bool), UiCommandError> {
+    let _io = state
+        .prefs_io_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _file_lock = config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
+
+    let mut next = {
+        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_service_proxy() && prefs_path.exists() {
+            *prefs = app_prefs::load_from_path(prefs_path);
+        }
+        prefs.clone()
+    };
+
+    let prev_proxy = next.proxy.clone();
+    let username = req.username.filter(|u| !u.is_empty());
+    let password = if req.clear_password {
+        None
+    } else if let Some(pw) = req.password.filter(|p| !p.is_empty()) {
+        Some(pw)
+    } else if username.is_none() && prev_proxy.username.is_some() {
+        // 用户清空了先前保存的用户名且未提供新密码时，一并清空遗留密码避免孤立凭据。
+        None
+    } else {
+        prev_proxy.password.clone()
+    };
+
+    let candidate = ProxyConfig {
+        mode: req.mode,
+        protocol: req.protocol,
+        host: req.host.trim().to_string(),
+        port: req.port,
+        username,
+        password,
+    };
+
+    if let Err(err) = candidate.validate() {
+        return Err(UiCommandError::from_ui_error(
+            err.to_ui_error(ErrorPlatform::Macos),
+        ));
+    }
+
+    let changed = prev_proxy != candidate;
+    next.proxy = candidate.clone();
+
+    app_prefs::save_to_path(prefs_path, &next).map_err(|e| {
+        UiCommandError::from_ui_error_with_message(
+            e.clone(),
+            ui_error::resolve_ui_error(
+                codes::VALIDATION_INVALID_CONFIG,
+                ErrorPlatform::Macos,
+                &[],
+                None,
+                Some(e),
+            ),
+        )
+    })?;
+    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+
+    Ok((proxy_prefs_view_from_config(&candidate), candidate, changed))
+}
+
+/// IPC 命令：读取当前出站网络代理配置（脱敏视图，不返回明文密码）。
+#[tauri::command]
+pub fn get_proxy_prefs(state: State<'_, AppState>) -> ProxyPrefsView {
+    let prefs = sync_prefs_from_disk_if_proxy(&state);
+    proxy_prefs_view_from_config(&prefs.proxy)
+}
+
+/// IPC 命令：校验并保存出站网络代理配置，立即更新全局代理并在变更时触发信令重连及后台服务重载。
+#[tauri::command]
+pub async fn save_proxy_prefs(
+    req: SaveProxyPrefsRequest,
+    app: AppHandle,
+) -> Result<ProxyPrefsView, UiCommandError> {
+    app.state::<AppState>()
+        .require_unlocked()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let (view, active_cfg, changed) =
+            save_proxy_prefs_to_path(&st, req, &app_prefs::default_prefs_path())?;
+        proxy::set_global_proxy_config(active_cfg);
+        if changed {
+            if st.is_service_proxy() {
+                notify_background_services_reload_sync(&st, false);
+            } else {
+                let client = {
+                    let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
+                    rt.signal_client.as_ref().cloned()
+                };
+                if let Some(sig) = client {
+                    sig.trigger_reconnect("proxy_config_changed");
+                }
+            }
+        }
+        Ok(view)
+    })
+    .await
+    .map_err(|e| {
+        UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+            codes::COMMON_UNKNOWN,
+            ErrorPlatform::Macos,
+            &[],
+            None,
+            Some(format!("保存网络代理设置任务异常：{e}")),
+        ))
+    })?
+}
+
+/// 发起 Wake-on-LAN 远程开机请求的纯状态执行实现（兼容独立模式与系统服务代理模式）。
+pub(super) fn request_device_wol_inner(
+    state: &AppState,
+    target_device_id: &str,
+) -> Result<WolAckResult, UiCommandError> {
+    state
+        .require_unlocked()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    state
+        .require_authenticated()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+
+    let norm_id = server_config::parse_device_id_input(target_device_id).ok_or_else(|| {
+        UiCommandError::from_validation_error("目标设备码格式无效，请输入 9 位数字设备码")
+    })?;
+
+    if state.is_service_proxy() {
+        match call_agent_ipc(
+            ServiceRequest::RequestWol {
+                target_device_id: norm_id,
+                timeout_ms: 8_000,
+            },
+            Duration::from_secs(10),
+        ) {
+            Ok(ServiceResponse::WolAck(ack)) => Ok(*ack),
+            Ok(ServiceResponse::WolError(ui_err)) => Err(UiCommandError::from_ui_error(*ui_err)),
+            Ok(ServiceResponse::Error { message }) => {
+                let ui_err = ui_error::classify_signal_error(&message, ErrorPlatform::Macos);
+                Err(UiCommandError::from_ui_error_with_message(message, ui_err))
+            }
+            Ok(other) => Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+                codes::COMMON_UNKNOWN,
+                ErrorPlatform::Macos,
+                &[],
+                None,
+                Some(format!("后台服务返回了意外的远程开机响应：{other:?}")),
+            ))),
+            Err(err) => {
+                let ui_err = ui_error::classify_signal_error(&err, ErrorPlatform::Macos);
+                Err(UiCommandError::from_ui_error_with_message(err, ui_err))
+            }
+        }
+    } else {
+        let client = {
+            let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+            rt.signal_client.as_ref().cloned()
+        };
+        let Some(sig) = client else {
+            return Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+                codes::NETWORK_UNREACHABLE,
+                ErrorPlatform::Macos,
+                &[],
+                None,
+                Some("请先在「设置 → 网络」配置并连接服务器".to_string()),
+            )));
+        };
+        sig.request_wol(&norm_id, Duration::from_secs(8))
+            .map_err(UiCommandError::from_ui_error)
+    }
+}
+
+/// IPC 命令：向同账号离线设备发起 Wake-on-LAN 远程开机请求。
+#[tauri::command]
+pub async fn request_device_wol(
+    target_device_id: String,
+    app: AppHandle,
+) -> Result<WolAckResult, UiCommandError> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        request_device_wol_inner(&st, &target_device_id)
+    })
+    .await
+    .map_err(|e| {
+        UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+            codes::COMMON_UNKNOWN,
+            ErrorPlatform::Macos,
+            &[],
+            None,
+            Some(format!("发送远程开机请求任务异常：{e}")),
+        ))
+    })?
+}
+
+fn is_signal_online_or_connecting(state: &AppState) -> bool {
+    let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = rt.current_status();
+    matches!(
+        snap.state,
+        ServerConnectionState::Connected | ServerConnectionState::Connecting
+    )
+}
+
+fn resolve_reconnect_target(
+    state: &AppState,
+    meta: &mut ActiveSessionMeta,
+    prefer_device_id_upgrade: bool,
+) -> Result<ConnectTarget, String> {
+    let parsed = model::parse_connect_input(&meta.target)?;
+    if meta.relay_target_id.is_none() {
+        let (_, _, found_relay_id) =
+            resolve_session_target_meta(state, &meta.target, &parsed, Some(&meta.device_name));
+        meta.relay_target_id = found_relay_id;
+    }
+    if meta.connection_mode == ConnectionMode::TcpRelay {
+        return effective_target_for_mode(
+            parsed,
+            meta.relay_target_id.as_deref(),
+            ConnectionMode::TcpRelay,
+        );
+    }
+    if prefer_device_id_upgrade {
+        if let (ConnectTarget::Direct(_), Some(ref did)) = (&parsed, &meta.relay_target_id) {
+            if is_signal_online_or_connecting(state) {
+                return Ok(ConnectTarget::DeviceId(did.clone()));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+async fn reconnect_with_saved_params(
+    app: &AppHandle,
+    state: &AppState,
+    my_epoch: u64,
+    watch_only: bool,
+    mut meta: ActiveSessionMeta,
+    prefer_device_id_upgrade: bool,
+    takeover: bool,
+) -> Result<(), String> {
+    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+        return Ok(());
+    }
+    let effective_target = resolve_reconnect_target(state, &mut meta, prefer_device_id_upgrade)?;
+    let force_relay = meta.connection_mode == ConnectionMode::TcpRelay;
+    meta.force_relay = force_relay;
+
+    let (connect_addr, relay_grant) = resolve_endpoint_and_grant(
+        state,
+        effective_target,
+        force_relay,
+        takeover,
+        Some(my_epoch),
+    )
+    .await?;
+    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+        return Ok(());
+    }
+
+    let relay_target_for_sec = meta.relay_target_id.clone();
+    let grant_for_sec = relay_grant.clone();
+    let encrypt_conn = meta.encrypt_connection;
+    let app_sec = app.clone();
+    let security = tauri::async_runtime::spawn_blocking(move || {
+        let st_sec = app_sec.state::<AppState>();
+        prepare_session_security(
+            &st_sec,
+            relay_target_for_sec.as_deref(),
+            grant_for_sec.as_ref(),
+            force_relay,
+            encrypt_conn,
+        )
+    })
+    .await
+    .map_err(|e| format!("准备重连安全配置异常：{e}"))??;
+
+    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+        return Ok(());
+    }
+
+    if meta.tools_only && app.get_webview_window("session").is_some() {
+        meta.tools_only = false;
+        meta.media_active = true;
+    }
+
+    meta.connected = false;
+    meta.transport = None;
+    meta.mtls_active = false;
+    meta.peer_cert_fingerprint = None;
+    meta.phase = "connecting".to_string();
+    meta.tool_permissions = state::ToolPermissionsSnapshot::default();
+
+    let signal_client = state
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .signal_client
+        .clone();
+    let (self_device_id, self_device_name, self_os) = local_controller_identity(state);
+    let ui_cfg = UiSessionConfig {
+        connect_addr,
+        password: meta.password.clone(),
+        watch_only,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        bitrate_bps: meta.bitrate_bps,
+        prefer_hardware: meta.prefer_hardware,
+        clipboard_enabled: meta.clipboard_enabled,
+        audio_enabled: if meta.tools_only {
+            false
+        } else {
+            meta.audio_enabled
+        },
+        relay_grant,
+        force_relay,
+        connection_mode: meta.connection_mode,
+        tools_only: meta.tools_only,
+        encrypt_connection: meta.encrypt_connection,
+        mtls_config: security.mtls_config,
+        owner_grant: security.owner_grant,
+        owner_signer: security.owner_signer,
+        lan_direct_addr: security.lan_direct_addr,
+        signal_client,
+        target_device_id: meta.relay_target_id.clone(),
+        self_device_id,
+        self_device_name,
+        self_os,
+    };
+
+    activate_session_with_cfg(app, state, my_epoch, ui_cfg, watch_only, meta, None)
+}
+
+/// 自动重连退避序列（8 次 / 约 49 秒）。
+const AUTO_RECONNECT_BACKOFFS_SECS: [u64; 8] = [1, 2, 3, 5, 8, 10, 10, 10];
+
+/// 自动重连最大重试次数。
+pub(crate) const AUTO_RECONNECT_MAX_ATTEMPTS: u32 = AUTO_RECONNECT_BACKOFFS_SECS.len() as u32;
+
+/// 切网或用户点击「立即重试」唤醒后的短防抖延迟（500ms）。
+const AUTO_RECONNECT_WAKE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// 启动后台无感自动重连任务（退避 `[1s, 2s, 3s, 5s, 8s, 10s, 10s, 10s]`，支持切网与「立即重试」唤醒；
+/// 8 次耗尽后仅推送不可恢复 `Ended` 与 `inactive` 并记录终态错误，绝不自动关闭 S1 窗口）。
+pub(crate) fn spawn_auto_reconnect_task(
+    app: AppHandle,
+    expected_epoch: u64,
+    initial_reason: String,
+) {
+    let st = app.state::<AppState>();
+    let start_idx = st.auto_reconnect_attempts.load(Ordering::Acquire) as usize;
+    let initial_attempt = ((start_idx + 1) as u32).min(AUTO_RECONNECT_MAX_ATTEMPTS);
+    let Some(guard) =
+        st.try_acquire_auto_reconnect(expected_epoch, initial_attempt, initial_reason.clone())
+    else {
+        return;
+    };
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let guard = guard;
+        let st = app_bg.state::<AppState>();
+        let max_attempts = AUTO_RECONNECT_MAX_ATTEMPTS;
+        let start_idx = st.auto_reconnect_attempts.load(Ordering::Acquire) as usize;
+        let mut last_err = initial_reason;
+
+        for (idx, &delay_secs) in AUTO_RECONNECT_BACKOFFS_SECS
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+        {
+            if st.session_open_epoch.load(Ordering::Acquire) != expected_epoch
+                || !has_any_session_or_tool_window(&app_bg)
+                || st.is_quitting()
+                || st.gate_state() != AppGateState::Authenticated
+            {
+                return;
+            }
+            let Some((watch_only, mut meta)) = st
+                .last_session_params
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                last_err = "暂无可重连的历史远控会话参数".to_string();
+                break;
+            };
+
+            let has_session_window = app_bg.get_webview_window("session").is_some();
+            if has_session_window {
+                meta.media_active = true;
+                meta.tools_only = false;
+            } else {
+                meta.media_active = false;
+                meta.tools_only = true;
+            }
+            meta.phase = "reconnecting".to_string();
+            meta.connected = false;
+            meta.tool_permissions = state::ToolPermissionsSnapshot::default();
+            save_last_session_params(&st, watch_only, meta.clone());
+
+            let attempt = (idx + 1) as u32;
+            st.update_auto_reconnect_status(expected_epoch, attempt, last_err.clone());
+            let _ = app_bg.emit(
+                "session://update",
+                &SessionUpdate::Reconnecting {
+                    attempt,
+                    max_attempts,
+                    reason: last_err.clone(),
+                },
+            );
+            let _ = app_bg.emit(
+                "session://active-state",
+                &ActiveSessionInfo::reconnecting_from_meta(watch_only, &meta),
+            );
+
+            // 使用条件变量等待本轮退避：被切网或用户「立即重试」唤醒时缩短至 500ms 立刻尝试。
+            let wake_pair = Arc::clone(&st.auto_reconnect_wake);
+            let wait_dur = Duration::from_secs(delay_secs);
+            let woken_early = tauri::async_runtime::spawn_blocking(move || {
+                let (lock, cv) = &*wake_pair;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let start_seq = *guard;
+                let (after_guard, _wait_res) = cv
+                    .wait_timeout_while(guard, wait_dur, |seq| *seq == start_seq)
+                    .unwrap_or_else(|e| e.into_inner());
+                *after_guard != start_seq
+            })
+            .await
+            .unwrap_or(false);
+
+            if st.session_open_epoch.load(Ordering::Acquire) != expected_epoch
+                || !has_any_session_or_tool_window(&app_bg)
+                || st.is_quitting()
+            {
+                return;
+            }
+            if woken_early {
+                let _ = tauri::async_runtime::spawn_blocking(|| {
+                    std::thread::sleep(AUTO_RECONNECT_WAKE_DEBOUNCE);
+                })
+                .await;
+                if st.session_open_epoch.load(Ordering::Acquire) != expected_epoch
+                    || !has_any_session_or_tool_window(&app_bg)
+                    || st.is_quitting()
+                {
+                    return;
+                }
+            }
+
+            st.auto_reconnect_attempts.store(attempt, Ordering::Release);
+            match reconnect_with_saved_params(
+                &app_bg,
+                &st,
+                expected_epoch,
+                watch_only,
+                meta,
+                true,
+                false,
+            )
+            .await
+            {
+                Ok(()) => {
+                    return;
+                }
+                Err(err) => {
+                    let err_ui = classify_macos_session_or_signal_error(&err);
+                    if err_ui.code == CODE_SIGNAL_TARGET_IN_SESSION
+                        || err_ui.code == CODE_SESSION_PREEMPTED
+                    {
+                        last_err = err;
+                        break;
+                    }
+                    last_err = err;
+                }
+            }
+        }
+
+        // 8 次全部耗尽：仅在代次未变更时记录终态错误、释放活跃令牌并通知终态失败与非活动态，绝不自动关闭 S1 窗口。
+        if st.session_open_epoch.load(Ordering::Acquire) == expected_epoch {
+            let reason = format!("自动重连失败（已重试 {max_attempts} 次）：{last_err}");
+            let ended = session_ended_with_error(reason.clone(), false);
+            let ui_err = match &ended {
+                SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
+                _ => None,
+            };
+            st.auto_reconnect_attempts.store(0, Ordering::Release);
+            st.record_terminal_error_with_ui_if_epoch(expected_epoch, reason, ui_err);
+            drop(guard);
+            let _ = app_bg.emit("session://active-state", &ActiveSessionInfo::inactive());
+            let _ = app_bg.emit("session://update", &ended);
+        }
+    });
+}
+
+/// IPC 命令：在远端触发 `ByeReason::SessionSwitching`（macOS 登录界面切换桌面）或连接失败后复用上次参数重新连接。
+#[tauri::command]
+pub async fn reconnect_last_session(
+    takeover: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), UiCommandError> {
+    state
+        .require_unlocked()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    state
+        .require_authenticated()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    let (watch_only, mut meta) = {
+        let guard = state
+            .last_session_params
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .clone()
+            .ok_or_else(|| UiCommandError::from_validation_error("暂无可重连的历史远控会话参数"))?
+    };
+
+    let my_epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    cancel_auto_reconnect(&state);
+    state.clear_terminal_error();
+
+    let prefs_snap = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    meta.fps = prefs_snap.fps.max(1);
+    meta.bitrate_bps = resolve_session_initial_bitrate_bps(None, &prefs_snap);
+    meta.phase = "connecting".to_string();
+    meta.connected = false;
+    meta.transport = None;
+    meta.mtls_active = false;
+    meta.peer_cert_fingerprint = None;
+    meta.tool_permissions = state::ToolPermissionsSnapshot::default();
+    save_last_session_params(&state, watch_only, meta.clone());
+    let _connecting_guard = ConnectingEpochGuard::begin(&state, my_epoch);
+
+    let previous = {
+        let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        state.clear_active_input();
+        state::clear_session_snapshot_locked(&state.last_session_update);
+        *state.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        slot.take()
+    };
+    if let Some(old) = previous {
+        let _ = old.handle.tools().detach_all_terminals();
+        let _ = app.emit("portmap://update", &Vec::<PortMapRuleSnapshot>::new());
+        teardown_session_and_wait(&app, old).await;
+    }
+
+    let _ = app.emit(
+        "session://active-state",
+        &ActiveSessionInfo::connecting_from_meta(watch_only, &meta),
+    );
+    let _ = app.emit(
+        "session://update",
+        &SessionUpdate::Connecting {
+            phase: rc_ui::session_bridge::ConnectPhase::Connecting,
+            watch_only,
+        },
+    );
+
+    if let Err(err) = reconnect_with_saved_params(
+        &app,
+        &state,
+        my_epoch,
+        watch_only,
+        meta,
+        true,
+        takeover.unwrap_or(false),
+    )
+    .await
+    {
+        state.clear_connecting_epoch(my_epoch);
+        if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
+            let ended = session_ended_with_error(err.clone(), false);
+            let ui_err = match &ended {
+                SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
+                _ => None,
+            };
+            state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
+            let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
+            let _ = app.emit("session://update", &ended);
+        }
+        return Err(UiCommandError::from_session_or_signal_error(err));
+    }
+    Ok(())
+}
+
+/// IPC 命令：立即重试连接（若处于自动重连退避期则立刻唤醒；否则直接复用上次连接参数立即重连）。
+#[tauri::command]
+pub async fn trigger_reconnect_now(
+    takeover: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), UiCommandError> {
+    state
+        .require_unlocked()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    state
+        .require_authenticated()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    let use_takeover = takeover.unwrap_or(false);
+    if !use_takeover && state.is_auto_reconnect_active() {
+        state.wake_auto_reconnect();
+        return Ok(());
+    }
+    reconnect_last_session(Some(use_takeover), app, state).await
+}

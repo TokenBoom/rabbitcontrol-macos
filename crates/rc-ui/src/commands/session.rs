@@ -1,0 +1,823 @@
+//! 远控会话生命周期、打开会话与会话摘除 IPC 命令。
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use rc_tools::PortMapRuleSnapshot;
+use rc_ui::app_prefs::{self, AppPrefs, ConnectionMode};
+use rc_ui::metal_attach::{self, Frame};
+use rc_ui::model::{self};
+use rc_ui::session_bridge::{SessionCommand, SessionHandle, SessionUpdate, UiSessionConfig};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::state::{
+    self, ActiveSession, ActiveSessionInfo, ActiveSessionMeta, AppState, DeviceEntry,
+};
+use crate::window;
+
+use super::error::{
+    resolve_target_in_session_failure_action, session_ended_user_cancelled,
+    session_ended_with_error, TargetInSessionFailureAction, UiCommandError,
+    CODE_SIGNAL_TARGET_IN_SESSION,
+};
+use super::host::local_controller_identity;
+use super::service_lifecycle::show_and_focus_main_window;
+use super::session_controls::{stop_shortcut_tap_runtime, sync_shortcut_tap_runtime};
+use super::session_routing::{
+    can_reuse_headless_session, effective_target_for_mode, is_same_session_target,
+    prepare_session_security, resolve_connection_mode_for_target, resolve_endpoint_and_grant,
+    resolve_session_target_meta,
+};
+
+/// `open_session` 默认请求宽度（0 表示采用被控端当前分辨率）。
+pub(super) const DEFAULT_SESSION_WIDTH: u32 = 0;
+
+/// `open_session` 默认请求高度（0 表示采用被控端当前分辨率）。
+pub(super) const DEFAULT_SESSION_HEIGHT: u32 = 0;
+
+/// `open_session` 默认优先硬件后端。
+fn default_prefer_hardware() -> bool {
+    true
+}
+
+/// `open_session` 默认开启剪贴板与音频。
+pub(super) fn default_true() -> bool {
+    true
+}
+
+/// 前端发起远控会话的请求负载。
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSessionRequest {
+    /// 对端地址（M2 直连格式 `ip:port`，如 `"127.0.0.1:9901"`，或 9 位设备码）。
+    pub target: String,
+    /// 可选访问密码（对端被控端启用密码鉴权时传入）。
+    #[serde(default)]
+    pub password: Option<String>,
+    /// 观看模式（`true` 时只读不注入输入，T21 U9）。
+    #[serde(default)]
+    pub watch_only: bool,
+    /// 请求宽度（像素；未传时使用默认占位，实际以 Welcome 裁定为准）。
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// 请求高度（像素；未传时使用默认占位，实际以 Welcome 裁定为准）。
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// 请求帧率（fps；未传时从持久化的 `AppPrefs.fps` 读取）。
+    #[serde(default)]
+    pub fps: Option<u32>,
+    /// 请求码率（bps；未传时从持久化的 `AppPrefs.bitrate_bps` 读取）。
+    #[serde(default)]
+    pub bitrate_bps: Option<u32>,
+    /// 优先硬件后端（VT 解码 + Metal 呈现）。
+    #[serde(default = "default_prefer_hardware")]
+    pub prefer_hardware: bool,
+    /// 是否启用双向剪贴板同步（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub clipboard_enabled: bool,
+    /// 是否启用远端音频流（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    /// 对端设备名称（用于 S1 窗标题、主窗控制状态与壁纸快照归档）。
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// 是否强制通过 TCP 中继连接（忽略 P2P 直连）。
+    #[serde(default)]
+    pub force_relay: bool,
+    /// 连接路由模式（`"auto"` / `"p2p_only"` / `"tcp_relay"`；未传时读取持久化偏好）。
+    #[serde(default)]
+    pub connection_mode: Option<String>,
+    /// 后台静默工具会话模式（`true` 时仅建立底层传输会话，不弹出 S1 远程桌面窗口，供 W2/W3/W4 工具按需静默建连）。
+    #[serde(default)]
+    pub headless: bool,
+    /// 本次会话是否开启端到端 mTLS 加密握手（未传时读取 `AppPrefs.default_encrypt_connection`）。
+    #[serde(default)]
+    pub encrypt_connection: Option<bool>,
+    /// 是否显式接管正在控制目标设备的同账号其他控制端会话（默认 `false`）。
+    #[serde(default)]
+    pub takeover: bool,
+}
+
+/// 安全回收旧会话：若持有待挂载/已挂载的 `CAMetalLayer` 租约，先在主线程 `detach_layer`
+/// （期间由 [`rc_ui::session_bridge::LayerLease`] 保活底层 `MetalRenderer`，即使会话线程已
+/// 退出或 `"session"` 窗口已销毁也不会 UAF），再在后台短线程 drop `lease` 与 `SessionHandle`
+/// （避免主线程阻塞等待 QUIC `Bye` / `join`）。
+pub(crate) fn teardown_session(app: &AppHandle, mut old: ActiveSession) {
+    stop_shortcut_tap_runtime(&app.state::<AppState>());
+    if let Some(lease) = old.layer_state.take_lease() {
+        let _ = app.run_on_main_thread(move || {
+            metal_attach::detach_leased_layer(&lease);
+            std::thread::spawn(move || {
+                drop(lease);
+                drop(old);
+            });
+        });
+    } else {
+        std::thread::spawn(move || drop(old));
+    }
+}
+
+/// 同步等待旧会话发完 `Bye(Normal)` / 断开并摘除 Metal 图层（有界超时 300ms），
+/// 避免在切换传输模式或加密模式时旧连接尚未退场就向服务端申请新中继凭据，同时绝不阻塞新连接启动。
+pub(super) async fn teardown_session_and_wait(app: &AppHandle, mut old: ActiveSession) {
+    stop_shortcut_tap_runtime(&app.state::<AppState>());
+    let app_bg = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(lease) = old.layer_state.take_lease() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let scheduled = app_bg.run_on_main_thread(move || {
+                metal_attach::detach_leased_layer(&lease);
+                let _ = tx.send(lease);
+            });
+            let returned_lease = if scheduled.is_ok() {
+                rx.recv_timeout(Duration::from_millis(500)).ok()
+            } else {
+                None
+            };
+            drop(returned_lease);
+        }
+        old.handle.detach_and_abort(Duration::from_millis(300));
+    })
+    .await;
+}
+
+/// 断开并回收当前活动会话；可按需覆写或在未传入时读取 `prefs.lock_on_exit` 在断线前发送锁屏指令。
+/// 返回递增后的 `session_open_epoch`。
+pub(crate) fn disconnect_active_session_with_lock(
+    app: &AppHandle,
+    lock_override: Option<bool>,
+) -> u64 {
+    let (old, should_lock, new_epoch) = {
+        let state = app.state::<AppState>();
+        let lock_pref = state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lock_on_exit;
+        let should_lock = lock_override.unwrap_or(lock_pref);
+        let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        // H9：递增会话打开代次，使任何在途的 `open_session` / 自动重连任务醒来后自动作废。
+        let new_epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        state.connecting_epoch.store(0, Ordering::Release);
+        state.clear_active_input();
+        state.clear_terminal_error();
+        cancel_auto_reconnect(&state);
+        state::clear_session_snapshot_locked(&state.last_session_update);
+        *state.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        (slot.take(), should_lock, new_epoch)
+    };
+    if let Some(session) = old {
+        if should_lock {
+            session.handle.request_lock_on_disconnect();
+        }
+        let _ = session.handle.tools().detach_all_terminals();
+        let _ = app.emit("portmap://update", &Vec::<PortMapRuleSnapshot>::new());
+        let _ = app.emit(
+            "session://update",
+            &session_ended_user_cancelled("已主动断开远控会话"),
+        );
+        teardown_session(app, session);
+    }
+    let state = app.state::<AppState>();
+    stop_shortcut_tap_runtime(&state);
+    let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
+    new_epoch
+}
+
+/// 断开并回收当前活动会话（供 S1 窗口关闭事件兜底调用，T21 U10 + U-H2 + H9）。
+pub(crate) fn disconnect_active_session(app: &AppHandle) {
+    let _ = disconnect_active_session_with_lock(app, None);
+}
+
+/// 脱离当前活动会话上已附着的远端终端视图（供 W3 `"terminal"` 窗口销毁事件兜底调用，保持被控端后台 PTY 存活）。
+pub(crate) fn detach_active_terminals(app: &AppHandle) {
+    let tools = {
+        let state = app.state::<AppState>();
+        let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(|active| active.handle.tools())
+    };
+    if let Some(tools) = tools {
+        let _ = tools.detach_all_terminals();
+    }
+}
+
+/// IPC 命令：返回 §6.0 mock 设备表（`state.rs` 单一数据源）。
+#[tauri::command]
+pub fn list_devices(state: State<'_, AppState>) -> Result<Vec<DeviceEntry>, String> {
+    state.require_authenticated()?;
+    Ok(state.devices())
+}
+
+/// IPC 命令：校验连接目标（`model::parse_connect_target` 的 IPC 壳）。
+#[tauri::command]
+pub fn parse_connect_target(target: String) -> Result<String, String> {
+    model::parse_connect_target(&target).map(|addr| addr.to_string())
+}
+
+pub(crate) fn preallocate_metal_layer_for_session(
+    app: &AppHandle,
+    prefer_hardware: bool,
+) -> Option<metal_attach::MainThreadMetalLayer> {
+    if cfg!(target_os = "macos") && prefer_hardware {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = app.run_on_main_thread(move || {
+            let _ = tx.send(metal_attach::new_metal_layer_on_main_thread().ok());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    } else {
+        None
+    }
+}
+
+/// 根据 `AppPrefs.still_refinement_enabled` 计算开启/升级桌面会话时是否需要下发关闭补帧指令。
+///
+/// - 仅在桌面会话（`!tools_only`）且用户显式关闭（`still_refinement_enabled == false`）时返回
+///   `Some(SessionCommand::SetStillRefinementEnabled { enabled: false })`；
+/// - 纯工具无头会话（`tools_only == true`）或保持默认开启（`true`）时返回 `None`。
+pub(crate) fn still_refinement_command_for_desktop_open(
+    state: &AppState,
+    tools_only: bool,
+) -> Option<SessionCommand> {
+    if tools_only {
+        return None;
+    }
+    let enabled = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .still_refinement_enabled;
+    (!enabled).then_some(SessionCommand::SetStillRefinementEnabled { enabled: false })
+}
+
+/// 解析新开/重连会话的初始请求码率（bps）：
+/// - 若请求显式指定 `cfg_bps`，优先采用（保底 `>= 1`）；
+/// - 否则若偏好预设为 `"auto"`，至少以 `30_000_000` bps 起步（避免旧配置残余低码率拖累 HiDPI 首帧清晰度）；
+/// - 其他预设沿用持久化 `prefs.bitrate_bps`（保底 `>= 1`）。
+pub(super) fn resolve_session_initial_bitrate_bps(cfg_bps: Option<u32>, prefs: &AppPrefs) -> u32 {
+    if let Some(bps) = cfg_bps {
+        return bps.max(1);
+    }
+    if prefs
+        .bitrate_preset
+        .eq_ignore_ascii_case(app_prefs::DEFAULT_BITRATE_PRESET)
+    {
+        prefs.bitrate_bps.max(30_000_000)
+    } else {
+        prefs.bitrate_bps.max(1)
+    }
+}
+
+pub(super) fn activate_session_with_cfg(
+    app: &AppHandle,
+    state: &AppState,
+    my_epoch: u64,
+    ui_cfg: UiSessionConfig,
+    watch_only: bool,
+    meta: ActiveSessionMeta,
+    preallocated_override: Option<Option<metal_attach::MainThreadMetalLayer>>,
+) -> Result<(), String> {
+    state.require_authenticated()?;
+    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+        return Ok(());
+    }
+
+    // 锁顺序约定：在获取 `state.session` 锁之前读取 `state.prefs`，杜绝锁顺序反转。
+    let still_refine_cmd = still_refinement_command_for_desktop_open(state, ui_cfg.tools_only);
+
+    let preallocated_layer = match preallocated_override {
+        Some(layer) => layer,
+        None if meta.tools_only => None,
+        None => {
+            window::ensure_session_window(app, state, watch_only)?;
+            window::set_session_window_title(app, &meta.device_name);
+            preallocate_metal_layer_for_session(app, ui_cfg.prefer_hardware)
+        }
+    };
+
+    let (previous, active_info) = {
+        let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if state.require_authenticated().is_err()
+            || state.session_open_epoch.load(Ordering::Acquire) != my_epoch
+        {
+            return Ok(());
+        }
+        *state
+            .last_session_params
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((watch_only, meta.clone()));
+        let old = slot.take();
+        // 在 `session` 锁内原子清空旧快照（U-H2 / U-H3），防止新窗口拉到旧会话的 `Ended` / `Negotiated`。
+        state::clear_session_snapshot_locked(&state.last_session_update);
+        *state.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let handle = SessionHandle::spawn_with_surface(
+            ui_cfg,
+            preallocated_layer.map(metal_attach::MainThreadMetalLayer::into_render_surface),
+        );
+        if let Some(cmd) = still_refine_cmd {
+            handle.send(cmd);
+        }
+        let sid = state.next_session_id();
+        let mut active = ActiveSession::new(sid, handle, watch_only);
+        active.set_meta(meta);
+        let input_target = active.input_target();
+        let info = active.info();
+        *slot = Some(active);
+        state.set_active_input(input_target);
+        state.input_gate_ok.store(true, Ordering::Release);
+        state.clear_connecting_epoch(my_epoch);
+        state.clear_terminal_error();
+        (old, info)
+    };
+
+    let _ = app.emit("session://active-state", &active_info);
+
+    if let Some(old) = previous {
+        // 替换旧会话前脱离其已附着的终端视图并清空 W4 端口映射列表，同时保留主机侧后台 PTY。
+        let _ = old.handle.tools().detach_all_terminals();
+        let _ = app.emit("portmap://update", &Vec::<PortMapRuleSnapshot>::new());
+        teardown_session(app, old);
+    }
+
+    Ok(())
+}
+
+pub(super) fn save_last_session_params(
+    state: &AppState,
+    watch_only: bool,
+    meta: ActiveSessionMeta,
+) {
+    *state
+        .last_session_params
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((watch_only, meta));
+}
+
+/// 信令/安全协商期 RAII 守卫：在异常早退、取消或完成后通过 CAS 仅清零自身代次的 `connecting_epoch`。
+pub(super) struct ConnectingEpochGuard<'a> {
+    pub(super) state: &'a AppState,
+    pub(super) epoch: u64,
+}
+
+impl<'a> ConnectingEpochGuard<'a> {
+    pub(super) fn begin(state: &'a AppState, epoch: u64) -> Self {
+        state.connecting_epoch.store(epoch, Ordering::Release);
+        Self { state, epoch }
+    }
+}
+
+impl Drop for ConnectingEpochGuard<'_> {
+    fn drop(&mut self) {
+        self.state.clear_connecting_epoch(self.epoch);
+    }
+}
+
+pub(crate) fn cancel_auto_reconnect(state: &AppState) {
+    // 仅重置重试计数并唤醒睡眠，让已过期的旧任务根据调用方递增的 `session_open_epoch` 自行退出并 CAS 释放自身令牌，
+    // 绝不强行 `store(0)` 覆盖可能并发启动的后代重连任务令牌。
+    state.auto_reconnect_attempts.store(0, Ordering::Release);
+    state.wake_auto_reconnect();
+}
+
+/// IPC 命令：打开远控会话（支持纯工具同目标免拆复用、纯工具原地热升级桌面、三档连接模式与失败常驻绝不关窗）。
+#[tauri::command]
+pub async fn open_session(
+    cfg: OpenSessionRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), UiCommandError> {
+    state
+        .require_unlocked()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    state
+        .require_authenticated()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+
+    let parsed =
+        model::parse_connect_input(&cfg.target).map_err(UiCommandError::from_validation_error)?;
+    let (device_key, device_name, relay_target_id) =
+        resolve_session_target_meta(&state, &cfg.target, &parsed, cfg.device_name.as_deref());
+
+    // 在拆旧会话前优先判定同目标复用或纯工具原地热升级，避免工具秒开窗竞态或重复建连。
+    enum ReuseDecision {
+        None,
+        ReuseHeadless,
+        WakeReconnectingHeadless,
+        UpgradeToDesktop {
+            sid: u64,
+            device_name: String,
+            prefer_hardware: bool,
+            video_size: Option<(u32, u32)>,
+        },
+    }
+
+    let reuse = {
+        let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.as_ref() {
+            if cfg.headless
+                && can_reuse_headless_session(
+                    active,
+                    &cfg.target,
+                    &parsed,
+                    &device_key,
+                    relay_target_id.as_deref(),
+                )
+            {
+                ReuseDecision::ReuseHeadless
+            } else if !cfg.headless
+                && !active.disconnecting
+                && !active.meta.media_active
+                && is_same_session_target(
+                    &active.meta,
+                    &cfg.target,
+                    &parsed,
+                    &device_key,
+                    relay_target_id.as_deref(),
+                )
+            {
+                ReuseDecision::UpgradeToDesktop {
+                    sid: active.id,
+                    device_name: if !active.meta.device_name.is_empty() {
+                        active.meta.device_name.clone()
+                    } else {
+                        device_name.clone()
+                    },
+                    prefer_hardware: active.meta.prefer_hardware,
+                    video_size: active.video_size,
+                }
+            } else {
+                ReuseDecision::None
+            }
+        } else if cfg.headless && state.is_auto_reconnect_active() {
+            let matches_reconnecting = state
+                .last_session_params
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|(watch_only, meta)| {
+                    !*watch_only
+                        && is_same_session_target(
+                            meta,
+                            &cfg.target,
+                            &parsed,
+                            &device_key,
+                            relay_target_id.as_deref(),
+                        )
+                });
+            if matches_reconnecting {
+                ReuseDecision::WakeReconnectingHeadless
+            } else {
+                ReuseDecision::None
+            }
+        } else if cfg.headless && state.is_connecting_current_epoch() {
+            let matches_connecting = state
+                .last_session_params
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|(watch_only, meta)| {
+                    !*watch_only
+                        && is_same_session_target(
+                            meta,
+                            &cfg.target,
+                            &parsed,
+                            &device_key,
+                            relay_target_id.as_deref(),
+                        )
+                });
+            if matches_connecting {
+                ReuseDecision::ReuseHeadless
+            } else {
+                ReuseDecision::None
+            }
+        } else {
+            ReuseDecision::None
+        }
+    };
+
+    match reuse {
+        ReuseDecision::ReuseHeadless => return Ok(()),
+        ReuseDecision::WakeReconnectingHeadless => {
+            state.wake_auto_reconnect();
+            return Ok(());
+        }
+        ReuseDecision::UpgradeToDesktop {
+            sid,
+            device_name: upgrade_name,
+            prefer_hardware,
+            video_size,
+        } => {
+            window::ensure_session_window(&app, &state, cfg.watch_only)
+                .map_err(UiCommandError::from_session_or_signal_error)?;
+            window::set_session_window_title(&app, &upgrade_name);
+            if let Some((vw, vh)) = video_size {
+                if vw > 0 && vh > 0 {
+                    let _ = window::fit_session_window_to_video(&app, vw, vh, false);
+                }
+            }
+            let preallocated = preallocate_metal_layer_for_session(&app, prefer_hardware)
+                .map(metal_attach::MainThreadMetalLayer::into_render_surface);
+            let still_refine_cmd = still_refinement_command_for_desktop_open(&state, false);
+            let upgrade_result = {
+                let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = slot
+                    .as_mut()
+                    .filter(|a| a.id == sid && !a.disconnecting && !a.meta.media_active)
+                {
+                    if active.watch_only != cfg.watch_only {
+                        active.watch_only = cfg.watch_only;
+                        active.handle.set_watch_only(cfg.watch_only);
+                    }
+                    let tools_to_detach = cfg.watch_only.then(|| active.handle.tools());
+                    if let Some(cmd) = still_refine_cmd {
+                        active.handle.send(cmd);
+                    }
+                    active.handle.upgrade_to_desktop(preallocated);
+                    if active.meta.audio_enabled {
+                        active
+                            .handle
+                            .send(SessionCommand::SetAudioMuted { muted: false });
+                    }
+                    active.handle.send_display_ctrl(
+                        rc_client_core::display_ctrl::DisplayControlMsg::ListDisplays,
+                    );
+                    active.meta.media_active = true;
+                    active.meta.tools_only = false;
+                    save_last_session_params(&state, active.watch_only, active.meta.clone());
+                    let fallback = Frame {
+                        x: 0.0,
+                        y: 0.0,
+                        width: f64::from(active.meta.width.max(1)),
+                        height: f64::from(active.meta.height.max(1)),
+                    };
+                    let attach_req = active
+                        .handle
+                        .layer_lease()
+                        .and_then(|lease| active.begin_attach(lease, fallback));
+                    Some((active.info(), attach_req, tools_to_detach))
+                } else {
+                    None
+                }
+            };
+            if let Some((info, attach_req, tools_to_detach)) = upgrade_result {
+                if let Some(tools) = tools_to_detach {
+                    let _ = tools.detach_all_terminals();
+                }
+                let _ = app.emit("session://active-state", &info);
+                if let Some((attach_sid, lease, frame)) = attach_req {
+                    crate::attach_layer_on_main_thread(&app, attach_sid, lease, frame);
+                }
+                let _ = sync_shortcut_tap_runtime(&app, &state);
+                return Ok(());
+            }
+            // 若并发期间该纯工具会话恰好断开或已被替换，落回正常建连路径。
+        }
+        ReuseDecision::None => {}
+    }
+
+    let prefs_snap = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let connection_mode = resolve_connection_mode_for_target(
+        cfg.force_relay,
+        cfg.connection_mode.as_deref(),
+        prefs_snap.connection_mode,
+        &parsed,
+        relay_target_id.as_deref(),
+    );
+    let force_relay = connection_mode == ConnectionMode::TcpRelay;
+    let effective_target =
+        effective_target_for_mode(parsed, relay_target_id.as_deref(), connection_mode)
+            .map_err(UiCommandError::from_validation_error)?;
+
+    let (req_width, req_height) = match (cfg.width, cfg.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        _ => (DEFAULT_SESSION_WIDTH, DEFAULT_SESSION_HEIGHT),
+    };
+    let req_fps = cfg.fps.unwrap_or(prefs_snap.fps).max(1);
+    let req_bitrate_bps = resolve_session_initial_bitrate_bps(cfg.bitrate_bps, &prefs_snap);
+    let password = cfg.password.filter(|p| !p.is_empty());
+    let encrypt_connection = cfg
+        .encrypt_connection
+        .unwrap_or(prefs_snap.default_encrypt_connection);
+
+    let mut meta = ActiveSessionMeta {
+        target: cfg.target.trim().to_string(),
+        device_key,
+        device_name: device_name.clone(),
+        relay_target_id: relay_target_id.clone(),
+        password: password.clone(),
+        width: req_width,
+        height: req_height,
+        fps: req_fps,
+        bitrate_bps: req_bitrate_bps,
+        prefer_hardware: cfg.prefer_hardware,
+        clipboard_enabled: cfg.clipboard_enabled,
+        audio_enabled: cfg.audio_enabled,
+        force_relay,
+        connection_mode,
+        media_active: !cfg.headless,
+        phase: "connecting".to_string(),
+        tools_only: cfg.headless,
+        encrypt_connection,
+        mtls_active: false,
+        peer_cert_fingerprint: None,
+        connected: false,
+        transport: None,
+        tool_permissions: state::ToolPermissionsSnapshot::default(),
+    };
+
+    // H9：在打开窗口与 `request_connect` 之前递增代次并取消任何在途自动重连；
+    // 同时立即落盘 `last_session_params` 并置位 `connecting_epoch`，确保秒开工具窗与晚加载 S1 都能读到协商态，
+    // 且即便后续信令或安全准备失败，用户在失败面板切换模式/立即重试仍能拿到目标。
+    let my_epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    cancel_auto_reconnect(&state);
+    state.clear_terminal_error();
+    save_last_session_params(&state, cfg.watch_only, meta.clone());
+    let _connecting_guard = ConnectingEpochGuard::begin(&state, my_epoch);
+
+    // 先回收旧会话并推送初始 Connecting 状态，再立即创建/展示 S1 窗口，使控制界面秒开。
+    let previous = {
+        let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        state::clear_session_snapshot_locked(&state.last_session_update);
+        *state.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        slot.take()
+    };
+    if let Some(old) = previous {
+        let _ = old.handle.tools().detach_all_terminals();
+        let _ = app.emit("portmap://update", &Vec::<PortMapRuleSnapshot>::new());
+        let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
+        teardown_session_and_wait(&app, old).await;
+    }
+
+    let preallocated_layer = if !cfg.headless {
+        window::ensure_session_window(&app, &state, cfg.watch_only)
+            .map_err(UiCommandError::from_session_or_signal_error)?;
+        window::set_session_window_title(&app, &device_name);
+        let _ = app.emit(
+            "session://update",
+            &SessionUpdate::Connecting {
+                phase: rc_ui::session_bridge::ConnectPhase::EndpointCreating,
+                watch_only: cfg.watch_only,
+            },
+        );
+        preallocate_metal_layer_for_session(&app, cfg.prefer_hardware)
+    } else {
+        None
+    };
+
+    // 推送初始 connecting 快照，供秒开工具窗或主窗展示「正在建立安全连接…」。
+    let connecting_info = ActiveSessionInfo::connecting_from_meta(cfg.watch_only, &meta);
+    let _ = app.emit("session://active-state", &connecting_info);
+
+    let (connect_addr, relay_grant) = match resolve_endpoint_and_grant(
+        &state,
+        effective_target,
+        force_relay,
+        cfg.takeover,
+        Some(my_epoch),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            state.clear_connecting_epoch(my_epoch);
+            let cmd_err = UiCommandError::from_session_or_signal_error(err.clone());
+            let is_target_in_session = cmd_err.ui_error.code == CODE_SIGNAL_TARGET_IN_SESSION;
+            if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
+                let ended = session_ended_with_error(err.clone(), false);
+                let ui_err = match &ended {
+                    SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
+                    _ => None,
+                };
+                state.record_terminal_error_with_ui_if_epoch(my_epoch, err, ui_err);
+                let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
+                match resolve_target_in_session_failure_action(
+                    is_target_in_session,
+                    cfg.headless,
+                    cfg.takeover,
+                ) {
+                    TargetInSessionFailureAction::PromptTakeoverOnMain {
+                        destroy_session_window,
+                    } => {
+                        if destroy_session_window {
+                            // 目标被控中需要弹窗询问接管：销毁尚未握手成功的空白 S1 窗口。
+                            window::destroy_session_window_if_epoch(&app, my_epoch);
+                        }
+                        // 无论桌面还是无头工具建连，均切回并聚焦主窗口以弹出「接管当前设备」确认框。
+                        show_and_focus_main_window(&app);
+                    }
+                    TargetInSessionFailureAction::EmitSessionEnded => {
+                        // 铁律：其他连接失败绝不自动关闭或销毁 S1 远控窗口，仅推送不可恢复终态由界面常驻展示错误。
+                        let _ = app.emit("session://update", &ended);
+                    }
+                }
+            }
+            return Err(cmd_err);
+        }
+    };
+
+    // 若等待 `request_connect` 期间已被更新的 `open_session` 或 `disconnect_active_session` 取代，静默丢弃。
+    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+        return Ok(());
+    }
+
+    let relay_target_for_sec = relay_target_id.clone();
+    let grant_for_sec = relay_grant.clone();
+    let app_sec = app.clone();
+    let sec_res = tauri::async_runtime::spawn_blocking(move || {
+        let st_sec = app_sec.state::<AppState>();
+        prepare_session_security(
+            &st_sec,
+            relay_target_for_sec.as_deref(),
+            grant_for_sec.as_ref(),
+            force_relay,
+            encrypt_connection,
+        )
+    })
+    .await
+    .map_err(|e| format!("准备会话安全配置异常：{e}"))
+    .and_then(|res| res);
+    let security = match sec_res {
+        Ok(sec) => sec,
+        Err(err) => {
+            state.clear_connecting_epoch(my_epoch);
+            if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
+                let ended = session_ended_with_error(err.clone(), false);
+                let ui_err = match &ended {
+                    SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
+                    _ => None,
+                };
+                state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
+                let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
+                // 铁律：安全配置失败同样绝不自动销毁 S1 远控窗口。
+                let _ = app.emit("session://update", &ended);
+            }
+            return Err(UiCommandError::from_session_or_signal_error(err));
+        }
+    };
+
+    let upgraded_to_desktop_while_connecting =
+        cfg.headless && app.get_webview_window("session").is_some();
+    let effective_headless = cfg.headless && !upgraded_to_desktop_while_connecting;
+    if upgraded_to_desktop_while_connecting {
+        meta.tools_only = false;
+        meta.media_active = true;
+    }
+
+    let signal_client = state
+        .server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .signal_client
+        .clone();
+    let (self_device_id, self_device_name, self_os) = local_controller_identity(&state);
+    let ui_cfg = UiSessionConfig {
+        connect_addr,
+        password,
+        watch_only: cfg.watch_only,
+        width: req_width,
+        height: req_height,
+        fps: req_fps,
+        bitrate_bps: req_bitrate_bps,
+        prefer_hardware: cfg.prefer_hardware,
+        clipboard_enabled: cfg.clipboard_enabled,
+        audio_enabled: if effective_headless {
+            false
+        } else {
+            cfg.audio_enabled
+        },
+        relay_grant,
+        force_relay,
+        connection_mode,
+        tools_only: effective_headless,
+        encrypt_connection,
+        mtls_config: security.mtls_config,
+        owner_grant: security.owner_grant,
+        owner_signer: security.owner_signer,
+        lan_direct_addr: security.lan_direct_addr,
+        signal_client,
+        target_device_id: relay_target_id,
+        self_device_id,
+        self_device_name,
+        self_os,
+    };
+
+    let preallocated_override = if upgraded_to_desktop_while_connecting {
+        None
+    } else {
+        Some(preallocated_layer)
+    };
+
+    activate_session_with_cfg(
+        &app,
+        &state,
+        my_epoch,
+        ui_cfg,
+        cfg.watch_only,
+        meta,
+        preallocated_override,
+    )
+    .map_err(UiCommandError::from_session_or_signal_error)
+}
