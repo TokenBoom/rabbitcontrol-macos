@@ -14,6 +14,7 @@ pub mod network_monitor;
 pub mod permissions;
 pub mod service_ipc;
 pub mod service_manager;
+pub mod status_bar;
 pub mod updater_macos;
 
 pub use rc_client_core::{

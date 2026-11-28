@@ -89,6 +89,7 @@ window.RCMock = (function () {
         icon: 'smartphone',
         online: true,
         isLocal: false,
+        allowRemoteControl: false,
         cpuModel: 'Apple A19 Pro',
         macAddress: '',
         totalMemoryMb: 12288,
@@ -103,6 +104,7 @@ window.RCMock = (function () {
         icon: 'tablet',
         online: true,
         isLocal: false,
+        allowRemoteControl: false,
         cpuModel: 'MediaTek Dimensity 9300+',
         macAddress: '64:9e:31:5a:20:c8',
         totalMemoryMb: 12288,
@@ -117,6 +119,7 @@ window.RCMock = (function () {
         icon: 'smartphone',
         online: true,
         isLocal: false,
+        allowRemoteControl: false,
         cpuModel: 'Qualcomm Snapdragon 8 Gen 3',
         macAddress: '',
         totalMemoryMb: 16384,
@@ -130,7 +133,8 @@ window.RCMock = (function () {
         os: 'android',
         icon: 'smartphone',
         online: true,
-        isLocal: false
+        isLocal: false,
+        allowRemoteControl: false
       }
     ]
   };

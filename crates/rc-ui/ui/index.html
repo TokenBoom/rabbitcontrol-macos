@@ -6,6 +6,8 @@
   <title>RabbitControl</title>
   <link rel="stylesheet" href="assets/css/tokens.css" />
   <link rel="stylesheet" href="assets/css/base.css" />
+  <link rel="stylesheet" href="assets/css/components/markdown.css" />
+  <link rel="stylesheet" href="assets/css/components/local-controlled.css" />
   <link rel="stylesheet" href="assets/css/pages/overlay.css" />
   <link rel="stylesheet" href="assets/css/pages/main.css" />
 </head>
@@ -298,6 +300,28 @@
           </button>
         </div>
       </div>
+
+      <!-- 主界面内嵌「本机被控中」状态横幅与可展开控制端详情抽屉 -->
+      <section class="local-ctrl" id="localControlledBanner" role="region" aria-label="本机被控中" hidden>
+        <div class="local-ctrl__bar">
+          <div class="local-ctrl__main">
+            <span class="local-ctrl__dot" aria-hidden="true"></span>
+            <span class="local-ctrl__pill">本机被控中</span>
+            <span class="local-ctrl__timer" id="localControlledTimer">00:00:00</span>
+            <span class="local-ctrl__summary" id="localControlledSummary">当前有 0 台设备正在控制此电脑</span>
+          </div>
+          <div class="local-ctrl__actions">
+            <button type="button" class="rc-btn rc-btn--secondary local-ctrl__btn local-ctrl__expand" id="localControlledExpand" aria-expanded="false" aria-controls="localControlledDrawer">
+              <span>详情</span>
+              <svg class="ic ic--14" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg>
+            </button>
+            <button type="button" class="rc-btn rc-btn--secondary local-ctrl__btn" id="localControlledDisconnectAll">断开所有远控</button>
+          </div>
+        </div>
+        <div class="local-ctrl__drawer" id="localControlledDrawer" hidden>
+          <div class="local-ctrl__groups" id="localControlledGroups"></div>
+        </div>
+      </section>
 
       <!-- 内容区：三页互斥（侧栏路由） -->
       <main class="content" id="content">
@@ -655,6 +679,8 @@
   <script src="assets/js/mock.js"></script>
   <script src="assets/js/bridge.js"></script>
   <script src="assets/js/error-display.js"></script>
+  <script src="assets/js/markdown.js"></script>
+  <script src="assets/js/local-controlled.js"></script>
   <script src="assets/js/overlay.js"></script>
   <script src="assets/js/app.js"></script>
 </body>

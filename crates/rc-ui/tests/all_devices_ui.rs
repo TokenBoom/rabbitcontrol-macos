@@ -240,6 +240,7 @@ function makeHarness({ isTauri, myDevices, hash = "" }) {
   ensureChild("page-p3", "p3Empty");
 
   const docListeners = {};
+  const eventHandlers = {};
   const invoked = [];
   const toasts = [];
   const documentObj = {
@@ -308,7 +309,7 @@ function makeHarness({ isTauri, myDevices, hash = "" }) {
             return Promise.resolve();
           }
           if (cmd === "get_host_status") return Promise.resolve({ running: false, deviceCode: "111 222 333" });
-          if (cmd === "get_server_config") return Promise.resolve({ configured: true });
+          if (cmd === "get_server_config") return Promise.resolve({ configured: true, state: "connected" });
           if (cmd === "get_app_prefs") return Promise.resolve({});
           if (cmd === "get_general_prefs") return Promise.resolve({});
           if (cmd === "get_security_prefs") return Promise.resolve({});
@@ -323,7 +324,10 @@ function makeHarness({ isTauri, myDevices, hash = "" }) {
         },
       },
       event: {
-        listen: () => Promise.resolve(() => {}),
+        listen: (name, cb) => {
+          eventHandlers[name] = cb;
+          return Promise.resolve(() => {});
+        },
       },
     };
   }
@@ -356,7 +360,7 @@ function makeHarness({ isTauri, myDevices, hash = "" }) {
   vm.runInContext(bridgeCode, sandbox);
   vm.runInContext(appCode, sandbox);
 
-  return { body, byId, docListeners, invoked, toasts, sandbox };
+  return { body, byId, docListeners, eventHandlers, invoked, toasts, sandbox };
 }
 
 function findRowByText(p3Groups, needle) {
@@ -486,12 +490,12 @@ async function run() {
   const t = makeHarness({ isTauri: true, myDevices: tauriDevices });
   for (let i = 0; i < 6; i++) await Promise.resolve();
 
-  // 左侧栏仅渲染可控电脑（WIN-OFFICE）+ 全部设备，绝不渲染本机、禁止远控电脑或移动设备（含 allowRemoteControl=true 的 Android）
+  // 左侧栏渲染可控设备（WIN-OFFICE 与 allowRemoteControl=true 的 Android）+ 全部设备，不渲染本机、禁止远控电脑或未开启远控的 iOS
   const sidebarNames = t.byId
     .get("sidebarDevices")
     .querySelectorAll(".sidebar__row")
     .map((r) => r.textContent);
-  assert.deepStrictEqual(sidebarNames, ["WIN-OFFICE", "全部设备"]);
+  assert.deepStrictEqual(sidebarNames, ["WIN-OFFICE", "Android 测试机", "全部设备"]);
 
   // 点击侧栏「全部设备」进入 P3
   const allBtn = t.byId.get("sidebarDevices").querySelectorAll(".sidebar__row").find((r) => r.textContent.includes("全部设备"));
@@ -531,12 +535,12 @@ async function run() {
   assert.strictEqual(getUseHref(iosRow.querySelector(".p3__icon")), "#i-smartphone");
   assert.strictEqual(getUseHref(androidRow.querySelector(".p3__icon")), "#i-os-android");
 
-  // 强红线：本机 / 移动端 / 不可控电脑绝不显示 '>'，且点击整行或按回车只弹设备信息弹窗，绝不跳 P1
+  // 强红线：本机 / 不可控 iOS / 未开启远控电脑绝不显示 '>'，可控 Android 应显示 '>'
   assert.strictEqual(localRow.querySelectorAll(".p3__enter-btn").length, 0, "本机绝不显示 > 箭头");
   assert.strictEqual(localRow.querySelectorAll(".p3__info-btn").length, 1, "本机应显示 (i) 按钮");
   assert.strictEqual(rcOffRow.querySelectorAll(".p3__enter-btn").length, 0, "未开启远控电脑绝不显示 > 箭头");
   assert.strictEqual(iosRow.querySelectorAll(".p3__enter-btn").length, 0, "iOS 绝不显示 > 箭头");
-  assert.strictEqual(androidRow.querySelectorAll(".p3__enter-btn").length, 0, "Android 绝不显示 > 箭头");
+  assert.strictEqual(androidRow.querySelectorAll(".p3__enter-btn").length, 1, "已开启远控的 Android 应显示 > 箭头");
 
   localRow.click();
   assert(t.byId.get("page-p3").classList.contains("is-active"), "点击本机行不得跳离 P3");
@@ -561,18 +565,18 @@ async function run() {
   }
   assert(!t.body.querySelector(".rc-modal--device-info"), "ESC 应关闭设备信息弹窗");
 
-  // Android / iOS 点击均只开弹窗不跳 P1，且不得触发「未开启允许远程控制」误导提示；rcDisabled 电脑保留提示
-  for (const r of [iosRow, androidRow]) {
+  // 不可控 iOS 点击只开弹窗不跳 P1，且不得触发「未开启允许远程控制」误导提示；rcDisabled 电脑保留提示
+  {
     const toastBefore = t.toasts.length;
-    r.click();
-    assert(!t.byId.get("page-p1").classList.contains("is-active"), "移动端不得跳 P1");
+    iosRow.click();
+    assert(!t.byId.get("page-p1").classList.contains("is-active"), "不可控 iOS 不得跳 P1");
     const newToasts = t.toasts.slice(toastBefore);
     assert(
       !newToasts.some((msg) => msg.includes("未开启允许远程控制")),
-      "点击移动端设备不得弹出「未开启允许远程控制」误导 toast"
+      "点击不可控移动端设备不得弹出「未开启允许远程控制」误导 toast"
     );
     const mEl = t.body.querySelector(".rc-modal--device-info");
-    assert(mEl, "移动端点击应打开设备信息弹窗");
+    assert(mEl, "iOS 点击应打开设备信息弹窗");
     mEl.querySelector(".rc-device-info__done-btn").click();
   }
   {
@@ -588,16 +592,21 @@ async function run() {
     mEl.querySelector(".rc-device-info__done-btn").click();
   }
 
-  // Issue 1.3：右键 allowRemoteControl=true 的移动设备不得出现远控类菜单项；可控电脑保留远控菜单项
+  // 右键 allowRemoteControl=true 的 Android 出现「连接桌面」等控制项但不出现「检查并更新此设备」；iOS 右键无远控项
+  iosRow.dispatchEvent({ type: "contextmenu", clientX: 20, clientY: 30 });
+  const iosMenu = t.body.querySelector(".rc-ctx-menu");
+  assert(iosMenu, "右键 iOS 应弹出上下文菜单");
+  assert.deepStrictEqual(
+    iosMenu.querySelectorAll(".rc-ctx-menu__item").map((i) => i.textContent),
+    ["复制设备码", "修改备注", "移除设备"],
+    "不可控移动设备右键菜单不得出现远控类菜单项"
+  );
   androidRow.dispatchEvent({ type: "contextmenu", clientX: 20, clientY: 30 });
   const androidMenu = t.body.querySelector(".rc-ctx-menu");
-  assert(androidMenu, "右键移动设备应弹出上下文菜单");
+  assert(androidMenu, "右键可控 Android 应弹出上下文菜单");
   const androidMenuItems = androidMenu.querySelectorAll(".rc-ctx-menu__item").map((i) => i.textContent);
-  assert.deepStrictEqual(
-    androidMenuItems,
-    ["复制设备码", "修改备注", "移除设备"],
-    "移动设备右键菜单不得出现连接桌面/文件传输/远程终端/端口映射/检查并更新此设备"
-  );
+  assert(androidMenuItems.includes("连接桌面"), "可控 Android 右键菜单应包含「连接桌面」");
+  assert(!androidMenuItems.includes("检查并更新此设备"), "Android 右键菜单不得包含桌面端「检查并更新此设备」");
   winRow.dispatchEvent({ type: "contextmenu", clientX: 20, clientY: 30 });
   const winMenu = t.body.querySelector(".rc-ctx-menu");
   const winMenuItems = winMenu.querySelectorAll(".rc-ctx-menu__item").map((i) => i.textContent);
@@ -605,6 +614,47 @@ async function run() {
   for (const fn of t.docListeners.click || []) {
     fn({ target: t.body });
   }
+
+  // 可控 Android 点击整行进入 P1，且点击 P1 卡片可发起 open_session
+  androidRow.click();
+  assert(t.byId.get("page-p1").classList.contains("is-active"), "点击可控 Android 行应进入 P1 控制页");
+  assert.strictEqual(t.byId.get("p1PreviewName").textContent, "Android 测试机");
+  t.byId.get("p1Card").click();
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert(
+    t.invoked.some((x) => x.cmd === "open_session" && x.args && x.args.cfg && x.args.cfg.target === "999111222"),
+    "在 P1 点击可控 Android 预览卡应调用 open_session 发起远控"
+  );
+
+  // device://status-changed 动态关闭/开启 Android allow_remote_control
+  const toastBeforeToggle = t.toasts.length;
+  t.eventHandlers["device://status-changed"]({
+    payload: { device_id: "999111222", online: true, allow_remote_control: false },
+  });
+  assert(
+    t.toasts.slice(toastBeforeToggle).some((msg) => msg.includes("已关闭允许远程控制")),
+    "在 P1 查看 Android 时若对方关闭允许被远控，应弹出提示并切离"
+  );
+  assert.deepStrictEqual(
+    t.byId.get("sidebarDevices").querySelectorAll(".sidebar__row").map((r) => r.textContent),
+    ["WIN-OFFICE", "全部设备"],
+    "Android 关闭允许被远控后应从侧栏移除"
+  );
+  allBtn.click();
+  const androidAfterOff = findRowByText(t.byId.get("p3Groups"), "Android 测试机");
+  assert.strictEqual(androidAfterOff.querySelectorAll(".p3__enter-btn").length, 0, "关闭远控后 Android 行不应显示 >");
+  assert.strictEqual(androidAfterOff.querySelectorAll(".p3__rc-off-pill").length, 0, "移动端关闭远控仍不显示桌面警告徽标");
+
+  t.eventHandlers["device://status-changed"]({
+    payload: { device_id: "999111222", online: true, allow_remote_control: true },
+  });
+  assert.deepStrictEqual(
+    t.byId.get("sidebarDevices").querySelectorAll(".sidebar__row").map((r) => r.textContent),
+    ["WIN-OFFICE", "Android 测试机", "全部设备"],
+    "Android 重新开启允许被远控后应自动回到侧栏"
+  );
+  const androidAfterOn = findRowByText(t.byId.get("p3Groups"), "Android 测试机");
+  assert.strictEqual(androidAfterOn.querySelectorAll(".p3__enter-btn").length, 1, "重新开启后 Android 行应恢复 >");
 
   // 非本机可控电脑行：显示 (i) + >，点 (i) 只弹信息且带「移除设备」和缺失字段 '—' 回退
   assert.strictEqual(winRow.querySelectorAll(".p3__info-btn").length, 1);
@@ -661,30 +711,44 @@ async function run() {
   mockWin.click();
   assert(mHar.byId.get("page-p1").classList.contains("is-active"), "MOCK 非本机可控电脑点击应进入 P1");
 
-  // 3) 仅含本机 + allowRemoteControl=true 的 Android 设备时：即使初始路由为 #p1，也不得选中 Android 或进入 P1
+  // 3) 仅含本机 + allowRemoteControl=false 的 iOS 设备时：即使初始路由为 #p1，也不得选中 iOS 或进入 P1
   const onlyMobileHar = makeHarness({
+    isTauri: true,
+    hash: "#p1",
+    myDevices: [tauriDevices[0], tauriDevices[3]],
+  });
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert(
+    !onlyMobileHar.byId.get("page-p1").classList.contains("is-active"),
+    "仅含本机与不可控 iOS 设备时绝对不能停留在 P1"
+  );
+  assert(
+    onlyMobileHar.byId.get("page-p3").classList.contains("is-active"),
+    "仅含本机与不可控 iOS 设备时应回落至 P3 全部设备页"
+  );
+  assert.deepStrictEqual(
+    onlyMobileHar.byId.get("sidebarDevices").querySelectorAll(".sidebar__row").map((r) => r.textContent),
+    ["全部设备"],
+    "仅含本机与不可控 iOS 设备时侧栏不得渲染该 iOS 设备"
+  );
+  onlyMobileHar.byId.get("p1Card").click();
+  assert(
+    !onlyMobileHar.invoked.some((x) => x.cmd === "open_session"),
+    "仅含本机与不可控 iOS 设备时不得发起会话"
+  );
+
+  // 4) 仅含本机 + allowRemoteControl=true 的 Android 设备时：初始路由 #p1 应自动选中 Android 并停留在 P1
+  const onlyAndroidHar = makeHarness({
     isTauri: true,
     hash: "#p1",
     myDevices: [tauriDevices[0], tauriDevices[4]],
   });
   for (let i = 0; i < 6; i++) await Promise.resolve();
-  assert(
-    !onlyMobileHar.byId.get("page-p1").classList.contains("is-active"),
-    "仅含本机与可控 Android 设备时绝对不能停留在 P1"
-  );
-  assert(
-    onlyMobileHar.byId.get("page-p3").classList.contains("is-active"),
-    "仅含本机与可控 Android 设备时应回落至 P3 全部设备页"
-  );
+  assert(onlyAndroidHar.byId.get("page-p1").classList.contains("is-active"), "可控 Android 应允许停留在 P1");
   assert.deepStrictEqual(
-    onlyMobileHar.byId.get("sidebarDevices").querySelectorAll(".sidebar__row").map((r) => r.textContent),
-    ["全部设备"],
-    "仅含本机与可控 Android 设备时侧栏不得渲染该 Android 设备"
-  );
-  onlyMobileHar.byId.get("p1Card").click();
-  assert(
-    !onlyMobileHar.invoked.some((x) => x.cmd === "open_session"),
-    "仅含本机与可控 Android 设备时不得向 Android 发起会话"
+    onlyAndroidHar.byId.get("sidebarDevices").querySelectorAll(".sidebar__row").map((r) => r.textContent),
+    ["Android 测试机", "全部设备"],
+    "可控 Android 应出现在侧栏"
   );
 }
 

@@ -1320,8 +1320,8 @@
     summaryEl.className = "rc-update__summary";
     summaryEl.textContent = "正在连接更新服务器检查最新版本…";
 
-    var notesEl = document.createElement("pre");
-    notesEl.className = "rc-update__notes";
+    var notesEl = document.createElement("div");
+    notesEl.className = "rc-update__notes rc-md";
     notesEl.hidden = true;
 
     var progressWrap = document.createElement("div");
@@ -1442,9 +1442,15 @@
         "检测到 RabbitControl v" + latestVer + sizeHint + "，下载并校验签名后将自动替换应用并重启。";
       if (rel.notes && String(rel.notes).trim()) {
         notesEl.hidden = false;
-        notesEl.textContent = String(rel.notes).trim();
+        var notesText = String(rel.notes).trim();
+        if (window.RCMarkdown && typeof window.RCMarkdown.renderTo === "function") {
+          window.RCMarkdown.renderTo(notesEl, notesText);
+        } else {
+          notesEl.textContent = notesText;
+        }
       } else {
         notesEl.hidden = true;
+        notesEl.textContent = "";
       }
 
       secondaryBtn.textContent = "稍后再说";

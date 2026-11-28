@@ -1,0 +1,165 @@
+/* markdown.css —— 更新说明弹窗内轻量 Markdown 排版样式（严格复用 tokens.css 变量） */
+
+.rc-md {
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--size-caption);
+  line-height: 1.55;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.rc-md > :first-child {
+  margin-top: 0;
+}
+
+.rc-md > :last-child {
+  margin-bottom: 0;
+}
+
+.rc-md__h,
+.rc-md h1,
+.rc-md h2,
+.rc-md h3,
+.rc-md h4,
+.rc-md h5,
+.rc-md h6 {
+  margin: 10px 0 4px;
+  color: var(--text-primary);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.35;
+}
+
+.rc-md__h1,
+.rc-md h1 {
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--divider);
+  font-size: var(--size-h2);
+}
+
+.rc-md__h2,
+.rc-md h2 {
+  font-size: var(--size-title);
+}
+
+.rc-md__h3,
+.rc-md h3 {
+  font-size: var(--size-body);
+}
+
+.rc-md__h4,
+.rc-md h4,
+.rc-md__h5,
+.rc-md h5,
+.rc-md__h6,
+.rc-md h6 {
+  color: var(--text-secondary);
+  font-size: var(--size-secondary);
+}
+
+.rc-md__p,
+.rc-md p {
+  margin: 0 0 6px;
+}
+
+.rc-md__list,
+.rc-md ul,
+.rc-md ol {
+  margin: 0 0 6px;
+  padding-left: 18px;
+}
+
+.rc-md ul {
+  list-style-type: disc;
+}
+
+.rc-md ol {
+  list-style-type: decimal;
+}
+
+.rc-md__list--nested,
+.rc-md ul ul,
+.rc-md ol ul {
+  margin: 3px 0 2px;
+  list-style-type: circle;
+}
+
+.rc-md ol ol,
+.rc-md ul ol {
+  margin: 3px 0 2px;
+  list-style-type: lower-alpha;
+}
+
+.rc-md__li,
+.rc-md li {
+  margin: 2px 0;
+}
+
+.rc-md__strong,
+.rc-md strong {
+  color: var(--text-primary);
+  font-weight: var(--font-weight-semibold);
+}
+
+.rc-md__inline-code,
+.rc-md code {
+  padding: 1px 4px;
+  border: 1px solid var(--stroke-soft);
+  border-radius: 4px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.rc-md__pre,
+.rc-md pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border: 1px solid var(--stroke-soft);
+  border-radius: var(--r-control);
+  background: var(--bg-window);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.rc-md__pre code,
+.rc-md pre code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: inherit;
+}
+
+.rc-md__link,
+.rc-md a {
+  color: var(--accent);
+  font-weight: var(--font-weight-medium);
+  text-decoration: none;
+}
+
+.rc-md__link:hover,
+.rc-md a:hover {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+.rc-md__hr,
+.rc-md hr {
+  margin: 8px 0;
+  border: 0;
+  border-top: 1px solid var(--divider);
+}
+
+.rc-md__quote,
+.rc-md blockquote {
+  margin: 6px 0;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--stroke-hover);
+  color: var(--text-secondary);
+}

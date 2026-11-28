@@ -547,13 +547,13 @@ pub(crate) fn pixel_buffer_dimensions(ptr: *mut c_void) -> (u32, u32) {
 }
 
 /// 按帧率计算异步流水线编码在途帧上限（与 `HostPipeline` 对齐）：
-/// - `<= 144fps`：严格 2 帧（铁律 1，避免 60/120/144fps 在途排队 3 帧拉高端到端延迟）；
-/// - `145..=240fps`：3 帧；
+/// - `< 120fps`（含 60/90fps）：严格 2 帧（铁律 1，避免低中帧率在途排队拉高端到端延迟）；
+/// - `120..=240fps`：3 帧（避免 120/144fps 高分流被双槽利特尔法则限速，并与 `HostPipeline` 保持一致）；
 /// - `> 240fps`：4 帧（240/380fps 高刷极限吞吐）。
 pub(crate) const fn pipelined_in_flight_limit(fps: u32) -> usize {
     if fps > 240 {
         4
-    } else if fps > 144 {
+    } else if fps >= 120 {
         3
     } else {
         2
@@ -2089,10 +2089,13 @@ mod tests {
     fn pipelined_in_flight_limit_matches_fps_tiers() {
         assert_eq!(pipelined_in_flight_limit(30), 2);
         assert_eq!(pipelined_in_flight_limit(60), 2);
-        assert_eq!(pipelined_in_flight_limit(120), 2);
-        assert_eq!(pipelined_in_flight_limit(144), 2);
+        assert_eq!(pipelined_in_flight_limit(90), 2);
+        assert_eq!(pipelined_in_flight_limit(119), 2);
+        assert_eq!(pipelined_in_flight_limit(120), 3);
+        assert_eq!(pipelined_in_flight_limit(144), 3);
         assert_eq!(pipelined_in_flight_limit(165), 3);
         assert_eq!(pipelined_in_flight_limit(240), 3);
+        assert_eq!(pipelined_in_flight_limit(241), 4);
         assert_eq!(pipelined_in_flight_limit(380), 4);
     }
 

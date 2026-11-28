@@ -37,9 +37,18 @@ pub(crate) fn sync_standalone_status_bar(state: &AppState) {
         let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
         rt.current_status()
     };
-    let connected_peer = {
+    let (connected_peer, active_controllers) = {
         let host = state.host.lock().unwrap_or_else(|e| e.into_inner());
-        host.connected_peer.clone()
+        let list = host
+            .handle
+            .as_ref()
+            .map(|h| h.active_controllers())
+            .unwrap_or_else(|| host.active_controllers.clone());
+        let labels = list
+            .iter()
+            .map(metal_attach::format_controller_menu_label)
+            .collect::<Vec<_>>();
+        (host.connected_peer.clone(), labels)
     };
     let perms = permissions::check_permissions();
     metal_attach::update_status_bar(StatusBarDisplay {
@@ -54,6 +63,7 @@ pub(crate) fn sync_standalone_status_bar(state: &AppState) {
         }),
         signal_online: server_snap.state == ServerConnectionState::Connected,
         connected_peer,
+        active_controllers,
         missing_permissions: perms.platform_supported && !perms.host_ready,
         session_label: "独立托管模式".to_string(),
     });
@@ -215,10 +225,6 @@ pub(crate) fn shutdown_host_and_lan(app: &AppHandle) {
     stop_shortcut_tap_runtime(&state);
     disconnect_active_session(app);
     window::close_all_child_windows(app);
-    let app_ctrl = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        window::close_controlled_window(&app_ctrl);
-    });
     // 退出前在主线程主动清理物理防窥隐私幕布，防止后续 `stop_host_service` join 线程时主队列已停而超时。
     #[cfg(target_os = "macos")]
     rc_capture_macos::clear_privacy_curtain();

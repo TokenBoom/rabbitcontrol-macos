@@ -41,32 +41,6 @@ use crate::state::{AppGateState, AppState};
 /// HUD 本身在会话线程内已做 1s 节流）。
 const POLLER_INTERVAL: Duration = Duration::from_millis(20);
 
-/// 代理模式下「本机被控中」悬浮状态窗口的状态转移决策。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlledWindowAction {
-    None,
-    EnsureOpen,
-    Close { emit_empty: bool },
-}
-
-fn decide_proxy_controlled_window_action(
-    prev_empty: bool,
-    cur_empty: bool,
-    controllers_changed: bool,
-    controlled_panel_only: bool,
-    has_controlled_window: bool,
-) -> ControlledWindowAction {
-    if prev_empty && !cur_empty {
-        ControlledWindowAction::EnsureOpen
-    } else if cur_empty && (!prev_empty || controlled_panel_only || has_controlled_window) {
-        ControlledWindowAction::Close {
-            emit_empty: !controllers_changed,
-        }
-    } else {
-        ControlledWindowAction::None
-    }
-}
-
 /// 独立模式下同一轮询 tick 内收到 `HostUpdate::Stopped` 时，强制将本 tick 控制端列表收敛为空。
 fn reconcile_standalone_controllers_on_tick(
     prev_controllers_empty: bool,
@@ -277,40 +251,11 @@ fn sync_proxy_state_and_emit(
                 None => {}
             }
         }
-        let prev_empty = prev.map_or(true, |p| p.active_controllers.is_empty());
-        let cur_empty = cur.active_controllers.is_empty();
-        let controllers_changed = prev.map_or(!cur_empty, |p| {
+        let controllers_changed = prev.map_or(!cur.active_controllers.is_empty(), |p| {
             p.active_controllers != cur.active_controllers
         });
         if controllers_changed {
             let _ = app.emit("host://controllers-changed", &cur.active_controllers);
-        }
-        let has_controlled_window = app
-            .get_webview_window(window::CONTROLLED_WINDOW_LABEL)
-            .is_some();
-        match decide_proxy_controlled_window_action(
-            prev_empty,
-            cur_empty,
-            controllers_changed,
-            st.is_controlled_panel_only(),
-            has_controlled_window,
-        ) {
-            ControlledWindowAction::EnsureOpen => {
-                let app_ui = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    let _ = window::ensure_controlled_window(&app_ui);
-                });
-            }
-            ControlledWindowAction::Close { emit_empty } => {
-                if emit_empty {
-                    let _ = app.emit("host://controllers-changed", &cur.active_controllers);
-                }
-                let app_ui = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    window::close_controlled_window(&app_ui);
-                });
-            }
-            ControlledWindowAction::None => {}
         }
         *prev_agent = Some(cur);
     }
@@ -1091,24 +1036,6 @@ fn start_background_poller(app: AppHandle) {
                 }
                 if let Some(controllers) = latest_controllers_update {
                     let _ = app.emit("host://controllers-changed", &controllers);
-                    if prev_controllers_empty && !controllers.is_empty() {
-                        let app_ui = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            let st_ui = app_ui.state::<AppState>();
-                            let still_active = {
-                                let host = st_ui.host.lock().unwrap_or_else(|e| e.into_inner());
-                                host.handle.is_some() && !host.active_controllers.is_empty()
-                            };
-                            if still_active {
-                                let _ = window::ensure_controlled_window(&app_ui);
-                            }
-                        });
-                    } else if controllers.is_empty() {
-                        let app_ui = app.clone();
-                        let _ = app.run_on_main_thread(move || {
-                            window::close_controlled_window(&app_ui);
-                        });
-                    }
                 }
                 if host_changed {
                     let st = app.state::<AppState>();
@@ -1722,14 +1649,12 @@ fn wait_for_gui_socket_release(
 
 /// 启动前探测 `gui.sock`：
 /// - 若存在一致指纹实例或忙碌旧实例（或旧版不识别 `ExitForUpgradeTakeover`），唤起旧实例并返回 `true`（本进程退出）；
-///   当 `controlled_panel_mode == true` 时仅下发 `ShowControlledPanel`，绝不误弹主窗口；
 /// - 若旧实例指纹不一致且空闲退出，发送 `ExitForUpgradeTakeover` 令其静默退场（不再次 `open -n`），
 ///   等待 `gui.sock` 释放（最多约 1.5s）并返回 `false`（由本新版进程接管）。
 pub(crate) fn handle_existing_gui_instance(
     gui_sock: &std::path::Path,
     secret_path: &std::path::Path,
     my_sha: Option<&str>,
-    controlled_panel_mode: bool,
 ) -> bool {
     if !gui_sock.exists() {
         return false;
@@ -1752,15 +1677,14 @@ pub(crate) fn handle_existing_gui_instance(
         _ => false,
     };
 
-    let wake_req = if controlled_panel_mode {
-        ServiceRequest::ShowControlledPanel
-    } else {
-        ServiceRequest::OpenMainGui
-    };
-
     if !needs_upgrade {
         return matches!(
-            IpcClient::call(gui_sock, secret_path, wake_req, Duration::from_millis(300),),
+            IpcClient::call(
+                gui_sock,
+                secret_path,
+                ServiceRequest::OpenMainGui,
+                Duration::from_millis(300),
+            ),
             Ok(ServiceResponse::Ok)
         );
     }
@@ -1777,7 +1701,12 @@ pub(crate) fn handle_existing_gui_instance(
             false
         }
         GuiStartupProbeDecision::WakeExistingAndExit => matches!(
-            IpcClient::call(gui_sock, secret_path, wake_req, Duration::from_millis(300),),
+            IpcClient::call(
+                gui_sock,
+                secret_path,
+                ServiceRequest::OpenMainGui,
+                Duration::from_millis(300),
+            ),
             Ok(ServiceResponse::Ok)
         ),
     }
@@ -1791,7 +1720,6 @@ fn main() {
     let my_sha = rc_ui::service_ipc::current_exe_sha256();
     let _ = rc_ui::updater_macos::resolve_current_app_version();
     let _ = commands::resolve_app_version_info();
-    let controlled_panel_mode = std::env::args().any(|arg| arg == "--controlled-panel");
 
     rc_platform_macos::register_all();
     rc_ui::updater_macos::register_macos_update_hooks();
@@ -1800,12 +1728,7 @@ fn main() {
     // 一致或处于远控忙碌态时唤起旧窗口并退出，指纹过期且空闲时令旧实例退场并由本新版接管。
     let gui_sock = config_paths::gui_socket_path();
     let secret_path = config_paths::ipc_secret_path();
-    if handle_existing_gui_instance(
-        &gui_sock,
-        &secret_path,
-        my_sha.as_deref(),
-        controlled_panel_mode,
-    ) {
+    if handle_existing_gui_instance(&gui_sock, &secret_path, my_sha.as_deref()) {
         return;
     }
 
@@ -1832,9 +1755,7 @@ fn main() {
             // 0) 检测是否已安装并运行 macOS 系统后台服务：若已退出过则先唤醒，并探测 agent.sock 进入代理模式。
             let mut detected_proxy = false;
             if config_paths::is_service_managed() {
-                if !controlled_panel_mode {
-                    service_manager::wake_services_on_launch();
-                }
+                service_manager::wake_services_on_launch();
                 let mut proxy_ok = false;
                 for _ in 0..15 {
                     if matches!(
@@ -1866,42 +1787,13 @@ fn main() {
             }
             app.state::<AppState>().set_service_proxy(detected_proxy);
 
-            // 0.5) 区分普通主窗口启动与代理模式 `--controlled-panel` 轻量状态浮窗启动：
-            //      打包 Info.plist 设置了 LSUIElement=true，使同包内后台 `rc-host-agent` 与轻量浮窗均以 Accessory 隐身 Dock；
-            //      仅正常打开主界面时升格为 Regular 并显示主窗口。
-            let is_headless_controlled = controlled_panel_mode && detected_proxy;
-            if is_headless_controlled {
-                #[cfg(target_os = "macos")]
-                {
-                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-                }
-                let st_ctrl = app.state::<AppState>();
-                st_ctrl.set_controlled_panel_only(true);
-                st_ctrl.set_main_hidden_to_tray(true);
-                commands::rebind_gui_ipc(app.handle());
-                let should_exit_immediately = matches!(
-                    commands::call_agent_ipc(
-                        ServiceRequest::GetSnapshot,
-                        Duration::from_millis(250),
-                    ),
-                    Ok(ServiceResponse::Snapshot(ref snap)) if snap.active_controllers.is_empty()
-                );
-                if should_exit_immediately {
-                    st_ctrl.mark_quitting();
-                    commands::stop_gui_ipc(&st_ctrl);
-                    app.handle().exit(0);
-                    return Ok(());
-                }
-                let _ = window::ensure_controlled_window(app.handle());
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    app.set_activation_policy(tauri::ActivationPolicy::Regular);
-                }
-                window::adapt_main_window_on_startup(app.handle());
-                commands::show_and_focus_main_window(app.handle());
-                commands::rebind_gui_ipc(app.handle());
+            #[cfg(target_os = "macos")]
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Regular);
             }
+            window::adapt_main_window_on_startup(app.handle());
+            commands::show_and_focus_main_window(app.handle());
+            commands::rebind_gui_ipc(app.handle());
             let state = app.state::<AppState>();
 
             // 0.6) 仅在 GUI 主进程注册跨进程 P2P UDP 端口租约钩子：当本地未持有 UdpProbeSlot 时经 agent.sock 协调释放与续期。
@@ -2190,12 +2082,6 @@ fn main() {
                     // 仅在主窗口已隐藏且已无其他辅助子窗口或活跃远控会话时收口 Dock / 前台进程。
                     finalize_after_child_window_destroyed(ah, "settings");
                 }
-                "controlled" => {
-                    let ah = win.app_handle();
-                    // 关闭或自动销毁「本机被控中」状态小窗绝不断开当前远控；
-                    // 仅在主界面原本未打开（或已隐藏）且无其他辅助窗口时按模式收口 Dock / 轻量前台进程。
-                    finalize_after_child_window_destroyed(ah, "controlled");
-                }
                 "main" => {
                     let st = win.app_handle().state::<AppState>();
                     let keep_bg = !st.is_quitting() && st.is_service_proxy();
@@ -2229,7 +2115,6 @@ fn main() {
             window::toggle_session_fullscreen,
             window::focus_session_window,
             window::close_session_window,
-            window::set_controlled_panel_collapsed,
             commands::session::list_devices,
             commands::session::parse_connect_target,
             commands::session::open_session,
@@ -2823,45 +2708,9 @@ mod tests {
             &sock,
             &secret_path,
             Some("sha_new"),
-            false
         ));
         assert_eq!(opened.load(Ordering::Acquire), 1);
         srv_same.stop();
-
-        // 1.5) 同指纹但以 --controlled-panel 启动：只下发 ShowControlledPanel，绝不误发 OpenMainGui。
-        let shown_ctrl = Arc::new(AtomicUsize::new(0));
-        let shown_ctrl_flag = Arc::clone(&shown_ctrl);
-        let opened_ctrl = Arc::new(AtomicUsize::new(0));
-        let opened_ctrl_flag = Arc::clone(&opened_ctrl);
-        let mut srv_ctrl = IpcServer::bind(sock.clone(), secret.clone(), move |req| match req {
-            ServiceRequest::Ping => ServiceResponse::Pong {
-                pid: 10,
-                session_type: ServiceSessionType::Standalone,
-                binary_sha256: Some("sha_new".to_string()),
-                app_version: Some("0.2.7".to_string()),
-            },
-            ServiceRequest::ShowControlledPanel => {
-                shown_ctrl_flag.fetch_add(1, Ordering::AcqRel);
-                ServiceResponse::Ok
-            }
-            ServiceRequest::OpenMainGui => {
-                opened_ctrl_flag.fetch_add(1, Ordering::AcqRel);
-                ServiceResponse::Ok
-            }
-            _ => ServiceResponse::Error {
-                message: "unexpected".to_string(),
-            },
-        })
-        .unwrap();
-        assert!(handle_existing_gui_instance(
-            &sock,
-            &secret_path,
-            Some("sha_new"),
-            true
-        ));
-        assert_eq!(shown_ctrl.load(Ordering::Acquire), 1);
-        assert_eq!(opened_ctrl.load(Ordering::Acquire), 0);
-        srv_ctrl.stop();
 
         // 2) 指纹不一致且旧实例忙碌：发送 ExitForUpgradeTakeover 被 active_session_busy 拒绝后，转而发 OpenMainGui 唤起并退出。
         let opened2 = Arc::new(AtomicUsize::new(0));
@@ -2894,7 +2743,6 @@ mod tests {
             &sock,
             &secret_path,
             Some("sha_new"),
-            false
         ));
         assert_eq!(restart_busy_hits.load(Ordering::Acquire), 1);
         assert_eq!(opened2.load(Ordering::Acquire), 1);
@@ -2926,7 +2774,6 @@ mod tests {
             &sock,
             &secret_path,
             Some("sha_new"),
-            false
         ));
         assert_eq!(opened3.load(Ordering::Acquire), 1);
         srv_legacy.stop();
@@ -2979,7 +2826,6 @@ mod tests {
             &sock,
             &secret_path,
             Some("sha_new"),
-            false
         ));
         assert_eq!(takeover_hits.load(Ordering::Acquire), 1);
         assert_eq!(restart_relaunch_hits.load(Ordering::Acquire), 0);
@@ -3080,33 +2926,6 @@ mod tests {
     }
 
     #[test]
-    fn proxy_controlled_window_action_closes_orphaned_window_after_quick_disconnect() {
-        assert_eq!(
-            decide_proxy_controlled_window_action(true, false, true, false, false),
-            ControlledWindowAction::EnsureOpen
-        );
-        assert_eq!(
-            decide_proxy_controlled_window_action(false, true, true, false, true),
-            ControlledWindowAction::Close { emit_empty: false }
-        );
-        // 前台 GUI 已打开（controlled_panel_only == false），两次 GetSnapshot 轮询之间控制端闪连闪断：
-        // gui.sock 的 ShowControlledPanel 已创建了 "controlled" 窗，即使 prev_empty 与 cur_empty 同为 true，
-        // 也必须检测到 has_controlled_window == true 并关闭残留窗口。
-        assert_eq!(
-            decide_proxy_controlled_window_action(true, true, false, false, true),
-            ControlledWindowAction::Close { emit_empty: true }
-        );
-        assert_eq!(
-            decide_proxy_controlled_window_action(true, true, false, true, false),
-            ControlledWindowAction::Close { emit_empty: true }
-        );
-        assert_eq!(
-            decide_proxy_controlled_window_action(true, true, false, false, false),
-            ControlledWindowAction::None
-        );
-    }
-
-    #[test]
     fn standalone_poller_resets_non_empty_controllers_when_host_stopped_in_same_tick() {
         let sample = rc_client_core::host_bridge::ActiveControllerSession {
             session_id: "sess-race".to_string(),
@@ -3145,26 +2964,6 @@ mod tests {
                 connected_at_ms: 1_760_000_000_000,
             }])
         );
-    }
-
-    #[test]
-    fn controlled_css_panel_disables_flex_shrink_and_js_avoids_inner_html() {
-        let css = include_str!("../ui/assets/css/pages/controlled.css");
-        let panel_start = css
-            .find(".ctrl-panel {")
-            .expect("controlled.css must define .ctrl-panel");
-        let panel_end = css[panel_start..]
-            .find('}')
-            .expect(".ctrl-panel rule must be closed");
-        let panel_rule = &css[panel_start..panel_start + panel_end];
-        assert!(
-            panel_rule.contains("flex-shrink: 0;"),
-            ".ctrl-panel must specify `flex-shrink: 0;` so it does not shrink to .ctrl-shell height"
-        );
-
-        let js = include_str!("../ui/assets/js/controlled.js");
-        assert!(!js.contains(".innerHTML"));
-        assert!(!js.contains(".insertAdjacentHTML"));
     }
 
     #[test]

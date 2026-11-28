@@ -504,7 +504,6 @@ fn gui_ipc_request_lazy_queries_and_takeover_semantics() {
         busy_queries: usize,
         visible_queries: usize,
         open_calls: usize,
-        show_controlled_calls: usize,
         busy_calls: usize,
         idle_calls: Vec<bool>,
     }
@@ -519,9 +518,6 @@ fn gui_ipc_request_lazy_queries_and_takeover_semantics() {
         }
         fn on_open_main(&mut self) {
             self.open_calls += 1;
-        }
-        fn on_show_controlled_panel(&mut self) {
-            self.show_controlled_calls += 1;
         }
         fn on_restart_busy(&mut self) {
             self.busy_calls += 1;
@@ -672,15 +668,13 @@ fn auxiliary_window_labels_include_settings_while_session_tool_labels_exclude_it
     for label in SESSION_AND_TOOL_LABELS {
         assert!(AUXILIARY_WINDOW_LABELS.contains(&label));
     }
-    assert!(AUXILIARY_WINDOW_LABELS.contains(&"controlled"));
+    assert!(!AUXILIARY_WINDOW_LABELS.contains(&"controlled"));
 }
 
 #[test]
-fn gui_ipc_show_controlled_panel_respects_quitting_flag() {
+fn gui_ipc_show_controlled_panel_is_harmless_noop_and_respects_quitting_flag() {
     #[derive(Default)]
-    struct CtrlActions {
-        shown: usize,
-    }
+    struct CtrlActions;
     impl GuiIpcActions for CtrlActions {
         fn is_busy(&mut self) -> bool {
             false
@@ -689,9 +683,6 @@ fn gui_ipc_show_controlled_panel_respects_quitting_flag() {
             false
         }
         fn on_open_main(&mut self) {}
-        fn on_show_controlled_panel(&mut self) {
-            self.shown += 1;
-        }
         fn on_restart_busy(&mut self) {}
         fn on_restart_idle(&mut self, _relaunch: bool) {}
     }
@@ -701,12 +692,11 @@ fn gui_ipc_show_controlled_panel_respects_quitting_flag() {
         app_version: Some("0.2.6".to_string()),
         is_quitting: false,
     };
-    let mut act = CtrlActions::default();
+    let mut act = CtrlActions;
     assert_eq!(
         dispatch_gui_ipc_request(ServiceRequest::ShowControlledPanel, &ctx, &mut act),
         ServiceResponse::Ok
     );
-    assert_eq!(act.shown, 1);
 
     let quitting_ctx = GuiIpcContext {
         is_quitting: true,
@@ -716,7 +706,6 @@ fn gui_ipc_show_controlled_panel_respects_quitting_flag() {
         dispatch_gui_ipc_request(ServiceRequest::ShowControlledPanel, &quitting_ctx, &mut act),
         ServiceResponse::Error { .. }
     ));
-    assert_eq!(act.shown, 1);
 }
 
 #[test]
@@ -726,22 +715,16 @@ fn complete_uninstall_to_standalone_clears_proxy_and_controlled_panel_ui() {
         steps: Vec<&'static str>,
         proxy_at_clear: Option<bool>,
         emitted_empty_on_clear: bool,
-        closed_window_on_clear: bool,
     }
 
     impl UninstallToStandaloneActions for MockUninstallActions<'_> {
         fn clear_controlled_panel_ui(&mut self) {
             self.proxy_at_clear = Some(self.state.is_service_proxy());
-            clear_controlled_panel_ui_with(
-                |event, controllers| {
-                    assert_eq!(event, HOST_CONTROLLERS_CHANGED_EVENT);
-                    assert!(controllers.is_empty());
-                    self.emitted_empty_on_clear = true;
-                },
-                || {
-                    self.closed_window_on_clear = true;
-                },
-            );
+            clear_controlled_panel_ui_with(|event, controllers| {
+                assert_eq!(event, HOST_CONTROLLERS_CHANGED_EVENT);
+                assert!(controllers.is_empty());
+                self.emitted_empty_on_clear = true;
+            });
             self.steps.push("clear_controlled_panel_ui");
         }
 
@@ -772,14 +755,12 @@ fn complete_uninstall_to_standalone_clears_proxy_and_controlled_panel_ui() {
         steps: Vec::new(),
         proxy_at_clear: None,
         emitted_empty_on_clear: false,
-        closed_window_on_clear: false,
     };
     complete_uninstall_to_standalone_with(&state, &mut mock);
 
     assert!(!state.is_service_proxy());
     assert_eq!(mock.proxy_at_clear, Some(false));
     assert!(mock.emitted_empty_on_clear);
-    assert!(mock.closed_window_on_clear);
     assert!(!state.server.lock().unwrap().shutting_down);
     assert_eq!(
         mock.steps,

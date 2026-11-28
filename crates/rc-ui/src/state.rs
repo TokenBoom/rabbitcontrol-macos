@@ -1192,8 +1192,6 @@ pub struct AppState {
     pub quitting: AtomicBool,
     /// 主窗口当前是否因点击关闭按钮而处于隐藏到托盘/菜单栏状态（区别于最小化到 Dock）。
     pub main_hidden_to_tray: AtomicBool,
-    /// 当前是否由 `--controlled-panel` 轻量拉起且主窗口尚未被用户主动打开（远控全断开后自动退出收口）。
-    pub controlled_panel_only: AtomicBool,
     /// 前台 GUI 单实例唤醒用 `gui.sock` IPC 服务句柄（供 `rc-host-agent` 直接唤起已运行主窗口）。
     pub gui_ipc: Mutex<Option<rc_ui::service_ipc::IpcServer>>,
     /// macOS 系统快捷键主动拦截器（开启「发送系统快捷键到被控端」且 S1 窗口获焦时生效）。
@@ -1355,7 +1353,6 @@ impl AppState {
             service_transition_lock: Mutex::new(()),
             quitting: AtomicBool::new(false),
             main_hidden_to_tray: AtomicBool::new(false),
-            controlled_panel_only: AtomicBool::new(false),
             gui_ipc: Mutex::new(None),
             #[cfg(target_os = "macos")]
             shortcut_tap: Mutex::new(None),
@@ -1427,16 +1424,6 @@ impl AppState {
     /// 更新主窗口「隐藏到托盘/菜单栏」状态标记。
     pub fn set_main_hidden_to_tray(&self, hidden: bool) {
         self.main_hidden_to_tray.store(hidden, Ordering::Release);
-    }
-
-    /// 判断当前是否为仅展示「本机被控中」悬浮窗的轻量前台进程模式。
-    pub fn is_controlled_panel_only(&self) -> bool {
-        self.controlled_panel_only.load(Ordering::Acquire)
-    }
-
-    /// 设置或清除「仅展示被控状态浮窗」轻量前台模式标志。
-    pub fn set_controlled_panel_only(&self, only: bool) {
-        self.controlled_panel_only.store(only, Ordering::Release);
     }
 
     /// 判断当前是否存在活跃出站远控会话（已建立、协商中或自动重连中）。

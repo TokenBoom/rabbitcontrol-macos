@@ -363,76 +363,6 @@ fn launch_main_gui() {
     }
 }
 
-/// 仅当处于已登录桌面 `Aqua` 会话且活跃控制端列表从空变为非空时，才允许唤起「本机被控中」悬浮面板。
-fn should_trigger_controlled_panel(
-    session_type: ServiceSessionType,
-    was_empty: bool,
-    now_empty: bool,
-) -> bool {
-    session_type == ServiceSessionType::Aqua && was_empty && !now_empty
-}
-
-/// 非阻塞唤起或拉起「本机被控中」独立状态窗（仅限 `Aqua` 会话）：
-/// 优先经 `gui.sock` 下发 `ShowControlledPanel`，若前台 GUI 未启动则带 `--controlled-panel` 参数拉起轻量实例。
-fn launch_or_show_controlled_panel() {
-    #[cfg(target_os = "macos")]
-    {
-        static LAST_SPAWN: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
-        let guard_slot = LAST_SPAWN.get_or_init(|| Mutex::new(None));
-        {
-            let mut last = guard_slot.lock().unwrap_or_else(|e| e.into_inner());
-            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
-                return;
-            }
-            *last = Some(Instant::now());
-        }
-
-        let _ = std::thread::Builder::new()
-            .name("rc-agent-open-controlled".to_string())
-            .spawn(|| {
-                let gui_sock = config_paths::gui_socket_path();
-                let secret_path = config_paths::ipc_secret_path();
-                if gui_sock.exists()
-                    && matches!(
-                        IpcClient::call(
-                            &gui_sock,
-                            &secret_path,
-                            ServiceRequest::ShowControlledPanel,
-                            Duration::from_millis(350),
-                        ),
-                        Ok(ServiceResponse::Ok)
-                    )
-                {
-                    return;
-                }
-
-                if let Some(bundle) = service_manager::locate_app_bundle() {
-                    let _ = std::process::Command::new("open")
-                        .arg("-n")
-                        .arg("-a")
-                        .arg(&bundle)
-                        .arg("--args")
-                        .arg("--controlled-panel")
-                        .status();
-                    return;
-                }
-                if let Ok(exe) = std::env::current_exe() {
-                    if let Some(dir) = exe.parent() {
-                        for candidate in ["RabbitControl", "rc-ui"] {
-                            let bin = dir.join(candidate);
-                            if bin.is_file() {
-                                let _ = std::process::Command::new(bin)
-                                    .arg("--controlled-panel")
-                                    .spawn();
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-    }
-}
-
 fn resolve_host_password_mode(
     session_type: ServiceSessionType,
     custom_host_password: Option<String>,
@@ -1041,10 +971,20 @@ impl AgentInner {
             ServiceSessionType::Aqua => "后台服务运行中".to_string(),
             ServiceSessionType::Standalone => "独立后台模式".to_string(),
         };
+        let list = self
+            .host
+            .as_ref()
+            .map(|h| h.active_controllers())
+            .unwrap_or_else(|| self.active_controllers.clone());
+        let active_controllers = list
+            .iter()
+            .map(metal_attach::format_controller_menu_label)
+            .collect::<Vec<_>>();
         StatusBarDisplay {
             device_id: self.device_id.clone(),
             signal_online: self.signal_online,
             connected_peer: self.connected_peer.clone(),
+            active_controllers,
             missing_permissions: self.degraded_permissions
                 || (self.permissions.platform_supported && !self.permissions.host_ready),
             session_label,
@@ -1089,7 +1029,7 @@ impl AgentInner {
         self.pending_control_state_events.push_back(ev);
     }
 
-    fn pump_events(&mut self) -> (bool, bool, RetiredHandles) {
+    fn pump_events(&mut self) -> (bool, RetiredHandles) {
         self.prune_expired_p2p_port_leases(Instant::now());
         let mut changed = false;
         let mut retired_host = None;
@@ -1212,7 +1152,7 @@ impl AgentInner {
             self.pending_approval = None;
             self.active_controllers.clear();
             self.degraded_permissions = false;
-            return (true, false, retired_all);
+            return (true, retired_all);
         }
 
         // 离线启动恢复兜底：若开机时无网且本地 access token 已过期，rc-daemon 恢复网络后会在后台静默刷新写入 auth.json；
@@ -1269,14 +1209,13 @@ impl AgentInner {
                             }
                         }
                         self.sync_lan_advertising();
-                        return (true, false, retired_all);
+                        return (true, retired_all);
                     }
                 }
             }
         }
 
         let allow_assist = self.effective_allow_remote_assist();
-        let was_controllers_empty = self.active_controllers.is_empty();
         let mut host_stopped = false;
         let mut lan_dirty = false;
         if let Some(ref host) = self.host {
@@ -1366,14 +1305,8 @@ impl AgentInner {
         if lan_dirty {
             self.sync_lan_advertising();
         }
-        let show_controlled_panel = should_trigger_controlled_panel(
-            self.session_type,
-            was_controllers_empty,
-            self.active_controllers.is_empty(),
-        );
         (
             changed,
-            show_controlled_panel,
             RetiredHandles {
                 host: retired_host,
                 signal: None,
@@ -1979,6 +1912,7 @@ fn main() {
 
     if session_type == ServiceSessionType::Aqua {
         let agent_tray = Arc::clone(&agent);
+        let agent_tray_disconnect = Arc::clone(&agent);
         let stop_tray = Arc::clone(&stop_flag);
         let secret_tray = ipc_secret.clone();
 
@@ -1989,6 +1923,17 @@ fn main() {
             Arc::new(move |action| match action {
                 StatusBarAction::OpenMainGui => {
                     launch_main_gui();
+                }
+                StatusBarAction::DisconnectAllControllers => {
+                    let agent_bg = Arc::clone(&agent_tray_disconnect);
+                    let _ = std::thread::Builder::new()
+                        .name("rc-agent-tray-disconnect".to_string())
+                        .spawn(move || {
+                            let guard = agent_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref host) = guard.host {
+                                let _ = host.disconnect_controller(None);
+                            }
+                        });
                 }
                 StatusBarAction::QuitAll => {
                     let agent_bg = Arc::clone(&agent_tray);
@@ -2010,22 +1955,15 @@ fn main() {
                 stop_tick.store(true, Ordering::Release);
                 return;
             }
-            let (tray_snap, show_controlled_panel, retired) = {
+            let (tray_snap, retired) = {
                 let mut guard = agent_tick.lock().unwrap_or_else(|e| e.into_inner());
-                let (changed, show_controlled, retired) = guard.pump_events();
-                (
-                    changed.then(|| guard.status_bar_display()),
-                    show_controlled,
-                    retired,
-                )
+                let (changed, retired) = guard.pump_events();
+                (changed.then(|| guard.status_bar_display()), retired)
             };
             if !retired.is_empty() {
                 let _ = std::thread::Builder::new()
                     .name("rc-agent-retire".to_string())
                     .spawn(move || retired.stop_all(ByeReason::Normal));
-            }
-            if show_controlled_panel {
-                launch_or_show_controlled_panel();
             }
             if let Some(snap) = tray_snap {
                 metal_attach::update_status_bar(snap);
@@ -2040,7 +1978,7 @@ fn main() {
             }
             let retired = {
                 let mut guard = agent.lock().unwrap_or_else(|e| e.into_inner());
-                let (_, _, retired) = guard.pump_events();
+                let (_, retired) = guard.pump_events();
                 retired
             };
             if !retired.is_empty() {
@@ -2503,40 +2441,6 @@ mod tests {
         let retired = inner.take_all_handles();
         retired.stop_all(ByeReason::Normal);
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn controlled_panel_triggers_only_in_aqua_empty_to_nonempty() {
-        assert!(should_trigger_controlled_panel(
-            ServiceSessionType::Aqua,
-            true,
-            false
-        ));
-        assert!(!should_trigger_controlled_panel(
-            ServiceSessionType::Aqua,
-            false,
-            false
-        ));
-        assert!(!should_trigger_controlled_panel(
-            ServiceSessionType::Aqua,
-            false,
-            true
-        ));
-        assert!(!should_trigger_controlled_panel(
-            ServiceSessionType::Aqua,
-            true,
-            true
-        ));
-        assert!(!should_trigger_controlled_panel(
-            ServiceSessionType::LoginWindow,
-            true,
-            false
-        ));
-        assert!(!should_trigger_controlled_panel(
-            ServiceSessionType::Standalone,
-            true,
-            false
-        ));
     }
 
     #[test]

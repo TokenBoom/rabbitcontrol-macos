@@ -140,5 +140,4 @@ commands.allow = [
   "get_active_controllers",
   "disconnect_active_controllers",
   "force_disconnect_remote_device",
-  "set_controlled_panel_collapsed",
 ]

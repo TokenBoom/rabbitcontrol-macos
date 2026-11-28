@@ -15,7 +15,6 @@ use rc_ui::signal_client::{self};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::AppState;
-use crate::window;
 
 use super::auth::{clear_controlled_panel_ui, post_auth_ready, stop_auth_maintainer};
 use super::host::{shutdown_host_and_lan, stop_host_service};
@@ -223,7 +222,6 @@ pub(crate) fn show_and_focus_main_window(app: &AppHandle) {
     if st.is_quitting() {
         return;
     }
-    st.set_controlled_panel_only(false);
     st.set_main_hidden_to_tray(false);
     #[cfg(target_os = "macos")]
     {
@@ -247,9 +245,18 @@ pub(crate) fn install_standalone_status_bar(app: &AppHandle) {
         let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
         rt.current_status()
     };
-    let connected_peer = {
+    let (connected_peer, active_controllers) = {
         let host = st.host.lock().unwrap_or_else(|e| e.into_inner());
-        host.connected_peer.clone()
+        let list = host
+            .handle
+            .as_ref()
+            .map(|h| h.active_controllers())
+            .unwrap_or_else(|| host.active_controllers.clone());
+        let labels = list
+            .iter()
+            .map(metal_attach::format_controller_menu_label)
+            .collect::<Vec<_>>();
+        (host.connected_peer.clone(), labels)
     };
     let perms = permissions::check_permissions();
     let initial = StatusBarDisplay {
@@ -263,6 +270,7 @@ pub(crate) fn install_standalone_status_bar(app: &AppHandle) {
         }),
         signal_online: server_snap.state == ServerConnectionState::Connected,
         connected_peer,
+        active_controllers,
         missing_permissions: perms.platform_supported && !perms.host_ready,
         session_label: "独立托管模式".to_string(),
     };
@@ -272,6 +280,15 @@ pub(crate) fn install_standalone_status_bar(app: &AppHandle) {
         Arc::new(move |action| match action {
             StatusBarAction::OpenMainGui => {
                 show_and_focus_main_window(&app_cb);
+            }
+            StatusBarAction::DisconnectAllControllers => {
+                let app_dc = app_cb.clone();
+                let _ = std::thread::Builder::new()
+                    .name("rc-ui-tray-disconnect".to_string())
+                    .spawn(move || {
+                        let st = app_dc.state::<AppState>();
+                        let _ = super::host::disconnect_active_controllers_inner(&st, None);
+                    });
             }
             StatusBarAction::QuitAll => {
                 quit_app_completely_inner(&app_cb);
@@ -503,15 +520,9 @@ pub fn consume_tray_perm_check() -> bool {
 pub(super) const SESSION_AND_TOOL_LABELS: [&str; 4] =
     ["session", "terminal", "transfer", "portmap"];
 
-/// 全部前台辅助子窗口 label 列表（在远控窗口外另含 W1 `"settings"` 与 `"controlled"` 被控状态窗，用于 Dock 图标与代理前台存活判定）。
-pub(super) const AUXILIARY_WINDOW_LABELS: [&str; 6] = [
-    "session",
-    "terminal",
-    "transfer",
-    "portmap",
-    "settings",
-    "controlled",
-];
+/// 全部前台辅助子窗口 label 列表（在远控窗口外另含 W1 `"settings"`，用于 Dock 图标与代理前台存活判定）。
+pub(super) const AUXILIARY_WINDOW_LABELS: [&str; 5] =
+    ["session", "terminal", "transfer", "portmap", "settings"];
 
 fn has_matching_window(app: &AppHandle, labels: &[&str], excluding_label: &str) -> bool {
     labels
@@ -631,7 +642,6 @@ pub(crate) trait GuiIpcActions {
     fn is_busy(&mut self) -> bool;
     fn is_main_visible(&mut self) -> bool;
     fn on_open_main(&mut self);
-    fn on_show_controlled_panel(&mut self);
     fn on_restart_busy(&mut self);
     fn on_restart_idle(&mut self, relaunch: bool);
 }
@@ -671,7 +681,7 @@ pub(crate) fn dispatch_gui_ipc_request<A: GuiIpcActions>(
                     message: "前台控制端正在退出，请重新启动".to_string(),
                 };
             }
-            actions.on_show_controlled_panel();
+            // 旧版兼容：独立悬浮状态窗已合入主界面全局横幅，此处保持安全 no-op。
             ServiceResponse::Ok
         }
         ServiceRequest::RestartForUpgrade => {
@@ -727,13 +737,6 @@ impl GuiIpcActions for TauriGuiIpcActions<'_> {
         let app_ui = self.app.clone();
         let _ = self.app.run_on_main_thread(move || {
             show_and_focus_main_window(&app_ui);
-        });
-    }
-
-    fn on_show_controlled_panel(&mut self) {
-        let app_ui = self.app.clone();
-        let _ = self.app.run_on_main_thread(move || {
-            let _ = window::ensure_controlled_window(&app_ui);
         });
     }
 

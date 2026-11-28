@@ -990,7 +990,7 @@ body.rc-preview-mode > #app {
   font-family: var(--font-sans);
   font-size: var(--size-caption);
   line-height: 19px;
-  white-space: pre-wrap;
+  white-space: normal;
   word-break: break-word;
 }
 

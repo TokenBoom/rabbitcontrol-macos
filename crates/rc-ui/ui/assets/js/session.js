@@ -763,7 +763,17 @@
             : '-- ms frm.';
         hudRows[6].textContent =
           (isFinite(snap.loss_pct) ? snap.loss_pct.toFixed(1) : '0.0') + '% loss';
-        if (snap.resolution) hudRows[7].textContent = formatHudResolution(String(snap.resolution));
+        if (
+          Number(snap.display_width) > 0 &&
+          Number(snap.display_height) > 0
+        ) {
+          streamState.displayWidth = Number(snap.display_width);
+          streamState.displayHeight = Number(snap.display_height);
+          streamState.displayHidpi = Boolean(snap.display_hidpi);
+        }
+        if (snap.resolution) {
+          hudRows[7].textContent = formatHudResolution(String(snap.resolution), snap);
+        }
       }
     }
 
@@ -1004,12 +1014,31 @@
       return '较低分辨率';
     }
 
-    function formatHudResolution(resText) {
+    function formatHudResolution(resText, snap) {
       var clean = String(resText || '').trim();
       if (!clean) return '';
+      var hasSnapDisplay =
+        snap && Number(snap.display_width) > 0 && Number(snap.display_height) > 0;
+      var dispW = hasSnapDisplay ? Number(snap.display_width) : streamState.displayWidth;
+      var dispH = hasSnapDisplay ? Number(snap.display_height) : streamState.displayHeight;
+      var dispHidpi = hasSnapDisplay ? Boolean(snap.display_hidpi) : streamState.displayHidpi;
+      var body = clean;
+      if (snap && snap.resolution_label && (hasSnapDisplay || streamState.displayWidth === 0)) {
+        body = String(snap.resolution_label).trim() || clean;
+      } else {
+        var m = clean.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+        if (m) {
+          var sw = Number(m[1]);
+          var sh = Number(m[2]);
+          body =
+            dispHidpi && dispW > 0 && dispH > 0 && (dispW !== sw || dispH !== sh)
+              ? dispW + '×' + dispH + ' HiDPI (' + sw + 'x' + sh + ')'
+              : sw + 'x' + sh;
+        }
+      }
       var tag = formatCodecHudTag(streamState.codec);
-      if (!tag) return clean;
-      return clean + ' · ' + tag;
+      if (!tag) return body;
+      return body + ' · ' + tag;
     }
 
     function syncCodecMenuUi() {
@@ -2128,6 +2157,22 @@
 
     var remoteUpdateReleaseLookupInFlight = false;
 
+    function setRemoteUpdateNotes(notes) {
+      if (!remoteUpdateNotes) return;
+      var text = notes ? String(notes).trim() : '';
+      if (!text) {
+        remoteUpdateNotes.hidden = true;
+        remoteUpdateNotes.textContent = '';
+        return;
+      }
+      remoteUpdateNotes.hidden = false;
+      if (window.RCMarkdown && typeof window.RCMarkdown.renderTo === 'function') {
+        window.RCMarkdown.renderTo(remoteUpdateNotes, text);
+      } else {
+        remoteUpdateNotes.textContent = text;
+      }
+    }
+
     function refreshLatestReleaseForModal() {
       if (remoteUpdateState.latestRelease && remoteUpdateState.latestRelease.version) return;
       if (!IS_TAURI || !Bridge || remoteUpdateReleaseLookupInFlight) return;
@@ -2143,9 +2188,8 @@
         if (remoteUpdateVerPill && hvNow && hvNow.version) {
           remoteUpdateVerPill.textContent = 'v' + hvNow.version + ' → v' + candidate.version;
         }
-        if (remoteUpdateNotes && candidate.notes && String(candidate.notes).trim()) {
-          remoteUpdateNotes.hidden = false;
-          remoteUpdateNotes.textContent = String(candidate.notes).trim();
+        if (candidate.notes && String(candidate.notes).trim()) {
+          setRemoteUpdateNotes(candidate.notes);
         }
         syncRemoteUpdateUi();
         return true;
@@ -2208,14 +2252,7 @@
           ? '升级期间被控端将下载并校验官方签名包，安装完成后会自动重启后台服务并无缝恢复当前远控连接。若被控端直连下载失败，将自动由本机中转推送安装包。'
           : '升级期间被控端将下载并校验官方签名包，安装完成后会自动重启并尝试恢复连接（若应用目录无写权限，需先在被控端安装系统级后台服务）。';
       }
-      if (remoteUpdateNotes) {
-        if (rel && rel.notes && String(rel.notes).trim()) {
-          remoteUpdateNotes.hidden = false;
-          remoteUpdateNotes.textContent = String(rel.notes).trim();
-        } else {
-          remoteUpdateNotes.hidden = true;
-        }
-      }
+      setRemoteUpdateNotes(rel && rel.notes);
       if (!rel) {
         refreshLatestReleaseForModal();
       }

@@ -167,13 +167,6 @@
         sessionId: sessionId ? String(sessionId) : null
       });
     },
-    setControlledPanelCollapsed: function (collapsed, expandedHeight) {
-      var args = { collapsed: Boolean(collapsed) };
-      if (typeof expandedHeight === "number" && isFinite(expandedHeight) && expandedHeight > 0) {
-        args.expandedHeight = expandedHeight;
-      }
-      return invoke("set_controlled_panel_collapsed", args);
-    },
     listLanDevices: function () {
       return invoke("list_lan_devices");
     },

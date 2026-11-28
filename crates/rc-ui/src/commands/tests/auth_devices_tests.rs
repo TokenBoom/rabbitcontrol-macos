@@ -630,26 +630,18 @@ fn allow_assist_file_transfer_prefs_persist_and_json_roundtrip() {
 }
 
 #[test]
-fn clear_controlled_panel_ui_with_emits_empty_controllers_then_closes_window() {
-    let steps = std::cell::RefCell::new(Vec::<&'static str>::new());
+fn clear_controlled_panel_ui_with_emits_empty_controllers() {
     let mut emitted_event: Option<String> = None;
     let mut emitted_count: Option<usize> = None;
-    clear_controlled_panel_ui_with(
-        |event, controllers| {
-            emitted_event = Some(event.to_string());
-            emitted_count = Some(controllers.len());
-            steps.borrow_mut().push("emit");
-        },
-        || {
-            steps.borrow_mut().push("close_controlled_window");
-        },
-    );
+    clear_controlled_panel_ui_with(|event, controllers| {
+        emitted_event = Some(event.to_string());
+        emitted_count = Some(controllers.len());
+    });
     assert_eq!(
         emitted_event.as_deref(),
         Some(HOST_CONTROLLERS_CHANGED_EVENT)
     );
     assert_eq!(emitted_count, Some(0));
-    assert_eq!(*steps.borrow(), vec!["emit", "close_controlled_window"]);
 }
 
 #[test]

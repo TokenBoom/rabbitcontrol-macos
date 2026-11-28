@@ -872,26 +872,16 @@ pub(super) const HOST_CONTROLLERS_CHANGED_EVENT: &str = "host://controllers-chan
 
 pub(super) fn clear_controlled_panel_ui_with(
     emit_controllers: impl FnOnce(&str, &[rc_client_core::host_bridge::ActiveControllerSession]),
-    close_controlled_window_on_main: impl FnOnce(),
 ) {
     let empty: Vec<rc_client_core::host_bridge::ActiveControllerSession> = Vec::new();
     emit_controllers(HOST_CONTROLLERS_CHANGED_EVENT, &empty);
-    close_controlled_window_on_main();
 }
 
-/// 清空前端「本机被控中」控制端列表并在主线程关闭 `"controlled"` 悬浮状态窗口。
+/// 清空前端主界面内嵌「本机被控中」横幅的控制端列表。
 pub(super) fn clear_controlled_panel_ui(app: &AppHandle) {
-    clear_controlled_panel_ui_with(
-        |event, empty| {
-            let _ = app.emit(event, empty);
-        },
-        || {
-            let app_ctrl = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                window::close_controlled_window(&app_ctrl);
-            });
-        },
-    );
+    clear_controlled_panel_ui_with(|event, empty| {
+        let _ = app.emit(event, empty);
+    });
 }
 
 /// 登出、踢线或切换/停用服务器后统一清理独立模式被控端与会话 UI（含清空并关闭「本机被控中」悬浮窗）。

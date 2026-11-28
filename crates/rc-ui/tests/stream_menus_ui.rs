@@ -136,6 +136,7 @@ class MockEl {
       if (sel === ".sn-check") return el.classList.contains("sn-check");
       if (sel === ".sn-menu__item") return el.classList.contains("sn-menu__item");
       if (sel === ".sn-submenu__block") return el.classList.contains("sn-submenu__block");
+      if (/^[a-zA-Z0-9-]+$/.test(sel)) return el.tagName === sel.toUpperCase();
       return false;
     };
     const walk = (n) => { for (const c of n.children) { if (match(c)) out.push(c); walk(c); } };
@@ -460,6 +461,7 @@ class MockEl {
       if (sel === ".sn-check") return el.classList.contains("sn-check");
       if (sel === ".sn-menu__item") return el.classList.contains("sn-menu__item");
       if (sel === ".sn-submenu__block") return el.classList.contains("sn-submenu__block");
+      if (/^[a-zA-Z0-9-]+$/.test(sel)) return el.tagName === sel.toUpperCase();
       return false;
     };
     const walk = (n) => { for (const c of n.children) { if (match(c)) out.push(c); walk(c); } };
@@ -626,6 +628,11 @@ vm.runInNewContext(js, sandbox);
   assert.strictEqual(checkedItems.length, 1);
   assert(checkedItems[0].textContent.includes("1512 × 982 (HiDPI)"));
   assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "3024x1964@60 HEVC should be optimal");
+  assert.strictEqual(
+    hudEl.children[7].textContent,
+    "1512×982 HiDPI (3024x1964) · HEVC",
+    "HiDPI 流应同步展示逻辑显示模式与物理编码分辨率"
+  );
 
   const bitratesAfter60 = sentCommands.filter((c) => c.type === "set_bitrate");
   assert.strictEqual(bitratesAfter60.length, 1);
@@ -688,6 +695,41 @@ vm.runInNewContext(js, sandbox);
     },
   });
   assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "2774x1802@120 HEVC should be optimal");
+  assert.strictEqual(
+    hudEl.children[7].textContent,
+    "1512×982 HiDPI (2774x1802) · HEVC",
+    "120Hz 自动 HiDPI 收缩至 2774x1802 时 HUD 应保持显示 1512×982 HiDPI (2774x1802)"
+  );
+  sessionUpdateCb({
+    kind: "hud",
+    data: {
+      elapsed: "00:00:05",
+      transport: "UDP LAN",
+      fps: 120,
+      bitrate_kbps: 80000,
+      rtt_ms: 1.2,
+      frame_ms: 8.3,
+      loss_pct: 0,
+      resolution: "2774x1802",
+      display_width: 1512,
+      display_height: 982,
+      display_hidpi: true,
+      resolution_label: "1512×982 HiDPI (2774x1802)",
+    },
+  });
+  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (2774x1802) · HEVC");
+  // 旧版仅含 resolution 的 HudPayload 在 DisplayConfig 已到达时仍保留 HiDPI 双分辨率展示
+  sessionUpdateCb({
+    kind: "hud",
+    data: {
+      elapsed: "00:00:06",
+      transport: "UDP LAN",
+      fps: 120,
+      bitrate_kbps: 80000,
+      resolution: "2774x1802",
+    },
+  });
+  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (2774x1802) · HEVC");
   const bitratesAfter120 = sentCommands.filter((c) => c.type === "set_bitrate");
   assert.strictEqual(bitratesAfter120[bitratesAfter120.length - 1].bps, 80000000);
 
@@ -730,6 +772,44 @@ vm.runInNewContext(js, sandbox);
   assert.strictEqual(lastSavedPref.bitratePreset, "auto");
   assert.strictEqual(lastSavedPref.bitrateBps, 80000000);
   assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 80000000);
+
+  // 8) 非 HiDPI 或逻辑尺寸与流像素一致时保持简洁单分辨率，不重复拼接
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 1920,
+      height: 1200,
+      display_width: 1920,
+      display_height: 1200,
+      display_hidpi: false,
+      fps: 60,
+      native_width: 1512,
+      native_height: 982,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 1920, height: 1200, label: "1920 × 1200", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
+  assert.strictEqual(hudEl.children[7].textContent, "1920x1200 · HEVC");
+  sessionUpdateCb({
+    kind: "hud",
+    data: {
+      elapsed: "00:00:07",
+      transport: "UDP LAN",
+      fps: 60,
+      bitrate_kbps: 20000,
+      resolution: "1920x1200",
+      display_width: 0,
+      display_height: 0,
+      display_hidpi: false,
+      resolution_label: "1920x1200",
+    },
+  });
+  assert.strictEqual(hudEl.children[7].textContent, "1920x1200 · HEVC");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

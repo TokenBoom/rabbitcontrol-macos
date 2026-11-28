@@ -1598,7 +1598,7 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   font-family: var(--font-sans);
   font-size: var(--size-caption);
   line-height: 1.5;
-  white-space: pre-wrap;
+  white-space: normal;
   word-break: break-word;
 }
 

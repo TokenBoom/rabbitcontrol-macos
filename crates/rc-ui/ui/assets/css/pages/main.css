@@ -2768,7 +2768,7 @@ body.is-tauri .p2__body.is-disabled .p2__verify-col {
   font-family: var(--font-sans);
   font-size: var(--size-caption);
   line-height: 1.5;
-  white-space: pre-wrap;
+  white-space: normal;
   word-break: break-word;
 }
 

@@ -217,9 +217,7 @@
   }
 
   function canEnterDeviceControlPage(device) {
-    if (!device) return false;
-    if (device.isLocal) return false;
-    if (isMobileDevice(device)) return false;
+    if (!device || device.isLocal) return false;
     if (isRemoteControlDisabled(device)) return false;
     return true;
   }
@@ -243,11 +241,11 @@
   }
 
   function isRemoteControlDisabled(device) {
-    if (!device || device.isLocal || isMobileDevice(device)) return false;
+    if (!device || device.isLocal) return false;
     if (typeof device.allowRemoteControl === "boolean") {
       return !device.allowRemoteControl;
     }
-    return false;
+    return isMobileDevice(device);
   }
 
   function parseDeviceTimestamp(ts) {
@@ -1294,12 +1292,14 @@
 
   function guardRemoteControlTarget(device, localMsg) {
     if (!device || canEnterDeviceControlPage(device)) return true;
-    if (isRemoteControlDisabled(device)) {
-      toast("设备「" + device.name + "」未开启允许远程控制，请先在设备端开启");
-    } else if (device.isLocal) {
+    if (device.isLocal) {
       toast(localMsg || "当前为本机设备，请选择其他在线设备连接");
-    } else if (isMobileDevice(device)) {
-      toast("暂不支持远程控制手机/平板设备");
+    } else if (isRemoteControlDisabled(device)) {
+      toast(
+        isMobileDevice(device)
+          ? "设备「" + device.name + "」未开启允许被远控，请先在手机端开启"
+          : "设备「" + device.name + "」未开启允许远程控制，请先在设备端开启"
+      );
     }
     return false;
   }
@@ -2694,10 +2694,7 @@
       !canEnterDeviceControlPage(updatedDevice)
     ) {
       var nextPreferred = findPreferredSidebarDevice();
-      var disabledNow =
-        !updatedDevice.isLocal &&
-        !isMobileDevice(updatedDevice) &&
-        !updatedDevice.allowRemoteControl;
+      var disabledNow = !updatedDevice.isLocal && !updatedDevice.allowRemoteControl;
       if (state.route === "p1") {
         paintSidebarRows();
         if (nextPreferred) {
@@ -3007,7 +3004,7 @@
       "rc-modal__desc",
       "升级完成后被控端将自动重启并恢复在线，整个过程在后台完成，不会弹出远控桌面窗口。"
     );
-    var notesEl = el("pre", "rc-modal__notes");
+    var notesEl = el("div", "rc-modal__notes rc-md");
     notesEl.hidden = true;
 
     var progWrap = el("div", "rc-modal__progress");
@@ -3064,7 +3061,15 @@
       verBadge.textContent = curLabel + " → v" + rel.version;
       if (rel.notes && String(rel.notes).trim()) {
         notesEl.hidden = false;
-        notesEl.textContent = String(rel.notes).trim();
+        var notesText = String(rel.notes).trim();
+        if (window.RCMarkdown && typeof window.RCMarkdown.renderTo === "function") {
+          window.RCMarkdown.renderTo(notesEl, notesText);
+        } else {
+          notesEl.textContent = notesText;
+        }
+      } else {
+        notesEl.hidden = true;
+        notesEl.textContent = "";
       }
       if (device.appVersion && !isNewerSemver(rel.version, device.appVersion)) {
         descEl.textContent =
@@ -3843,19 +3848,20 @@
         openTool("portmap", device);
       });
 
-      var updateBtn = el("button", "rc-ctx-menu__item", "检查并更新此设备");
-      updateBtn.type = "button";
-      updateBtn.disabled = Boolean(device.isLocal || !device.online);
-      updateBtn.addEventListener("click", function () {
-        closeDeviceContextMenu();
-        openMainRemoteUpdateModal(device);
-      });
-
       menu.appendChild(connBtn);
       menu.appendChild(transferBtn);
       menu.appendChild(terminalBtn);
       menu.appendChild(portmapBtn);
-      menu.appendChild(updateBtn);
+      if (String(device.os || "").toLowerCase() === "macos") {
+        var updateBtn = el("button", "rc-ctx-menu__item", "检查并更新此设备");
+        updateBtn.type = "button";
+        updateBtn.disabled = Boolean(device.isLocal || !device.online);
+        updateBtn.addEventListener("click", function () {
+          closeDeviceContextMenu();
+          openMainRemoteUpdateModal(device);
+        });
+        menu.appendChild(updateBtn);
+      }
     }
 
     var codeToCopy = device.formattedId || device.deviceId;
@@ -4305,10 +4311,11 @@
 
   function buildP3Row(device) {
     var rcDisabled = isRemoteControlDisabled(device);
+    var showDesktopRcDisabled = rcDisabled && !isMobileDevice(device);
     var canEnterControl = canEnterDeviceControlPage(device);
     var rowCls = "p3__row";
     if (!canEnterControl) rowCls += " p3__row--info-only";
-    if (rcDisabled) rowCls += " p3__row--rc-disabled";
+    if (showDesktopRcDisabled) rowCls += " p3__row--rc-disabled";
 
     var row = el("div", rowCls);
     row.setAttribute("role", "button");
@@ -4326,7 +4333,7 @@
     if (device.isLocal) {
       ident.appendChild(el("span", "pill pill--local", "本机"));
     }
-    if (rcDisabled) {
+    if (showDesktopRcDisabled) {
       ident.appendChild(el("span", "pill pill--warning p3__rc-off-pill", "未开启远控"));
     }
     row.appendChild(ident);
@@ -4371,7 +4378,7 @@
         selectDevice(device.id, "p1");
         return;
       }
-      if (rcDisabled) {
+      if (showDesktopRcDisabled) {
         toast("设备「" + device.name + "」未开启允许远程控制，请先在设备端开启");
       }
       openDeviceInfoModal(device);
@@ -4677,6 +4684,7 @@
         }
       }
       refreshMyDevices(true);
+      if (window.RCLocalControlled) window.RCLocalControlled.refresh();
       runSilentUpdateCheckOnce();
       checkAndRenderPermBanner();
       runStartupPermissionCheckOnce();
@@ -4684,6 +4692,7 @@
     }
 
     gateAuthedInitialized = false;
+    if (window.RCLocalControlled) window.RCLocalControlled.clear();
     closeModal();
     closeDeviceContextMenu();
     if (Overlay && typeof Overlay.closeAll === "function") Overlay.closeAll();
@@ -5175,6 +5184,7 @@
     wireP3();
     wirePermBanner();
     wireGateOverlay();
+    if (window.RCLocalControlled) window.RCLocalControlled.init();
     renderSidebar();
 
     if (IS_TAURI) {
@@ -5220,15 +5230,22 @@
       refreshGateStatus().then(finishBootSync, finishBootSync);
 
       if (Overlay && typeof Overlay.applyClientLockStatus === "function") {
+        var syncLockControlledBanner = function (st) {
+          if (!window.RCLocalControlled) return;
+          if (st && st.locked) window.RCLocalControlled.clear();
+          else if (state.gateStatus && state.gateStatus.gate === "authenticated") window.RCLocalControlled.refresh();
+        };
         if (typeof Bridge.onClientLockChanged === "function") {
           Bridge.onClientLockChanged(function (st) {
             Overlay.applyClientLockStatus(st);
+            syncLockControlledBanner(st);
           });
         }
         if (typeof Bridge.getClientLockStatus === "function") {
           Bridge.getClientLockStatus()
             .then(function (st) {
               Overlay.applyClientLockStatus(st);
+              syncLockControlledBanner(st);
             })
             .catch(function () {});
         }
