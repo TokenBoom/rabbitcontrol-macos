@@ -110,16 +110,81 @@ fn pop_expired_in_flight_front_pops_only_past_deadline() {
 }
 
 #[test]
-fn data_rate_limits_bytes_per_sec_is_2x_with_floor() {
+fn data_rate_limits_bytes_per_sec_is_1_5x_with_floor() {
     assert_eq!(data_rate_limits_bytes_per_sec(0), 32_768);
     assert_eq!(data_rate_limits_bytes_per_sec(64_000), 32_768);
-    assert_eq!(data_rate_limits_bytes_per_sec(131_072), 32_768);
-    assert_eq!(data_rate_limits_bytes_per_sec(4_000_000), 1_000_000);
-    assert_eq!(data_rate_limits_bytes_per_sec(12_000_000), 3_000_000);
+    assert_eq!(data_rate_limits_bytes_per_sec(174_762), 32_768);
+    assert_eq!(data_rate_limits_bytes_per_sec(4_000_000), 750_000);
+    assert_eq!(data_rate_limits_bytes_per_sec(12_000_000), 2_250_000);
+    assert_eq!(data_rate_limits_bytes_per_sec(14_000_000), 2_625_000);
     assert_eq!(
         data_rate_limits_bytes_per_sec(u32::MAX),
-        i64::from(u32::MAX / 4)
+        ((u64::from(u32::MAX) * 3) / 16) as i64
     );
+}
+
+#[test]
+fn monotonic_vfr_pts_tracks_vfr_clamps_wraparound_and_zero_dt() {
+    let val = |t: CMTime| t.value;
+    let scale = |t: CMTime| t.timescale;
+
+    // 1) LLRC=true (60fps): 正常 VFR 推进，最大钳制 500ms，最小钳制 1ms
+    let mut llrc = MonotonicVfrPts::new(60, true);
+    let (t0, s) = llrc.peek(1_000_000).unwrap();
+    llrc = s;
+    assert_eq!(val(t0), 0);
+    assert_eq!(scale(t0), PTS_TIMESCALE_US);
+
+    // 正常 66_667us (15fps VFR)
+    let (t1, s) = llrc.peek(1_066_667).unwrap();
+    llrc = s;
+    assert_eq!(val(t1), 66_667);
+
+    // 静屏后 2 秒唤醒 -> 钳制到 500_000us
+    let (t2, s) = llrc.peek(3_066_667).unwrap();
+    llrc = s;
+    assert_eq!(val(t2), 66_667 + MAX_PTS_DT_LLRC_US as i64);
+
+    // 极短间隔 200us -> 钳制到最小 1_000us
+    let (t3, s) = llrc.peek(3_066_867).unwrap();
+    llrc = s;
+    assert_eq!(val(t3), val(t2) + MIN_PTS_DT_US as i64);
+
+    // 相同时间戳（含 >71.6min u32::MAX 饱和）：按标称帧间隔推进，绝不产生重复 PTS
+    let (t4, s) = llrc.peek(3_066_867).unwrap();
+    llrc = s;
+    assert_eq!(val(t4), val(t3) + (1_000_000 / 60));
+
+    // 时钟回跳：按最小正步进 1_000us 保持严格单调
+    let (t5, _) = llrc.peek(3_060_000).unwrap();
+    assert_eq!(val(t5), val(t4) + MIN_PTS_DT_US as i64);
+
+    // 2) u32 71.6min 回绕边界：u32::MAX - 5_000 -> 11_667，真实差值 16_668us
+    let mut wrap = MonotonicVfrPts::new(60, true);
+    let (_, s) = wrap.peek(u32::MAX - 5_000).unwrap();
+    wrap = s;
+    let (tw, s) = wrap.peek(11_667).unwrap();
+    wrap = s;
+    assert_eq!(val(tw), 16_668);
+
+    // 持续饱和于 u32::MAX 仍严格递增
+    let (_, s) = wrap.peek(u32::MAX).unwrap();
+    wrap = s;
+    let (ts1, s) = wrap.peek(u32::MAX).unwrap();
+    wrap = s;
+    let (ts2, _) = wrap.peek(u32::MAX).unwrap();
+    assert!(val(ts2) > val(ts1));
+    assert_eq!(val(ts2) - val(ts1), 1_000_000 / 60);
+
+    // 3) LLRC=false (120fps): 上限钳制在标称帧周期 1_000_000/120 = 8_333us，防止 Apple AVE DVFS 降频
+    let mut hi = MonotonicVfrPts::new(120, false);
+    let (_, s) = hi.peek(0).unwrap();
+    hi = s;
+    let (th1, s) = hi.peek(5_000).unwrap();
+    hi = s;
+    assert_eq!(val(th1), 5_000);
+    let (th2, _) = hi.peek(5_000 + 66_667).unwrap();
+    assert_eq!(val(th2), 5_000 + (1_000_000 / 120));
 }
 
 #[test]

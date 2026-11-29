@@ -380,7 +380,8 @@ impl CaptureBackend for SckBackend {
                     });
                 }
                 // 将 SCStreamFrameInfoDirtyRects 面积占比映射为等面积 Rect 供编码器内容自适应码控消费；
-                // 无法解析或接近全屏（>= 99.5%）时返回 None（按全帧处理）。SCK 不会重复交同一帧：is_repeat 恒 false。
+                // 明确零变动（ratio <= 0.0）映射为 Some(Rect::new(0, 0, 0, 0)) 与「未知/全屏」（None）严格区分。
+                // SCK 不会重复交同一帧：is_repeat 恒 false。
                 let dirty =
                     dirty_ratio.and_then(|r| dirty_ratio_to_rect(r, self.display.resolution));
                 // 同步缓存映射并裁剪后的真实脏区坐标列表供 CaptureBackend::last_dirty_rects 上报（复用 Vec 容量避免每帧堆分配）。
@@ -534,10 +535,16 @@ fn validate_config(config: &SckConfig) -> Result<()> {
 
 /// 将脏区面积占比（`0.0..=1.0`）换算为等面积 `Rect`（裁剪在输出分辨率内）。
 ///
-/// 占比无效或 `>= 0.995` 时返回 `None`（按全帧变化处理）；极小正占比至少返回 `1×1`。
+/// - 占比非有限值、分辨率无效或接近全屏（`>= 0.995`）时返回 `None`（按未知/全帧变化处理）；
+/// - 占比 `<= 0.0`（SCK 显式上报零变动脏区）返回 `Some(Rect::new(0, 0, 0, 0))`，
+///   与「未知/全屏」（`None`）严格区分，杜绝零变动帧触发 100% 满载码率尖峰；
+/// - 极小正占比至少返回 `1×1`。
 pub(crate) fn dirty_ratio_to_rect(ratio: f32, res: Resolution) -> Option<Rect> {
-    if !ratio.is_finite() || ratio <= 0.0 || ratio >= 0.995 || res.width == 0 || res.height == 0 {
+    if !ratio.is_finite() || ratio >= 0.995 || res.width == 0 || res.height == 0 {
         return None;
+    }
+    if ratio <= 0.0 {
+        return Some(Rect::new(0, 0, 0, 0));
     }
     let scale = f64::from(ratio.clamp(0.0, 1.0)).sqrt();
     let w = ((f64::from(res.width) * scale).round() as u32).clamp(1, res.width);
@@ -921,9 +928,13 @@ mod tests {
             / (f64::from(res.width) * f64::from(res.height));
         assert!((area_ratio - 0.04).abs() < 0.002, "got {area_ratio}");
         assert!(r.width <= res.width && r.height <= res.height);
-        assert_eq!(dirty_ratio_to_rect(0.0, res), None);
+        // 零变动返回显式零面积 Rect，与 None（未知/全屏）区分，防止误触发满载码率尖峰
+        assert_eq!(dirty_ratio_to_rect(0.0, res), Some(Rect::new(0, 0, 0, 0)));
+        assert_eq!(dirty_ratio_to_rect(-0.01, res), Some(Rect::new(0, 0, 0, 0)));
+        assert_eq!(dirty_ratio_to_rect(0.995, res), None);
         assert_eq!(dirty_ratio_to_rect(1.0, res), None);
         assert_eq!(dirty_ratio_to_rect(f32::NAN, res), None);
+        assert_eq!(dirty_ratio_to_rect(0.0, Resolution::new(0, 1080)), None);
     }
 
     fn make_test_backend(cfg: SckConfig) -> SckBackend {

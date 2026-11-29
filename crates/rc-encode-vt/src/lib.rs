@@ -131,11 +131,12 @@ pub fn uses_low_latency_rate_control(width: u32, height: u32, fps: u32) -> bool 
 
 /// 内容自适应码率控制器（纯 Rust，零堆分配）。
 ///
-/// 结合 SCK `dirty` 脏区面积占比与真实帧到达间隔（`frame.timestamp`），在用户/网络设定的
-/// `ceiling_bps` 上限内动态调整 VideoToolbox 目标码率：
-/// - 剧烈运动、大面积更新（脏区 ≥ 35%）或关键帧 IDR：**单帧即时拉满**至 `ceiling_bps`，零延迟、零模糊；
-/// - 轻度办公/打字/终端微更新（脏区 < 15%）：经过防抖帧数与冷却窗口后平滑回落至文本清晰度下限，
-///   消除 60fps 局部小动画/光标闪烁浪费 14–30 Mbps 带宽的问题；
+/// 以 VideoToolbox 原生感知 VBR（`AverageBitRate + DataRateLimits(1.5×) + 真实 VFR PTS`）为主、
+/// 温和上限调制为辅，在用户/网络设定的 `ceiling_bps` 内平滑调整目标码率上限，杜绝剧烈 QP 抽搐：
+/// - 剧烈运动、较大面积更新（脏区 ≥ 20%）或关键帧 IDR：**单帧即时恢复**至 `ceiling_bps`，零延迟、零模糊；
+/// - 持续轻度办公/零变动/光标微更新（脏区 < 5%，含 SCK 显式零变动 `Rect(0,0,0,0)`）：
+///   经 600ms 持续保持与 500ms 冷却后温和回落（`0.45×` / 稀疏 VFR `0.35×`，不低于文本清晰度底线），
+///   既避免 `2.5M↔30M` 暴力抽搐，又防止静载长时 VBV 漂移；
 /// - 当调用方未提供脏区（`dirty == None`，如全帧压测/未知脏区平台）时保持 100% `ceiling_bps`，不做误限流。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone)]
@@ -154,13 +155,13 @@ pub(crate) struct ContentAdaptiveRateController {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl ContentAdaptiveRateController {
     /// 连续低变动帧最小帧数防抖阈值。
-    const DECAY_STREAK_MIN: u32 = 8;
-    /// 连续低变动最小持续时间（250ms，避免 120–380fps 高刷下 20–67ms 的短暂停顿触发误降码率）。
-    const DECAY_HOLD_US: u32 = 250_000;
-    /// 向下衰减最小冷却间隔（200ms，减少动态属性写入频率并平滑过渡）。
-    const DECAY_COOLDOWN_US: u32 = 200_000;
+    const DECAY_STREAK_MIN: u32 = 12;
+    /// 连续低变动最小持续时间（600ms，避免滚屏/拖动间隙短暂停顿触发误降与 QP 抽搐）。
+    const DECAY_HOLD_US: u32 = 600_000;
+    /// 向下衰减最小冷却间隔（500ms，减少动态属性写入频率并平滑过渡）。
+    const DECAY_COOLDOWN_US: u32 = 500_000;
     /// 当 `Timestamp` 饱和于 `u32::MAX`（>71.6 分钟长会话）时的帧数冷却兜底。
-    const SATURATED_DECAY_COOLDOWN_FRAMES: u32 = 12;
+    const SATURATED_DECAY_COOLDOWN_FRAMES: u32 = 30;
 
     pub(crate) fn new(cfg: &EncoderConfig) -> Self {
         let ceiling = cfg.bitrate_bps.max(1);
@@ -251,7 +252,8 @@ impl ContentAdaptiveRateController {
         let ts_saturated = prev_ts == Some(u32::MAX) && frame_ts_us == u32::MAX;
         self.last_frame_ts_us = Some(frame_ts_us);
 
-        // 无脏区信息时保守保持 100% ceiling（不误伤全帧压测/未知脏区场景）。
+        // 无脏区信息时保守保持 100% ceiling（不误伤全帧压测/未知脏区场景）；
+        // 显式零面积 Rect(0,0,0,0) 表示 SCK 上报零变动，映射为 0.0（绝不误判为 100% 满载）。
         let dirty_ratio = match dirty {
             Some(rect) => {
                 let area = u64::from(rect.width).saturating_mul(u64::from(rect.height));
@@ -260,17 +262,19 @@ impl ContentAdaptiveRateController {
             None => 1.0,
         };
 
-        let mut desired_scale: f64 = if force_idr || dirty_ratio >= 0.15 {
+        // 保守平滑缩放：主要依赖 VT 原生 VBR + 真实 VFR PTS 降静态码率，
+        // 仅在持续小脏区时温和下调上限（0.45× / 稀疏 0.35×），避免 2.5M↔30M 暴力 QP 抽搐。
+        let mut desired_scale: f64 = if force_idr || dirty_ratio >= 0.20 {
             1.0
-        } else if dirty_ratio >= 0.04 {
-            0.65
+        } else if dirty_ratio >= 0.05 {
+            0.75
         } else {
-            0.18
+            0.45
         };
 
-        // 低频稀疏更新（<= 12.5 fps，例如文档阅读/慢速打字）：适当再降一档避免合成 PTS 过量分配码率。
-        if !force_idr && dirty_ratio < 0.15 && (80_000..10_000_000).contains(&dt_us) {
-            desired_scale = (desired_scale * 0.75).max(0.15);
+        // 低频稀疏更新（<= 12.5 fps，例如文档阅读/慢速打字）：温和再降一档至 0.35×。
+        if !force_idr && dirty_ratio < 0.05 && (80_000..10_000_000).contains(&dt_us) {
+            desired_scale = 0.35;
         }
 
         let floor = self.crisp_text_floor_bps();
@@ -293,7 +297,7 @@ impl ContentAdaptiveRateController {
             return None;
         }
 
-        // 2) 平滑衰减：连续低变动帧达标、持续时间 >= 250ms 且经过冷却窗口后逐步回落。
+        // 2) 平滑衰减：连续低变动帧达标、持续时间 >= 600ms 且经过冷却窗口后温和回落。
         if !allow_decay {
             return None;
         }
@@ -326,15 +330,15 @@ impl ContentAdaptiveRateController {
             if !cooldown_ok {
                 return None;
             }
-            // 每拍向 desired_bps 靠拢 max(40% 差值, 12% 当前码率)，差值不足 8% 时不再重复写属性，
-            // 保证既不会在距目标 ~30% 处停滞，也不频繁触发 VTSessionSetProperty。
+            // 每拍温和向 desired_bps 靠拢 max(25% 差值, 10% 当前码率)，差值不足 10% 时不再重复写属性，
+            // 减少动态改码率触发频率与画质波动。
             let gap = self.active_bps.saturating_sub(desired_bps);
-            let min_gap = ((u64::from(self.active_bps) * 8) / 100).max(1) as u32;
+            let min_gap = ((u64::from(self.active_bps) * 10) / 100).max(1) as u32;
             if gap < min_gap {
                 return None;
             }
-            let min_step = ((u64::from(self.active_bps) * 12) / 100).max(1);
-            let step = ((u64::from(gap) * 40) / 100).max(min_step) as u32;
+            let min_step = ((u64::from(self.active_bps) * 10) / 100).max(1);
+            let step = ((u64::from(gap) * 25) / 100).max(min_step) as u32;
             let candidate = self.active_bps.saturating_sub(step).max(desired_bps);
             self.active_bps = candidate;
             self.last_decay_ts_us = Some(frame_ts_us);
@@ -510,7 +514,7 @@ impl VtEncoder {
             .map_err(Error::Encoder)?;
         let output = self
             .session
-            .encode(buffer.as_opaque_ptr(), true, Duration::from_millis(500))
+            .encode(0, buffer.as_opaque_ptr(), true, Duration::from_millis(500))
             .map_err(|e| Error::Encoder(format!("E6 启动自检（编码一帧假数据）失败: {e}")))?;
         let is_hevc = match self.cfg.codec {
             rc_encode::Codec::Hevc => true,
@@ -630,34 +634,35 @@ impl Encoder for VtEncoder {
             let _ = self.session.set_average_bitrate_only(next_bps);
         }
         let started = Instant::now();
-        let output =
-            match self
-                .session
-                .encode(buffer, force, Duration::from_micros(u64::from(budget_us)))
-            {
-                Ok(output) => output,
-                Err(ffi::EncodeError::Timeout) => {
-                    // 丢帧恢复：迟到输出即弃（不缓冲，E3），请求下一帧强制 IDR
-                    // 重建参考链——低延迟优先于完整。
-                    self.idr_requested = true;
-                    return Err(Error::Timeout(started.elapsed()));
-                }
-                Err(ffi::EncodeError::Dropped) => {
-                    // 参考链语义（与 Timeout 分支的刻意对比）：
-                    // - Dropped：编码器**没有编这帧**——输入被丢，编码器内部
-                    //   与解码端的参考链均无损，下一帧照常 P 帧即可，因此
-                    //   **不**置 idr_requested（置了会让下一帧无谓地变 IDR）。
-                    // - Timeout：输出已产生但迟到被弃 → 解码端缺这一帧、
-                    //   参考链真断 → 必须置 idr_requested 重建参考（现状不动）。
-                    // RealTime 过载丢帧在高帧率逼近硬编吞吐上限时是预期瞬态
-                    // （1080p×120 实测 VT 吞吐 ≈105–108fps < 120fps），
-                    // 用非致命变体上报：管线丢帧继续（P7），不拆会话。
-                    return Err(Error::EncoderDroppedFrame {
-                        msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
-                    });
-                }
-                Err(ffi::EncodeError::Failed(msg)) => return Err(Error::Encoder(msg)),
-            };
+        let output = match self.session.encode(
+            frame.timestamp.0,
+            buffer,
+            force,
+            Duration::from_micros(u64::from(budget_us)),
+        ) {
+            Ok(output) => output,
+            Err(ffi::EncodeError::Timeout) => {
+                // 丢帧恢复：迟到输出即弃（不缓冲，E3），请求下一帧强制 IDR
+                // 重建参考链——低延迟优先于完整。
+                self.idr_requested = true;
+                return Err(Error::Timeout(started.elapsed()));
+            }
+            Err(ffi::EncodeError::Dropped) => {
+                // 参考链语义（与 Timeout 分支的刻意对比）：
+                // - Dropped：编码器**没有编这帧**——输入被丢，编码器内部
+                //   与解码端的参考链均无损，下一帧照常 P 帧即可，因此
+                //   **不**置 idr_requested（置了会让下一帧无谓地变 IDR）。
+                // - Timeout：输出已产生但迟到被弃 → 解码端缺这一帧、
+                //   参考链真断 → 必须置 idr_requested 重建参考（现状不动）。
+                // RealTime 过载丢帧在高帧率逼近硬编吞吐上限时是预期瞬态
+                // （1080p×120 实测 VT 吞吐 ≈105–108fps < 120fps），
+                // 用非致命变体上报：管线丢帧继续（P7），不拆会话。
+                return Err(Error::EncoderDroppedFrame {
+                    msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
+                });
+            }
+            Err(ffi::EncodeError::Failed(msg)) => return Err(Error::Encoder(msg)),
+        };
         self.first_frame_pending = false;
         // force 已随本帧提交，IDR 请求已消费。
         self.idr_requested = false;
@@ -727,10 +732,11 @@ impl Encoder for VtEncoder {
             ));
         }
         let force = force_idr || self.idr_requested || self.first_frame_pending;
-        let allow_decay = self.session.in_flight_count() == 0;
-        if let Some(next_bps) =
-            self.rate_ctrl
-                .on_frame_with_decay(frame.dirty, frame.timestamp.0, force, allow_decay)
+        // 解除 `in_flight_count() == 0` 饥饿锁：2/3-deep 流水线稳态在途常非 0，
+        // 若按在途为 0 门控会永久阻塞内容自适应码率衰减；由控制器自身 600ms hold + 500ms cooldown 节制写频率。
+        if let Some(next_bps) = self
+            .rate_ctrl
+            .on_frame(frame.dirty, frame.timestamp.0, force)
         {
             let _ = self.session.set_average_bitrate_only(next_bps);
         }
@@ -907,32 +913,45 @@ mod tests {
         }
         assert_eq!(ctrl.active_bps(), 14_000_000);
 
-        // 2) 连续小脏区（~2% 屏幕，如终端打字/光标）经过防抖与冷却后平滑回落至文本清晰度底线附近（<= 4 Mbps）
+        // 2) 连续小脏区（~2% 屏幕，如终端打字/光标）经过 600ms hold 与 500ms 冷却后温和回落（约 0.45× = 6.3M），
+        //    不发生 2.5M↔30M 剧烈 QP 抽搐，且显著低于 14M 天花板
         let small_dirty = Some(rc_types::Rect::new(0, 0, 360, 240));
         let mut ts = 500_000u32;
-        for _ in 0..180 {
+        for _ in 0..360 {
             ts = ts.wrapping_add(16_667);
             let _ = ctrl.on_frame(small_dirty, ts, false);
         }
         assert!(
-            ctrl.active_bps() <= 3_500_000 && ctrl.active_bps() >= 2_000_000,
-            "expected smooth backoff near HEVC crisp-text floor, got {}",
+            ctrl.active_bps() <= 7_500_000 && ctrl.active_bps() >= 5_500_000,
+            "expected gentle conservative backoff (~45% ceiling = 6.3M), got {}",
             ctrl.active_bps()
         );
 
-        // 3) 突然大幅拖动/滚动（脏区 > 35%）：单帧即时拉满至 14 Mbps
+        // 2b) 显式零变动 Rect(0,0,0,0) 与 None 严格区分：绝不触发 100% 满载尖峰，且稀疏低帧率（10fps）下温和收敛至 ~0.35×
+        let zero_dirty = Some(rc_types::Rect::new(0, 0, 0, 0));
+        for _ in 0..60 {
+            ts = ts.wrapping_add(100_000); // 10fps VFR
+            let _ = ctrl.on_frame(zero_dirty, ts, false);
+        }
+        assert!(
+            ctrl.active_bps() <= 5_600_000 && ctrl.active_bps() >= 4_500_000,
+            "zero-dirty sparse VFR must stay smoothly decayed (~35% ceiling = 4.9M), got {}",
+            ctrl.active_bps()
+        );
+
+        // 3) 突然大幅拖动/滚动（脏区 > 20%）：单帧即时拉满至 14 Mbps
         ts = ts.wrapping_add(16_667);
         let full_dirty = Some(rc_types::Rect::new(0, 0, 2000, 1400));
         assert_eq!(ctrl.on_frame(full_dirty, ts, false), Some(14_000_000));
         assert_eq!(ctrl.active_bps(), 14_000_000);
 
-        // 4) 衰减后外部拥塞下调上限（14M -> 10.5M）绝不把已衰减的 2.5M 暴冲回 10.5M
-        for _ in 0..180 {
+        // 4) 衰减后外部拥塞下调上限（14M -> 10.5M）绝不把已衰减码率暴冲回 10.5M
+        for _ in 0..360 {
             ts = ts.wrapping_add(16_667);
             let _ = ctrl.on_frame(small_dirty, ts, false);
         }
         let decayed = ctrl.active_bps();
-        assert!(decayed <= 3_500_000);
+        assert!(decayed <= 7_500_000);
         let (planned, need_vt) = ctrl.plan_ceiling_change(10_500_000);
         assert_eq!(planned, decayed);
         assert!(!need_vt);
@@ -946,7 +965,7 @@ mod tests {
         ctrl.commit_ceiling_change(1_500_000, clamped);
         assert_eq!(ctrl.active_bps(), 1_500_000);
 
-        // 6) 高刷 240fps 下 10 帧（41.7ms < 250ms hold）短暂停顿不得误触发衰减
+        // 6) 高刷 240fps 下 10 帧（41.7ms < 600ms hold）短暂停顿不得误触发衰减
         let hi_fps_cfg = EncoderConfig {
             codec: Codec::Hevc,
             resolution: Resolution::new(2464, 1600),
@@ -963,24 +982,24 @@ mod tests {
         assert_eq!(hi_ctrl.active_bps(), 14_000_000);
 
         // 7) u32::MAX 时间戳饱和长会话下仍可通过帧数冷却兜底正常衰减
-        for _ in 0..80 {
+        for _ in 0..300 {
             let _ = hi_ctrl.on_frame(small_dirty, u32::MAX, false);
         }
         assert!(
-            hi_ctrl.active_bps() <= 3_500_000,
+            hi_ctrl.active_bps() <= 7_500_000,
             "expected saturated-ts fallback decay, got {}",
             hi_ctrl.active_bps()
         );
 
-        // 8) 16% 脏区（典型代码编辑器局部滚屏/面板切换）应单帧即时恢复 100% 满码率；
+        // 8) >=20% 脏区（典型代码编辑器局部滚屏/面板切换）应单帧即时恢复 100% 满码率；
         // 且 allow_decay = false 时不触发向下衰减，仅放行即时拉升。
-        let scroll_16_pct = Some(rc_types::Rect::new(0, 0, 1000, 640)); // ~16.2% of 2464x1600
+        let scroll_22_pct = Some(rc_types::Rect::new(0, 0, 1200, 740)); // ~22.5% of 2464x1600
         assert_eq!(
-            hi_ctrl.on_frame_with_decay(scroll_16_pct, 1_000_000, false, false),
+            hi_ctrl.on_frame_with_decay(scroll_22_pct, 1_000_000, false, false),
             Some(14_000_000)
         );
         assert_eq!(hi_ctrl.active_bps(), 14_000_000);
-        for i in 0..80u32 {
+        for i in 0..120u32 {
             assert_eq!(
                 hi_ctrl.on_frame_with_decay(
                     small_dirty,

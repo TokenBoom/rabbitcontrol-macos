@@ -18,10 +18,10 @@
       var hn = Math.max(360, Math.round(Number(h) || 0));
       var fn = Math.max(15, Math.round(Number(fps) || 0));
       var pixelRate = wn * hn * fn;
-      if (pixelRate >= 700000000) return 120000000;
-      if (pixelRate >= 450000000) return 80000000;
-      if (pixelRate >= 250000000) return 50000000;
-      if (pixelRate >= 150000000) return 30000000;
+      if (pixelRate >= 700000000) return 50000000;
+      if (pixelRate >= 450000000) return 30000000;
+      if (pixelRate >= 300000000) return 24000000;
+      if (pixelRate >= 150000000) return 20000000;
       return 14000000;
     }
 
@@ -656,7 +656,7 @@
                       streamState.height,
                       streamState.fps
                     )
-                  : 30000000;
+                  : 14000000;
               if (IS_TAURI) {
                 state.lastAutoBitrateSentBps = autoBps;
                 if (typeof Bridge.saveStreamPrefs === 'function') {

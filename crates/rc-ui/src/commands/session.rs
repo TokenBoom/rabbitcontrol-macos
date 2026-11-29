@@ -251,7 +251,8 @@ pub(crate) fn still_refinement_command_for_desktop_open(
 
 /// 解析新开/重连会话的初始请求码率（bps）：
 /// - 若请求显式指定 `cfg_bps`，优先采用（保底 `>= 1`）；
-/// - 否则若偏好预设为 `"auto"`，至少以 `30_000_000` bps 起步（避免旧配置残余低码率拖累 HiDPI 首帧清晰度）；
+/// - 否则若偏好预设为 `"auto"`，至少以核心默认码率上限 `app_prefs::DEFAULT_BITRATE_BPS` 起步
+///   （不再硬编码拉高至 `30_000_000`，避免轻载桌面与 Pacer 承受过高默认天花板）；
 /// - 其他预设沿用持久化 `prefs.bitrate_bps`（保底 `>= 1`）。
 pub(super) fn resolve_session_initial_bitrate_bps(cfg_bps: Option<u32>, prefs: &AppPrefs) -> u32 {
     if let Some(bps) = cfg_bps {
@@ -261,7 +262,7 @@ pub(super) fn resolve_session_initial_bitrate_bps(cfg_bps: Option<u32>, prefs: &
         .bitrate_preset
         .eq_ignore_ascii_case(app_prefs::DEFAULT_BITRATE_PRESET)
     {
-        prefs.bitrate_bps.max(30_000_000)
+        prefs.bitrate_bps.max(app_prefs::DEFAULT_BITRATE_BPS)
     } else {
         prefs.bitrate_bps.max(1)
     }

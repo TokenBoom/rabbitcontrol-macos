@@ -202,6 +202,7 @@ mod raw {
         pub static kVTCompressionPropertyKey_AverageBitRate: Option<&'static CFString>;
         pub static kVTCompressionPropertyKey_DataRateLimits: Option<&'static CFString>;
         pub static kVTCompressionPropertyKey_ExpectedFrameRate: Option<&'static CFString>;
+        pub static kVTCompressionPropertyKey_Quality: Option<&'static CFString>;
         pub static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality:
             Option<&'static CFString>;
         pub static kVTCompressionPropertyKey_MaximizePowerEfficiency: Option<&'static CFString>;
@@ -293,10 +294,12 @@ enum VtKey {
     MaxFrameDelayCount,
     /// AverageBitRate。
     AverageBitRate,
-    /// DataRateLimits（1 秒硬峰值码率上限，抑制静/轻载桌面瞬时码率暴涨）。
+    /// DataRateLimits（1 秒硬峰值码率上限 `1.5× ceiling`，严格低于核心层 Pacer `2.0×`）。
     DataRateLimits,
     /// ExpectedFrameRate。
     ExpectedFrameRate,
+    /// Quality（感知质量提示，Optional/best-effort；见构造期真机实测注释）。
+    Quality,
     /// PrioritizeEncodingSpeedOverQuality（预设微调）。
     PrioritizeEncodingSpeedOverQuality,
     /// MaximizePowerEfficiency（显式关闭省电降频）。
@@ -328,6 +331,7 @@ impl VtKey {
             VtKey::AverageBitRate => "kVTCompressionPropertyKey_AverageBitRate",
             VtKey::DataRateLimits => "kVTCompressionPropertyKey_DataRateLimits",
             VtKey::ExpectedFrameRate => "kVTCompressionPropertyKey_ExpectedFrameRate",
+            VtKey::Quality => "kVTCompressionPropertyKey_Quality",
             VtKey::PrioritizeEncodingSpeedOverQuality => {
                 "kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality"
             }
@@ -360,6 +364,7 @@ impl VtKey {
                 VtKey::AverageBitRate => raw::kVTCompressionPropertyKey_AverageBitRate,
                 VtKey::DataRateLimits => raw::kVTCompressionPropertyKey_DataRateLimits,
                 VtKey::ExpectedFrameRate => raw::kVTCompressionPropertyKey_ExpectedFrameRate,
+                VtKey::Quality => raw::kVTCompressionPropertyKey_Quality,
                 VtKey::PrioritizeEncodingSpeedOverQuality => {
                     raw::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality
                 }
@@ -612,10 +617,8 @@ pub(crate) struct CompressionSession {
     force_keyframe_dict: CFRetained<CFDictionary>,
     /// 缓存的 AVCC/HVCC 长度前缀字节数（默认 4，仅在 IDR 或回退路径刷新，P 帧免查格式描述）。
     cached_length_size: usize,
-    /// 会话内单调递增的帧号（PTS 来源，见 [`CompressionSession::next_pts`]）。
-    frame_index: u64,
-    /// PTS timescale = fps * 1000，帧间隔恰为 1/fps 秒。
-    timescale: i32,
+    /// 单调真实帧时间戳 PTS 跟踪器（微秒 timescale `1_000_000`，支持 VFR 节拍与 71.6min 回绕/饱和防线）。
+    pts_tracker: MonotonicVfrPts,
     /// 当前会话是否为 HEVC 编码。
     is_hevc: bool,
     /// 最近一次生效的 `AverageBitRate`。
@@ -696,9 +699,88 @@ pub(crate) fn use_low_latency_rate_control(width: u32, height: u32, fps: u32) ->
     fps < 90 && u64::from(width).saturating_mul(u64::from(height)) <= LLRC_MAX_PIXELS
 }
 
-/// 计算 1 秒硬峰值码率上限（`2.0× AverageBitRate`，即 `2.0 * bps / 8` 字节/秒，最低 `32_768` B/s）。
+/// VideoToolbox 感知质量提示默认值（Optional / best-effort，范围 `0.0..=1.0`）。
+const DEFAULT_VT_QUALITY: f64 = 0.70;
+
+/// 真实 VFR PTS 微秒时间基准（`1_000_000` ticks/sec）。
+pub(crate) const PTS_TIMESCALE_US: i32 = 1_000_000;
+/// 相邻帧最小 PTS 步进（1ms），确保严格单调递增、绝不向 VT 提交重复 PTS。
+pub(crate) const MIN_PTS_DT_US: u64 = 1_000;
+/// LLRC 开启时的最大单步 PTS 间隔（500ms），完整反映稀疏 VFR 节拍且经 M1 Pro 实测无降频开销。
+pub(crate) const MAX_PTS_DT_LLRC_US: u64 = 500_000;
+/// LLRC 关闭（>=90fps 或 >2.6M px）时的单步 PTS 间隔策略说明：
+/// Apple M1 Pro 真机实测表明，`LLRC=off` 下 Apple AVE 硬件编码器直接以 `PTS(n)-PTS(n-1)` 作为 DVFS 降频信号：
+/// - `dt = 8_333us` (120fps 标称周期): `Enc P50 = 5.16–7.10ms`，`2774×1802@120` 0 丢帧；
+/// - `dt = 16_667–33_333us`: 触发一级降频（`Enc +3ms`），导致 `2774×1802@120` `P95` 从 `14.3ms` 跌至 `21.9ms` 触发超时丢帧；
+/// - `dt >= 66_667us`: 触发深度降频（`Enc = 24.3ms`）并伴随 `80KB` 帧体积尖峰。
+///
+/// 因此 `LLRC=off` 分支将单步 PTS 上限钳制在标称帧周期 `1_000_000 / fps`（不低于 `MIN_PTS_DT_US`），
+/// 保持微秒域严格单调且绝不触发 Apple AVE DVFS 降频，同时依靠 VT 原生 VBR + 温和内容自适应码控将轻载维持在 `0.7–1.0 Mbps`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MonotonicVfrPts {
+    last_frame_ts_us: Option<u32>,
+    last_pts_us: i64,
+    nominal_dt_us: u64,
+    max_dt_us: u64,
+}
+
+impl MonotonicVfrPts {
+    /// 按目标帧率与 LLRC 开关初始化 PTS 跟踪器。
+    pub(crate) fn new(fps: u32, low_latency_rc: bool) -> Self {
+        let nominal_dt_us =
+            (1_000_000u64 / u64::from(fps.max(1))).clamp(MIN_PTS_DT_US, MAX_PTS_DT_LLRC_US);
+        let max_dt_us = if low_latency_rc {
+            MAX_PTS_DT_LLRC_US
+        } else {
+            nominal_dt_us
+        };
+        Self {
+            last_frame_ts_us: None,
+            last_pts_us: 0,
+            nominal_dt_us,
+            max_dt_us,
+        }
+    }
+
+    /// 预计算下一帧 `CMTime` 与提交后状态（调用方仅在 `VTCompressionSessionEncodeFrame` 返回 0 后落盘）。
+    pub(crate) fn peek(&self, frame_ts_us: u32) -> Result<(CMTime, Self), String> {
+        let next_pts_us = match self.last_frame_ts_us {
+            None => 0i64,
+            Some(prev) => {
+                let raw_dt = frame_ts_us.wrapping_sub(prev);
+                let dt_us = if raw_dt == 0 {
+                    self.nominal_dt_us
+                } else if raw_dt > 0x8000_0000 {
+                    MIN_PTS_DT_US
+                } else {
+                    u64::from(raw_dt).clamp(MIN_PTS_DT_US, self.max_dt_us)
+                };
+                self.last_pts_us
+                    .checked_add(dt_us as i64)
+                    .ok_or_else(|| "会话 PTS 微秒溢出 i64，无法继续保证 PTS 单调".to_string())?
+            }
+        };
+        let cm_time = CMTime {
+            epoch: 0,
+            flags: CMTimeFlags::Valid,
+            value: next_pts_us,
+            timescale: PTS_TIMESCALE_US,
+        };
+        let next_state = Self {
+            last_frame_ts_us: Some(frame_ts_us),
+            last_pts_us: next_pts_us,
+            nominal_dt_us: self.nominal_dt_us,
+            max_dt_us: self.max_dt_us,
+        };
+        Ok((cm_time, next_state))
+    }
+}
+
+/// 计算 1 秒硬峰值码率上限（`1.5× AverageBitRate`，即 `1.5 * bps / 8 = 3 * bps / 16` 字节/秒，最低 `32_768` B/s）。
+///
+/// 严格低于核心层 Pacer `2.0×` 排空速率，防止编码器瞬时突刺超过 Pacer 发送能力导致队尾积压与重传风暴。
 pub(crate) fn data_rate_limits_bytes_per_sec(bps: u32) -> i64 {
-    (u64::from(bps) / 4).max(32_768) as i64
+    ((u64::from(bps).saturating_mul(3)) / 16).max(32_768) as i64
 }
 
 impl CompressionSession {
@@ -724,11 +806,8 @@ impl CompressionSession {
         // 显式 true 把落回变成构造失败（E6 前就能暴露）；1080p/1200p@60fps 及以下维持 Apple
         // 低延迟 4 件套，90fps+ 或 >2.6M px 高分流关闭 LLRC 避免媒体引擎限速（见 use_low_latency_rate_control）。
         // dict 在 Create 同步返回前存活。
-        let encoder_spec = encoder_specification_dictionary(use_low_latency_rate_control(
-            params.width,
-            params.height,
-            params.fps,
-        ))?;
+        let low_latency_rc = use_low_latency_rate_control(params.width, params.height, params.fps);
+        let encoder_spec = encoder_specification_dictionary(low_latency_rc)?;
         // SAFETY: 出参 session_out 合法；encoder_spec 指向栈上存活的
         // CFDictionary（Create 同步读取）；其余可空参数传 null = 系统默认；
         // refcon 指向 shared 的稳定堆分配。
@@ -764,7 +843,6 @@ impl CompressionSession {
         let session = NonNull::new(session_out)
             .ok_or_else(|| "VTCompressionSessionCreate 返回 OSStatus 0 但会话为空".to_string())?;
 
-        let timescale = (params.fps.saturating_mul(1000)).min(i32::MAX as u32) as i32;
         let mut s = CompressionSession {
             session,
             max_in_flight,
@@ -773,8 +851,7 @@ impl CompressionSession {
             shared,
             force_keyframe_dict,
             cached_length_size: 4,
-            frame_index: 0,
-            timescale,
+            pts_tracker: MonotonicVfrPts::new(params.fps, low_latency_rc),
             is_hevc,
             last_bitrate_bps: params.bitrate_bps,
             last_ceiling_bps: params.bitrate_bps,
@@ -819,6 +896,17 @@ impl CompressionSession {
             CFNumber::new_f64(keyframe_interval.max_interval_duration_secs),
             "",
         )?;
+        // 感知质量提示 + 码率上限配置（Apple M1 Pro / macOS 27.2 真机实证结论）：
+        // 1. `LLRC=true`（<=2.6M px 且 <90fps，HEVC & H.264）：`kVTCompressionPropertyKey_Quality`
+        //    一律返回 `kVTPropertyNotSupportedErr(-12900)`，必须始终显式设置 `AverageBitRate`
+        //    （省略 `AverageBitRate` 会回退低默认码率导致 16–56 帧丢帧与 29–34dB 糊画）；
+        // 2. `LLRC=false`（>=90fps 或 >2.6M px，HEVC & H.264）：`Quality` 返回 0，仅在未设
+        //    `AverageBitRate` / `DataRateLimits` 时进入无上限 CQ VBR；一旦设置 `DataRateLimits`
+        //    （为保证峰值严格受限于 `1.5× ceiling` < 核心 Pacer `2.0×` 必须设置），VT 切入
+        //    码率封顶 VBR 模式——此时静态/轻载 VFR 仍自然降至 0.04–1.03 Mbps，文本 PSNR 保持 47–59dB。
+        // 3. 在 `AverageBitRate` 与 `DataRateLimits(1.5×)` 之前 best-effort 写入 `Quality=0.70`
+        //    （忽略 `-12900`），既零延迟/零丢帧副作用，又兼容未来同时尊重质量提示与码率封顶的 VT 编码器。
+        let _ = s.set_value_status(VtKey::Quality, &*CFNumber::new_f64(DEFAULT_VT_QUALITY));
         s.set_number(
             VtKey::AverageBitRate,
             CFNumber::new_i64(params.bitrate_bps as i64),
@@ -912,20 +1000,8 @@ impl CompressionSession {
         )
     }
 
-    /// 会话内 PTS：帧号 * 1000 / (fps*1000) —— 严格单调递增，帧间隔 = 1/fps。
-    ///
-    /// VT 只看 PTS 的单调性；帧的语义时间戳由上层（EncodedFrame / 协议头）
-    /// 承载，不写进码流。
-    fn next_pts(&self) -> CMTime {
-        CMTime {
-            epoch: 0,
-            flags: CMTimeFlags::Valid,
-            value: (self.frame_index as i64) * 1000,
-            timescale: self.timescale,
-        }
-    }
-
-    /// 尽力设置 1 秒硬峰值码率上限（`2.0× AverageBitRate`），在保留桌面瞬时码率余量的同时抑制稳态暴冲（Optional，不支持时静默忽略）。
+    /// 尽力设置 1 秒硬峰值码率上限（`1.5× ceiling_bps`），严格低于核心层 Pacer `2.0×` 排空速率，
+    /// 抑制瞬时码率暴冲导致队列积压（Optional，不支持时静默忽略）。
     fn try_set_data_rate_limits(&mut self, bps: u32) {
         let peak_bytes_per_sec = data_rate_limits_bytes_per_sec(bps);
         let bytes_num = CFNumber::new_i64(peak_bytes_per_sec);
@@ -1016,6 +1092,7 @@ impl CompressionSession {
     /// - E5：等到 `wait` 截止仍无输出返回 [`EncodeError::Timeout`]，绝不无限阻塞。
     pub(crate) fn encode(
         &mut self,
+        frame_ts_us: u32,
         buffer: *mut c_void,
         force_idr: bool,
         wait: Duration,
@@ -1036,7 +1113,10 @@ impl CompressionSession {
             std::ptr::null()
         };
 
-        let pts = self.next_pts();
+        let (pts, next_pts_state) = self
+            .pts_tracker
+            .peek(frame_ts_us)
+            .map_err(EncodeError::Failed)?;
         let mut info_flags: u32 = 0;
         // SAFETY: 会话由本包装拥有；buffer 句柄经 lib.rs 校验非空且在
         // FrameTexture 存活窗口内（同步等待输出，不会越窗口使用）；
@@ -1060,12 +1140,7 @@ impl CompressionSession {
         }
         #[cfg(test)]
         latency_diag::mark_submitted();
-        // 帧号必须严格单调（E4 的 PTS 前提）。u64 耗尽在物理上不可达
-        //（60fps 也要 97 亿年），真发生了宁可报错也绝不回绕/饱和。
-        let next_index = self.frame_index.checked_add(1).ok_or_else(|| {
-            EncodeError::Failed("会话帧号耗尽 u64，无法继续保证 PTS 单调".to_string())
-        })?;
-        self.frame_index = next_index;
+        self.pts_tracker = next_pts_state;
 
         // 有界等待输出（E5）。
         let deadline = Instant::now()
@@ -1145,7 +1220,10 @@ impl CompressionSession {
             self.next_submit_id = 1;
         }
 
-        let pts = self.next_pts();
+        let (pts, next_pts_state) = self
+            .pts_tracker
+            .peek(frame_ts)
+            .map_err(EncodeError::Failed)?;
         let mut info_flags: u32 = 0;
         let started = Instant::now();
         // SAFETY: 会话由本包装拥有；buffer 句柄经 lib.rs 校验非空且由
@@ -1172,10 +1250,7 @@ impl CompressionSession {
         }
         #[cfg(test)]
         latency_diag::mark_submitted();
-        let next_index = self.frame_index.checked_add(1).ok_or_else(|| {
-            EncodeError::Failed("会话帧号耗尽 u64，无法继续保证 PTS 单调".to_string())
-        })?;
-        self.frame_index = next_index;
+        self.pts_tracker = next_pts_state;
         let frame_deadline = started
             .checked_add(Duration::from_micros(u64::from(budget_us)))
             .unwrap_or_else(|| started + Duration::from_secs(1));
