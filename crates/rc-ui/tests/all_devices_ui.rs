@@ -7,13 +7,46 @@ fn ui_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
+fn read_app_scripts_in_html_order(ui: &std::path::Path, html: &str) -> Vec<(String, String)> {
+    let mut scripts = Vec::new();
+    let needle = "src=\"assets/js/app";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after_quote = &rest[pos + 5..];
+        let end = after_quote.find('"').expect("未闭合的 <script src>");
+        let rel = &after_quote[..end];
+        if rel == "assets/js/app.js" || (rel.starts_with("assets/js/app-") && rel.ends_with(".js"))
+        {
+            let content = std::fs::read_to_string(ui.join(rel))
+                .unwrap_or_else(|e| panic!("读取 {rel} 失败: {e}"));
+            scripts.push((rel.to_string(), content));
+        }
+        rest = &after_quote[end + 1..];
+    }
+    assert!(
+        !scripts.is_empty(),
+        "index.html 必须至少加载一个 assets/js/app*.js 脚本"
+    );
+    assert_eq!(
+        scripts.last().map(|(p, _)| p.as_str()),
+        Some("assets/js/app.js"),
+        "index.html 中 assets/js/app.js 必须作为最后一个主窗口脚本加载"
+    );
+    scripts
+}
+
 #[test]
 fn all_devices_html_css_js_contracts_hold() {
     let ui = ui_dir();
     let html = std::fs::read_to_string(ui.join("index.html")).expect("读取 index.html");
     let main_css =
         std::fs::read_to_string(ui.join("assets/css/pages/main.css")).expect("读取 main.css");
-    let app_js = std::fs::read_to_string(ui.join("assets/js/app.js")).expect("读取 app.js");
+    let app_scripts = read_app_scripts_in_html_order(&ui, &html);
+    let app_js = app_scripts
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     let mock_js = std::fs::read_to_string(ui.join("assets/js/mock.js")).expect("读取 mock.js");
 
     for symbol in [
@@ -69,7 +102,15 @@ const uiDir = process.env.RC_UI_DIR;
 const html = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
 const mockCode = fs.readFileSync(path.join(uiDir, "assets/js/mock.js"), "utf8");
 const bridgeCode = fs.readFileSync(path.join(uiDir, "assets/js/bridge.js"), "utf8");
-const appCode = fs.readFileSync(path.join(uiDir, "assets/js/app.js"), "utf8");
+const appScriptPaths = [...html.matchAll(/<script\s+src="(assets\/js\/app(?:-[^"]+)?\.js)"/g)].map((m) => m[1]);
+assert(
+  appScriptPaths.length > 0 && appScriptPaths[appScriptPaths.length - 1] === "assets/js/app.js",
+  "index.html 必须按序加载 app*.js 且以 assets/js/app.js 结尾"
+);
+const appScripts = appScriptPaths.map((rel) => ({
+  rel,
+  code: fs.readFileSync(path.join(uiDir, rel), "utf8"),
+}));
 
 function makeHarness({ isTauri, myDevices, hash = "" }) {
   class MockEl {
@@ -358,7 +399,9 @@ function makeHarness({ isTauri, myDevices, hash = "" }) {
   vm.createContext(sandbox);
   vm.runInContext(mockCode, sandbox);
   vm.runInContext(bridgeCode, sandbox);
-  vm.runInContext(appCode, sandbox);
+  for (const s of appScripts) {
+    vm.runInContext(s.code, sandbox, { filename: s.rel });
+  }
 
   return { body, byId, docListeners, eventHandlers, invoked, toasts, sandbox };
 }

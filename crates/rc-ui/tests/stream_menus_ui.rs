@@ -7,13 +7,45 @@ fn ui_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
+fn read_session_scripts_in_html_order(ui: &std::path::Path, html: &str) -> Vec<(String, String)> {
+    let mut scripts = Vec::new();
+    let needle = "src=\"assets/js/session";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after_quote = &rest[pos + 5..];
+        let end = after_quote.find('"').expect("未闭合的 <script src>");
+        let rel = &after_quote[..end];
+        if rel.ends_with(".js") {
+            let content = std::fs::read_to_string(ui.join(rel))
+                .unwrap_or_else(|e| panic!("读取 {rel} 失败: {e}"));
+            scripts.push((rel.to_string(), content));
+        }
+        rest = &after_quote[end + 1..];
+    }
+    assert!(
+        !scripts.is_empty(),
+        "session.html 必须至少加载一个 assets/js/session*.js 脚本"
+    );
+    assert_eq!(
+        scripts.last().map(|(p, _)| p.as_str()),
+        Some("assets/js/session.js"),
+        "session.html 中 assets/js/session.js 必须作为最后一个会话脚本加载"
+    );
+    scripts
+}
+
 #[test]
 fn stream_menus_html_css_js_contracts_hold() {
     let ui = ui_dir();
     let html = std::fs::read_to_string(ui.join("session.html")).expect("读取 session.html");
     let css =
         std::fs::read_to_string(ui.join("assets/css/pages/session.css")).expect("读取 session.css");
-    let js = std::fs::read_to_string(ui.join("assets/js/session.js")).expect("读取 session.js");
+    let session_scripts = read_session_scripts_in_html_order(&ui, &html);
+    let js = session_scripts
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     for id in [
         "id=\"quality-menu\"",
@@ -51,7 +83,15 @@ const assert = require("assert");
 
 const uiDir = process.env.RC_UI_DIR;
 const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
-const js = fs.readFileSync(path.join(uiDir, "assets/js/session.js"), "utf8");
+const sessionScriptPaths = [...html.matchAll(/<script\s+src="(assets\/js\/session(?:-[^"]+)?\.js)"/g)].map((m) => m[1]);
+assert(
+  sessionScriptPaths.length > 0 && sessionScriptPaths[sessionScriptPaths.length - 1] === "assets/js/session.js",
+  "session.html 必须按序加载 session*.js 且以 assets/js/session.js 结尾"
+);
+const sessionScripts = sessionScriptPaths.map((rel) => ({
+  rel,
+  code: fs.readFileSync(path.join(uiDir, rel), "utf8"),
+}));
 
 // 1) 校验 #quality-menu 外层仅含 120/90/60/30，#fps-more-menu 含 380/240/144
 const qMatch = html.match(/id="quality-menu"[\s\S]*?<\/section>/);
@@ -251,7 +291,10 @@ const sandbox = {
   console,
 };
 sandbox.window.window = sandbox.window;
-vm.runInNewContext(js, sandbox);
+const vmCtx = vm.createContext(sandbox);
+for (const s of sessionScripts) {
+  vm.runInContext(s.code, vmCtx, { filename: s.rel });
+}
 
 (async () => {
   await new Promise((r) => setTimeout(r, 20));
@@ -375,7 +418,15 @@ const assert = require("assert");
 
 const uiDir = process.env.RC_UI_DIR;
 const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
-const js = fs.readFileSync(path.join(uiDir, "assets/js/session.js"), "utf8");
+const sessionScriptPaths = [...html.matchAll(/<script\s+src="(assets\/js\/session(?:-[^"]+)?\.js)"/g)].map((m) => m[1]);
+assert(
+  sessionScriptPaths.length > 0 && sessionScriptPaths[sessionScriptPaths.length - 1] === "assets/js/session.js",
+  "session.html 必须按序加载 session*.js 且以 assets/js/session.js 结尾"
+);
+const sessionScripts = sessionScriptPaths.map((rel) => ({
+  rel,
+  code: fs.readFileSync(path.join(uiDir, rel), "utf8"),
+}));
 
 // 1) session.html 默认勾选 auto，14m 为未勾选
 const autoBtnMatch = html.match(/<button[^>]*data-group="bitrate"\s+data-value="auto"[^>]*>[\s\S]*?<\/button>/);
@@ -592,7 +643,10 @@ const sandbox = {
   console,
 };
 sandbox.window.window = sandbox.window;
-vm.runInNewContext(js, sandbox);
+const vmCtx = vm.createContext(sandbox);
+for (const s of sessionScripts) {
+  vm.runInContext(s.code, vmCtx, { filename: s.rel });
+}
 
 (async () => {
   await new Promise((r) => setTimeout(r, 20));

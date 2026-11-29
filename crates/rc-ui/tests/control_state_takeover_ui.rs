@@ -7,6 +7,62 @@ fn ui_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
+fn read_session_scripts_in_html_order(ui: &std::path::Path) -> Vec<(String, String)> {
+    let html = std::fs::read_to_string(ui.join("session.html")).expect("读取 session.html");
+    let mut scripts = Vec::new();
+    let needle = "src=\"assets/js/session";
+    let mut rest = html.as_str();
+    while let Some(pos) = rest.find(needle) {
+        let after_quote = &rest[pos + 5..];
+        let end = after_quote.find('"').expect("未闭合的 <script src>");
+        let rel = &after_quote[..end];
+        if rel.ends_with(".js") {
+            let content = std::fs::read_to_string(ui.join(rel))
+                .unwrap_or_else(|e| panic!("读取 {rel} 失败: {e}"));
+            scripts.push((rel.to_string(), content));
+        }
+        rest = &after_quote[end + 1..];
+    }
+    assert!(
+        !scripts.is_empty(),
+        "session.html 必须至少加载一个 assets/js/session*.js 脚本"
+    );
+    assert_eq!(
+        scripts.last().map(|(p, _)| p.as_str()),
+        Some("assets/js/session.js"),
+        "session.html 中 assets/js/session.js 必须作为最后一个会话脚本加载"
+    );
+    scripts
+}
+
+fn read_app_scripts_in_html_order(ui: &std::path::Path, html: &str) -> Vec<(String, String)> {
+    let mut scripts = Vec::new();
+    let needle = "src=\"assets/js/app";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after_quote = &rest[pos + 5..];
+        let end = after_quote.find('"').expect("未闭合的 <script src>");
+        let rel = &after_quote[..end];
+        if rel == "assets/js/app.js" || (rel.starts_with("assets/js/app-") && rel.ends_with(".js"))
+        {
+            let content = std::fs::read_to_string(ui.join(rel))
+                .unwrap_or_else(|e| panic!("读取 {rel} 失败: {e}"));
+            scripts.push((rel.to_string(), content));
+        }
+        rest = &after_quote[end + 1..];
+    }
+    assert!(
+        !scripts.is_empty(),
+        "index.html 必须至少加载一个 assets/js/app*.js 脚本"
+    );
+    assert_eq!(
+        scripts.last().map(|(p, _)| p.as_str()),
+        Some("assets/js/app.js"),
+        "index.html 中 assets/js/app.js 必须作为最后一个主窗口脚本加载"
+    );
+    scripts
+}
+
 #[test]
 fn control_state_and_takeover_html_css_js_contracts_hold() {
     let ui = ui_dir();
@@ -17,9 +73,18 @@ fn control_state_and_takeover_html_css_js_contracts_hold() {
         std::fs::read_to_string(ui.join("assets/css/tokens.css")).expect("读取 tokens.css");
     let bridge_js =
         std::fs::read_to_string(ui.join("assets/js/bridge.js")).expect("读取 bridge.js");
-    let app_js = std::fs::read_to_string(ui.join("assets/js/app.js")).expect("读取 app.js");
-    let session_js =
-        std::fs::read_to_string(ui.join("assets/js/session.js")).expect("读取 session.js");
+    let app_scripts = read_app_scripts_in_html_order(&ui, &html);
+    let app_js = app_scripts
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let session_scripts = read_session_scripts_in_html_order(&ui);
+    let session_js = session_scripts
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     for id in [
         "id=\"i-monitor\"",
@@ -96,7 +161,15 @@ const html = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
 const mockCode = fs.readFileSync(path.join(uiDir, "assets/js/mock.js"), "utf8");
 const bridgeCode = fs.readFileSync(path.join(uiDir, "assets/js/bridge.js"), "utf8");
 const errorDisplayCode = fs.readFileSync(path.join(uiDir, "assets/js/error-display.js"), "utf8");
-const appCode = fs.readFileSync(path.join(uiDir, "assets/js/app.js"), "utf8");
+const appScriptPaths = [...html.matchAll(/<script\s+src="(assets\/js\/app(?:-[^"]+)?\.js)"/g)].map((m) => m[1]);
+assert(
+  appScriptPaths.length > 0 && appScriptPaths[appScriptPaths.length - 1] === "assets/js/app.js",
+  "index.html 必须按序加载 app*.js 且以 assets/js/app.js 结尾"
+);
+const appScripts = appScriptPaths.map((rel) => ({
+  rel,
+  code: fs.readFileSync(path.join(uiDir, rel), "utf8"),
+}));
 
 class MockEl {
   constructor(tag = "div") {
@@ -435,7 +508,9 @@ const ctx = vm.createContext({
 vm.runInContext(mockCode, ctx);
 vm.runInContext(bridgeCode, ctx);
 vm.runInContext(errorDisplayCode, ctx);
-vm.runInContext(appCode, ctx);
+for (const s of appScripts) {
+  vm.runInContext(s.code, ctx, { filename: s.rel });
+}
 
 (async () => {
   await new Promise((r) => setTimeout(r, 0));
@@ -687,7 +762,15 @@ const uiDir = process.env.RC_UI_DIR;
 const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
 const bridgeCode = fs.readFileSync(path.join(uiDir, "assets/js/bridge.js"), "utf8");
 const errorDisplayCode = fs.readFileSync(path.join(uiDir, "assets/js/error-display.js"), "utf8");
-const sessionCode = fs.readFileSync(path.join(uiDir, "assets/js/session.js"), "utf8");
+const sessionScriptPaths = [...html.matchAll(/<script\s+src="(assets\/js\/session(?:-[^"]+)?\.js)"/g)].map((m) => m[1]);
+assert(
+  sessionScriptPaths.length > 0 && sessionScriptPaths[sessionScriptPaths.length - 1] === "assets/js/session.js",
+  "session.html 必须按序加载 session*.js 且以 assets/js/session.js 结尾"
+);
+const sessionScripts = sessionScriptPaths.map((rel) => ({
+  rel,
+  code: fs.readFileSync(path.join(uiDir, rel), "utf8"),
+}));
 
 class MockEl {
   constructor(tag = "div") {
@@ -854,7 +937,9 @@ const ctx = vm.createContext({
 });
 vm.runInContext(bridgeCode, ctx);
 vm.runInContext(errorDisplayCode, ctx);
-vm.runInContext(sessionCode, ctx);
+for (const s of sessionScripts) {
+  vm.runInContext(s.code, ctx, { filename: s.rel });
+}
 
 (async () => {
   await new Promise((r) => setTimeout(r, 0));

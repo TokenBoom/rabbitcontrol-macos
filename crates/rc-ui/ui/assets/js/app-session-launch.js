@@ -1,0 +1,492 @@
+/* app-session-launch.js —— 远控会话与工具发起、目标解析、密码弹窗与接管确认弹窗 */
+(() => {
+  "use strict";
+
+  var ns = (globalThis.__rcApp = globalThis.__rcApp || {});
+
+  function isTargetInSessionError(err) {
+    if (!err) return false;
+    if (typeof err === "object") {
+      var ui = err.uiError || err.ui_error || (err.code ? err : null);
+      if (ui && ui.code === "signal.target_in_session") return true;
+    }
+    var text = String((err && err.message) || err || "");
+    var lower = text.toLowerCase();
+    return (
+      lower.indexOf("target_in_session") !== -1 ||
+      lower.indexOf("hostbusycontrolled") !== -1 ||
+      lower.indexOf("host_busy_controlled") !== -1 ||
+      text.indexOf("需要确认接管") !== -1
+    );
+  }
+
+  function openTakeoverConfirmModal(ctx, opts) {
+    var options = opts || {};
+    var bodyWrap = ns.el("div", "rc-takeover-modal__body");
+    var iconCircle = ns.el("div", "rc-takeover-modal__icon");
+    iconCircle.setAttribute("aria-hidden", "true");
+    iconCircle.appendChild(ns.useIcon("exclamation", 24));
+    bodyWrap.appendChild(iconCircle);
+    bodyWrap.appendChild(ns.el("h3", "rc-takeover-modal__title", "接管当前设备"));
+    bodyWrap.appendChild(
+      ns.el(
+        "p",
+        "rc-takeover-modal__desc",
+        "当前设备正在被控中，接管设备后可进行远控。"
+      )
+    );
+
+    var actions = ns.el("div", "rc-modal__actions rc-modal__actions--takeover");
+    var cancelBtn = ns.el(
+      "button",
+      "rc-btn rc-btn--secondary rc-takeover-modal__cancel",
+      "取消"
+    );
+    cancelBtn.type = "button";
+    var confirmBtn = ns.el(
+      "button",
+      "rc-btn rc-btn--primary rc-takeover-modal__confirm",
+      "接管设备"
+    );
+    confirmBtn.type = "button";
+    actions.appendChild(cancelBtn);
+    actions.appendChild(confirmBtn);
+
+    cancelBtn.addEventListener("click", function () {
+      ns.closeModal(ctx);
+    });
+    confirmBtn.addEventListener("click", function () {
+      ns.closeModal(ctx, true);
+      if (typeof options.onConfirm === "function") {
+        options.onConfirm();
+      }
+    });
+
+    ns.showModal(ctx, {
+      modalClass: "rc-modal--takeover",
+      content: bodyWrap,
+      actions: actions,
+      focusEl: confirmBtn,
+      onCancel: options.onCancel
+    });
+  }
+
+  function shouldPromptTakeoverForDevice(ctx, device, extraOpts) {
+    if (!device || (extraOpts && extraOpts.takeover)) return false;
+    if (device.isLocal || !device.online) return false;
+    if (ns.hasActiveSessionForDevice(ctx, device)) return false;
+    return ns.getDeviceActiveControllers(device).length > 0;
+  }
+
+  function openSession(ctx, watchOnly, targetDevice, extraOpts) {
+    var extra = extraOpts || {};
+    var device = targetDevice || ns.findDevice(ctx, ctx.state.deviceId);
+    if (!ns.guardRemoteControlTarget(ctx, device, "当前为本机设备，请选择其他在线设备连接")) {
+      return;
+    }
+    if (!extra.headless && device && ns.isDesktopControlled(ctx, device)) {
+      ns.focusSessionWindow(ctx);
+      return;
+    }
+    if (ctx.IS_TAURI && shouldPromptTakeoverForDevice(ctx, device, extra)) {
+      openTakeoverConfirmModal(ctx, {
+        onConfirm: function () {
+          openSession(ctx, watchOnly, device, {
+            headless: Boolean(extra.headless),
+            openToolKind: extra.openToolKind,
+            takeover: true
+          });
+        }
+      });
+      return;
+    }
+    if (ctx.IS_TAURI) {
+      if (
+        !extra.headless &&
+        device &&
+        ns.hasActiveSessionForDevice(ctx, device) &&
+        !(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
+      ) {
+        var hotTarget =
+          (device.isMine && device.deviceId) ||
+          (device.isLan && device.addr) ||
+          (ctx.state.activeSession && ctx.state.activeSession.target) ||
+          device.deviceId ||
+          device.addr ||
+          "";
+        if (hotTarget) {
+          launchSessionWithTarget(
+            ctx,
+            hotTarget,
+            Boolean(watchOnly),
+            null,
+            device.name || (ctx.state.activeSession && ctx.state.activeSession.deviceName) || null,
+            false,
+            Boolean(extra.takeover)
+          );
+          return;
+        }
+      }
+      if (device && device.isMine) {
+        if (device.isLocal) {
+          ns.toast(ctx, "当前为本机设备，请选择其他在线设备连接");
+          return;
+        }
+        if (!device.online) {
+          ns.toast(ctx, "设备「" + device.name + "」当前离线");
+          return;
+        }
+        connectToTarget(ctx, device.deviceId, {
+          watchOnly: Boolean(watchOnly),
+          promptPassword: false,
+          displayName: device.name,
+          headless: Boolean(extra.headless),
+          openToolKind: extra.openToolKind,
+          takeover: Boolean(extra.takeover)
+        });
+        return;
+      }
+      if (device && device.isLan && device.addr) {
+        connectToTarget(ctx, device.addr, {
+          watchOnly: Boolean(watchOnly),
+          promptPassword: Boolean(device.requiresPassword && !ns.hasActiveSessionForDevice(ctx, device)),
+          displayName: device.name,
+          headless: Boolean(extra.headless),
+          openToolKind: extra.openToolKind,
+          takeover: Boolean(extra.takeover)
+        });
+        return;
+      }
+      if (!extra.headless && !watchOnly && device && ns.hasActiveSessionForDevice(ctx, device)) {
+        ns.focusSessionWindow(ctx);
+        return;
+      }
+      ns.toast(ctx, "请先选择在线设备或在「远程协助」输入 9 位设备码连接");
+      ns.go(ctx, "p2", "assist");
+      return;
+    }
+    var params = [];
+    params.push("device=" + encodeURIComponent((device && device.name) || ""));
+    if (watchOnly) params.push("watch=1");
+    window.open("session.html?" + params.join("&"), "rc-session", "width=1280,height=800");
+  }
+
+  function openTool(ctx, tool, targetDevice) {
+    var device = targetDevice || ns.findDevice(ctx, ctx.state.deviceId);
+    if (!ns.guardRemoteControlTarget(ctx, device, "当前为本机设备，请选择其他在线设备")) {
+      return;
+    }
+    if (tool === "watch") return openSession(ctx, true, targetDevice);
+    if (tool === "transfer" || tool === "terminal" || tool === "portmap") {
+      if (!ctx.IS_TAURI) return ns.openWindow(ctx, tool);
+      var active = ctx.state.activeSession;
+      if (active && active.active && (!device || ns.hasActiveSessionForDevice(ctx, device))) {
+        if (active.watchOnly) {
+          ns.toast(ctx, "观看模式为只读，请切换完整控制模式后再使用工具");
+          return;
+        }
+        if (tool === "transfer" && ns.isActiveFileTransferForbiddenForDevice(ctx, device)) {
+          ns.toast(ctx, "被控端已禁止本次远程协助使用文件传输");
+          return;
+        }
+        if (tool === "terminal" && ns.isActiveToolForbiddenForDevice(ctx, "terminal", device)) {
+          ns.toast(ctx, "远程终端仅限本人账号使用");
+          return;
+        }
+        if (tool === "portmap" && ns.isActiveToolForbiddenForDevice(ctx, "portmap", device)) {
+          ns.toast(ctx, "端口映射仅限本人账号使用");
+          return;
+        }
+        return ns.openWindow(ctx, tool);
+      }
+      if (!device) {
+        ns.toast(ctx, "请先选择在线设备或在「远程协助」连接后再打开工具");
+        ns.go(ctx, "p2", "assist");
+        return;
+      }
+      if (device.isLocal) {
+        ns.toast(ctx, "当前为本机设备，请选择其他在线设备");
+        return;
+      }
+      if (!device.online) {
+        ns.toast(ctx, "设备「" + device.name + "」当前离线");
+        return;
+      }
+      if (shouldPromptTakeoverForDevice(ctx, device, null)) {
+        openTakeoverConfirmModal(ctx, {
+          onConfirm: function () {
+            openSession(ctx, false, device, {
+              headless: true,
+              takeover: true,
+              openToolKind: tool
+            });
+          }
+        });
+        return;
+      }
+      openSession(ctx, false, device, { headless: true, openToolKind: tool });
+      return;
+    }
+    ns.toast(ctx, "功能开发中");
+  }
+
+  function launchSessionWithTarget(
+    ctx,
+    addr,
+    watchOnly,
+    password,
+    deviceName,
+    headless,
+    takeover,
+    extraMeta
+  ) {
+    ctx.runtime.sessionLaunchSeq += 1;
+    var myLaunchSeq = ctx.runtime.sessionLaunchSeq;
+    var cfg = {
+      target: addr,
+      watchOnly: Boolean(watchOnly),
+      password: password && password.length > 0 ? password : null,
+      deviceName: deviceName || null,
+      headless: Boolean(headless),
+      takeover: Boolean(takeover)
+    };
+    var isDeviceCode = Boolean(ns.parseDeviceIdInput(addr));
+    var isHotUpgrade = Boolean(
+      !headless &&
+        ctx.state.activeSession &&
+        ctx.state.activeSession.active &&
+        ctx.state.activeSession.connected &&
+        !ctx.state.activeSession.mediaActive &&
+        ns.hasActiveSessionForDevice(ctx, { deviceId: addr, addr: addr, name: deviceName })
+    );
+    ctx.runtime.lastActiveWasDesktop = !cfg.headless;
+    ctx.runtime.lastFailureToastAt = 0;
+    ctx.runtime.sessionLaunching = true;
+    ns.updateConnectState(ctx);
+    if (isDeviceCode && !headless && !isHotUpgrade) {
+      ns.toast(ctx, "正在连接目标设备…");
+    }
+    return ctx.Bridge.openSession(cfg)
+      .then(function () {
+        if (myLaunchSeq === ctx.runtime.sessionLaunchSeq && extraMeta && extraMeta.openToolKind) {
+          ns.openWindow(ctx, extraMeta.openToolKind);
+        }
+      })
+      .catch(function (err) {
+        if (ctx.state.activeSession && ctx.state.activeSession.active) {
+          ctx.runtime.lastActiveWasDesktop = Boolean(ctx.state.activeSession.mediaActive);
+        }
+        if (!cfg.takeover && isTargetInSessionError(err)) {
+          ns.markFailureToastShown(ctx);
+          openTakeoverConfirmModal(ctx, {
+            onConfirm: function () {
+              launchSessionWithTarget(
+                ctx,
+                addr,
+                watchOnly,
+                password,
+                deviceName,
+                headless,
+                true,
+                extraMeta
+              );
+            }
+          });
+          return;
+        }
+        if (!ns.hasRecentFailureToast(ctx)) {
+          ns.markFailureToastShown(ctx);
+          ns.toast(ctx, "发起连接失败：" + err);
+        }
+      })
+      .then(function () {
+        ctx.runtime.sessionLaunching = false;
+        ns.updateConnectState(ctx);
+      });
+  }
+
+  function promptAndLaunchSession(ctx, target, displayTarget, targetKindLabel, options) {
+    if (options.promptPassword === false) {
+      return launchSessionWithTarget(
+        ctx,
+        target,
+        options.watchOnly,
+        null,
+        options.displayName,
+        options.headless,
+        options.takeover,
+        options.openToolKind ? { openToolKind: options.openToolKind } : null
+      );
+    }
+    var field = ns.createPasswordField({
+      placeholder: options.placeholder || "请输入对方验证码（无密码可留空）",
+      ariaLabel: "对方验证码"
+    });
+    var input = field.input;
+
+    var actions = ns.el("div", "rc-modal__actions");
+    var cancelBtn = ns.el("button", "rc-btn rc-btn--secondary", "取消");
+    cancelBtn.type = "button";
+    var okBtn = ns.el("button", "rc-btn rc-btn--primary", options.watchOnly ? "观看连接" : "连接");
+    okBtn.type = "button";
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+
+    var submit = function () {
+      var pw = input.value.trim();
+      ns.closeModal(ctx, true);
+      launchSessionWithTarget(
+        ctx,
+        target,
+        options.watchOnly,
+        pw,
+        options.displayName,
+        options.headless,
+        options.takeover,
+        options.openToolKind ? { openToolKind: options.openToolKind } : null
+      );
+    };
+
+    cancelBtn.addEventListener("click", function () {
+      ns.closeModal(ctx);
+    });
+    okBtn.addEventListener("click", submit);
+    input.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submit();
+      }
+    });
+
+    var title = options.displayName
+      ? "连接至 " + options.displayName
+      : "连接至 " + displayTarget;
+    ns.showModal(ctx, {
+      title: title,
+      content: field.wrap,
+      actions: actions,
+      focusEl: input
+    });
+  }
+
+  function connectToTarget(ctx, rawTarget, opts) {
+    var options = opts || {};
+    var trimmed = String(rawTarget || "").trim();
+    if (!trimmed) {
+      ns.toast(ctx, "请输入 9 位设备码或 IP:端口");
+      return;
+    }
+    var deviceId = ns.parseDeviceIdInput(trimmed);
+    if (deviceId) {
+      var ownDev = ns.findMyDeviceById(ctx, deviceId);
+      var targetProbe = ownDev || {
+        deviceId: deviceId,
+        id: deviceId,
+        name: options.displayName || ""
+      };
+      if (
+        !options.headless &&
+        ns.hasActiveSessionForDevice(ctx, targetProbe) &&
+        !(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
+      ) {
+        if (ownDev && !ownDev.allowRemoteControl) {
+          ns.toast(ctx, "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启");
+          return;
+        }
+        launchSessionWithTarget(
+          ctx,
+          deviceId,
+          Boolean(options.watchOnly),
+          null,
+          options.displayName ||
+            (ownDev && ownDev.name) ||
+            (ctx.state.activeSession && ctx.state.activeSession.deviceName) ||
+            null,
+          false
+        );
+        return;
+      }
+      if (!ctx.state.serverStatus || ctx.state.serverStatus.state !== "connected") {
+        ns.toast(ctx, "请先在「设置 → 网络」配置并连接服务器");
+        return;
+      }
+      if (ownDev) {
+        if (ownDev.isLocal) {
+          ns.toast(ctx, "当前为本机设备，请选择其他在线设备连接");
+          return;
+        }
+        if (!ownDev.allowRemoteControl) {
+          ns.toast(ctx, "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启");
+          return;
+        }
+        if (shouldPromptTakeoverForDevice(ctx, ownDev, options)) {
+          openTakeoverConfirmModal(ctx, {
+            onConfirm: function () {
+              connectToTarget(ctx, rawTarget, {
+                watchOnly: options.watchOnly,
+                promptPassword: false,
+                displayName: options.displayName || ownDev.name,
+                headless: Boolean(options.headless),
+                openToolKind: options.openToolKind,
+                takeover: true
+              });
+            }
+          });
+          return;
+        }
+        options = {
+          watchOnly: options.watchOnly,
+          promptPassword: false,
+          displayName: options.displayName || ownDev.name,
+          headless: Boolean(options.headless),
+          openToolKind: options.openToolKind,
+          takeover: Boolean(options.takeover)
+        };
+      }
+      promptAndLaunchSession(ctx, deviceId, ns.formatDeviceId(deviceId), "目标设备码", options);
+      return;
+    }
+    ctx.Bridge.parseConnectTarget(trimmed)
+      .then(function (addr) {
+        if (
+          !options.headless &&
+          ns.hasActiveSessionForDevice(ctx, {
+            addr: addr,
+            deviceId: addr,
+            name: options.displayName || ""
+          }) &&
+          !(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
+        ) {
+          launchSessionWithTarget(
+            ctx,
+            addr,
+            Boolean(options.watchOnly),
+            null,
+            options.displayName ||
+              (ctx.state.activeSession && ctx.state.activeSession.deviceName) ||
+              null,
+            false
+          );
+          return;
+        }
+        promptAndLaunchSession(ctx, addr, addr, "目标地址", options);
+      })
+      .catch(function (err) {
+        var msg = String(err || "");
+        if (!msg || msg.indexOf("暂仅支持 IP:端口直连") !== -1) {
+          msg = "请输入 9 位设备码（如 604 928 235）或 IP:端口（如 192.168.1.20:9901）";
+        }
+        ns.toast(ctx, msg);
+      });
+  }
+
+  ns.isTargetInSessionError = isTargetInSessionError;
+  ns.openTakeoverConfirmModal = openTakeoverConfirmModal;
+  ns.shouldPromptTakeoverForDevice = shouldPromptTakeoverForDevice;
+  ns.openSession = openSession;
+  ns.openTool = openTool;
+  ns.launchSessionWithTarget = launchSessionWithTarget;
+  ns.promptAndLaunchSession = promptAndLaunchSession;
+  ns.connectToTarget = connectToTarget;
+})();

@@ -46,6 +46,33 @@ fn local_controlled_banner_contracts_and_popup_removal_hold() {
     let lc_script_pos = index_html
         .find("assets/js/local-controlled.js")
         .expect("index.html 须加载 local-controlled.js");
+    let mut app_scripts = Vec::new();
+    let needle = "src=\"assets/js/app";
+    let mut rest = index_html.as_str();
+    while let Some(pos) = rest.find(needle) {
+        let after_quote = &rest[pos + 5..];
+        let end = after_quote.find('"').expect("未闭合的 <script src>");
+        let rel = &after_quote[..end];
+        if rel == "assets/js/app.js" || (rel.starts_with("assets/js/app-") && rel.ends_with(".js"))
+        {
+            app_scripts.push(rel.to_string());
+        }
+        rest = &after_quote[end + 1..];
+    }
+    assert_eq!(
+        app_scripts.last().map(String::as_str),
+        Some("assets/js/app.js"),
+        "index.html 中 assets/js/app.js 必须作为最后一个主窗口脚本加载"
+    );
+    for rel in &app_scripts {
+        let pos = index_html
+            .find(rel.as_str())
+            .unwrap_or_else(|| panic!("index.html 须加载 {rel}"));
+        assert!(
+            lc_script_pos < pos,
+            "local-controlled.js 必须在 {rel} 之前加载"
+        );
+    }
     let app_script_pos = index_html
         .find("assets/js/app.js")
         .expect("index.html 须加载 app.js");

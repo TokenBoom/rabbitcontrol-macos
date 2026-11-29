@@ -1,0 +1,638 @@
+/* app-p1.js —— P1 设备主页：WoL 唤醒、壁纸快照、活跃会话态、控制端横幅与卡片交互 */
+(() => {
+  "use strict";
+
+  var ns = (globalThis.__rcApp = globalThis.__rcApp || {});
+
+  /* ── 远程开机（WoL）─────────────────────────────────────────── */
+  function setWolButtonBusy(btn, busy) {
+    if (!btn) return;
+    btn.disabled = Boolean(busy);
+    var labelEl = btn.querySelector(".p1__wol-label");
+    if (labelEl) {
+      labelEl.textContent = busy ? "唤醒中…" : "远程开机";
+    } else {
+      btn.textContent = busy ? "唤醒中…" : "远程开机";
+    }
+  }
+
+  function syncWolButtonsState(ctx) {
+    var wolInflightIds = ctx.runtime.wolInflightIds;
+    if (ctx.dom.p1WolBtn) {
+      var cur = ns.findDevice(ctx, ctx.state.deviceId);
+      var curDid = cur && cur.deviceId ? String(cur.deviceId) : "";
+      setWolButtonBusy(ctx.dom.p1WolBtn, Boolean(curDid && wolInflightIds[curDid]));
+    }
+    var liveP3Btns = document.querySelectorAll(".p3__wol-btn[data-wol-device-id]");
+    Array.prototype.forEach.call(liveP3Btns, function (btn) {
+      var btnDid = btn.getAttribute("data-wol-device-id") || "";
+      setWolButtonBusy(btn, Boolean(btnDid && wolInflightIds[btnDid]));
+    });
+  }
+
+  function triggerDeviceWol(ctx, device) {
+    if (!device || !device.deviceId) return;
+    var did = String(device.deviceId);
+    var wolInflightIds = ctx.runtime.wolInflightIds;
+    if (wolInflightIds[did]) return;
+    if (!ctx.IS_TAURI || typeof ctx.Bridge.requestDeviceWol !== "function") {
+      ns.toast(ctx, "浏览器预览模式，请在桌面端发送远程开机指令");
+      return;
+    }
+    wolInflightIds[did] = true;
+    syncWolButtonsState(ctx);
+    ctx.Bridge.requestDeviceWol(did)
+      .then(function (ack) {
+        if (ack && ack.ok) {
+          var method = String(ack.method || "").toLowerCase();
+          if (method === "already_online") {
+            ns.toast(ctx, "设备「" + device.name + "」当前已在线，无需唤醒");
+            ns.refreshMyDevices(ctx, true);
+          } else if (method === "lan_peer") {
+            ns.toast(ctx, "已通过同局域网在线设备向「" + device.name + "」发送远程开机魔术包");
+          } else if (method === "server") {
+            ns.toast(ctx, "已通过服务器向「" + device.name + "」发送远程开机魔术包");
+          } else {
+            ns.toast(
+              ctx,
+              (ack.message && String(ack.message).trim()) ||
+                "已向「" + device.name + "」发送远程开机指令"
+            );
+          }
+          return;
+        }
+        var ackUiErr = ack && (ack.uiError || ack.ui_error);
+        if (window.RCErrorDisplay && ackUiErr) {
+          window.RCErrorDisplay.showToast(ackUiErr, {
+            toastFn: function (msg) {
+              ns.toast(ctx, msg);
+            }
+          });
+        } else {
+          var failMsg =
+            (ack && ack.message && String(ack.message).trim()) ||
+            "目标设备暂不支持或无法完成远程开机";
+          ns.toast(ctx, "远程开机失败：" + failMsg);
+        }
+      })
+      .catch(function (err) {
+        if (window.RCErrorDisplay && window.RCErrorDisplay.extractUiError(err)) {
+          window.RCErrorDisplay.showToast(err, {
+            toastFn: function (msg) {
+              ns.toast(ctx, msg);
+            }
+          });
+        } else {
+          ns.toast(ctx, "远程开机失败：" + String(err || "未知错误"));
+        }
+      })
+      .then(function () {
+        delete wolInflightIds[did];
+        syncWolButtonsState(ctx);
+      });
+  }
+
+  /* ── 设备壁纸快照与活跃会话同步 ──────────────────────────────── */
+  function applyDeviceSnapshots(ctx, raw) {
+    var map = {};
+    var addEntry = function (entry, fallbackKey) {
+      if (!entry || typeof entry !== "object") return;
+      var keys = [];
+      if (entry.key) keys.push(String(entry.key));
+      if (fallbackKey) keys.push(String(fallbackKey));
+      if (entry.addr) keys.push(String(entry.addr));
+      if (entry.deviceId) keys.push(String(entry.deviceId));
+      if (entry.name) keys.push(String(entry.name));
+      keys.forEach(function (k) {
+        var norm = String(k).trim();
+        if (norm) map[norm] = entry;
+      });
+    };
+    if (Array.isArray(raw)) {
+      raw.forEach(function (item) {
+        addEntry(item, null);
+      });
+    } else if (raw && typeof raw === "object") {
+      Object.keys(raw).forEach(function (k) {
+        addEntry(raw[k], k);
+      });
+    }
+    ctx.state.deviceSnapshots = map;
+    if (ctx.state.route === "p1") renderP1(ctx);
+  }
+
+  function applyActiveSessionState(ctx, raw) {
+    var s = raw && typeof raw === "object" ? raw : {};
+    var prev = ctx.state.activeSession;
+    var nextActive = Boolean(s.active);
+    var nextMediaActive = Boolean(s.mediaActive !== undefined ? s.mediaActive : s.media_active);
+    if (nextActive) {
+      ctx.runtime.lastActiveWasDesktop = nextMediaActive;
+    } else if (prev && prev.active) {
+      ctx.runtime.lastActiveWasDesktop = Boolean(prev.mediaActive);
+    }
+    ctx.state.activeSession = {
+      active: nextActive,
+      target: s.target ? String(s.target) : "",
+      deviceKey: s.deviceKey
+        ? String(s.deviceKey)
+        : s.device_key
+          ? String(s.device_key)
+          : "",
+      deviceName: s.deviceName
+        ? String(s.deviceName)
+        : s.device_name
+          ? String(s.device_name)
+          : "",
+      watchOnly: Boolean(s.watchOnly !== undefined ? s.watchOnly : s.watch_only),
+      connected: Boolean(s.connected),
+      mediaActive: nextMediaActive,
+      phase: s.phase ? String(s.phase) : "",
+      connectionMode: s.connectionMode
+        ? String(s.connectionMode)
+        : s.connection_mode
+          ? String(s.connection_mode)
+          : "auto",
+      transport: s.transport ? String(s.transport) : null,
+      toolPermissions: ns.normalizeToolPermissions(
+        nextActive ? s.toolPermissions || s.tool_permissions : null
+      )
+    };
+    ns.paintSidebarRows(ctx);
+    if (ctx.state.route === "p1") renderP1(ctx);
+    syncP1ToolPermissions(ctx);
+    ns.renderP2SessionBar(ctx);
+  }
+
+  function syncP1ToolPermissions(ctx) {
+    var device = ns.findDevice(ctx, ctx.state.deviceId);
+    var specs = [
+      { tool: "transfer", titleOk: "文件传输", titleDenied: "被控端已禁止本次远程协助使用文件传输" },
+      { tool: "terminal", titleOk: "远程终端", titleDenied: "远程终端仅限本人账号使用" },
+      { tool: "portmap", titleOk: "端口映射", titleDenied: "端口映射仅限本人账号使用" }
+    ];
+    specs.forEach(function (spec) {
+      var forbidden = ns.isActiveToolForbiddenForDevice(ctx, spec.tool, device);
+      var btns = document.querySelectorAll('.p1__tool[data-tool="' + spec.tool + '"]');
+      Array.prototype.forEach.call(btns, function (btn) {
+        btn.disabled = forbidden;
+        btn.classList.toggle("is-disabled", forbidden);
+        btn.setAttribute("aria-disabled", forbidden ? "true" : "false");
+        btn.title = forbidden ? spec.titleDenied : spec.titleOk;
+      });
+    });
+  }
+
+  function focusSessionWindow(ctx) {
+    if (ctx.IS_TAURI && typeof ctx.Bridge.focusSessionWindow === "function") {
+      ctx.Bridge.focusSessionWindow().catch(function (err) {
+        ns.toast(ctx, "显示远控窗口失败：" + err);
+      });
+      return;
+    }
+    if (ctx.IS_TAURI && typeof ctx.Bridge.openSessionWindow === "function") {
+      ctx.Bridge.openSessionWindow(
+        Boolean(ctx.state.activeSession && ctx.state.activeSession.watchOnly)
+      ).catch(function (err) {
+        ns.toast(ctx, "显示远控窗口失败：" + err);
+      });
+      return;
+    }
+    ns.toast(ctx, "已切换至远控窗口");
+  }
+
+  function disconnectActiveSession(ctx) {
+    if (ctx.IS_TAURI && typeof ctx.Bridge.sessionCommand === "function") {
+      ctx.Bridge.sessionCommand({ type: "disconnect" })
+        .then(function () {
+          ns.toast(ctx, "已断开远程控制");
+        })
+        .catch(function (err) {
+          ns.toast(ctx, "断开失败：" + err);
+        });
+      return;
+    }
+    applyActiveSessionState(ctx, { active: false });
+    ns.toast(ctx, "已断开远程控制");
+  }
+
+  /* ── P1 控制端横幅与远程断开（#8）─────────────────────────────── */
+  function getDeviceActiveControllers(device) {
+    if (!device || !device.online) return [];
+    return Array.isArray(device.activeControllers) ? device.activeControllers : [];
+  }
+
+  function getSidebarControllerCount(ctx, device) {
+    if (!device || !device.online) return 0;
+    var ctrls = getDeviceActiveControllers(device);
+    if (ctrls.length > 0) return ctrls.length;
+    return ns.hasActiveSessionForDevice(ctx, device) ? 1 : 0;
+  }
+
+  function controllerModeLabel(mode) {
+    if (mode === "watch_only") return "观看模式";
+    if (mode === "tools") return "工具连接";
+    return "远程控制";
+  }
+
+  function controllerOsLabel(os) {
+    var lower = String(os || "").toLowerCase();
+    if (lower.indexOf("win") !== -1) return "Windows";
+    if (lower.indexOf("android") !== -1) return "Android";
+    if (
+      lower.indexOf("ios") !== -1 ||
+      lower.indexOf("iphone") !== -1 ||
+      lower.indexOf("ipad") !== -1
+    ) {
+      return "iOS";
+    }
+    if (
+      lower.indexOf("mac") !== -1 ||
+      lower.indexOf("darwin") !== -1 ||
+      lower.indexOf("apple") !== -1
+    ) {
+      return "macOS";
+    }
+    if (lower.indexOf("linux") !== -1) return "Linux";
+    return os ? String(os) : "未知系统";
+  }
+
+  function controllerOsSymbol(os) {
+    var lower = String(os || "").toLowerCase();
+    if (lower.indexOf("win") !== -1) return "i-os-windows";
+    if (lower.indexOf("android") !== -1) return "i-os-android";
+    if (
+      lower.indexOf("ios") !== -1 ||
+      lower.indexOf("iphone") !== -1 ||
+      lower.indexOf("ipad") !== -1
+    ) {
+      return "i-smartphone";
+    }
+    if (
+      lower.indexOf("mac") !== -1 ||
+      lower.indexOf("darwin") !== -1 ||
+      lower.indexOf("apple") !== -1
+    ) {
+      return "i-os-macos";
+    }
+    return "i-laptop";
+  }
+
+  function formatControlledBannerText(controllers) {
+    var total = controllers.length;
+    var ownerCount = 0;
+    for (var i = 0; i < total; i += 1) {
+      if (controllers[i].isOwner) ownerCount += 1;
+    }
+    var guestCount = total - ownerCount;
+    if (guestCount === 0) {
+      return "当前有 " + total + " 台本账号设备正在控制此电脑";
+    }
+    if (ownerCount === 0) {
+      return "当前有 " + total + " 台访客设备正在控制此电脑";
+    }
+    return (
+      "当前有 " +
+      total +
+      " 台设备（" +
+      ownerCount +
+      " 台本账号、" +
+      guestCount +
+      " 台访客）正在控制此电脑"
+    );
+  }
+
+  function forceDisconnectRemoteController(ctx, device, controllerDeviceId, sessionId, triggerBtn) {
+    if (!device) return;
+    if (!device.deviceId || typeof ctx.Bridge.forceDisconnectRemoteDevice !== "function") {
+      if (ns.hasActiveSessionForDevice(ctx, device)) {
+        disconnectActiveSession(ctx);
+      }
+      return;
+    }
+    if (triggerBtn) triggerBtn.disabled = true;
+    ctx.Bridge.forceDisconnectRemoteDevice(
+      device.deviceId,
+      controllerDeviceId || null,
+      sessionId || null
+    )
+      .then(function () {
+        ns.toast(
+          ctx,
+          sessionId || controllerDeviceId ? "已发送断开该控制端指令" : "已发送断开所有远控指令"
+        );
+        ns.refreshMyDevices(ctx, true);
+      })
+      .catch(function (err) {
+        ns.toast(ctx, "断开远控失败：" + err);
+      })
+      .then(function () {
+        if (triggerBtn) triggerBtn.disabled = false;
+      });
+  }
+
+  function renderP1ControllersPanel(ctx, device, controllers) {
+    var p1ControllersPanel = ctx.dom.p1ControllersPanel;
+    var p1BannerExpand = ctx.dom.p1BannerExpand;
+    if (!p1ControllersPanel) return;
+    p1ControllersPanel.textContent = "";
+    if (!controllers || controllers.length === 0) {
+      ctx.runtime.p1ControllersExpanded = false;
+      p1ControllersPanel.hidden = true;
+      if (p1BannerExpand) p1BannerExpand.setAttribute("aria-expanded", "false");
+      return;
+    }
+    for (var i = 0; i < controllers.length; i += 1) {
+      (function (ctrl) {
+        var row = ns.el("div", "p1__ctrl-item");
+
+        var osWrap = ns.el("span", "p1__ctrl-os");
+        osWrap.appendChild(ns.useIcon(controllerOsSymbol(ctrl.controllerOs).slice(2), 15));
+        row.appendChild(osWrap);
+
+        var info = ns.el("div", "p1__ctrl-info");
+        var nameRow = ns.el("div", "p1__ctrl-name-row");
+        var nameEl = ns.el("span", "p1__ctrl-name", ctrl.controllerDeviceName);
+        nameEl.title = ctrl.controllerDeviceName;
+        nameRow.appendChild(nameEl);
+
+        var rolePill = ns.el(
+          "span",
+          ctrl.isOwner ? "p1__ctrl-pill" : "p1__ctrl-pill p1__ctrl-pill--guest",
+          ctrl.isOwner ? "本账号" : "访客"
+        );
+        nameRow.appendChild(rolePill);
+        info.appendChild(nameRow);
+
+        var metaParts = [controllerOsLabel(ctrl.controllerOs), controllerModeLabel(ctrl.mode)];
+        if (ctrl.controllerDeviceId) {
+          metaParts.push(ns.formatDeviceId(ctrl.controllerDeviceId));
+        }
+        info.appendChild(ns.el("div", "p1__ctrl-meta", metaParts.join(" · ")));
+        row.appendChild(info);
+
+        var discBtn = ns.el("button", "rc-btn rc-btn--secondary p1__ctrl-disconnect", "断开");
+        discBtn.type = "button";
+        discBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          forceDisconnectRemoteController(
+            ctx,
+            device,
+            ctrl.controllerDeviceId || null,
+            ctrl.sessionId || null,
+            discBtn
+          );
+        });
+        row.appendChild(discBtn);
+
+        p1ControllersPanel.appendChild(row);
+      })(controllers[i]);
+    }
+    p1ControllersPanel.hidden = !ctx.runtime.p1ControllersExpanded;
+    if (p1BannerExpand) {
+      p1BannerExpand.setAttribute(
+        "aria-expanded",
+        ctx.runtime.p1ControllersExpanded ? "true" : "false"
+      );
+    }
+  }
+
+  function renderP1Banner(ctx, device) {
+    var dom = ctx.dom;
+    var controllers = device ? getDeviceActiveControllers(device) : [];
+    var hasRemoteControllers = controllers.length > 0;
+    var hasLocalSession = device ? ns.hasActiveSessionForDevice(ctx, device) : false;
+    var visible = Boolean(device && (hasRemoteControllers || hasLocalSession));
+
+    if (!visible) {
+      ctx.runtime.p1ControllersExpanded = false;
+      if (dom.p1BannerWrap) dom.p1BannerWrap.hidden = true;
+      if (dom.p1SessionBanner) dom.p1SessionBanner.hidden = true;
+      if (dom.p1BannerExpand) {
+        dom.p1BannerExpand.hidden = true;
+        dom.p1BannerExpand.setAttribute("aria-expanded", "false");
+      }
+      if (dom.p1ControllersPanel) {
+        dom.p1ControllersPanel.hidden = true;
+        dom.p1ControllersPanel.textContent = "";
+      }
+      return;
+    }
+
+    if (dom.p1BannerWrap) dom.p1BannerWrap.hidden = false;
+    if (dom.p1SessionBanner) dom.p1SessionBanner.hidden = false;
+
+    if (hasRemoteControllers) {
+      if (dom.p1BannerTag) dom.p1BannerTag.textContent = "被控中";
+      if (dom.p1BannerText) dom.p1BannerText.textContent = formatControlledBannerText(controllers);
+      if (dom.p1BannerDisconnect) dom.p1BannerDisconnect.textContent = "断开所有远控";
+      if (dom.p1BannerExpand) dom.p1BannerExpand.hidden = false;
+      renderP1ControllersPanel(ctx, device, controllers);
+    } else {
+      ctx.runtime.p1ControllersExpanded = false;
+      if (dom.p1BannerTag) dom.p1BannerTag.textContent = "被控中";
+      if (dom.p1BannerText) dom.p1BannerText.textContent = "本机正在控制此电脑";
+      if (dom.p1BannerDisconnect) dom.p1BannerDisconnect.textContent = "断开远控";
+      if (dom.p1BannerExpand) {
+        dom.p1BannerExpand.hidden = true;
+        dom.p1BannerExpand.setAttribute("aria-expanded", "false");
+      }
+      if (dom.p1ControllersPanel) {
+        dom.p1ControllersPanel.hidden = true;
+        dom.p1ControllersPanel.textContent = "";
+      }
+    }
+  }
+
+  /* ── P1 预览卡渲染与事件绑定 ────────────────────────────────── */
+  function renderP1(ctx) {
+    var dom = ctx.dom;
+    var device = ns.findDevice(ctx, ctx.state.deviceId);
+    if (!device) {
+      dom.p1Watermark.textContent = "RabbitControl";
+      dom.p1Card.setAttribute("aria-label", "暂无选中设备");
+      dom.p1Card.classList.remove("is-controlling");
+      dom.p1Card.classList.remove("is-wol-ready");
+      renderP1Banner(ctx, null);
+      if (dom.p1ActiveOverlay) dom.p1ActiveOverlay.hidden = true;
+      if (dom.p1WolBtn) dom.p1WolBtn.hidden = true;
+      if (dom.p1PreviewName) dom.p1PreviewName.textContent = "暂无绑定设备";
+      if (dom.p1PreviewHint) {
+        dom.p1PreviewHint.textContent = "请在「远程协助」输入设备码，或在其他设备登录同一账号";
+      }
+      if (dom.p1Wallpaper) {
+        dom.p1Wallpaper.hidden = true;
+        dom.p1Wallpaper.removeAttribute("src");
+      }
+      if (dom.p1Preview) {
+        dom.p1Preview.classList.remove("has-wallpaper");
+        dom.p1Preview.classList.add("p1__preview--empty");
+        dom.p1Preview.classList.add("p1__preview--offline");
+      }
+      return;
+    }
+    dom.p1Watermark.textContent = device.name;
+
+    var snap = ns.findDeviceSnapshot(ctx, device);
+    var wallpaperUrl =
+      snap && snap.wallpaperDataUrl
+        ? String(snap.wallpaperDataUrl)
+        : device.snapshotUrl && String(device.snapshotUrl).length
+          ? String(device.snapshotUrl)
+          : "";
+    var hasWallpaper = Boolean(wallpaperUrl);
+    var offline = !device.online;
+
+    if (dom.p1PreviewName) dom.p1PreviewName.textContent = device.name;
+    if (dom.p1Preview) {
+      var iconUse = dom.p1Preview.querySelector(".p1__preview-icon use");
+      if (iconUse && device.icon) {
+        var iconHref = "#i-" + device.icon;
+        iconUse.setAttribute("href", iconHref);
+        iconUse.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", iconHref);
+      }
+      if (dom.p1Wallpaper) {
+        if (hasWallpaper) {
+          dom.p1Wallpaper.src = wallpaperUrl;
+          dom.p1Wallpaper.hidden = false;
+        } else {
+          dom.p1Wallpaper.hidden = true;
+          dom.p1Wallpaper.removeAttribute("src");
+        }
+      }
+      dom.p1Preview.classList.toggle("has-wallpaper", hasWallpaper);
+      dom.p1Preview.classList.toggle("p1__preview--empty", !hasWallpaper);
+      dom.p1Preview.classList.toggle("p1__preview--offline", offline);
+      if (!hasWallpaper && dom.p1PreviewHint) {
+        dom.p1PreviewHint.textContent =
+          snap && Number(snap.lastConnectedTs) > 0 ? "最近已连接" : "尚未连接过该设备";
+      }
+    }
+
+    var desktopControlled = ns.isDesktopControlled(ctx, device);
+    var canWol = Boolean(
+      device.isMine && !device.isLocal && !device.online && device.wolCapable && !desktopControlled
+    );
+    dom.p1Card.classList.toggle("is-controlling", desktopControlled);
+    dom.p1Card.classList.toggle("is-wol-ready", canWol);
+    dom.p1Card.setAttribute(
+      "aria-label",
+      (desktopControlled ? "显示远控窗口：" : canWol ? "远程开机：" : "进入桌面：") + device.name
+    );
+    renderP1Banner(ctx, device);
+    if (dom.p1ActiveOverlay) dom.p1ActiveOverlay.hidden = !desktopControlled;
+    if (dom.p1WolBtn) {
+      dom.p1WolBtn.hidden = !canWol;
+      setWolButtonBusy(dom.p1WolBtn, Boolean(ctx.runtime.wolInflightIds[String(device.deviceId || "")]));
+    }
+    syncP1ToolPermissions(ctx);
+  }
+
+  function wireP1(ctx) {
+    var dom = ctx.dom;
+    /* 预览卡整体可点击 → S1 会话（若当前正在远控此设备则直接聚焦远控窗） */
+    dom.p1Card.addEventListener("click", function () {
+      ns.openSession(ctx, false);
+    });
+    dom.p1Card.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        ns.openSession(ctx, false);
+      }
+    });
+
+    if (dom.p1BannerDisconnect) {
+      dom.p1BannerDisconnect.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var device = ns.findDevice(ctx, ctx.state.deviceId);
+        var controllers = getDeviceActiveControllers(device);
+        if (controllers.length > 0 && device && device.deviceId) {
+          forceDisconnectRemoteController(ctx, device, null, null, dom.p1BannerDisconnect);
+        } else {
+          disconnectActiveSession(ctx);
+        }
+      });
+    }
+
+    if (dom.p1BannerExpand) {
+      dom.p1BannerExpand.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var device = ns.findDevice(ctx, ctx.state.deviceId);
+        var controllers = getDeviceActiveControllers(device);
+        if (controllers.length === 0) return;
+        ctx.runtime.p1ControllersExpanded = !ctx.runtime.p1ControllersExpanded;
+        if (dom.p1ControllersPanel) {
+          dom.p1ControllersPanel.hidden = !ctx.runtime.p1ControllersExpanded;
+        }
+        dom.p1BannerExpand.setAttribute(
+          "aria-expanded",
+          ctx.runtime.p1ControllersExpanded ? "true" : "false"
+        );
+      });
+    }
+
+    document.addEventListener(
+      "pointerdown",
+      function (e) {
+        if (
+          ctx.runtime.p1ControllersExpanded &&
+          dom.p1BannerWrap &&
+          !dom.p1BannerWrap.contains(e.target)
+        ) {
+          ctx.runtime.p1ControllersExpanded = false;
+          if (dom.p1ControllersPanel) dom.p1ControllersPanel.hidden = true;
+          if (dom.p1BannerExpand) dom.p1BannerExpand.setAttribute("aria-expanded", "false");
+        }
+      },
+      true
+    );
+
+    if (dom.p1FocusSession) {
+      dom.p1FocusSession.addEventListener("click", function (e) {
+        e.stopPropagation();
+        focusSessionWindow(ctx);
+      });
+    }
+
+    if (dom.p1WolBtn) {
+      dom.p1WolBtn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var dev = ns.findDevice(ctx, ctx.state.deviceId);
+        if (dev) triggerDeviceWol(ctx, dev);
+      });
+      dom.p1WolBtn.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") {
+          e.stopPropagation();
+        }
+      });
+    }
+
+    /* 工具条：文件传输 → W2 / 观看模式 → S1 只读 / 终端 → W3 / 端口映射 → W4 */
+    var tools = document.querySelectorAll(".p1__tool[data-tool]");
+    Array.prototype.forEach.call(tools, function (btn) {
+      btn.addEventListener("click", function () {
+        ns.openTool(ctx, btn.dataset.tool);
+      });
+    });
+  }
+
+  ns.setWolButtonBusy = setWolButtonBusy;
+  ns.syncWolButtonsState = syncWolButtonsState;
+  ns.triggerDeviceWol = triggerDeviceWol;
+  ns.applyDeviceSnapshots = applyDeviceSnapshots;
+  ns.applyActiveSessionState = applyActiveSessionState;
+  ns.syncP1ToolPermissions = syncP1ToolPermissions;
+  ns.focusSessionWindow = focusSessionWindow;
+  ns.disconnectActiveSession = disconnectActiveSession;
+  ns.getDeviceActiveControllers = getDeviceActiveControllers;
+  ns.getSidebarControllerCount = getSidebarControllerCount;
+  ns.controllerModeLabel = controllerModeLabel;
+  ns.controllerOsLabel = controllerOsLabel;
+  ns.controllerOsSymbol = controllerOsSymbol;
+  ns.formatControlledBannerText = formatControlledBannerText;
+  ns.forceDisconnectRemoteController = forceDisconnectRemoteController;
+  ns.renderP1ControllersPanel = renderP1ControllersPanel;
+  ns.renderP1Banner = renderP1Banner;
+  ns.renderP1 = renderP1;
+  ns.wireP1 = wireP1;
+})();
