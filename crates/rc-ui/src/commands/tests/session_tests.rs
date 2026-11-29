@@ -364,18 +364,17 @@ fn resolve_session_initial_bitrate_bps_handles_auto_explicit_and_custom_presets(
     let mut prefs = AppPrefs::default();
     assert_eq!(prefs.bitrate_preset, app_prefs::DEFAULT_BITRATE_PRESET);
 
-    // 默认 auto 预设，若存量持久化 bitrate_bps 偏低，至少抬升至核心默认上限 DEFAULT_BITRATE_BPS 起步
+    // 默认 auto 预设，若存量持久化 bitrate_bps 偏低或来自旧版高档（如 80M），均回归核心默认 DEFAULT_BITRATE_BPS（14M）起步
     prefs.bitrate_bps = 4_000_000;
     assert_eq!(
         resolve_session_initial_bitrate_bps(None, &prefs),
         app_prefs::DEFAULT_BITRATE_BPS
     );
 
-    // auto 预设且已保存更高推荐码率（如 80M）时保留更高值
     prefs.bitrate_bps = 80_000_000;
     assert_eq!(
         resolve_session_initial_bitrate_bps(None, &prefs),
-        80_000_000
+        app_prefs::DEFAULT_BITRATE_BPS
     );
 
     // 显式 cfg_bps 始终优先生效（且保底 >= 1）

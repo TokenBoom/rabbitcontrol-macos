@@ -1,5 +1,15 @@
 use super::*;
 
+impl CompressionSession {
+    /// E3 真机诊断：重试设置 `MaxFrameDelayCount = 0`，返回原始 OSStatus。
+    pub(crate) fn probe_max_frame_delay_zero_status(&mut self) -> Result<OSStatus, String> {
+        self.set_value_status(
+            VtKey::MaxFrameDelayCount,
+            &*objc2_core_foundation::CFNumber::new_i32(0),
+        )
+    }
+}
+
 #[test]
 fn gop_len_zero_maps_to_i32_max_and_unlimited_duration() {
     assert_eq!(
@@ -110,16 +120,16 @@ fn pop_expired_in_flight_front_pops_only_past_deadline() {
 }
 
 #[test]
-fn data_rate_limits_bytes_per_sec_is_1_5x_with_floor() {
+fn data_rate_limits_bytes_per_sec_is_1_35x_with_floor() {
     assert_eq!(data_rate_limits_bytes_per_sec(0), 32_768);
     assert_eq!(data_rate_limits_bytes_per_sec(64_000), 32_768);
-    assert_eq!(data_rate_limits_bytes_per_sec(174_762), 32_768);
-    assert_eq!(data_rate_limits_bytes_per_sec(4_000_000), 750_000);
-    assert_eq!(data_rate_limits_bytes_per_sec(12_000_000), 2_250_000);
-    assert_eq!(data_rate_limits_bytes_per_sec(14_000_000), 2_625_000);
+    assert_eq!(data_rate_limits_bytes_per_sec(194_180), 32_768);
+    assert_eq!(data_rate_limits_bytes_per_sec(4_000_000), 675_000);
+    assert_eq!(data_rate_limits_bytes_per_sec(12_000_000), 2_025_000);
+    assert_eq!(data_rate_limits_bytes_per_sec(16_000_000), 2_700_000);
     assert_eq!(
         data_rate_limits_bytes_per_sec(u32::MAX),
-        ((u64::from(u32::MAX) * 3) / 16) as i64
+        ((u64::from(u32::MAX) * 27) / 160) as i64
     );
 }
 

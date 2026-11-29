@@ -1,0 +1,485 @@
+//! `VTCompressionSession` 构造、属性配置、码率调节与 VFR PTS 调度辅助。
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use objc2_core_foundation::{
+    kCFTypeArrayCallBacks, CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained,
+};
+use objc2_core_media::{CMTime, CMTimeFlags};
+use objc2_core_video::{
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+};
+
+use super::raw::{
+    self, check_status, encoder_specification_dictionary, force_keyframe_dictionary,
+    vt_output_callback, CallbackState, OSStatus, Shared, SharedState, VtKey,
+    K_CM_VIDEO_CODEC_TYPE_H264, K_CM_VIDEO_CODEC_TYPE_HEVC, K_VT_PROPERTY_NOT_SUPPORTED_ERR,
+};
+use super::{CompressionSession, InFlightMeta};
+
+/// 按帧率计算异步流水线编码在途帧上限（与 `HostPipeline` 对齐）：
+/// - `< 120fps`（含 60/90fps）：严格 2 帧（铁律 1，避免低中帧率在途排队拉高端到端延迟）；
+/// - `120..=240fps`：3 帧（避免 120/144fps 高分流被双槽利特尔法则限速，并与 `HostPipeline` 保持一致）；
+/// - `> 240fps`：4 帧（240/380fps 高刷极限吞吐）。
+pub(crate) const fn pipelined_in_flight_limit(fps: u32) -> usize {
+    if fps > 240 {
+        4
+    } else if fps >= 120 {
+        3
+    } else {
+        2
+    }
+}
+
+/// 若在途队首帧已超过编码预算截止时间，则将其原子弹出交由上层记超时并补发 IDR。
+pub(super) fn pop_expired_in_flight_front(
+    in_flight: &mut VecDeque<InFlightMeta>,
+    now: Instant,
+) -> Option<InFlightMeta> {
+    if in_flight.front().is_some_and(|m| now >= m.deadline) {
+        in_flight.pop_front()
+    } else {
+        None
+    }
+}
+
+/// VideoToolbox 关键帧间隔属性对。
+///
+/// 由 [`vt_keyframe_interval_params`] 从配置层的 `gop_len` 纯函数映射得到。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct VtKeyframeInterval {
+    /// `kVTCompressionPropertyKey_MaxKeyFrameInterval`（帧数上限，恒 > 0）。
+    pub max_interval_frames: i32,
+    /// `kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration`（秒；`0.0` = 无时长上限）。
+    pub max_interval_duration_secs: f64,
+}
+
+/// 将配置层的 `gop_len` 映射为 VideoToolbox 关键帧间隔属性。
+///
+/// - `gop_len == 0` 表示调用方要求无限 GOP / 仅按需 IDR。在 `VTCompressionProperties.h`
+///   中，`MaxKeyFrameInterval = 0` 的语义是「由编码器自决关键帧位置」（Apple Silicon
+///   真机实测每 30 帧自动插 1 个 IDR），因此必须映射为 `i32::MAX`（60fps 下约 414 天）；
+/// - `gop_len > 0` 按帧数直接映射，超过 `i32::MAX` 时饱和钳制到 `i32::MAX`（避免 `as i32`
+///   溢出回绕为负数）；
+/// - `MaxKeyFrameIntervalDuration` 统一为 `0.0`（Apple 文档定义 `0` 为无时长上限，避免
+///   时间间隔抢先触发自动 IDR）。
+pub(crate) fn vt_keyframe_interval_params(gop_len: u32) -> VtKeyframeInterval {
+    let max_interval_frames = if gop_len == 0 {
+        i32::MAX
+    } else {
+        gop_len.min(i32::MAX as u32) as i32
+    };
+    VtKeyframeInterval {
+        max_interval_frames,
+        max_interval_duration_secs: 0.0,
+    }
+}
+
+/// 构造参数（lib.rs 从 EncoderConfig 映射而来）。
+pub(crate) struct SessionParams {
+    pub codec: rc_encode::Codec,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_bps: u32,
+    pub fps: u32,
+    /// 0 = 无限 GOP（不自动插关键帧，按需 IDR）。
+    pub gop_len: u32,
+    /// 预设映射：Preset::Fastest / Fast → true（速度优先）。
+    pub speed_over_quality: bool,
+}
+
+/// 启用 VideoToolbox `EnableLowLatencyRateControl` 的像素上限（2.6M 像素）。
+///
+/// 覆盖 `1920×1080`（`2.07M px`）与 `1920×1200`（`2.30M px`）；超过 `2.6M px` 的
+/// HiDPI / QHD / 3K / 4K 流（如 `2560×1440`、`3024×1964`、`3456×2234`、`3840×2160`）
+/// 自动关闭 LLRC 限速（仍保持 `RealTime = true` / `AllowFrameReordering = false` / `MaxFrameDelayCount = 0`）。
+pub(crate) const LLRC_MAX_PIXELS: u64 = 2_600_000;
+
+/// 判断是否启用 VT 低延迟码控（LLRC）：仅当 `fps < 90` 且像素数 `<= LLRC_MAX_PIXELS` 时开启。
+///
+/// 真机实测：
+/// - M1 Pro `1512x982@120` 30s loopback：LLRC 开启时 ~3s 后降速至 ~84fps（encode 19.3ms），
+///   关闭后稳态 118fps（encode 12.8ms）；
+/// - `3024×1964@60` HEVC：LLRC 开启时 `Sync P50=20.58ms (49.1fps)` / `Pipe2 P50=36.09ms (54.7fps)`
+///   跑不满 60fps，关闭后 `Sync P50=12.55ms` / `Pipe2 P50=17.07ms (113.9fps)`；
+/// - 1080p@60（`2.07M px`）维持开启不变（`9.41ms / 111.5fps`）。
+///
+/// `RealTime`(M6) 等低延迟红线属性在所有分支均保持开启。
+pub(crate) fn use_low_latency_rate_control(width: u32, height: u32, fps: u32) -> bool {
+    fps < 90 && u64::from(width).saturating_mul(u64::from(height)) <= LLRC_MAX_PIXELS
+}
+
+/// VideoToolbox 感知质量提示默认值（Optional / best-effort，范围 `0.0..=1.0`）。
+const DEFAULT_VT_QUALITY: f64 = 0.70;
+
+/// 真实 VFR PTS 微秒时间基准（`1_000_000` ticks/sec）。
+pub(crate) const PTS_TIMESCALE_US: i32 = 1_000_000;
+/// 相邻帧最小 PTS 步进（1ms），确保严格单调递增、绝不向 VT 提交重复 PTS。
+pub(crate) const MIN_PTS_DT_US: u64 = 1_000;
+/// LLRC 开启时的最大单步 PTS 间隔（500ms），完整反映稀疏 VFR 节拍且经 M1 Pro 实测无降频开销。
+pub(crate) const MAX_PTS_DT_LLRC_US: u64 = 500_000;
+/// LLRC 关闭（>=90fps 或 >2.6M px）时的单步 PTS 间隔策略说明：
+/// Apple M1 Pro 真机实测表明，`LLRC=off` 下 Apple AVE 硬件编码器直接以 `PTS(n)-PTS(n-1)` 作为 DVFS 降频信号：
+/// - `dt = 8_333us` (120fps 标称周期): `Enc P50 = 5.16–7.10ms`，`2774×1802@120` 0 丢帧；
+/// - `dt = 16_667–33_333us`: 触发一级降频（`Enc +3ms`），导致 `2774×1802@120` `P95` 从 `14.3ms` 跌至 `21.9ms` 触发超时丢帧；
+/// - `dt >= 66_667us`: 触发深度降频（`Enc = 24.3ms`）并伴随 `80KB` 帧体积尖峰。
+///
+/// 因此 `LLRC=off` 分支将单步 PTS 上限钳制在标称帧周期 `1_000_000 / fps`（不低于 `MIN_PTS_DT_US`），
+/// 保持微秒域严格单调且绝不触发 Apple AVE DVFS 降频，同时依靠 VT 原生 VBR + 温和内容自适应码控将轻载维持在 `0.7–1.0 Mbps`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MonotonicVfrPts {
+    last_frame_ts_us: Option<u32>,
+    last_pts_us: i64,
+    nominal_dt_us: u64,
+    max_dt_us: u64,
+}
+
+impl MonotonicVfrPts {
+    /// 按目标帧率与 LLRC 开关初始化 PTS 跟踪器。
+    pub(crate) fn new(fps: u32, low_latency_rc: bool) -> Self {
+        let nominal_dt_us =
+            (1_000_000u64 / u64::from(fps.max(1))).clamp(MIN_PTS_DT_US, MAX_PTS_DT_LLRC_US);
+        let max_dt_us = if low_latency_rc {
+            MAX_PTS_DT_LLRC_US
+        } else {
+            nominal_dt_us
+        };
+        Self {
+            last_frame_ts_us: None,
+            last_pts_us: 0,
+            nominal_dt_us,
+            max_dt_us,
+        }
+    }
+
+    /// 预计算下一帧 `CMTime` 与提交后状态（调用方仅在 `VTCompressionSessionEncodeFrame` 返回 0 后落盘）。
+    pub(crate) fn peek(&self, frame_ts_us: u32) -> Result<(CMTime, Self), String> {
+        let next_pts_us = match self.last_frame_ts_us {
+            None => 0i64,
+            Some(prev) => {
+                let raw_dt = frame_ts_us.wrapping_sub(prev);
+                let dt_us = if raw_dt == 0 {
+                    self.nominal_dt_us
+                } else if raw_dt > 0x8000_0000 {
+                    MIN_PTS_DT_US
+                } else {
+                    u64::from(raw_dt).clamp(MIN_PTS_DT_US, self.max_dt_us)
+                };
+                self.last_pts_us
+                    .checked_add(dt_us as i64)
+                    .ok_or_else(|| "会话 PTS 微秒溢出 i64，无法继续保证 PTS 单调".to_string())?
+            }
+        };
+        let cm_time = CMTime {
+            epoch: 0,
+            flags: CMTimeFlags::Valid,
+            value: next_pts_us,
+            timescale: PTS_TIMESCALE_US,
+        };
+        let next_state = Self {
+            last_frame_ts_us: Some(frame_ts_us),
+            last_pts_us: next_pts_us,
+            nominal_dt_us: self.nominal_dt_us,
+            max_dt_us: self.max_dt_us,
+        };
+        Ok((cm_time, next_state))
+    }
+}
+
+/// 计算 1 秒硬峰值码率上限（`1.35× AverageBitRate`，即 `1.35 * bps / 8 = 27 * bps / 160` 字节/秒，最低 `32_768` B/s）。
+///
+/// 严格低于核心层 Pacer `2.0×` 排空速率，防止编码器瞬时突刺超过 Pacer 发送能力导致队尾积压与重传风暴。
+pub(crate) fn data_rate_limits_bytes_per_sec(bps: u32) -> i64 {
+    ((u64::from(bps).saturating_mul(27)) / 160).max(32_768) as i64
+}
+
+impl CompressionSession {
+    /// 创建会话并把延迟红线属性逐条落死（M6/E1/E2/E3/无限 GOP）。
+    ///
+    /// 任何红线属性设置失败都返回 Err（构造期暴露，而不是运行期花屏）。
+    pub(crate) fn new(params: &SessionParams) -> Result<Self, String> {
+        let max_in_flight = pipelined_in_flight_limit(params.fps);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(SharedState {
+                sync: CallbackState::Empty,
+                pipelined: VecDeque::with_capacity(max_in_flight),
+            }),
+            cond: Condvar::new(),
+        });
+        let force_keyframe_dict = force_keyframe_dictionary().map_err(|e| e.to_string())?;
+
+        let mut session_out: *mut c_void = std::ptr::null_mut();
+        // 显式要求硬件编码器 + 按帧率与像素上限门控低延迟码控（VTVideoEncoder.h / VTCompressionProperties.h：
+        // kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder = true、
+        // kVTVideoEncoderSpecification_EnableLowLatencyRateControl = (fps < 90 && px <= LLRC_MAX_PIXELS)）。
+        // null 规格下 VT「优先硬件」仍可能在个别系统状态下落回软件编码器，
+        // 显式 true 把落回变成构造失败（E6 前就能暴露）；1080p/1200p@60fps 及以下维持 Apple
+        // 低延迟 4 件套，90fps+ 或 >2.6M px 高分流关闭 LLRC 避免媒体引擎限速（见 use_low_latency_rate_control）。
+        // dict 在 Create 同步返回前存活。
+        let low_latency_rc = use_low_latency_rate_control(params.width, params.height, params.fps);
+        let encoder_spec = encoder_specification_dictionary(low_latency_rc)?;
+        // SAFETY: 出参 session_out 合法；encoder_spec 指向栈上存活的
+        // CFDictionary（Create 同步读取）；其余可空参数传 null = 系统默认；
+        // refcon 指向 shared 的稳定堆分配。
+        let (is_hevc, codec_type) = match params.codec {
+            rc_encode::Codec::Hevc => (true, K_CM_VIDEO_CODEC_TYPE_HEVC),
+            rc_encode::Codec::H264 => (false, K_CM_VIDEO_CODEC_TYPE_H264),
+            rc_encode::Codec::Av1 => {
+                return Err("VideoToolbox 不支持 AV1 硬件编码".to_string());
+            }
+        };
+        // SAFETY: `encoder_spec` 指向本栈上存活的 CFDictionary，`shared` 堆地址由 Arc 保活，
+        // `session_out` 为本栈帧合法出参。
+        let status = unsafe {
+            raw::VTCompressionSessionCreate(
+                std::ptr::null(),
+                params.width as i32,
+                params.height as i32,
+                codec_type,
+                &*encoder_spec as *const CFDictionary as *const c_void,
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(vt_output_callback),
+                Arc::as_ptr(&shared) as *mut c_void,
+                std::ptr::addr_of_mut!(session_out),
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "VTCompressionSessionCreate({:?} {}x{}) 失败: OSStatus {status}",
+                params.codec, params.width, params.height
+            ));
+        }
+        let session = NonNull::new(session_out)
+            .ok_or_else(|| "VTCompressionSessionCreate 返回 OSStatus 0 但会话为空".to_string())?;
+
+        let mut s = CompressionSession {
+            session,
+            max_in_flight,
+            in_flight: VecDeque::with_capacity(max_in_flight),
+            next_submit_id: 1,
+            shared,
+            force_keyframe_dict,
+            cached_length_size: 4,
+            pts_tracker: MonotonicVfrPts::new(params.fps, low_latency_rc),
+            is_hevc,
+            last_bitrate_bps: params.bitrate_bps,
+            last_ceiling_bps: params.bitrate_bps,
+            extract_scratch: Vec::new(),
+        };
+
+        // —— 延迟红线逐条落死（失败即构造失败）——
+        // M6/E2：RealTime = true。未设时 VT 按文件转码优化（缓冲 20–40ms），
+        // 且会启用 look-ahead 类分析；VT 实时路径不存在 2-pass。
+        s.set_boolean(VtKey::RealTime, true, " (M6/E2)")?;
+        // E1：禁帧重排（B 帧）。
+        s.set_boolean(VtKey::AllowFrameReordering, false, " (E1)")?;
+        // E3：输出零延迟。尽力设置 MaxFrameDelayCount = 0（编码器不得压帧
+        // 等待重排/优化时机）——注意：实测（Apple Silicon 真机，见
+        // real_machine 测试 max_frame_delay_property_status_on_this_device）
+        // 硬件 H.264 编码器对该属性一律返回 kVTPropertyNotSupportedErr
+        //（0/1/2 值同拒）。这种平台上 E3 由本包装的结构保证兜底：RealTime +
+        // 禁重排 + 严格单帧在途（encode 在消费完上一帧输出前绝不提交下一帧，
+        // 见 [`CompressionSession::encode`] 开头的邮箱清空），会话内不存在
+        // 任何输出缓冲。仅 kVTPropertyNotSupportedErr 被容忍，其它状态码
+        // 仍然是构造失败。
+        let status = s.set_value_status(VtKey::MaxFrameDelayCount, &*CFNumber::new_i32(0))?;
+        if status != 0 && status != K_VT_PROPERTY_NOT_SUPPORTED_ERR {
+            return Err(format!(
+                "设置 {} (E3) 失败: OSStatus {status}",
+                VtKey::MaxFrameDelayCount.name()
+            ));
+        }
+        // 无限 GOP + 按需 IDR：VideoToolbox 中 MaxKeyFrameInterval = 0 表示
+        // 「由编码器自决」（Apple Silicon 实测会每 30 帧自动插 IDR），并非
+        // 禁用自动关键帧；经 vt_keyframe_interval_params 把 gop_len == 0 映射为
+        // i32::MAX，并设 MaxKeyFrameIntervalDuration = 0.0（无时间间隔上限），
+        // 使关键帧只由首帧与 kVTEncodeFrameOptionKey_ForceKeyFrame 触发。
+        let keyframe_interval = vt_keyframe_interval_params(params.gop_len);
+        s.set_number(
+            VtKey::MaxKeyFrameInterval,
+            CFNumber::new_i32(keyframe_interval.max_interval_frames),
+            " (GOP)",
+        )?;
+        s.set_number(
+            VtKey::MaxKeyFrameIntervalDuration,
+            CFNumber::new_f64(keyframe_interval.max_interval_duration_secs),
+            "",
+        )?;
+        // 感知质量提示 + 码率上限配置（Apple M1 Pro / macOS 27.2 真机实证结论）：
+        // 1. `LLRC=true`（<=2.6M px 且 <90fps，HEVC & H.264）：`kVTCompressionPropertyKey_Quality`
+        //    一律返回 `kVTPropertyNotSupportedErr(-12900)`，必须始终显式设置 `AverageBitRate`
+        //    （省略 `AverageBitRate` 会回退低默认码率导致 16–56 帧丢帧与 29–34dB 糊画）；
+        // 2. `LLRC=false`（>=90fps 或 >2.6M px，HEVC & H.264）：`Quality` 返回 0，仅在未设
+        //    `AverageBitRate` / `DataRateLimits` 时进入无上限 CQ VBR；一旦设置 `DataRateLimits`
+        //    （为保证峰值严格受限于 `1.35× ceiling` < 核心 Pacer `2.0×` 必须设置），VT 切入
+        //    码率封顶 VBR 模式——此时静态/轻载 VFR 仍自然降至 0.04–1.03 Mbps，文本 PSNR 保持 47–59dB。
+        // 3. 在 `AverageBitRate` 与 `DataRateLimits(1.35×)` 之前 best-effort 写入 `Quality=0.70`
+        //    （忽略 `-12900`），既零延迟/零丢帧副作用，又兼容未来同时尊重质量提示与码率封顶的 VT 编码器。
+        let _ = s.set_value_status(VtKey::Quality, &*CFNumber::new_f64(DEFAULT_VT_QUALITY));
+        s.set_number(
+            VtKey::AverageBitRate,
+            CFNumber::new_i64(params.bitrate_bps as i64),
+            "",
+        )?;
+        s.try_set_data_rate_limits(params.bitrate_bps);
+        s.set_number(
+            VtKey::ExpectedFrameRate,
+            CFNumber::new_i32(params.fps as i32),
+            "",
+        )?;
+        // H.264 统一启用 High Profile（CABAC + 8×8 DCT），相比 Baseline 在同码率下显著提升桌面文本清晰度并降低码率；
+        // HEVC 启用 Main AutoLevel。
+        let profile_key = if is_hevc {
+            VtKey::ProfileLevelHevcMainAutoLevel
+        } else {
+            VtKey::ProfileLevelH264HighAutoLevel
+        };
+        let profile = profile_key.get()?;
+        s.set_value(VtKey::ProfileLevel, profile, " (ProfileLevel)")?;
+
+        // 显式写入 BT.709 VUI 色彩元数据，与 SCK BT.709 采集及 Metal shader 严格对齐（Optional，失败容忍）。
+        // SAFETY: 读取 CoreVideo 只读静态 CFString 常量。
+        let (cp709, tf709, ym709) = unsafe {
+            (
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            )
+        };
+        let _ = s.set_value_status(VtKey::ColorPrimaries, cp709);
+        let _ = s.set_value_status(VtKey::TransferFunction, tf709);
+        let _ = s.set_value_status(VtKey::YCbCrMatrix, ym709);
+
+        // 预设微调（速度优先）：不是延迟红线（RealTime 已经保证延迟），
+        // 个别编码器可能不支持（头文件标注 Optional），失败容忍。
+        if params.speed_over_quality {
+            let _ = s.set_boolean(VtKey::PrioritizeEncodingSpeedOverQuality, true, "");
+        }
+        // 显式关闭编码器省电优化，避免长时间 120fps 运行触发 Apple 媒体引擎节能降频（Optional，失败容忍）。
+        let _ = s.set_boolean(VtKey::MaximizePowerEfficiency, false, "");
+
+        // 预热硬件编码管线：提前分配内部资源，消除首个正式帧 / 静屏长间隔唤醒冷启动延迟。
+        // SAFETY: `s.session` 是刚配置完所有属性的合法会话句柄。
+        let prepare_status =
+            unsafe { raw::VTCompressionSessionPrepareToEncodeFrames(s.session.as_ptr()) };
+        check_status(prepare_status, "VTCompressionSessionPrepareToEncodeFrames")?;
+        Ok(s)
+    }
+
+    /// 设置布尔属性；红线属性失败返回 Err。
+    fn set_boolean(&mut self, key: VtKey, value: bool, label: &str) -> Result<(), String> {
+        self.set_value(key, CFBoolean::new(value), label)
+    }
+
+    /// 设置数值属性（调用方构造好 CFNumber）。
+    fn set_number(
+        &mut self,
+        key: VtKey,
+        value: CFRetained<CFNumber>,
+        label: &str,
+    ) -> Result<(), String> {
+        self.set_value(key, &*value, label)
+    }
+
+    /// 设置任意 CF 值属性（布尔/数值共用），返回原始 OSStatus。
+    /// 属性键常量缺失返回 `Err`（不 panic）。
+    pub(super) fn set_value_status<T>(&mut self, key: VtKey, value: &T) -> Result<OSStatus, String>
+    where
+        T: ?Sized,
+    {
+        // SAFETY: self.session 是本包装拥有的合法会话；键是 SDK 常量 CFString；
+        // value 指向调用栈上存活的 CF 对象（VTSessionSetProperty 同步读取）。
+        unsafe {
+            Ok(raw::VTSessionSetProperty(
+                self.session.as_ptr(),
+                key.get()?,
+                value as *const T as *const c_void,
+            ))
+        }
+    }
+
+    /// 设置任意 CF 值属性（布尔/数值共用）；失败返回 Err。
+    fn set_value<T>(&mut self, key: VtKey, value: &T, label: &str) -> Result<(), String>
+    where
+        T: ?Sized,
+    {
+        check_status(
+            self.set_value_status(key, value)?,
+            &format!("{}{}", key.name(), label),
+        )
+    }
+
+    /// 尽力设置 1 秒硬峰值码率上限（`1.35× ceiling_bps`），严格低于核心层 Pacer `2.0×` 排空速率，
+    /// 抑制瞬时码率暴冲导致队列积压（Optional，不支持时静默忽略）。
+    fn try_set_data_rate_limits(&mut self, bps: u32) {
+        let peak_bytes_per_sec = data_rate_limits_bytes_per_sec(bps);
+        let bytes_num = CFNumber::new_i64(peak_bytes_per_sec);
+        let duration_num = CFNumber::new_f64(1.0);
+        let vals = [
+            &*bytes_num as *const CFNumber as *const c_void,
+            &*duration_num as *const CFNumber as *const c_void,
+        ];
+        // SAFETY: vals 为 2 个有效 CFNumber 指针，kCFTypeArrayCallBacks 为标准 CF 回调表。
+        let Some(arr) = (unsafe {
+            CFArray::new(
+                None,
+                vals.as_ptr() as *mut *const c_void,
+                2,
+                &kCFTypeArrayCallBacks,
+            )
+        }) else {
+            return;
+        };
+        let _ = self.set_value_status(VtKey::DataRateLimits, &*arr);
+    }
+
+    /// 仅更新平均目标码率 `AverageBitRate`，保持 `DataRateLimits` 峰值天花板不变（供内容自适应局部降码率使用，
+    /// 避免滚动/IDR 突刺被收紧的 `DataRateLimits` 压出阻塞等待）。
+    pub(crate) fn set_average_bitrate_only(&mut self, bps: u32) -> Result<(), String> {
+        self.set_number(
+            VtKey::AverageBitRate,
+            CFNumber::new_i64(bps as i64),
+            " (set_average_bitrate_only)",
+        )?;
+        self.last_bitrate_bps = bps;
+        Ok(())
+    }
+
+    /// 动态调整目标码率与外部 `ceiling_bps` 对应的硬峰值上限（自适应码率与外部 BWE 入口）。
+    ///
+    /// 升天花板时先放宽 `DataRateLimits` 再抬高 `AverageBitRate`，降天花板时先降 `AverageBitRate` 再收紧
+    /// `DataRateLimits`，避免出现瞬态 `AverageBitRate > DataRateLimits` 倒挂；
+    /// 当仅 `avg_bps` 低于 `ceiling_bps`（内容自适应降载）时，`DataRateLimits` 仍锚定 `ceiling_bps`。
+    pub(crate) fn set_bitrate_with_ceiling(
+        &mut self,
+        avg_bps: u32,
+        ceiling_bps: u32,
+    ) -> Result<(), String> {
+        if ceiling_bps > self.last_ceiling_bps {
+            self.try_set_data_rate_limits(ceiling_bps);
+            self.set_number(
+                VtKey::AverageBitRate,
+                CFNumber::new_i64(avg_bps as i64),
+                " (set_bitrate)",
+            )?;
+        } else {
+            self.set_number(
+                VtKey::AverageBitRate,
+                CFNumber::new_i64(avg_bps as i64),
+                " (set_bitrate)",
+            )?;
+            if ceiling_bps != self.last_ceiling_bps {
+                self.try_set_data_rate_limits(ceiling_bps);
+            }
+        }
+        self.last_bitrate_bps = avg_bps;
+        self.last_ceiling_bps = ceiling_bps;
+        Ok(())
+    }
+}

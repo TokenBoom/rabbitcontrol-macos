@@ -62,6 +62,35 @@ fn read_app_scripts_in_html_order(ui: &std::path::Path, html: &str) -> Vec<(Stri
     scripts
 }
 
+fn read_overlay_scripts_in_html_order(ui: &std::path::Path, html: &str) -> Vec<(String, String)> {
+    let mut scripts = Vec::new();
+    let needle = "src=\"assets/js/overlay";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after_quote = &rest[pos + 5..];
+        let end = after_quote.find('"').expect("未闭合的 <script src>");
+        let rel = &after_quote[..end];
+        if rel == "assets/js/overlay.js"
+            || (rel.starts_with("assets/js/overlay-") && rel.ends_with(".js"))
+        {
+            let content = std::fs::read_to_string(ui.join(rel))
+                .unwrap_or_else(|e| panic!("读取 {rel} 失败: {e}"));
+            scripts.push((rel.to_string(), content));
+        }
+        rest = &after_quote[end + 1..];
+    }
+    assert!(
+        !scripts.is_empty(),
+        "index.html 必须至少加载一个 assets/js/overlay*.js 脚本"
+    );
+    assert_eq!(
+        scripts.last().map(|(p, _)| p.as_str()),
+        Some("assets/js/overlay.js"),
+        "index.html 中 assets/js/overlay.js 必须作为最后一个浮层脚本加载"
+    );
+    scripts
+}
+
 #[test]
 fn remote_update_html_css_js_contracts_hold() {
     let ui = ui_dir();
@@ -77,8 +106,12 @@ fn remote_update_html_css_js_contracts_hold() {
         .expect("读取 markdown.css");
     let md_js =
         std::fs::read_to_string(ui.join("assets/js/markdown.js")).expect("读取 markdown.js");
-    let overlay_js =
-        std::fs::read_to_string(ui.join("assets/js/overlay.js")).expect("读取 overlay.js");
+    let overlay_scripts = read_overlay_scripts_in_html_order(&ui, &index_html);
+    let overlay_js = overlay_scripts
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     let app_scripts = read_app_scripts_in_html_order(&ui, &index_html);
     let app_js = app_scripts
         .iter()
@@ -118,6 +151,15 @@ fn remote_update_html_css_js_contracts_hold() {
     let idx_md_pos = index_html
         .find("assets/js/markdown.js")
         .expect("index.html 必须引入 markdown.js");
+    for (rel, _) in &overlay_scripts {
+        let pos = index_html
+            .find(rel.as_str())
+            .unwrap_or_else(|| panic!("index.html 必须引入 {rel}"));
+        assert!(
+            idx_md_pos < pos,
+            "index.html 中 markdown.js 必须在 {rel} 之前加载"
+        );
+    }
     let idx_overlay_pos = index_html
         .find("assets/js/overlay.js")
         .expect("index.html 必须引入 overlay.js");
@@ -1022,7 +1064,15 @@ function assertModalRenderedSafely(notesEl, expectedBaseClass) {
   const indexHtml = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
   const bridgeCode = fs.readFileSync(path.join(uiDir, "assets/js/bridge.js"), "utf8");
   const markdownCode = fs.readFileSync(path.join(uiDir, "assets/js/markdown.js"), "utf8");
-  const overlayCode = fs.readFileSync(path.join(uiDir, "assets/js/overlay.js"), "utf8");
+  const overlayScriptPaths = [...indexHtml.matchAll(/<script\s+src="(assets\/js\/overlay(?:-[^"]+)?\.js)"/g)].map((m) => m[1]);
+  assert(
+    overlayScriptPaths.length > 0 && overlayScriptPaths[overlayScriptPaths.length - 1] === "assets/js/overlay.js",
+    "index.html 必须按序加载 overlay*.js 且以 assets/js/overlay.js 结尾"
+  );
+  const overlayScripts = overlayScriptPaths.map((rel) => ({
+    rel,
+    code: fs.readFileSync(path.join(uiDir, rel), "utf8"),
+  }));
   const mockCode = fs.readFileSync(path.join(uiDir, "assets/js/mock.js"), "utf8");
   const appScriptPaths = [...indexHtml.matchAll(/<script\s+src="(assets\/js\/app(?:-[^"]+)?\.js)"/g)].map((m) => m[1]);
   assert(
@@ -1088,7 +1138,9 @@ function assertModalRenderedSafely(notesEl, expectedBaseClass) {
   );
   vm.runInContext(bridgeCode, ctxOverlay);
   vm.runInContext(markdownCode, ctxOverlay);
-  vm.runInContext(overlayCode, ctxOverlay);
+  for (const s of overlayScripts) {
+    vm.runInContext(s.code, ctxOverlay, { filename: s.rel });
+  }
 
   ctxOverlay.window.RCOverlay.openUpdateDialog();
   await new Promise((r) => setTimeout(r, 20));
@@ -1213,7 +1265,9 @@ function assertModalRenderedSafely(notesEl, expectedBaseClass) {
   vm.runInContext(mockCode, ctxApp);
   vm.runInContext(bridgeCode, ctxApp);
   vm.runInContext(markdownCode, ctxApp);
-  vm.runInContext(overlayCode, ctxApp);
+  for (const s of overlayScripts) {
+    vm.runInContext(s.code, ctxApp, { filename: s.rel });
+  }
   for (const s of appScripts) {
     vm.runInContext(s.code, ctxApp, { filename: s.rel });
   }

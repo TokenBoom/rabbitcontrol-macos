@@ -1,0 +1,394 @@
+use super::*;
+
+#[test]
+fn asymmetric_capabilities_match_platform_hardware_support() {
+    let provider = MacosMediaProvider;
+    let enc_caps = provider.encode_capabilities();
+    let dec_caps = provider.decode_capabilities();
+
+    // 任何平台均绝不虚报 AV1 硬件编码能力。
+    assert!(
+        !enc_caps.iter().any(|c| c.codec == Codec::Av1),
+        "macOS encode_capabilities 不得包含 AV1，实际 {enc_caps:?}"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let enc_hevc = enc_caps
+            .iter()
+            .find(|c| c.codec == Codec::Hevc)
+            .expect("macOS 编码能力必须包含 HEVC");
+        assert!(enc_hevc.hardware);
+        assert_eq!(enc_hevc.max_pixel_rate, 600_000_000);
+        assert_eq!(enc_hevc.max_width, 5120);
+        assert_eq!(enc_hevc.max_height, 2880);
+
+        let enc_h264 = enc_caps
+            .iter()
+            .find(|c| c.codec == Codec::H264)
+            .expect("macOS 编码能力必须包含 H.264");
+        assert!(enc_h264.hardware);
+        assert_eq!(enc_h264.max_pixel_rate, 280_000_000);
+
+        assert!(
+            dec_caps
+                .iter()
+                .any(|c| c.codec == Codec::Hevc && c.hardware),
+            "macOS 解码能力必须包含 HEVC 硬解"
+        );
+        assert!(
+            dec_caps
+                .iter()
+                .any(|c| c.codec == Codec::H264 && c.hardware),
+            "macOS 解码能力必须包含 H.264 硬解"
+        );
+
+        let hw_av1 = rc_decode_vt::supports_hardware_av1_decode();
+        let dec_av1 = dec_caps.iter().find(|c| c.codec == Codec::Av1);
+        if hw_av1 {
+            let cap = dec_av1.expect("本机支持 AV1 硬解时 decode_capabilities 必须上报 AV1");
+            assert!(cap.hardware);
+            assert!(cap.screen_content_tools);
+            assert_eq!(cap.max_pixel_rate, 500_000_000);
+        } else {
+            assert!(
+                dec_av1.is_none(),
+                "本机不支持 AV1 硬解（如 M1/M2）时不得虚报 AV1 解码能力"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(enc_caps.is_empty());
+        assert!(dec_caps.is_empty());
+    }
+}
+
+#[test]
+fn encoder_rejects_av1_and_decoder_follows_hardware_av1_probe() {
+    let provider = MacosMediaProvider;
+
+    let enc_av1 = provider.create_encoder(&PipelineConfig {
+        codec: Codec::Av1,
+        ..PipelineConfig::default()
+    });
+    assert!(
+        matches!(enc_av1, Err(rc_types::Error::InvalidConfig(_))),
+        "create_encoder(Av1) 必须明确返回 InvalidConfig 错误"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let h264_dec = provider.create_decoder(&PipelineConfig {
+            codec: Codec::H264,
+            ..PipelineConfig::default()
+        });
+        assert!(h264_dec.is_ok());
+
+        let hevc_dec = provider.create_decoder(&PipelineConfig {
+            codec: Codec::Hevc,
+            ..PipelineConfig::default()
+        });
+        assert!(hevc_dec.is_ok());
+
+        let av1_dec = provider.create_decoder(&PipelineConfig {
+            codec: Codec::Av1,
+            ..PipelineConfig::default()
+        });
+        if rc_decode_vt::supports_hardware_av1_decode() {
+            assert!(
+                matches!(av1_dec, Ok((_, "videotoolbox"))),
+                "支持 AV1 硬解的设备应成功创建 VideoToolbox AV1 解码器"
+            );
+        } else {
+            assert!(
+                matches!(av1_dec, Err(rc_types::Error::Decoder(_))),
+                "不支持 AV1 硬解的设备应返回 Error::Decoder 供上游熔断降级"
+            );
+        }
+    }
+}
+
+#[test]
+fn refinement_capability_reports_honest_unready_status() {
+    let provider = MacosMediaProvider;
+    let cap = provider.refinement_capability();
+    assert!(
+        !cap.supported,
+        "真机实测 SCK(BGRA)→VT 与 Metal 叠加色差达标前绝不得虚报 supported = true"
+    );
+    assert!(
+        !cap.true_rgb_capture,
+        "当前仍走 NV12/420v 零拷贝主路径，不得虚报 true_rgb_capture = true"
+    );
+    assert_eq!(cap.formats, vec!["qoi".to_string()]);
+}
+
+#[test]
+fn parse_scutil_proxy_output_handles_socks_http_https_and_disabled() {
+    let empty = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+  }
+  FTPPassive : 1
+}"#;
+    assert_eq!(parse_scutil_proxy_output(empty), None);
+
+    // SOCKS5 与 HTTP 同时开启时优先 SOCKS5。
+    let both = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}"#;
+    assert_eq!(
+        parse_scutil_proxy_output(both),
+        Some(ProxyConfig {
+            mode: ProxyMode::Manual,
+            protocol: Some(ProxyProtocol::Socks5),
+            host: "127.0.0.1".to_string(),
+            port: 7891,
+            username: None,
+            password: None,
+        })
+    );
+
+    // SOCKSEnable = 0 时应忽略 SOCKS 并回退至启用的 HTTPS / HTTP 代理。
+    let https_only = r#"<dictionary> {
+  SOCKSEnable : 0
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 8443
+  HTTPSProxy : proxy.corp.internal
+}"#;
+    assert_eq!(
+        parse_scutil_proxy_output(https_only),
+        Some(ProxyConfig {
+            mode: ProxyMode::Manual,
+            protocol: Some(ProxyProtocol::Http),
+            host: "proxy.corp.internal".to_string(),
+            port: 8443,
+            username: None,
+            password: None,
+        })
+    );
+
+    // IPv6 代理主机与非法端口 0 跳过逻辑。
+    let ipv6_fallback = r#"<dictionary> {
+  SOCKSEnable : 1
+  SOCKSPort : 0
+  SOCKSProxy : 127.0.0.1
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : ::1
+}"#;
+    assert_eq!(
+        parse_scutil_proxy_output(ipv6_fallback),
+        Some(ProxyConfig {
+            mode: ProxyMode::Manual,
+            protocol: Some(ProxyProtocol::Http),
+            host: "::1".to_string(),
+            port: 8080,
+            username: None,
+            password: None,
+        })
+    );
+
+    // 非法主机名（含空白或斜杠）应拒绝并返回 None。
+    let invalid_host = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : http://bad/path
+}"#;
+    assert_eq!(parse_scutil_proxy_output(invalid_host), None);
+
+    // 值内含未配对花括号（如 PAC URL 或 ExceptionsList 条目）不应破坏顶层块深度解析。
+    let unpaired_brace_val = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : foo{bar
+  }
+  ProxyAutoConfigURLString : http://pac.local/{unclosed
+  HTTPEnable : 1
+  HTTPPort : 8888
+  HTTPProxy : 10.0.0.2
+}"#;
+    assert_eq!(
+        parse_scutil_proxy_output(unpaired_brace_val),
+        Some(ProxyConfig {
+            mode: ProxyMode::Manual,
+            protocol: Some(ProxyProtocol::Http),
+            host: "10.0.0.2".to_string(),
+            port: 8888,
+            username: None,
+            password: None,
+        })
+    );
+}
+
+#[test]
+fn parse_default_route_and_ifconfig_mac_normalizes_and_validates() {
+    let route_out = r#"   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.50.254
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>"#;
+    assert_eq!(
+        parse_default_route_interface(route_out).as_deref(),
+        Some("en0")
+    );
+    assert_eq!(parse_default_route_interface("interface: -rf\n"), None);
+    assert_eq!(parse_default_route_interface("no route"), None);
+
+    let ifcfg_en0 = r#"en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether AA:BB:CC:DD:EE:FF
+	inet 192.168.50.23 netmask 0xffffff00 broadcast 192.168.50.255
+	status: active"#;
+    assert_eq!(
+        parse_ifconfig_mac(ifcfg_en0).as_deref(),
+        Some("aa:bb:cc:dd:ee:ff")
+    );
+
+    // 多播 / 全零 / 全 F 广播 MAC 必须拒绝。
+    assert_eq!(parse_ifconfig_mac("\tether 01:00:5e:00:00:01\n"), None);
+    assert_eq!(parse_ifconfig_mac("\tether ff:ff:ff:ff:ff:ff\n"), None);
+    assert_eq!(parse_ifconfig_mac("\tether 00:00:00:00:00:00\n"), None);
+
+    // 默认路由走 VPN utun3（无 ether）时，应回退至 status: active 的 en* 网卡。
+    let ifcfg_all = r#"lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether 02:11:22:33:44:55
+	status: inactive
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether 02:AA:BB:CC:DD:EE
+	status: active
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+	inet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff
+awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether 02:99:99:99:99:99
+	status: active"#;
+    assert_eq!(
+        parse_ifconfig_all_primary_mac(ifcfg_all, Some("utun3")).as_deref(),
+        Some("02:aa:bb:cc:dd:ee")
+    );
+    // 默认路由指向 en0 时优先返回 en0。
+    assert_eq!(
+        parse_ifconfig_all_primary_mac(ifcfg_all, Some("en0")).as_deref(),
+        Some("02:11:22:33:44:55")
+    );
+}
+
+#[test]
+fn device_hardware_info_parsers_and_gpu_fallback_work() {
+    assert_eq!(
+        parse_sysctl_cpu_brand("  Apple M4 Pro\n\0 "),
+        "Apple M4 Pro"
+    );
+    assert_eq!(parse_sysctl_cpu_brand("\n  \t"), "");
+
+    assert_eq!(parse_sysctl_memsize_mb("17179869184\n"), 16384);
+    assert_eq!(parse_sysctl_memsize_mb("34359738368"), 32768);
+    assert_eq!(parse_sysctl_memsize_mb("not-a-number"), 0);
+
+    assert_eq!(parse_sw_vers_product_version("27.2\n"), "27.2");
+    assert_eq!(parse_sw_vers_product_version(" 15.3 \r\n"), "15.3");
+
+    let apple_profiler = r#"{
+          "SPDisplaysDataType": [
+            {
+              "_name": "Apple M1 Pro",
+              "sppci_device_type": "spdisplays_gpu",
+              "sppci_model": "Apple M1 Pro"
+            }
+          ]
+        }"#;
+    assert_eq!(
+        parse_system_profiler_gpu_model(apple_profiler).as_deref(),
+        Some("Apple M1 Pro")
+    );
+    assert_eq!(
+        resolve_macos_gpu_model(Some(apple_profiler), "Apple M1 Pro"),
+        "Apple M1 Pro"
+    );
+
+    let dual_gpu_profiler = r#"{
+          "SPDisplaysDataType": [
+            {
+              "_name": "Intel UHD Graphics 630",
+              "sppci_device_type": "spdisplays_gpu",
+              "sppci_model": "Intel UHD Graphics 630"
+            },
+            {
+              "_name": "Radeon Pro 5500M",
+              "sppci_device_type": "spdisplays_gpu",
+              "sppci_model": "AMD Radeon Pro 5500M"
+            },
+            {
+              "_name": "Non-GPU",
+              "sppci_device_type": "spdisplays_other",
+              "sppci_model": "Ignored"
+            }
+          ]
+        }"#;
+    assert_eq!(
+        parse_system_profiler_gpu_model(dual_gpu_profiler).as_deref(),
+        Some("Intel UHD Graphics 630 / AMD Radeon Pro 5500M")
+    );
+
+    assert_eq!(parse_system_profiler_gpu_model("{invalid json"), None);
+    assert_eq!(
+        parse_system_profiler_gpu_model(r#"{"SPDisplaysDataType": []}"#),
+        None
+    );
+
+    // system_profiler 失败时：Apple Silicon 回落 cpu_model，Intel 回落空串。
+    assert_eq!(
+        resolve_macos_gpu_model(None, "Apple M4 Pro"),
+        "Apple M4 Pro"
+    );
+    assert_eq!(
+        resolve_macos_gpu_model(Some("bad"), "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz"),
+        ""
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let hooks = MacosClientPlatformHooks;
+        let first = hooks.device_hardware_info();
+        let second = hooks.device_hardware_info();
+        assert_eq!(first, second);
+        assert!(
+            !first.cpu_model.is_empty(),
+            "macOS 真机 cpu_model 不应为空: {first:?}"
+        );
+        assert!(
+            first.total_memory_mb > 0,
+            "macOS 真机 total_memory_mb 应大于 0: {first:?}"
+        );
+        assert!(
+            !first.os_version.is_empty(),
+            "macOS 真机 os_version 不应为空: {first:?}"
+        );
+        assert!(
+            !first.gpu_model.is_empty(),
+            "macOS 真机 gpu_model 不应为空: {first:?}"
+        );
+        if !first.mac_address.is_empty() {
+            assert!(
+                rc_client_core::wol::normalize_mac_addr(&first.mac_address).as_deref()
+                    == Some(first.mac_address.as_str()),
+                "mac_address 应为规范小写冒号格式: {}",
+                first.mac_address
+            );
+        }
+    }
+}

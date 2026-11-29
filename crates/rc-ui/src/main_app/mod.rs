@@ -1,0 +1,31 @@
+mod layer_attach;
+mod menu;
+mod poller;
+mod proxy_sync;
+mod startup_guard;
+mod window_lifecycle;
+
+pub(crate) use layer_attach::attach_layer_on_main_thread;
+pub(crate) use menu::build_app_menu;
+pub(crate) use poller::start_background_poller;
+#[cfg(test)]
+pub(crate) use proxy_sync::{
+    inject_client_supports_av1_if_missing, map_control_state_event,
+    reconcile_standalone_controllers_on_tick, resolve_ended_terminal_outcome,
+    serialize_session_update_for_ui, CODE_SESSION_PREEMPTED, CODE_SIGNAL_TARGET_IN_SESSION,
+};
+pub(crate) use startup_guard::handle_existing_gui_instance;
+#[cfg(test)]
+pub(crate) use startup_guard::{
+    decide_gui_ping_needs_upgrade, decide_gui_upgrade_takeover_action, GuiStartupProbeDecision,
+};
+#[cfg(test)]
+pub(crate) use window_lifecycle::{
+    decide_child_window_destroyed_action, ChildWindowDestroyedAction, ChildWindowDestroyedContext,
+};
+pub(crate) use window_lifecycle::{
+    decide_main_window_close_action, finalize_after_child_window_destroyed, MainWindowCloseAction,
+    MainWindowCloseContext,
+};
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use window_lifecycle::{decide_reopen_action, ReopenAction, ReopenContext};

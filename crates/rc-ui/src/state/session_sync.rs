@@ -1,0 +1,747 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rc_ui::app_prefs::ConnectionMode;
+use rc_ui::metal_attach::Frame;
+use rc_ui::session_bridge::{LayerLease, SessionHandle, SessionInputHandle, SessionUpdate};
+
+/// `CAMetalLayer` 在 `"session"` 窗口 `NSView` 上的挂载状态机。
+#[derive(Debug, Clone, Default)]
+pub enum LayerAttachment {
+    /// 未挂载（假后端、尚未收到 `Negotiated`、挂载失败或已摘除）。
+    #[default]
+    None,
+    /// 已派发主线程 `attach_layer` 闭包，等待执行结果；持有租约保活渲染器。
+    Attaching(LayerLease),
+    /// 主线程 `attach_layer` 已成功返回；持有租约保活渲染器。
+    Attached(LayerLease),
+}
+
+impl LayerAttachment {
+    /// 是否处于未挂载状态。
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// 取出当前持有的保活租约（用于摘除），并将状态复位为 [`Self::None`]。
+    pub fn take_lease(&mut self) -> Option<LayerLease> {
+        match std::mem::replace(self, Self::None) {
+            Self::None => None,
+            Self::Attaching(lease) | Self::Attached(lease) => Some(lease),
+        }
+    }
+
+    /// 若已确认挂载，返回租约副本（供 `sync_layer_frame` 保活）。
+    pub fn attached_lease(&self) -> Option<LayerLease> {
+        match self {
+            Self::Attached(lease) => Some(lease.clone()),
+            Self::None | Self::Attaching(_) => None,
+        }
+    }
+
+    /// 当前是否正处于对 `lease` 的待挂载状态。
+    pub fn is_attaching(&self, lease: &LayerLease) -> bool {
+        matches!(self, Self::Attaching(cur) if cur.same_layer(lease))
+    }
+
+    /// 当前是否已确认挂载 `lease`。
+    pub fn is_attached(&self, lease: &LayerLease) -> bool {
+        matches!(self, Self::Attached(cur) if cur.same_layer(lease))
+    }
+}
+
+/// 主线程完成 `attach_layer` 尝试后的状态收敛结论。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompleteAttachOutcome {
+    /// 挂载成功且会话仍有效；若期间 `stage_rect` 更新过矩形，则携带最新 `Frame` 供主线程补同步。
+    Attached {
+        /// 若在 `attach_layer` 执行间隙收到新的 stage 矩形，则立即同步该值。
+        updated_frame: Option<Frame>,
+    },
+    /// 窗口缺失 / `ns_view()` 失败 / `attach_layer` 返回错误，已回滚为未挂载。
+    Failed,
+    /// `attach_layer` 执行期间会话已被断开或替换，主线程须立刻 `detach_layer` 避免残留子层。
+    MustDetachNow,
+}
+
+/// 当前会话生效的工具通道权限快照（IPC `camelCase`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolPermissionsSnapshot {
+    /// 是否允许使用 W2 文件传输通道。
+    pub allow_file_transfer: bool,
+    /// 是否允许使用 W3 远程终端通道。
+    pub allow_terminal: bool,
+    /// 是否允许使用 W4 端口映射通道。
+    pub allow_port_map: bool,
+}
+
+impl Default for ToolPermissionsSnapshot {
+    fn default() -> Self {
+        Self {
+            allow_file_transfer: true,
+            allow_terminal: true,
+            allow_port_map: true,
+        }
+    }
+}
+
+impl From<rc_session::ToolPermissions> for ToolPermissionsSnapshot {
+    fn from(p: rc_session::ToolPermissions) -> Self {
+        Self {
+            allow_file_transfer: p.allow_file_transfer,
+            allow_terminal: p.allow_terminal,
+            allow_port_map: p.allow_port_map,
+        }
+    }
+}
+
+/// W3 远程终端锁屏验证状态快照（IPC `camelCase`）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalLockStateSnapshot {
+    /// 当前是否要求输入系统密码后才可使用 W3 远程终端。
+    pub required: bool,
+    /// 本会话内是否已完成系统密码验证（或本就在未锁屏下连接/已物理解锁）。
+    pub unlocked: bool,
+    /// 被控端当前桌面用户名（LoginWindow 阶段可能为 `None`）。
+    pub username: Option<String>,
+    /// 失败次数触发退避冷却时，剩余等待秒数（`0` 表示可立即提交）。
+    pub retry_after_secs: u32,
+    /// 本机登录钥匙串中是否已存有该设备的系统密码。
+    pub has_saved_password: bool,
+    /// 当前会话设备键（用于清除钥匙串记住条目）。
+    pub device_key: Option<String>,
+    /// 当前会话是否允许使用远程终端（非 Owner 远程协助固定为 `false`）。
+    pub allow_terminal: bool,
+}
+
+impl Default for TerminalLockStateSnapshot {
+    fn default() -> Self {
+        Self {
+            required: false,
+            unlocked: false,
+            username: None,
+            retry_after_secs: 0,
+            has_saved_password: false,
+            device_key: None,
+            allow_terminal: true,
+        }
+    }
+}
+
+/// 当前活动远控会话的控制端元数据（用于主窗状态显示、壁纸归档与中继热切换）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveSessionMeta {
+    /// 原始连接目标（`ip:port` 或 9 位设备码）。
+    pub target: String,
+    /// 用于 `device_snapshots` 与壁纸缓存的规范化设备键。
+    pub device_key: String,
+    /// 设备显示名称。
+    pub device_name: String,
+    /// 可用于安全中转重连的 9 位设备码（若已知）。
+    pub relay_target_id: Option<String>,
+    /// 本次会话重连参数（切换安全中转开关时复用）。
+    pub password: Option<String>,
+    /// 请求画面宽度。
+    pub width: u32,
+    /// 请求画面高度。
+    pub height: u32,
+    /// 请求目标帧率。
+    pub fps: u32,
+    /// 请求目标码率（bps）。
+    pub bitrate_bps: u32,
+    /// 是否优先硬件编解码。
+    pub prefer_hardware: bool,
+    /// 是否启用双向剪贴板同步。
+    pub clipboard_enabled: bool,
+    /// 是否启用远端音频。
+    pub audio_enabled: bool,
+    /// 是否强制走中继。
+    pub force_relay: bool,
+    /// 本次会话连接路由模式（`Auto` / `P2pOnly` / `TcpRelay`）。
+    pub connection_mode: ConnectionMode,
+    /// 当前是否处于桌面媒体活跃渲染态（纯工具模式或降级无头时为 `false`）。
+    pub media_active: bool,
+    /// 当前会话阶段（`"connecting"` / `"connected"` / `"reconnecting"`）。
+    pub phase: String,
+    /// 是否为纯工具无头会话（未开启视频采集/解码管线）。
+    pub tools_only: bool,
+    /// 本次会话是否开启端到端 mTLS 加密握手。
+    pub encrypt_connection: bool,
+    /// 当前会话实际 negotiated 是否激活了 mTLS/E2EE。
+    pub mtls_active: bool,
+    /// 对端设备证书 SHA-256 指纹（启用 mTLS 时由握手提取）。
+    pub peer_cert_fingerprint: Option<String>,
+    /// 握手是否已成功协商。
+    pub connected: bool,
+    /// 协商后的传输方式标签（`"UDP LAN"` / `"UDP P2P"` / `"Relay"`）。
+    pub transport: Option<String>,
+    /// 当前会话由被控端下发的工具通道权限状态。
+    pub tool_permissions: ToolPermissionsSnapshot,
+}
+
+/// 面向主窗前端展示的当前活动会话只读状态快照（`get_active_session_info` / `session://active-state`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveSessionInfo {
+    /// 当前是否存在未断开的活动会话。
+    pub active: bool,
+    /// 原始连接目标。
+    pub target: Option<String>,
+    /// 规范化设备键。
+    pub device_key: Option<String>,
+    /// 设备名称。
+    pub device_name: Option<String>,
+    /// 是否观看模式。
+    pub watch_only: bool,
+    /// 是否已完成握手并正在远控中。
+    pub connected: bool,
+    /// 当前传输方式标签。
+    pub transport: Option<String>,
+    /// 是否已启用强制中继模式。
+    pub force_relay: bool,
+    /// 当前是否处于桌面媒体渲染活跃态。
+    pub media_active: bool,
+    /// 当前会话阶段（`"connecting"` / `"connected"` / `"reconnecting"` / `""`）。
+    pub phase: String,
+    /// 当前会话连接路由模式（`"auto"` / `"p2p_only"` / `"tcp_relay"`）。
+    pub connection_mode: ConnectionMode,
+    /// 本次会话是否启用端到端 mTLS 加密。
+    pub encrypt_connection: bool,
+    /// 当前握手实际激活的 mTLS 状态。
+    pub mtls_active: bool,
+    /// 对端设备证书 SHA-256 指纹。
+    pub peer_cert_fingerprint: Option<String>,
+    /// 当前会话生效的工具通道权限（供主窗/会话窗/文件传输窗实时门控）。
+    pub tool_permissions: ToolPermissionsSnapshot,
+}
+
+impl ActiveSessionInfo {
+    /// 返回空会话（未控制任何设备）快照。
+    pub fn inactive() -> Self {
+        Self::default()
+    }
+
+    /// 由保存的会话元数据构造自动重连中快照。
+    pub fn reconnecting_from_meta(watch_only: bool, meta: &ActiveSessionMeta) -> Self {
+        Self {
+            active: true,
+            target: (!meta.target.is_empty()).then(|| meta.target.clone()),
+            device_key: (!meta.device_key.is_empty()).then(|| meta.device_key.clone()),
+            device_name: (!meta.device_name.is_empty()).then(|| meta.device_name.clone()),
+            watch_only,
+            connected: false,
+            transport: None,
+            force_relay: meta.force_relay,
+            media_active: meta.media_active,
+            phase: "reconnecting".to_string(),
+            connection_mode: meta.connection_mode,
+            encrypt_connection: meta.encrypt_connection,
+            mtls_active: false,
+            peer_cert_fingerprint: None,
+            tool_permissions: meta.tool_permissions,
+        }
+    }
+
+    /// 由保存的会话元数据构造信令/安全协商中快照。
+    pub fn connecting_from_meta(watch_only: bool, meta: &ActiveSessionMeta) -> Self {
+        Self {
+            active: true,
+            target: (!meta.target.is_empty()).then(|| meta.target.clone()),
+            device_key: (!meta.device_key.is_empty()).then(|| meta.device_key.clone()),
+            device_name: (!meta.device_name.is_empty()).then(|| meta.device_name.clone()),
+            watch_only,
+            connected: false,
+            transport: None,
+            force_relay: meta.force_relay,
+            media_active: !meta.tools_only,
+            phase: "connecting".to_string(),
+            connection_mode: meta.connection_mode,
+            encrypt_connection: meta.encrypt_connection,
+            mtls_active: false,
+            peer_cert_fingerprint: None,
+            tool_permissions: meta.tool_permissions,
+        }
+    }
+}
+
+pub struct ActiveSession<H = SessionHandle> {
+    /// 进程内单调递增会话代际号，防止旧会话的主线程闭包误操作新会话。
+    pub id: u64,
+    /// 后台会话线程句柄（Drop 时自动发 `Disconnect` 并 join）。
+    pub handle: H,
+    /// 是否观看模式（只读，不注入输入）。
+    pub watch_only: bool,
+    /// 是否已发起 `Disconnect`（幂等防重入，并阻止后续挂载/尺寸同步）。
+    pub disconnecting: bool,
+    /// `CAMetalLayer` 挂载状态与保活租约。
+    pub layer_state: LayerAttachment,
+    /// 最近一次前端上报并换算为物理像素的 stage 矩形（原始 stage 容器，未裁切黑边）。
+    pub last_stage_frame: Option<Frame>,
+    /// 握手裁定的远端视频分辨率 `(width, height)`；用于 aspect-fit 视口与指针归一化对齐。
+    pub video_size: Option<(u32, u32)>,
+    /// 无锁打包的远端视频分辨率 `(width << 32) | height`，供输入快路径读取。
+    pub video_size_packed: Arc<AtomicU64>,
+    /// 当前活动会话是否已触发过 W4 持久化端口映射自动恢复。
+    pub portmaps_restored: bool,
+    /// 最近一次收到的被控端锁屏与采集挂起状态 `(locked, capture_suspended)`（供晚挂载 S1 窗口同步）。
+    pub host_screen_state: Option<(bool, bool)>,
+    /// W3 远程终端锁屏密码验证状态快照。
+    pub terminal_lock_state: TerminalLockStateSnapshot,
+    /// 若失败次数触发冷却退避，记录本地单调截止时刻（每次查询按当前时刻动态计算剩余秒数）。
+    pub terminal_cooldown_until: Option<std::time::Instant>,
+    /// 待在 `TerminalUnlockResult { ok: true }` 确认后才写入钥匙串的 `(device_key, password)`。
+    /// 两者均使用 `Zeroizing<String>` 托管，析构/拆解字段时自动擦除堆内存，无需为 `ActiveSession` 手写 `Drop`。
+    pub pending_terminal_remember: Option<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)>,
+    /// 当前是否有一笔静默自动填充（钥匙串）校验正在进行中。
+    pub terminal_auto_unlock_in_flight: bool,
+    /// 单调递增终端解锁操作代际号：防止自动解锁异步读钥匙串间隙被手动提交或状态切换竞争复用。
+    pub terminal_unlock_seq: u64,
+    /// 会话控制端元数据。
+    pub meta: ActiveSessionMeta,
+}
+
+impl<H> ActiveSession<H> {
+    /// 构造新建活动会话（初始未挂载、未断开）。
+    pub fn new(id: u64, handle: H, watch_only: bool) -> Self {
+        Self {
+            id,
+            handle,
+            watch_only,
+            disconnecting: false,
+            layer_state: LayerAttachment::None,
+            last_stage_frame: None,
+            video_size: None,
+            video_size_packed: Arc::new(AtomicU64::new(0)),
+            portmaps_restored: false,
+            host_screen_state: None,
+            terminal_lock_state: TerminalLockStateSnapshot::default(),
+            terminal_cooldown_until: None,
+            pending_terminal_remember: None,
+            terminal_auto_unlock_in_flight: false,
+            terminal_unlock_seq: 0,
+            meta: ActiveSessionMeta::default(),
+        }
+    }
+
+    /// 设置或清除终端密码防爆破冷却截止时刻。
+    pub fn set_terminal_cooldown(&mut self, retry_after_secs: u32, now: std::time::Instant) {
+        if retry_after_secs > 0 {
+            self.terminal_cooldown_until =
+                Some(now + std::time::Duration::from_secs(u64::from(retry_after_secs)));
+            self.terminal_lock_state.retry_after_secs = retry_after_secs;
+        } else {
+            self.terminal_cooldown_until = None;
+            self.terminal_lock_state.retry_after_secs = 0;
+        }
+    }
+
+    /// 按指定时刻计算当前会话的终端锁屏验证状态快照（动态递减冷却剩余秒数）。
+    pub fn terminal_lock_snapshot_at(&self, now: std::time::Instant) -> TerminalLockStateSnapshot {
+        let mut snap = self.terminal_lock_state.clone();
+        snap.allow_terminal = self.meta.tool_permissions.allow_terminal;
+        snap.retry_after_secs = match self.terminal_cooldown_until {
+            Some(until) if until > now => {
+                let rem = until.saturating_duration_since(now);
+                let secs = rem
+                    .as_secs()
+                    .saturating_add(u64::from(rem.subsec_nanos() > 0));
+                u32::try_from(secs).unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        };
+        snap
+    }
+
+    /// 清空并擦除内存中的待记忆终端系统密码。
+    pub fn clear_pending_terminal_remember(&mut self) {
+        let _ = self.pending_terminal_remember.take();
+    }
+
+    /// 写入会话元数据。
+    pub fn set_meta(&mut self, meta: ActiveSessionMeta) {
+        self.meta = meta;
+    }
+
+    /// 导出前端展示所需的会话状态快照。
+    pub fn info(&self) -> ActiveSessionInfo {
+        if self.disconnecting {
+            return ActiveSessionInfo::inactive();
+        }
+        ActiveSessionInfo {
+            active: true,
+            target: (!self.meta.target.is_empty()).then(|| self.meta.target.clone()),
+            device_key: (!self.meta.device_key.is_empty()).then(|| self.meta.device_key.clone()),
+            device_name: (!self.meta.device_name.is_empty()).then(|| self.meta.device_name.clone()),
+            watch_only: self.watch_only,
+            connected: self.meta.connected,
+            transport: self.meta.transport.clone(),
+            force_relay: self.meta.force_relay,
+            media_active: self.meta.media_active,
+            phase: self.meta.phase.clone(),
+            connection_mode: self.meta.connection_mode,
+            encrypt_connection: self.meta.encrypt_connection,
+            mtls_active: self.meta.mtls_active,
+            peer_cert_fingerprint: self.meta.peer_cert_fingerprint.clone(),
+            tool_permissions: self.meta.tool_permissions,
+        }
+    }
+
+    /// 记录握手裁定的远端视频分辨率。
+    pub fn set_video_size(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.video_size = Some((width, height));
+            self.video_size_packed
+                .store(pack_video_size(width, height), Ordering::Release);
+        }
+    }
+
+    /// 计算当前应同步给 `CAMetalLayer` 与 `MetalRenderer` 的等比居中物理矩形。
+    pub fn effective_layer_frame(&self, fallback: Frame) -> Frame {
+        let stage = self.last_stage_frame.unwrap_or(fallback);
+        match self.video_size {
+            Some((vw, vh)) if vw > 0 && vh > 0 => stage.fit_aspect(vw, vh),
+            _ => stage,
+        }
+    }
+
+    /// 计算传给 `SessionCommand::StageRect`（进而设置 `CAMetalLayer.drawableSize`）的上界裁剪尺寸：
+    /// 当窗口物理分辨率超过远端视频分辨率时按视频宽高钳制，避免 Retina 屏按 2x 放大低清远端纹理（4x GPU 填充开销）。
+    pub fn capped_stage_rect_size(&self, effective: Frame) -> (u32, u32) {
+        let phys_w = effective.width.round() as u32;
+        let phys_h = effective.height.round() as u32;
+        cap_drawable_size_to_video(phys_w, phys_h, self.video_size)
+    }
+
+    /// 在收到 `Negotiated` 且持有硬件 `LayerLease` 时进入 `Attaching` 态，返回主线程挂载参数。
+    pub fn begin_attach(
+        &mut self,
+        lease: LayerLease,
+        fallback_frame: Frame,
+    ) -> Option<(u64, LayerLease, Frame)> {
+        if self.disconnecting || !self.layer_state.is_none() {
+            return None;
+        }
+        self.layer_state = LayerAttachment::Attaching(lease.clone());
+        let frame = self.effective_layer_frame(fallback_frame);
+        Some((self.id, lease, frame))
+    }
+
+    /// 关闭 S1 窗口但保留底层无头工具会话时，将图层状态复位为 `None` 并返回待主线程摘除的 `LayerLease`。
+    pub fn reset_layer_for_headless(&mut self) -> Option<LayerLease> {
+        let prev = std::mem::replace(&mut self.layer_state, LayerAttachment::None);
+        match prev {
+            LayerAttachment::Attached(lease) | LayerAttachment::Attaching(lease) => Some(lease),
+            LayerAttachment::None => None,
+        }
+    }
+}
+
+/// 主线程执行 `attach_layer` 前复核：仅当 `sid` 仍为当前未断开会话且处于 `Attaching(lease)`
+/// 时返回本次挂载应使用的最新等比物理 `Frame`；否则返回 `None` 跳过挂载。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn should_attach_on_main_thread<H>(
+    slot: &Mutex<Option<ActiveSession<H>>>,
+    sid: u64,
+    lease: &LayerLease,
+    fallback_frame: Frame,
+) -> Option<Frame> {
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard.as_ref()?;
+    if active.id == sid && !active.disconnecting && active.layer_state.is_attaching(lease) {
+        Some(active.effective_layer_frame(fallback_frame))
+    } else {
+        None
+    }
+}
+
+/// 主线程完成 `attach_layer` 后收敛状态机：
+/// - `attach_ok == false`：若仍为同一会话且处于 `Attaching`，回滚为 `LayerAttachment::None`，
+///   确保后续 `teardown_session` 不会对未挂载的 layer 派发 `detach_layer`；
+/// - `attach_ok == true` 且会话仍有效：转入 `LayerAttachment::Attached(lease)`；
+/// - `attach_ok == true` 但会话在挂载期间已被断开/替换：返回 [`CompleteAttachOutcome::MustDetachNow`]，
+///   由主线程在持有 `lease` 期间立刻 `detach_layer`。
+pub fn complete_attach_on_main_thread<H>(
+    slot: &Mutex<Option<ActiveSession<H>>>,
+    sid: u64,
+    lease: LayerLease,
+    attached_frame: Frame,
+    attach_ok: bool,
+) -> CompleteAttachOutcome {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if !attach_ok {
+        if let Some(active) = guard.as_mut() {
+            if active.id == sid && active.layer_state.is_attaching(&lease) {
+                active.layer_state = LayerAttachment::None;
+            }
+        }
+        return CompleteAttachOutcome::Failed;
+    }
+
+    if let Some(active) = guard.as_mut() {
+        if active.id == sid && !active.disconnecting && active.layer_state.is_attaching(&lease) {
+            active.layer_state = LayerAttachment::Attached(lease);
+            let updated_frame = active
+                .last_stage_frame
+                .map(|_| active.effective_layer_frame(attached_frame))
+                .filter(|f| *f != attached_frame);
+            return CompleteAttachOutcome::Attached { updated_frame };
+        }
+    }
+
+    CompleteAttachOutcome::MustDetachNow
+}
+
+/// 将 `drawableSize` 上限钳制到远端视频源分辨率，保持长宽比。
+///
+/// Cocoa `NSView.frame` 仍使用 `effective` 逻辑/物理视口（由 `CAMetalLayer` 合成拉伸填充视口），
+/// 仅 `MetalRenderer::resize` 所需的底层 `drawableSize` 不需要超过源视频像素数。
+pub fn cap_drawable_size_to_video(
+    width: u32,
+    height: u32,
+    video_size: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let Some((vw, vh)) = video_size else {
+        return (width, height);
+    };
+    if vw == 0 || vh == 0 || (width <= vw && height <= vh) {
+        return (width, height);
+    }
+    let scale = (f64::from(vw) / f64::from(width)).min(f64::from(vh) / f64::from(height));
+    let capped_w = (f64::from(width) * scale).round().max(1.0) as u32;
+    let capped_h = (f64::from(height) * scale).round().max(1.0) as u32;
+    (capped_w.min(vw), capped_h.min(vh))
+}
+
+#[inline]
+pub fn pack_video_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+#[inline]
+pub fn unpack_video_size(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 {
+        return None;
+    }
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// 独立于 `AppState::session` 的高频键鼠输入快路径目标句柄（供 `send_input_event` 无锁/低锁直达队列）。
+#[derive(Clone)]
+pub struct ActiveInputTarget {
+    /// 对应活动会话代际号 `ActiveSession::id`。
+    pub sid: u64,
+    /// 轻量可克隆会话输入句柄（内部直接推入 `BoundedInputQueue` 并按需唤醒发送传输）。
+    pub input: SessionInputHandle,
+    /// 无锁打包的远端视频分辨率 `(width << 32) | height`。
+    pub video_size_packed: Arc<AtomicU64>,
+}
+
+impl ActiveInputTarget {
+    /// 读取最新远端视频分辨率。
+    #[inline]
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        unpack_video_size(self.video_size_packed.load(Ordering::Acquire))
+    }
+}
+
+impl ActiveSession<SessionHandle> {
+    /// 提取用于高频键鼠输入的轻量目标句柄（脱离 `AppState::session` 锁）。
+    pub fn input_target(&self) -> ActiveInputTarget {
+        ActiveInputTarget {
+            sid: self.id,
+            input: self.handle.input_handle(),
+            video_size_packed: Arc::clone(&self.video_size_packed),
+        }
+    }
+}
+
+/// 处理 `stage_rect`：更新 `last_stage_frame`、按视频宽高比算出等比居中视口，并把按远端视频分辨率钳制后的 `(cap_w, cap_h)` 传给 `SessionCommand::StageRect`，
+/// 在已确认挂载时返回 `(sid, LayerLease, effective_frame)` 供主线程安全同步 `CALayer` frame。
+pub fn prepare_stage_rect_capped<H>(
+    slot: &Mutex<Option<ActiveSession<H>>>,
+    frame: Frame,
+    send_stage_rect: impl FnOnce(&H, u32, u32),
+) -> Option<(u64, LayerLease, Frame)> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard.as_mut()?;
+    if active.disconnecting {
+        return None;
+    }
+    active.last_stage_frame = Some(frame);
+    let effective = active.effective_layer_frame(frame);
+    let (cap_w, cap_h) = active.capped_stage_rect_size(effective);
+    send_stage_rect(&active.handle, cap_w, cap_h);
+    active
+        .layer_state
+        .attached_lease()
+        .map(|lease| (active.id, lease, effective))
+}
+
+/// 主线程执行 `sync_layer_frame` 前复核：仅当 `sid` 仍为当前未断开会话且 `lease` 仍已挂载时返回 `true`。
+pub fn should_sync_layer_on_main_thread<H>(
+    slot: &Mutex<Option<ActiveSession<H>>>,
+    sid: u64,
+    lease: &LayerLease,
+) -> bool {
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|a| a.id == sid && !a.disconnecting && a.layer_state.is_attached(lease))
+}
+
+/// 发起 `SessionCommand::Disconnect`：
+/// - 幂等标记 `disconnecting = true`；
+/// - 若存在待挂载/已挂载的 `LayerLease`，将其移交调用方在主线程先 `detach_layer`（期间租约保活
+///   `MetalRenderer`，即使并发 `open_session` 替换并 drop 旧会话也不会 UAF），再按 `sid` 核对发送
+///   `Disconnect`；
+/// - 否则在持锁期间直接发送 `Disconnect`。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn begin_disconnect<H>(
+    slot: &Mutex<Option<ActiveSession<H>>>,
+    send_disconnect_now: impl FnOnce(&H),
+) -> Option<(u64, LayerLease)> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard.as_mut()?;
+    if active.disconnecting {
+        return None;
+    }
+    active.disconnecting = true;
+    if let Some(lease) = active.layer_state.take_lease() {
+        Some((active.id, lease))
+    } else {
+        send_disconnect_now(&active.handle);
+        None
+    }
+}
+
+/// 主线程 `detach_layer` 完成后按代际号 `sid` 发送 `Disconnect`：
+/// 若并发 `open_session` 已将槽位替换为新会话（`active.id != sid`），返回 `false` 且绝不误断新会话。
+pub fn finish_disconnect_on_main_thread<H>(
+    slot: &Mutex<Option<ActiveSession<H>>>,
+    sid: u64,
+    send_disconnect: impl FnOnce(&H),
+) -> bool {
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = guard.as_ref() {
+        if active.id == sid {
+            send_disconnect(&active.handle);
+            return true;
+        }
+    }
+    false
+}
+
+/// 在已持有 `session` 锁的前提下清空最近一次会话状态快照（U-H2 / U-H3）。
+pub fn clear_session_snapshot_locked(snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>) {
+    *snapshot_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 在已持有 `session` 锁的前提下记录当前活动会话的最新状态快照（U-H2 / U-H3）。
+pub fn record_session_update_locked(
+    snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
+    sid: u64,
+    upd: SessionUpdate,
+) {
+    *snapshot_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((sid, upd));
+}
+
+/// 若当前无活动会话，原子清空残留的会话快照（供 `open_session_window` 打开新窗口前调用，U-H2）。
+pub fn clear_session_snapshot_if_idle<H>(
+    session_slot: &Mutex<Option<ActiveSession<H>>>,
+    snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
+) {
+    let guard = session_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        clear_session_snapshot_locked(snapshot_slot);
+    }
+}
+
+/// 读取当前活动会话的状态快照（U-H2 / U-H3）：
+/// - 若 `session_slot` 为 `None`，始终返回 `None`（绝不向新窗口返回旧会话的 `Ended`）；
+/// - 若存在活动会话，仅当快照代际号与当前 `active.id` 匹配时返回。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn current_session_snapshot<H>(
+    session_slot: &Mutex<Option<ActiveSession<H>>>,
+    snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
+) -> Option<SessionUpdate> {
+    let guard = session_slot.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard.as_ref()?;
+    let snap = snapshot_slot.lock().unwrap_or_else(|e| e.into_inner());
+    snap.as_ref()
+        .filter(|(snap_sid, _)| *snap_sid == active.id)
+        .map(|(_, upd)| upd.clone())
+}
+
+/// 在单次 `session -> last_session_update` 锁内原子读取当前活动会话的状态快照与缓存的被控端锁屏/挂起状态。
+///
+/// 若当前无活动会话或会话已进入 `disconnecting`，返回 `(None, None)`，避免双锁竞态或向已断开会话重放陈旧状态。
+pub fn current_session_snapshot_and_screen_state<H>(
+    session_slot: &Mutex<Option<ActiveSession<H>>>,
+    snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
+) -> (Option<SessionUpdate>, Option<(bool, bool)>) {
+    let guard = session_slot.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = guard.as_ref() else {
+        return (None, None);
+    };
+    if active.disconnecting {
+        return (None, None);
+    }
+    let snap = snapshot_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|(snap_sid, _)| *snap_sid == active.id)
+        .map(|(_, upd)| upd.clone());
+    let screen_state = active
+        .host_screen_state
+        .filter(|(locked, suspended)| *locked || *suspended);
+    (snap, screen_state)
+}
+
+/// 轮询器发射 `"session://update"` 与 W2/W3/W4 工具事件前复核代际号（U-H3 + H11）：
+/// - 槽位仍为同一会话（`active.id == sid`）：允许发射；
+/// - 槽位已空（`None`）：仅当本批次确实由轮询器自身观察到 `SessionUpdate::Ended`（`saw_ended == true`）
+///   并原子摘除时才允许发射该终态批次；若 `saw_ended == false`（说明 `disconnect_active_session`
+///   已先清理槽位并发射了终端退出与清空映射事件），必须返回 `false` 防止陈旧 `Output` / 非空
+///   `portmap://update` 复活已销毁状态；
+/// - 槽位已被更新的会话替换（`active.id != sid`）：恒返回 `false`。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn should_emit_session_updates<H>(
+    session_slot: &Mutex<Option<ActiveSession<H>>>,
+    sid: u64,
+    saw_ended: bool,
+) -> bool {
+    let guard = session_slot.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(active) => active.id == sid,
+        None => saw_ended,
+    }
+}
+
+/// 在单次 `session` 锁内校验 `sid` 仍归属当前会话并返回待发射的最新 `ActiveSessionInfo`。
+///
+/// 避免轮询循环先释放 `session` 锁、后发射预快照导致的 `watch_only` 竞态覆盖。
+pub fn resolve_session_update_emit<H>(
+    session_slot: &Mutex<Option<ActiveSession<H>>>,
+    sid: u64,
+    saw_ended: bool,
+    emit_active_state: bool,
+) -> (bool, Option<ActiveSessionInfo>) {
+    let guard = session_slot.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(active) if active.id == sid => (true, emit_active_state.then(|| active.info())),
+        Some(_) => (false, None),
+        None => (
+            saw_ended,
+            (saw_ended && emit_active_state).then(ActiveSessionInfo::inactive),
+        ),
+    }
+}

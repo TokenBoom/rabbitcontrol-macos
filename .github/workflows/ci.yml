@@ -52,7 +52,7 @@ jobs:
             if (v.validateTargetAddr('127.0.0.1 bad') === '') process.exit(1);
           "
           if grep -nE '\.innerHTML|\.insertAdjacentHTML' \
-            crates/rc-ui/ui/assets/js/terminal.js \
+            crates/rc-ui/ui/assets/js/terminal*.js \
             crates/rc-ui/ui/assets/js/markdown.js \
             crates/rc-ui/ui/assets/js/local-controlled.js; then
             echo "UI security-sensitive scripts must not use .innerHTML or .insertAdjacentHTML" >&2
