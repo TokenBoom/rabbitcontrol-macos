@@ -267,3 +267,31 @@ fn optional_min_allowed_frame_qp_symbol_resolves_on_macos() {
         assert!(!ptr.is_null());
     }
 }
+
+#[test]
+fn optional_open_gop_symbol_resolves_on_macos() {
+    let open_gop = super::raw::optional_allow_open_gop_key();
+    assert_eq!(open_gop, super::raw::optional_allow_open_gop_key());
+    if let Some(ptr) = open_gop {
+        assert!(!ptr.is_null());
+    }
+}
+
+#[test]
+#[ignore = "requires macOS + 真实 VideoToolbox HEVC 硬件编码器"]
+fn optional_open_gop_hevc_session_initializes() {
+    let hevc_sess = CompressionSession::new(&SessionParams {
+        codec: rc_encode::Codec::Hevc,
+        width: 3024,
+        height: 1964,
+        bitrate_bps: 16_000_000,
+        fps: 120,
+        gop_len: 0,
+        speed_over_quality: true,
+    });
+    assert!(
+        hevc_sess.is_ok(),
+        "3024x1964@120 HEVC session init: {:?}",
+        hevc_sess.err()
+    );
+}

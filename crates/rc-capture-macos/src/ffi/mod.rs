@@ -525,6 +525,15 @@ fn make_configuration(
     // 消费侧保活环 + 回调通道之和，避免池耗尽卡死出帧）。
     // SAFETY: 纯属性 setter。
     unsafe { config.setQueueDepth(SCK_SURFACE_POOL_DEPTH) };
+    // macOS 14+ 提示系统跳过全屏 Alpha 合成，降低 SCK 像素拷贝开销；macOS 13 自动跳过。
+    // SAFETY: `config` 为刚创建的合法 `SCStreamConfiguration` 实例，调用前已通过 `respondsToSelector:` 校验。
+    unsafe {
+        let responds: bool =
+            objc2::msg_send![&*config, respondsToSelector: objc2::sel!(setShouldBeOpaque:)];
+        if responds {
+            config.setShouldBeOpaque(true);
+        }
+    }
     config
 }
 

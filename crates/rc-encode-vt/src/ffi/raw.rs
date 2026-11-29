@@ -392,6 +392,21 @@ pub(crate) fn optional_spatial_adaptive_qp_level_key() -> Option<*const CFString
     cached.map(|addr| addr as *const CFString)
 }
 
+/// `kVTCompressionPropertyKey_AllowOpenGOP`（macOS 10.14+ 可选符号，缺失时返回 `None`）。
+pub(crate) fn optional_allow_open_gop_key() -> Option<*const CFString> {
+    static KEY: OnceLock<Option<usize>> = OnceLock::new();
+    const SYM: &CStr = match CStr::from_bytes_with_nul(b"kVTCompressionPropertyKey_AllowOpenGOP\0")
+    {
+        Ok(s) => s,
+        Err(_) => panic!("valid CStr"),
+    };
+    let cached = KEY.get_or_init(|| {
+        // SAFETY: `kVTCompressionPropertyKey_AllowOpenGOP` 为 VideoToolbox `const CFStringRef` 导出符号。
+        unsafe { lookup_optional_vt_cfstring(SYM) }.map(|p| p as usize)
+    });
+    cached.map(|addr| addr as *const CFString)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 输出邮箱：回调线程 → 等待线程
 // ─────────────────────────────────────────────────────────────────────────────

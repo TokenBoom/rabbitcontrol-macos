@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use objc2_core_foundation::{
-    kCFTypeArrayCallBacks, CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained,
+    kCFTypeArrayCallBacks, CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString,
 };
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_core_video::{
@@ -355,6 +355,10 @@ impl CompressionSession {
             // 在 3024×1964@120 HEVC 下会把单帧编码 P50 拖到 ~25ms；关闭后降至 ~13ms (-47%) 且画质基本持平。
             let _ = s.try_disable_spatial_adaptive_qp();
         }
+        if is_hevc {
+            // 全帧率/全分辨率 HEVC 一律关闭开放式 GOP（CRA/RASL 重排边界），避免切帧与丢包恢复期出现解码参考跨越。
+            let _ = s.try_set_optional_bool(raw::optional_allow_open_gop_key(), false);
+        }
         s.set_number(
             VtKey::ExpectedFrameRate,
             CFNumber::new_i32(params.fps as i32),
@@ -477,6 +481,25 @@ impl CompressionSession {
                 self.session.as_ptr(),
                 key,
                 &*qp as *const CFNumber as *const c_void,
+            )
+        })
+    }
+
+    /// 尽力写入可选 `CFBoolean` 属性（Optional）。
+    fn try_set_optional_bool(
+        &mut self,
+        key: Option<*const CFString>,
+        val: bool,
+    ) -> Option<OSStatus> {
+        let key = key?;
+        let flag = CFBoolean::new(val);
+        // SAFETY: `self.session` 为本包装拥有的合法会话；`key` 由 `dlsym` 解析为只读 SDK `CFString` 常量；
+        // `flag` 为 `'static` CoreFoundation 单例。
+        Some(unsafe {
+            raw::VTSessionSetProperty(
+                self.session.as_ptr(),
+                key,
+                flag as *const CFBoolean as *const c_void,
             )
         })
     }

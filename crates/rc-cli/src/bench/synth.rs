@@ -565,10 +565,10 @@ fn run_single_scenario(
                 }
             }
             if let Ok(Some(pkts)) = host.tick(clock()) {
-                for p in pkts {
+                for p in &pkts {
                     wire_bytes = wire_bytes.saturating_add(p.len() as u64);
-                    let _ = host_tx.send_datagram(&p);
                 }
+                let _ = host_tx.send_datagrams_owned(pkts);
             }
             if !host.has_pending_work() {
                 host.wait_event(Duration::from_micros(300));
