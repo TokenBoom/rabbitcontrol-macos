@@ -19,7 +19,7 @@ fn asymmetric_capabilities_match_platform_hardware_support() {
             .find(|c| c.codec == Codec::Hevc)
             .expect("macOS 编码能力必须包含 HEVC");
         assert!(enc_hevc.hardware);
-        assert_eq!(enc_hevc.max_pixel_rate, 600_000_000);
+        assert_eq!(enc_hevc.max_pixel_rate, 750_000_000);
         assert_eq!(enc_hevc.max_width, 5120);
         assert_eq!(enc_hevc.max_height, 2880);
 
@@ -30,12 +30,12 @@ fn asymmetric_capabilities_match_platform_hardware_support() {
         assert!(enc_h264.hardware);
         assert_eq!(enc_h264.max_pixel_rate, 280_000_000);
 
-        assert!(
-            dec_caps
-                .iter()
-                .any(|c| c.codec == Codec::Hevc && c.hardware),
-            "macOS 解码能力必须包含 HEVC 硬解"
-        );
+        let dec_hevc = dec_caps
+            .iter()
+            .find(|c| c.codec == Codec::Hevc)
+            .expect("macOS 解码能力必须包含 HEVC 硬解");
+        assert!(dec_hevc.hardware);
+        assert_eq!(dec_hevc.max_pixel_rate, 750_000_000);
         assert!(
             dec_caps
                 .iter()

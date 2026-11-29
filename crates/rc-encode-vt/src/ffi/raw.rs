@@ -1,9 +1,9 @@
 //! VideoToolbox / CoreFoundation / pthread QoS 的裸 FFI 声明、属性键枚举、
 //! 回调共享邮箱与测试像素缓冲辅助。
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 use std::ptr::NonNull;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use objc2_core_foundation::{
     kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFBoolean, CFDictionary,
@@ -330,6 +330,66 @@ impl VtKey {
         };
         value.ok_or_else(|| format!("VideoToolbox SDK 常量缺失: {}", self.name()))
     }
+}
+
+/// Darwin `RTLD_DEFAULT`（`<dlfcn.h>`），供运行期按需探测可选 VideoToolbox 属性键符号。
+const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+
+// SAFETY: `dlsym` 为 libSystem 标准 C 运行时符号，跨全部支持的 macOS 13+ 版本可用。
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// 通过 `dlsym(RTLD_DEFAULT, ...)` 运行期解析可选 `CFStringRef` 符号（避免硬链接 macOS 15+ 符号
+/// 破坏 `minimumSystemVersion = 13.0` 兼容性）。
+///
+/// # Safety
+/// `symbol` 必须是 VideoToolbox 导出的只读 `const CFStringRef` 全局常量符号名，且由可信静态表项提供。
+unsafe fn lookup_optional_vt_cfstring(symbol: &'static CStr) -> Option<*const CFString> {
+    // SAFETY: `symbol` 为以 `\0` 结尾的 `'static CStr`；VideoToolbox 已通过 `#[link]` 加载。
+    // 若符号存在，其地址对应 `const CFStringRef` 全局变量，使用 `read_unaligned` 读出只读 `CFString` 指针。
+    unsafe {
+        let sym_addr = dlsym(RTLD_DEFAULT, symbol.as_ptr().cast::<c_char>());
+        if sym_addr.is_null() {
+            return None;
+        }
+        let cf_ptr = std::ptr::read_unaligned(sym_addr.cast::<*const CFString>());
+        if cf_ptr.is_null() {
+            None
+        } else {
+            Some(cf_ptr)
+        }
+    }
+}
+
+/// `kVTCompressionPropertyKey_MinAllowedFrameQP`（macOS 13.0+ 可选符号，缺失时返回 `None`）。
+pub(crate) fn optional_min_allowed_frame_qp_key() -> Option<*const CFString> {
+    static KEY: OnceLock<Option<usize>> = OnceLock::new();
+    const SYM: &CStr =
+        match CStr::from_bytes_with_nul(b"kVTCompressionPropertyKey_MinAllowedFrameQP\0") {
+            Ok(s) => s,
+            Err(_) => panic!("valid CStr"),
+        };
+    let cached = KEY.get_or_init(|| {
+        // SAFETY: `kVTCompressionPropertyKey_MinAllowedFrameQP` 为 VideoToolbox `const CFStringRef` 导出符号。
+        unsafe { lookup_optional_vt_cfstring(SYM) }.map(|p| p as usize)
+    });
+    cached.map(|addr| addr as *const CFString)
+}
+
+/// `kVTCompressionPropertyKey_SpatialAdaptiveQPLevel`（macOS 15.0+ 可选符号，缺失时返回 `None`）。
+pub(crate) fn optional_spatial_adaptive_qp_level_key() -> Option<*const CFString> {
+    static KEY: OnceLock<Option<usize>> = OnceLock::new();
+    const SYM: &CStr =
+        match CStr::from_bytes_with_nul(b"kVTCompressionPropertyKey_SpatialAdaptiveQPLevel\0") {
+            Ok(s) => s,
+            Err(_) => panic!("valid CStr"),
+        };
+    let cached = KEY.get_or_init(|| {
+        // SAFETY: `kVTCompressionPropertyKey_SpatialAdaptiveQPLevel` 为 VideoToolbox `const CFStringRef` 导出符号。
+        unsafe { lookup_optional_vt_cfstring(SYM) }.map(|p| p as usize)
+    });
+    cached.map(|addr| addr as *const CFString)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

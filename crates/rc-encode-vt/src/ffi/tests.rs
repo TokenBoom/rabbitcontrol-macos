@@ -243,3 +243,27 @@ fn vt_output_callback_routes_sync_and_pipelined_separately() {
     assert_eq!(second.0, 2);
     assert!(matches!(second.1, CallbackState::Failed(-12900)));
 }
+
+#[test]
+fn min_allowed_frame_qp_tiers_cover_weak_net_and_boundary() {
+    assert_eq!(min_allowed_frame_qp_for_ceiling(1_000_000), 24);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(14_000_000), 24);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(40_000_000), 24);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(40_000_001), 18);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(120_000_000), 18);
+}
+
+#[test]
+fn optional_min_allowed_frame_qp_symbol_resolves_on_macos() {
+    let min_qp = optional_min_allowed_frame_qp_key();
+    let saqp = optional_spatial_adaptive_qp_level_key();
+    assert!(
+        min_qp.is_some(),
+        "expected kVTCompressionPropertyKey_MinAllowedFrameQP to resolve on macOS 13+"
+    );
+    assert_eq!(min_qp, optional_min_allowed_frame_qp_key());
+    assert_eq!(saqp, optional_spatial_adaptive_qp_level_key());
+    if let Some(ptr) = saqp {
+        assert!(!ptr.is_null());
+    }
+}

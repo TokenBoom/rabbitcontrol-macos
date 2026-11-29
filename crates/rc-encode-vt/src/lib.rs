@@ -131,7 +131,7 @@ pub fn uses_low_latency_rate_control(width: u32, height: u32, fps: u32) -> bool 
 
 /// 内容自适应码率控制器（纯 Rust，零堆分配）。
 ///
-/// 以 VideoToolbox 原生感知 VBR（`AverageBitRate + DataRateLimits(1.35×) + 真实 VFR PTS`）为主、
+/// 以 VideoToolbox 原生感知 VBR（`AverageBitRate + DataRateLimits(1.35×) + MinAllowedFrameQP + 真实 VFR PTS`）为主、
 /// 温和上限调制为辅，在用户/网络设定的 `ceiling_bps` 内平滑调整目标码率上限，杜绝剧烈 QP 抽搐：
 /// - 剧烈运动、较大面积更新（脏区 ≥ 20%）或关键帧 IDR：**单帧即时恢复**至 `ceiling_bps`，零延迟、零模糊；
 /// - 持续轻度办公/零变动/光标微更新（脏区 < 5%，含 SCK 显式零变动 `Rect(0,0,0,0)`）：

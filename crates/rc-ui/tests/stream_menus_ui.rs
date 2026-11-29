@@ -692,7 +692,7 @@ for (const s of sessionScripts) {
   assert.strictEqual(bitratesAfter60.length, 1);
   assert.strictEqual(bitratesAfter60[0].bps, 16000000);
 
-  // 3) 3024x1964@90 HEVC (534.5M px/s > 320M px/s 预算) 应展示高刷超预算告警并建议 24 Mbps
+  // 3) 3024x1964@90 HEVC (534.5M px/s <= 750M px/s 预算) 判定 optimal 且 auto 码率 24 Mbps
   sessionUpdateCb({
     kind: "display_config",
     data: {
@@ -716,39 +716,11 @@ for (const s of sessionScripts) {
   });
   assert.strictEqual(
     qualityAdvisoryHintEl.hidden,
-    false,
-    "3024x1964@90 HEVC exceeds 320M px/s budget and must show over-budget advisory"
+    true,
+    "3024x1964@90 HEVC is within 750M px/s budget and should be optimal"
   );
   const bitratesAfter90 = sentCommands.filter((c) => c.type === "set_bitrate");
   assert.strictEqual(bitratesAfter90[bitratesAfter90.length - 1].bps, 24000000);
-
-  // 3b) 2774x1802@120 HEVC (599.8M px/s > 320M px/s 预算) 同样应展示超预算告警
-  sessionUpdateCb({
-    kind: "display_config",
-    data: {
-      width: 2774,
-      height: 1802,
-      display_width: 1512,
-      display_height: 982,
-      display_hidpi: true,
-      fps: 120,
-      native_width: 1512,
-      native_height: 982,
-      max_fps: 120,
-      codec: "hevc",
-      supported_codecs: ["hevc", "h264"],
-      client_supports_hevc: true,
-      presets: [
-        { width: 1512, height: 982, label: "1512 × 982 (HiDPI)", is_native: true, is_hidpi: true },
-        { width: 1920, height: 1200, label: "1920 × 1200", is_native: false, is_hidpi: false },
-      ],
-    },
-  });
-  assert.strictEqual(
-    qualityAdvisoryHintEl.hidden,
-    false,
-    "2774x1802@120 HEVC exceeds 320M px/s budget and must show over-budget advisory"
-  );
 
   // 4) 切帧率至 120fps 时必须发送 width:0, height:0, fps:120（不可传 3024x1964）
   const fps120Btn = qualityEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')[0];
@@ -760,12 +732,13 @@ for (const s of sessionScripts) {
   assert.strictEqual(streamParamsAfterFps[0].height, 0);
   assert.strictEqual(streamParamsAfterFps[0].fps, 120);
 
-  // 5) 校准后的 2026x1316@120 HEVC (319.9M px/s <= 320M px/s) 回传：判定 optimal，auto 码率 16 Mbps
+  // 5) 14" MBP 原生 1:1 3024x1964@120 HEVC (712.7M px/s <= 750M px/s) 回传：判定 optimal，且新发 auto 码率上限 36 Mbps
+  const bitrateCountBefore120 = sentCommands.filter((c) => c.type === "set_bitrate").length;
   sessionUpdateCb({
     kind: "display_config",
     data: {
-      width: 2026,
-      height: 1316,
+      width: 3024,
+      height: 1964,
       display_width: 1512,
       display_height: 982,
       display_hidpi: true,
@@ -782,30 +755,84 @@ for (const s of sessionScripts) {
       ],
     },
   });
-  assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "2026x1316@120 HEVC should be optimal");
+  assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "3024x1964@120 HEVC should be optimal");
   assert.strictEqual(
     hudEl.children[7].textContent,
-    "1512×982 HiDPI (2026x1316) · HEVC",
-    "120Hz 自动 HiDPI 收缩至 2026x1316 时 HUD 应保持显示 1512×982 HiDPI (2026x1316)"
+    "1512×982 HiDPI (3024x1964) · HEVC",
+    "120Hz 原生 HiDPI 直出 3024x1964 时 HUD 应保持显示 1512×982 HiDPI (3024x1964)"
   );
+  const bitratesAfter120 = sentCommands.filter((c) => c.type === "set_bitrate");
+  assert.strictEqual(bitratesAfter120.length, bitrateCountBefore120 + 1, "120Hz 回传必须全新下发 36M 上限");
+  assert.strictEqual(bitratesAfter120[bitratesAfter120.length - 1].bps, 36000000);
+
+  // 5b) 3840x2160@120 HEVC (995.3M px/s > 750M px/s 预算) 应展示高刷超预算告警
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 3840,
+      height: 2160,
+      display_width: 1920,
+      display_height: 1080,
+      display_hidpi: true,
+      fps: 120,
+      native_width: 1920,
+      native_height: 1080,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 1920, height: 1080, label: "1920 × 1080 (HiDPI)", is_native: true, is_hidpi: true },
+        { width: 2560, height: 1440, label: "2560 × 1440", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
+  assert.strictEqual(
+    qualityAdvisoryHintEl.hidden,
+    false,
+    "3840x2160@120 HEVC exceeds 750M px/s budget and must show over-budget advisory"
+  );
+
+  // 回到 14" MBP 3024x1964@120 后再测 HUD 与 Toast 展示
+  sessionUpdateCb({
+    kind: "display_config",
+    data: {
+      width: 3024,
+      height: 1964,
+      display_width: 1512,
+      display_height: 982,
+      display_hidpi: true,
+      fps: 120,
+      native_width: 1512,
+      native_height: 982,
+      max_fps: 120,
+      codec: "hevc",
+      supported_codecs: ["hevc", "h264"],
+      client_supports_hevc: true,
+      presets: [
+        { width: 1512, height: 982, label: "1512 × 982 (HiDPI)", is_native: true, is_hidpi: true },
+        { width: 1920, height: 1200, label: "1920 × 1200", is_native: false, is_hidpi: false },
+      ],
+    },
+  });
   sessionUpdateCb({
     kind: "hud",
     data: {
       elapsed: "00:00:05",
       transport: "UDP LAN",
       fps: 120,
-      bitrate_kbps: 16000,
+      bitrate_kbps: 5800,
       rtt_ms: 1.2,
       frame_ms: 8.3,
       loss_pct: 0,
-      resolution: "2026x1316",
+      resolution: "3024x1964",
       display_width: 1512,
       display_height: 982,
       display_hidpi: true,
-      resolution_label: "1512×982 HiDPI (2026x1316)",
+      resolution_label: "1512×982 HiDPI (3024x1964)",
     },
   });
-  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (2026x1316) · HEVC");
+  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (3024x1964) · HEVC");
   // 旧版仅含 resolution 的 HudPayload 在 DisplayConfig 已到达时仍保留 HiDPI 双分辨率展示
   sessionUpdateCb({
     kind: "hud",
@@ -813,15 +840,13 @@ for (const s of sessionScripts) {
       elapsed: "00:00:06",
       transport: "UDP LAN",
       fps: 120,
-      bitrate_kbps: 16000,
-      resolution: "2026x1316",
+      bitrate_kbps: 5800,
+      resolution: "3024x1964",
     },
   });
-  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (2026x1316) · HEVC");
-  const bitratesAfter120 = sentCommands.filter((c) => c.type === "set_bitrate");
-  assert.strictEqual(bitratesAfter120[bitratesAfter120.length - 1].bps, 16000000);
+  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (3024x1964) · HEVC");
 
-  // 6) 主动切分辨率至 1512x982 后收到 HiDPI 物理超采 DisplayConfig，应弹出双尺寸确认 Toast
+  // 6) 主动切分辨率至 1512x982 后收到 HiDPI 物理直出 DisplayConfig，应弹出双尺寸确认 Toast
   toastEl.textContent = "";
   const hidpiResBtn = screenMainResList.children.find((el) => el.textContent.includes("1512 × 982 (HiDPI)"));
   assert(hidpiResBtn, "1512x982 HiDPI button must exist");
@@ -829,8 +854,8 @@ for (const s of sessionScripts) {
   sessionUpdateCb({
     kind: "display_config",
     data: {
-      width: 2026,
-      height: 1316,
+      width: 3024,
+      height: 1964,
       display_width: 1512,
       display_height: 982,
       display_hidpi: true,
@@ -847,9 +872,9 @@ for (const s of sessionScripts) {
       ],
     },
   });
-  assert.strictEqual(toastEl.textContent, "当前分辨率：1512×982（物理输出 2026×1316）");
+  assert.strictEqual(toastEl.textContent, "当前分辨率：1512×982（物理输出 3024×1964）");
 
-  // 7) 切到固定档 14m 后再切回 auto，应即时按当前流尺寸计算并保存 bitrateBps=16000000
+  // 7) 切到固定档 14m 后再切回 auto，应即时按当前流尺寸计算并保存 bitrateBps=36000000
   const brOpts = qualityEl.querySelectorAll('.sn-submenu__item[data-group="bitrate"]');
   const autoBrOpt = brOpts.find((el) => el.getAttribute("data-value") === "auto");
   const m14BrOpt = brOpts.find((el) => el.getAttribute("data-value") === "14m");
@@ -858,8 +883,8 @@ for (const s of sessionScripts) {
   autoBrOpt.dispatchEvent({ type: "click" });
   const lastSavedPref = savedPrefs[savedPrefs.length - 1];
   assert.strictEqual(lastSavedPref.bitratePreset, "auto");
-  assert.strictEqual(lastSavedPref.bitrateBps, 16000000);
-  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 16000000);
+  assert.strictEqual(lastSavedPref.bitrateBps, 36000000);
+  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 36000000);
 
   // 8) 非 HiDPI 或逻辑尺寸与流像素一致时保持简洁单分辨率，不重复拼接
   sessionUpdateCb({

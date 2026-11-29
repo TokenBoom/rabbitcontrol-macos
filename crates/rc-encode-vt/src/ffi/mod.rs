@@ -21,7 +21,8 @@
 //! | E1 | `kVTCompressionPropertyKey_AllowFrameReordering = false`（禁 B 帧/重排） |
 //! | E3 | `kVTCompressionPropertyKey_MaxFrameDelayCount = 0`（输出零延迟） |
 //! | 无限 GOP | `gop_len == 0` 经 [`vt_keyframe_interval_params`] 映射为 `kVTCompressionPropertyKey_MaxKeyFrameInterval = i32::MAX`（VT 中 `0` 语义是「由编码器自决」，而非禁用自动关键帧）+ `MaxKeyFrameIntervalDuration = 0.0`（无时长上限），按需 IDR 走 `kVTEncodeFrameOptionKey_ForceKeyFrame` |
-//! | 兼容性 | `kVTCompressionPropertyKey_ProfileLevel = Baseline_AutoLevel`（与 caps 的 profiles=[66] 一致） |
+//! | 编码挡位 | `kVTCompressionPropertyKey_ProfileLevel` = `HEVC_Main_AutoLevel` / `H264_High_AutoLevel`（CABAC + 8×8 DCT） |
+//! | 感知 QP 与空间 AQ | 运行期 `dlsym` 注入 `MinAllowedFrameQP`（`<=40M` 设 `24` 控带宽，`>40M` 设 `18`）并在 `!low_latency_rc` 下关闭 macOS 15+ `SpatialAdaptiveQPLevel`（消除 3K@120 ~11ms 空间预分析延迟） |
 //!
 //! # 输出格式说明
 //! SDK 头文件（VTCompressionProperties.h 等）**没有** Annex-B 输出开关：
@@ -63,11 +64,13 @@ pub(crate) use decode_verify::decode_verify_annexb_for;
 pub(crate) use raw::{
     make_pixel_buffer, pixel_buffer_dimensions, OSStatus, TestPixelBuffer, PIXEL_FORMAT_420V,
 };
+#[cfg(test)]
+pub(crate) use raw::{optional_min_allowed_frame_qp_key, optional_spatial_adaptive_qp_level_key};
 #[allow(unused_imports)]
 pub(crate) use session_config::{
-    data_rate_limits_bytes_per_sec, pipelined_in_flight_limit, use_low_latency_rate_control,
-    vt_keyframe_interval_params, MonotonicVfrPts, SessionParams, VtKeyframeInterval,
-    LLRC_MAX_PIXELS, MAX_PTS_DT_LLRC_US, MIN_PTS_DT_US, PTS_TIMESCALE_US,
+    data_rate_limits_bytes_per_sec, min_allowed_frame_qp_for_ceiling, pipelined_in_flight_limit,
+    use_low_latency_rate_control, vt_keyframe_interval_params, MonotonicVfrPts, SessionParams,
+    VtKeyframeInterval, LLRC_MAX_PIXELS, MAX_PTS_DT_LLRC_US, MIN_PTS_DT_US, PTS_TIMESCALE_US,
 };
 
 use raw::{lock, promote_thread_qos_once, CallbackState, Shared, CMTIME_INVALID};

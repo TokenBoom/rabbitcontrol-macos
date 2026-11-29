@@ -469,6 +469,51 @@ mod real_machine {
         );
     }
 
+    #[test]
+    #[ignore = "requires macOS + 真实 VideoToolbox 编码器（运行期 dlsym 与动态 MinAllowedFrameQP 验证）"]
+    fn min_allowed_frame_qp_and_spatial_aq_runtime_status_on_this_device() {
+        let _serial = REAL_MACHINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (codec, w, h, fps, expect_llrc) in [
+            (rc_encode::Codec::Hevc, 3024u32, 1964u32, 120u32, false),
+            (rc_encode::Codec::Hevc, 1920, 1080, 60, true),
+            (rc_encode::Codec::H264, 1920, 1080, 60, true),
+        ] {
+            let mut enc = VtEncoder::new(EncoderConfig {
+                codec,
+                resolution: Resolution::new(w, h),
+                fps,
+                bitrate_bps: 14_000_000,
+                ..EncoderConfig::default()
+            })
+            .expect("VtEncoder::new");
+            let st_14m = enc
+                .session
+                .debug_set_min_allowed_frame_qp_status(14_000_000);
+            let st_60m = enc
+                .session
+                .debug_set_min_allowed_frame_qp_status(60_000_000);
+            let st_back = enc
+                .session
+                .debug_set_min_allowed_frame_qp_status(14_000_000);
+            let st_saqp = if !expect_llrc {
+                enc.session.debug_disable_spatial_adaptive_qp_status()
+            } else {
+                None
+            };
+            eprintln!(
+                "VT runtime status ({codec:?} {w}x{h}@{fps}, llrc={expect_llrc}): MinQP 14M={st_14m:?} -> 60M={st_60m:?} -> 14M={st_back:?}, SAQP_dis={st_saqp:?}"
+            );
+            assert_eq!(st_14m, Some(0));
+            assert_eq!(st_60m, Some(0));
+            assert_eq!(st_back, Some(0));
+            if !expect_llrc && crate::ffi::optional_spatial_adaptive_qp_level_key().is_some() {
+                assert_eq!(st_saqp, Some(0));
+            }
+            enc.set_bitrate(60_000_000).expect("set_bitrate 60M");
+            enc.set_bitrate(14_000_000).expect("set_bitrate 14M");
+        }
+    }
+
     /// 2-deep 流水线编码真机回归：验证 `supports_pipelined_encode`、双帧在途、
     /// `resource_guard` 在提取后释放、以及 FIFO 输出顺序与首帧 IDR。
     #[test]
