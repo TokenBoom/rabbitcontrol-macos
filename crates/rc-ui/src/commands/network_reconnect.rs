@@ -448,6 +448,15 @@ async fn reconnect_with_saved_params(
         return Ok(());
     }
     let effective_target = resolve_reconnect_target(state, &mut meta, prefer_device_id_upgrade)?;
+    {
+        let prefs_snap = state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        meta.fps = prefs_snap.fps.max(1);
+        meta.bitrate_bps = super::session::resolve_session_initial_bitrate_bps(None, &prefs_snap);
+    }
     let force_relay = meta.connection_mode == ConnectionMode::TcpRelay;
     meta.force_relay = force_relay;
 
@@ -512,6 +521,7 @@ async fn reconnect_with_saved_params(
         fps: meta.fps,
         bitrate_bps: meta.bitrate_bps,
         prefer_hardware: meta.prefer_hardware,
+        prefer_hardware_decode: meta.prefer_hardware,
         clipboard_enabled: meta.clipboard_enabled,
         audio_enabled: if meta.tools_only {
             false
@@ -592,6 +602,12 @@ pub(crate) fn spawn_auto_reconnect_task(
             };
 
             let has_session_window = app_bg.get_webview_window("session").is_some();
+            {
+                let prefs_snap = st.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                meta.fps = prefs_snap.fps.max(1);
+                meta.bitrate_bps =
+                    super::session::resolve_session_initial_bitrate_bps(None, &prefs_snap);
+            }
             if has_session_window {
                 meta.media_active = true;
                 meta.tools_only = false;

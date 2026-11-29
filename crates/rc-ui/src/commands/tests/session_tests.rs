@@ -10,7 +10,7 @@ use rc_ui::auth_client::AuthClientError;
 use rc_ui::input_bridge;
 use rc_ui::metal_attach::Frame;
 use rc_ui::model::{self};
-use rc_ui::session_bridge::{SessionCommand, SessionUpdate};
+use rc_ui::session_bridge::{SessionCommand, SessionHandle, SessionUpdate, UiSessionConfig};
 use rc_ui::ui_error::{self, codes, ErrorPlatform};
 
 use crate::state::{ActiveSession, ActiveSessionMeta, AppState};
@@ -27,10 +27,12 @@ use crate::commands::session::{
     parse_connect_target, resolve_session_initial_bitrate_bps, save_last_session_params,
     still_refinement_command_for_desktop_open, OpenSessionRequest,
 };
+use crate::commands::session_controls::ensure_active_session_not_watch_only;
 use crate::commands::session_modes::{
-    css_rect_to_physical_frame, map_web_input_event, map_web_input_event_for_video,
-    prepare_disconnect_command, resolve_session_snapshot, validate_map_form,
-    DisconnectCommandOutcome, MapForm, SessionCommandArg, StageRectMsg, WebInputEvent,
+    css_rect_to_physical_frame, forward_session_command_inner, map_web_input_event,
+    map_web_input_event_for_video, prepare_disconnect_command, resolve_session_snapshot,
+    resolve_session_snapshot_with_aux, validate_map_form, DisconnectCommandOutcome, MapForm,
+    SessionCommandArg, StageRectMsg, WebInputEvent,
 };
 use crate::commands::session_routing::{
     can_reuse_headless_session, effective_target_for_mode, resolve_connection_mode,
@@ -739,4 +741,189 @@ fn target_in_session_failure_action_focuses_main_even_for_headless_tools() {
         resolve_target_in_session_failure_action(false, true, false),
         TargetInSessionFailureAction::EmitSessionEnded
     );
+}
+
+#[test]
+fn watch_only_guards_host_controls_and_lock_on_exit() {
+    let state = AppState::new_for_test();
+    let handle = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        watch_only: true,
+        ..Default::default()
+    });
+    let mut active = ActiveSession::new(101, handle, true);
+    active.meta.audio_enabled = true;
+    active.meta.clipboard_enabled = true;
+    *state.session.lock().unwrap() = Some(active);
+
+    let err_ctrl = ensure_active_session_not_watch_only(&state, "防窥隐私设置").unwrap_err();
+    assert!(
+        err_ctrl.contains("观看模式"),
+        "watch_only control guard must reject: {err_ctrl}"
+    );
+
+    let err_lock = forward_session_command_inner(&state, SessionCommand::LockRemoteScreen)
+        .expect_err("watch_only must reject LockRemoteScreen");
+    assert!(
+        err_lock.contains("观看模式"),
+        "unexpected watch_only lock err: {err_lock}"
+    );
+
+    // 观看模式即使设置 lock_on_exit=true，断开也绝不锁定被控端。
+    let outcome = prepare_disconnect_command(&state, true);
+    assert!(matches!(outcome, DisconnectCommandOutcome::SentNow));
+}
+
+#[test]
+fn forward_session_command_syncs_active_meta_and_last_session_params() {
+    let state = AppState::new_for_test();
+    let handle = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    });
+    let mut active = ActiveSession::new(202, handle, false);
+    active.meta.audio_enabled = true;
+    active.meta.clipboard_enabled = true;
+    active.meta.bitrate_bps = 8_000_000;
+    *state.session.lock().unwrap() = Some(active);
+
+    let no_info =
+        forward_session_command_inner(&state, SessionCommand::SetBitrate { bps: 4_000_000 })
+            .expect("set_bitrate");
+    assert!(no_info.is_none());
+
+    forward_session_command_inner(
+        &state,
+        SessionCommand::SetStreamParams {
+            width: 1280,
+            height: 720,
+            fps: 90,
+        },
+    )
+    .expect("set_stream_params");
+
+    let info_audio =
+        forward_session_command_inner(&state, SessionCommand::SetAudioMuted { muted: true })
+            .expect("set_audio_muted")
+            .expect("audio change emits ActiveSessionInfo");
+    assert!(!info_audio.audio_enabled);
+
+    let info_clip = forward_session_command_inner(
+        &state,
+        SessionCommand::SetClipboardEnabled { enabled: false },
+    )
+    .expect("set_clipboard_enabled")
+    .expect("clipboard change emits ActiveSessionInfo");
+    assert!(!info_clip.clipboard_enabled);
+
+    let (_, saved_meta) = state
+        .last_session_params
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("last_session_params must be updated");
+    assert_eq!(saved_meta.bitrate_bps, 4_000_000);
+    assert_eq!(saved_meta.width, 1280);
+    assert_eq!(saved_meta.height, 720);
+    assert_eq!(saved_meta.fps, 90);
+    assert!(!saved_meta.audio_enabled);
+    assert!(!saved_meta.clipboard_enabled);
+
+    let cur_info = state.active_session_info();
+    assert!(!cur_info.audio_enabled);
+    assert!(!cur_info.clipboard_enabled);
+}
+
+#[test]
+fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
+    let state = AppState::new_for_test();
+    let handle = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    });
+    let mut active = ActiveSession::new(303, handle, false);
+    active.last_display_config = Some(SessionUpdate::DisplayConfig {
+        width: 3024,
+        height: 1964,
+        display_width: 1512,
+        display_height: 982,
+        display_hidpi: true,
+        fps: 120,
+        native_width: 1512,
+        native_height: 982,
+        max_fps: 120,
+        codec: Some("hevc".to_string()),
+        supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
+        client_supports_hevc: true,
+        presets: Vec::new(),
+        advisory: rc_ui::display_ctrl::HighRefreshAdvisory::default(),
+    });
+    active.last_privacy_state = Some(SessionUpdate::PrivacyState {
+        mode: "black".to_string(),
+        preset: "preset-1".to_string(),
+        supported: true,
+    });
+    active.last_host_mute_state = Some(SessionUpdate::HostMuteState {
+        muted: true,
+        supported: true,
+    });
+    active.last_mouse_mode_state = Some(SessionUpdate::MouseModeState {
+        mode: "local".to_string(),
+    });
+    active.last_displays_state = Some(SessionUpdate::DisplaysState {
+        displays: Vec::new(),
+        active_display_id: 1,
+    });
+    active.cache_cursor_shape_state(SessionUpdate::CursorShapeState {
+        visible: true,
+        has_custom_shape: true,
+        shape_id: 42,
+        width: 24,
+        height: 24,
+        hotspot_x: 4,
+        hotspot_y: 4,
+        rgba_b64: Some("AAAA".to_string()),
+    });
+    // Repeat shape_id with rgba_b64=None must preserve cached RGBA bytes for S1 snapshot replay.
+    active.cache_cursor_shape_state(SessionUpdate::CursorShapeState {
+        visible: true,
+        has_custom_shape: true,
+        shape_id: 42,
+        width: 24,
+        height: 24,
+        hotspot_x: 4,
+        hotspot_y: 4,
+        rgba_b64: None,
+    });
+    *state.session.lock().unwrap() = Some(active);
+
+    let (_snap, aux) = resolve_session_snapshot_with_aux(&state);
+    assert!(aux.display_config.is_some());
+    assert!(aux.privacy_state.is_some());
+    assert!(aux.host_mute_state.is_some());
+    assert!(aux.mouse_mode_state.is_some());
+    assert!(aux.displays_state.is_some());
+    match aux.cursor_shape_state {
+        Some(SessionUpdate::CursorShapeState {
+            shape_id: 42,
+            rgba_b64: Some(ref b64),
+            ..
+        }) => assert_eq!(b64, "AAAA"),
+        other => panic!("expected rehydrated cursor_shape_state, got {other:?}"),
+    }
+
+    // disconnecting 后禁止重放任何陈旧辅助状态。
+    state
+        .session
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .disconnecting = true;
+    let (_snap2, aux2) = resolve_session_snapshot_with_aux(&state);
+    assert!(aux2.display_config.is_none());
+    assert!(aux2.cursor_shape_state.is_none());
 }

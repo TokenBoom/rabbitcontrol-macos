@@ -1174,8 +1174,14 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   color: var(--danger);
 }
 
-.sn-stage.is-remote-cursor {
+.sn-stage.is-remote-cursor,
+.sn-stage.is-cursor-hidden {
   cursor: none;
+}
+
+.sn-stage__overlay,
+.sn-hud-wrap {
+  cursor: default;
 }
 
 /* ── 隐私屏保 & 快捷键配置弹窗（全 Token 化） ─────────────────── */

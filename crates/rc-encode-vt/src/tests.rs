@@ -202,6 +202,72 @@ fn content_adaptive_rate_controller_backs_off_on_small_dirty_and_attacks_instant
         );
     }
     assert_eq!(hi_ctrl.active_bps(), 14_000_000);
+
+    // 9) reset_manual_ceiling（手动切档）必须立即解除衰减锁定，将 active_bps 与 ceiling_bps 同步重置，
+    //    且清除连续低变动计数（后续从头重新计时 600ms hold）。
+    for i in 0..150u32 {
+        let _ = hi_ctrl.on_frame(small_dirty, 10_000_000 + i * 16_667, false);
+    }
+    assert!(hi_ctrl.active_bps() < 14_000_000);
+    hi_ctrl.reset_manual_ceiling(30_000_000);
+    assert_eq!(hi_ctrl.ceiling_bps(), 30_000_000);
+    assert_eq!(hi_ctrl.active_bps(), 30_000_000);
+    // 刚手动切换后 5 帧（<12 帧 / <600ms）不得立刻衰减
+    for i in 0..5u32 {
+        assert_eq!(
+            hi_ctrl.on_frame(small_dirty, 13_000_000 + i * 16_667, false),
+            None
+        );
+    }
+    assert_eq!(hi_ctrl.active_bps(), 30_000_000);
+
+    // 10) plan_frame_change + commit_frame_change(false)：FFI 写入失败时绝不提交 active_bps 变更，防止状态脱节
+    let mut ts_sync = 20_000_000u32;
+    for _ in 0..100 {
+        ts_sync = ts_sync.wrapping_add(16_667);
+        let plan = hi_ctrl.plan_frame_change(small_dirty, ts_sync, false, true);
+        if let Some(candidate) = plan.next_bps {
+            assert!(candidate < 30_000_000);
+            hi_ctrl.commit_frame_change(plan, false);
+            assert_eq!(
+                hi_ctrl.active_bps(),
+                30_000_000,
+                "FFI 失败时 active_bps 不得提前变更"
+            );
+            // 重试相同规划并在 FFI 成功时提交
+            let retry_plan = hi_ctrl.plan_frame_change(small_dirty, ts_sync + 16_667, false, true);
+            let next_bps = retry_plan.next_bps.expect("未提交失败后下次仍应规划衰减");
+            hi_ctrl.commit_frame_change(retry_plan, true);
+            assert_eq!(hi_ctrl.active_bps(), next_bps);
+            break;
+        }
+        hi_ctrl.commit_frame_change(plan, true);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn speed_over_quality_reflects_all_five_presets_explicitly() {
+    for (preset, h264_expected, hevc_expected) in [
+        (Preset::Fastest, true, true),
+        (Preset::Fast, true, true),
+        (Preset::Balanced, true, false),
+        (Preset::HighQuality, false, false),
+        (Preset::Slowest, false, false),
+    ] {
+        let h264 = EncoderConfig {
+            codec: Codec::H264,
+            preset,
+            ..EncoderConfig::default()
+        };
+        let hevc = EncoderConfig {
+            codec: Codec::Hevc,
+            preset,
+            ..EncoderConfig::default()
+        };
+        assert_eq!(speed_over_quality_for(&h264), h264_expected);
+        assert_eq!(speed_over_quality_for(&hevc), hevc_expected);
+    }
 }
 
 /// 与 FakeEncoder 的 trait 一致性对照：两条管线的码流形态一致

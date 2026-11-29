@@ -107,8 +107,6 @@
 
   /* ── §6.0 mock 数据（逐字取自设计文档，禁止自编）──────────────── */
   var MOCK = {
-    /* O1 ConfirmDialog 正文里的设备名 */
-    device: "yii's MacBook Pro",
     /* O3 账户手机号 */
     phone: "151******21"
   };
@@ -317,10 +315,6 @@
       { tool: "terminal", label: "终端", icon: "square-terminal" },
       { tool: "portmap", label: "端口映射", icon: "unplug" }
     ];
-    var powers = [
-      { action: "reboot", label: "重启", icon: "rotate-ccw" },
-      { action: "shutdown", label: "关机", icon: "power" }
-    ];
 
     var rows = tools
       .map(function (t) {
@@ -333,18 +327,6 @@
           "</button>"
         );
       })
-      .concat(
-        powers.map(function (p) {
-          return (
-            '<button type="button" class="rc-tools__item rc-tools__item--plain" ' +
-            'data-rc-power="' + p.action + '">' +
-            '<span class="rc-tools__icon">' + icon(p.icon, 20) + "</span>" +
-            '<span class="rc-tools__label">' + p.label + "</span>" +
-            '<span class="rc-tools__chevron">' + icon("chevron-right", 16) + "</span>" +
-            "</button>"
-          );
-        })
-      )
       .join("");
 
     layer.innerHTML =
@@ -366,11 +348,6 @@
         openTool(toolBtn.getAttribute("data-rc-tool"));
         return;
       }
-      var powerBtn = e.target.closest("[data-rc-power]");
-      if (powerBtn) {
-        openConfirm(powerBtn.getAttribute("data-rc-power"));
-        return;
-      }
       var actBtn = e.target.closest("[data-action]");
       if (!actBtn) return;
       var action = actBtn.getAttribute("data-action");
@@ -382,49 +359,6 @@
     });
 
     pushModal(layer, closeModal, card);
-  }
-
-  /* ConfirmDialog（§4 / §6 O1：重启 / 关机） */
-  function openConfirm(action) {
-    var isReboot = action === "reboot";
-    var verb = isReboot ? "重启" : "关机";
-
-    var layer = document.createElement("div");
-    /* O1 已有 MASK，确认层不再二次压暗；单独调用时用遮罩 */
-    layer.className = "rc-layer rc-layer--confirm" + (modalStack.length ? " rc-layer--over" : "");
-    layer.innerHTML =
-      '<div class="rc-confirm" role="alertdialog" aria-modal="true" ' +
-      'aria-labelledby="rc-confirm-title" aria-describedby="rc-confirm-body">' +
-      '<h2 class="rc-confirm__title" id="rc-confirm-title">' + verb + "设备</h2>" +
-      '<p class="rc-confirm__body" id="rc-confirm-body">确认要' + verb +
-      "「" + MOCK.device + "」吗？</p>" +
-      '<div class="rc-confirm__footer">' +
-      '<button type="button" class="rc-btn rc-btn--secondary" data-action="cancel">取消</button>' +
-      '<button type="button" class="rc-btn rc-btn--danger" data-action="ok">确认</button>' +
-      "</div>" +
-      "</div>";
-
-    var card = layer.querySelector(".rc-confirm");
-
-    card.addEventListener("click", function (e) {
-      var btn = e.target.closest("[data-action]");
-      if (!btn) return;
-      if (btn.getAttribute("data-action") === "ok") {
-        popModal(layer);
-        closeModal();
-        toast("已发送" + verb + "指令");
-      } else {
-        popModal(layer);
-      }
-    });
-
-    pushModal(
-      layer,
-      function () {
-        popModal(layer);
-      },
-      card.querySelector('[data-action="ok"]')
-    );
   }
 
   function normalizeAboutVersion(raw) {

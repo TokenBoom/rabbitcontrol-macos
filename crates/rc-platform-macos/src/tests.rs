@@ -390,5 +390,18 @@ fn device_hardware_info_parsers_and_gpu_fallback_work() {
                 first.mac_address
             );
         }
+
+        if let Some(snap) = hooks.poll_host_cursor_shape() {
+            if snap.visible {
+                assert_ne!(snap.shape_id, 0);
+                assert_eq!(
+                    snap.bgra.len(),
+                    (snap.width as usize) * (snap.height as usize) * 4
+                );
+            } else {
+                assert_eq!(snap.shape_id, 0);
+                assert!(snap.bgra.is_empty());
+            }
+        }
     }
 }

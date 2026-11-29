@@ -496,6 +496,37 @@ pub fn list_online_displays() -> Vec<OnlineDisplayInfo> {
     }
 }
 
+/// 宿主系统当前鼠标光标的可见性与直通 BGRA8 像素形状快照（用于智能鼠标模式）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCursorInfo {
+    /// 光标当前是否可见（隐藏时 `shape_id == 0` 且 `bgra` 为空）。
+    pub visible: bool,
+    /// 基于尺寸、热点与 BGRA 像素计算的稳定非零内容哈希（隐藏时为 `0`）。
+    pub shape_id: u64,
+    /// 光标位图宽度（像素）。
+    pub width: u32,
+    /// 光标位图高度（像素）。
+    pub height: u32,
+    /// 热点 X 偏移（像素，相对左上角）。
+    pub hotspot_x: i32,
+    /// 热点 Y 偏移（像素，相对左上角）。
+    pub hotspot_y: i32,
+    /// 紧密排列的 BGRA8 直通 alpha 像素数据（`width * height * 4` 字节）。
+    pub bgra: Vec<u8>,
+}
+
+/// 探测当前宿主系统光标可见性与像素形状快照（仅 macOS 有效，非 macOS 返回 `None`）。
+pub fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::poll_host_cursor_shape()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// 创建一个 macOS 虚拟显示器。
 pub fn create_virtual_display(
     width: u32,
@@ -520,6 +551,39 @@ pub fn create_virtual_display(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (width, height, hidpi);
+        Err("virtual display is only supported on macOS".to_string())
+    }
+}
+
+/// 创建一个指定刷新率的 macOS 虚拟显示器（不支持目标刷新率时自动回退 60Hz）。
+pub fn create_virtual_display_with_refresh(
+    width: u32,
+    height: u32,
+    hidpi: bool,
+    refresh_hz: f64,
+) -> Result<OnlineDisplayInfo, String> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::privacy_and_virtual::create_virtual_display_with_refresh(
+            width,
+            height,
+            hidpi,
+            Some(refresh_hz),
+        )
+        .map(|d| OnlineDisplayInfo {
+            id: d.id,
+            name: d.name,
+            width: d.width,
+            height: d.height,
+            origin_x: d.origin_x,
+            origin_y: d.origin_y,
+            is_main: d.is_main,
+            is_virtual: d.is_virtual,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (width, height, hidpi, refresh_hz);
         Err("virtual display is only supported on macOS".to_string())
     }
 }

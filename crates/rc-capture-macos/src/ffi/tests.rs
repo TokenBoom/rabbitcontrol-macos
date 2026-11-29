@@ -228,9 +228,10 @@ fn minimum_frame_interval_leaves_vsync_jitter_margin() {
     assert_eq!(minimum_frame_interval_us(60), 15_000);
     // 30fps: 30.0ms 相对 33.33ms 留 3.33ms 容差。
     assert_eq!(minimum_frame_interval_us(30), 30_000);
-    // 120fps+: 0 表示 kCMTimeZero（原生高刷不节流，消除 SCK skip_src 饥饿）。
-    assert_eq!(minimum_frame_interval_us(120), 0);
-    assert_eq!(minimum_frame_interval_us(240), 0);
+    // 120fps+: 按 1_000_000 / fps 精确遵守调用方指定的目标高刷间隔（不再返回 0/kCMTimeZero）。
+    assert_eq!(minimum_frame_interval_us(120), 8_333);
+    assert_eq!(minimum_frame_interval_us(144), 6_944);
+    assert_eq!(minimum_frame_interval_us(240), 4_166);
     // 0fps 防御性钳位到 1fps。
     assert_eq!(minimum_frame_interval_us(0), 900_000);
     // host_time_us 返回单调非零微秒。
@@ -446,19 +447,31 @@ fn make_dirty_stats(
 fn compute_dirty_ratio_handles_output_and_backing_coordinates() {
     let out = Resolution::new(1512, 982);
     let backing = Resolution::new(3024, 1964);
-    let latched = AtomicBool::new(false);
-    // 1) 输出像素空间下 151x98 ≈ 1% 脏区（未锁存 backing 前按输出尺寸）
-    let small = compute_dirty_ratio(
-        Some(make_dirty_stats(true, Some(151.0 * 98.0), (200.0, 200.0))),
+    // 1) Retina 下采样流第 0 帧即便是左上象限局部更新（max_extent <= out），也直接按 backing 像素空间计算（无 4× 误判）
+    let frame0_top_left = compute_dirty_ratio(
+        Some(make_dirty_stats(true, Some(302.0 * 196.0), (400.0, 400.0))),
         out,
         backing,
-        &latched,
     )
-    .expect("small ratio");
-    assert!((small - 0.01).abs() < 0.002, "expected ~1%, got {small}");
-    assert!(!latched.load(Ordering::Relaxed));
+    .expect("frame 0 top-left ratio");
+    assert!(
+        (frame0_top_left - 0.01).abs() < 0.002,
+        "expected ~1% on frame 0 top-left in backing space, got {frame0_top_left}"
+    );
 
-    // 2) 首帧或大帧出现 Retina backing 坐标（超出输出宽高）自动锁存 backing 坐标系
+    // 2) 非 Retina 1:1 流（backing == output）按输出/原生尺寸计算
+    let non_retina = compute_dirty_ratio(
+        Some(make_dirty_stats(true, Some(151.0 * 98.0), (200.0, 200.0))),
+        out,
+        out,
+    )
+    .expect("non-retina ratio");
+    assert!(
+        (non_retina - 0.01).abs() < 0.002,
+        "expected ~1%, got {non_retina}"
+    );
+
+    // 3) 大区域更新同样按 backing 像素空间计算（50%）
     let back_half = compute_dirty_ratio(
         Some(make_dirty_stats(
             true,
@@ -467,41 +480,17 @@ fn compute_dirty_ratio_handles_output_and_backing_coordinates() {
         )),
         out,
         backing,
-        &latched,
     )
     .expect("backing half ratio");
     assert!(
         (back_half - 0.5).abs() < 0.01,
         "expected ~50%, got {back_half}"
     );
-    assert!(latched.load(Ordering::Relaxed));
-
-    // 3) 锁存后，即便后续局部脏区位于左上象限（max_extent <= out），仍稳定使用 backing 分母（无 4x 误判）
-    let top_left_after_latch = compute_dirty_ratio(
-        Some(make_dirty_stats(
-            true,
-            Some(1200.0 * 600.0),
-            (1400.0, 800.0),
-        )),
-        out,
-        backing,
-        &latched,
-    )
-    .expect("top-left ratio after latch");
-    assert!(
-        (top_left_after_latch - 0.1212).abs() < 0.01,
-        "expected ~12.1% after latch, got {top_left_after_latch}"
-    );
 
     // 4) 缺失或无法解析元素返回 None（保守按全帧处理）
-    assert_eq!(compute_dirty_ratio(None, out, backing, &latched), None);
+    assert_eq!(compute_dirty_ratio(None, out, backing), None);
     assert_eq!(
-        compute_dirty_ratio(
-            Some(make_dirty_stats(true, None, (0.0, 0.0))),
-            out,
-            backing,
-            &latched,
-        ),
+        compute_dirty_ratio(Some(make_dirty_stats(true, None, (0.0, 0.0))), out, backing),
         None
     );
 
@@ -590,7 +579,6 @@ fn dirty_rects_from_dict_maps_backing_coords_and_collapses_over_limit_to_exact_b
 
     let out = Resolution::new(1512, 982);
     let backing = Resolution::new(3024, 1964);
-    let latched = AtomicBool::new(false);
 
     let sb = make_empty_sample_buffer();
     // SAFETY: sb 有效，create_if_necessary = true 创建样本附件数组与字典。
@@ -605,7 +593,27 @@ fn dirty_rects_from_dict_maps_backing_coords_and_collapses_over_limit_to_exact_b
     let dirty_key: *const c_void =
         unsafe { std::ptr::addr_of!(*SCStreamFrameInfoDirtyRects) }.cast();
 
-    // 1) Retina backing 坐标脏区自动锁存并映射至输出像素坐标系（不改变 dirty_ratio）
+    // 1) 第 0 帧即便是左上象限局部脏区（max_extent <= out），也直接按 backing 映射为输出坐标（零首帧 4× 误差）
+    let top_left = [NSValue::new(CGRect::new(
+        CGPoint::new(200.0, 300.0),
+        CGSize::new(100.0, 80.0),
+    ))];
+    let arr_tl = NSArray::from_retained_slice(&top_left);
+    let arr_tl_ptr: *const c_void = Retained::as_ptr(&arr_tl).cast();
+    // SAFETY: dict 与 arr_tl_ptr 均为有效 CF/ObjC 对象。
+    unsafe { CFMutableDictionary::set_value(Some(dict), dirty_key, arr_tl_ptr) };
+    let (ratio_tl, rects_tl) =
+        compute_dirty_info(dirty_rect_stats_from_dict(dict.as_ref()), out, backing);
+    assert!(
+        ratio_tl.is_some_and(|r| (r - (8000.0 / (3024.0 * 1964.0))).abs() < 1e-4),
+        "frame 0 top-left ratio must use backing denominator, got {ratio_tl:?}"
+    );
+    assert_eq!(
+        rects_tl.as_ref().map(DirtyRectBuf::as_slice),
+        Some([Rect::new(100, 150, 50, 40)].as_slice())
+    );
+
+    // 2) 多区域 Retina backing 坐标脏区映射至输出像素坐标系
     let backing_rects = [
         NSValue::new(CGRect::new(
             CGPoint::new(1600.0, 1000.0),
@@ -622,32 +630,11 @@ fn dirty_rects_from_dict_maps_backing_coords_and_collapses_over_limit_to_exact_b
     unsafe { CFMutableDictionary::set_value(Some(dict), dirty_key, arr_ptr) };
 
     let stats = dirty_rect_stats_from_dict(dict.as_ref());
-    let (ratio, rects) = compute_dirty_info(stats, out, backing, &latched);
-    assert!(latched.load(Ordering::Relaxed));
+    let (ratio, rects) = compute_dirty_info(stats, out, backing);
     assert!(ratio.is_some_and(|r| r > 0.0 && r < 0.05));
     assert_eq!(
         rects.as_ref().map(DirtyRectBuf::as_slice),
         Some([Rect::new(800, 500, 200, 100), Rect::new(100, 150, 50, 40),].as_slice())
-    );
-
-    // 2) 锁存后左上象限局部脏区（max_extent <= out）仍按 backing 映射为输出坐标
-    let top_left = [NSValue::new(CGRect::new(
-        CGPoint::new(200.0, 300.0),
-        CGSize::new(100.0, 80.0),
-    ))];
-    let arr_tl = NSArray::from_retained_slice(&top_left);
-    let arr_tl_ptr: *const c_void = Retained::as_ptr(&arr_tl).cast();
-    // SAFETY: dict 与 arr_tl_ptr 均为有效 CF/ObjC 对象。
-    unsafe { CFMutableDictionary::set_value(Some(dict), dirty_key, arr_tl_ptr) };
-    let (_, rects_tl) = compute_dirty_info(
-        dirty_rect_stats_from_dict(dict.as_ref()),
-        out,
-        backing,
-        &latched,
-    );
-    assert_eq!(
-        rects_tl.as_ref().map(DirtyRectBuf::as_slice),
-        Some([Rect::new(100, 150, 50, 40)].as_slice())
     );
 
     // 3) 超过 MAX_DIRTY_RECTS (16) 个不重合脏区且远离 (0,0)：必须收敛为精确包围盒，绝不回落 (0,0) 假矩形
@@ -664,7 +651,7 @@ fn dirty_rects_from_dict_maps_backing_coords_and_collapses_over_limit_to_exact_b
     unsafe { CFMutableDictionary::set_value(Some(dict), dirty_key, many_ptr) };
     let many_stats = dirty_rect_stats_from_dict(dict.as_ref()).expect("20 rects stats");
     assert!(many_stats.overflowed);
-    let (_, collapsed) = compute_dirty_info(Some(many_stats), out, backing, &latched);
+    let (_, collapsed) = compute_dirty_info(Some(many_stats), out, backing);
     // backing 包围盒: x in [800, 800+19*20+20 = 1200], y in [600, 600+19*10+20 = 810]
     // 映射到 out (0.5x): x in [400, 600] (w=200), y in [300, 405] (h=105)
     let collapsed = collapsed.expect("over-limit dirty rects must collapse to exact bbox");
@@ -915,3 +902,80 @@ fn repeated_display_sleep_and_screen_lock_queries_do_not_crash_or_leak() {
 // 到达节拍是 8.33/16.67ms 交替，按「距上一放行帧」累计间隔判定会把节拍
 // 拉长到 25ms 周期（采集 48fps）。多余供给交给调度器预算门处理，见
 // 上方 `HandlerIvars` 的文档注释。
+
+#[test]
+fn compute_display_scale_derives_retina_and_non_retina_scales() {
+    assert!((compute_display_scale(3024, 1512) - 2.0).abs() < f32::EPSILON);
+    assert!((compute_display_scale(3840, 1920) - 2.0).abs() < f32::EPSILON);
+    assert!((compute_display_scale(1920, 1920) - 1.0).abs() < f32::EPSILON);
+    assert!((compute_display_scale(1920, 0) - 1.0).abs() < f32::EPSILON);
+    assert!((compute_display_scale(1280, 1920) - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn virtual_display_refresh_modes_advertise_60_and_120_and_validate_requested() {
+    assert_eq!(
+        privacy_and_virtual::virtual_display_refresh_modes(None),
+        vec![60.0, 120.0]
+    );
+    assert_eq!(
+        privacy_and_virtual::virtual_display_refresh_modes(Some(60.0)),
+        vec![60.0, 120.0]
+    );
+    assert_eq!(
+        privacy_and_virtual::virtual_display_refresh_modes(Some(120.0)),
+        vec![120.0, 60.0]
+    );
+    assert_eq!(
+        privacy_and_virtual::virtual_display_refresh_modes(Some(144.0)),
+        vec![144.0, 60.0]
+    );
+    assert_eq!(
+        privacy_and_virtual::virtual_display_refresh_modes(Some(0.0)),
+        vec![60.0, 120.0]
+    );
+    assert_eq!(
+        privacy_and_virtual::virtual_display_refresh_modes(Some(f64::NAN)),
+        vec![60.0, 120.0]
+    );
+    assert_eq!(
+        privacy_and_virtual::virtual_display_refresh_modes(Some(500.0)),
+        vec![60.0, 120.0]
+    );
+}
+
+#[test]
+fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
+    let mut pixels = [0u8, 0, 0, 0, 64, 128, 32, 128, 10, 20, 30, 255];
+    unpremultiply_bgra_in_place(&mut pixels);
+    assert_eq!(&pixels[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&pixels[4..8], &[128, 255, 64, 128]);
+    assert_eq!(&pixels[8..12], &[10, 20, 30, 255]);
+
+    assert_eq!(scale_hotspot_to_pixels(4.0, 24.0, 48), 8);
+    assert_eq!(scale_hotspot_to_pixels(-5.0, 24.0, 48), 0);
+    assert_eq!(scale_hotspot_to_pixels(99.0, 24.0, 48), 47);
+
+    let id1 = fnv1a_cursor_shape_id(2, 1, 0, 0, &[1, 2, 3, 255, 4, 5, 6, 255]);
+    let id2 = fnv1a_cursor_shape_id(2, 1, 1, 0, &[1, 2, 3, 255, 4, 5, 6, 255]);
+    assert_ne!(id1, 0);
+    assert_ne!(id1, id2);
+    assert_eq!(
+        id1,
+        fnv1a_cursor_shape_id(2, 1, 0, 0, &[1, 2, 3, 255, 4, 5, 6, 255])
+    );
+
+    if let Some(info) = poll_host_cursor_shape() {
+        if info.visible {
+            assert_ne!(info.shape_id, 0);
+            assert!(info.width > 0 && info.height > 0);
+            assert_eq!(
+                info.bgra.len(),
+                (info.width as usize) * (info.height as usize) * 4
+            );
+        } else {
+            assert_eq!(info.shape_id, 0);
+            assert!(info.bgra.is_empty());
+        }
+    }
+}

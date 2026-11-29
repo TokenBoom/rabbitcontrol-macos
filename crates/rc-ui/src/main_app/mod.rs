@@ -12,7 +12,10 @@ pub(crate) use poller::start_background_poller;
 pub(crate) use proxy_sync::{
     inject_client_supports_av1_if_missing, map_control_state_event,
     reconcile_standalone_controllers_on_tick, resolve_ended_terminal_outcome,
-    serialize_session_update_for_ui, CODE_SESSION_PREEMPTED, CODE_SIGNAL_TARGET_IN_SESSION,
+    CODE_SESSION_PREEMPTED, CODE_SIGNAL_TARGET_IN_SESSION,
+};
+pub(crate) use proxy_sync::{
+    local_client_supports_hardware_av1_decode, serialize_session_update_for_ui,
 };
 pub(crate) use startup_guard::handle_existing_gui_instance;
 #[cfg(test)]

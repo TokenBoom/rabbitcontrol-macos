@@ -533,3 +533,29 @@ fn sck_backend_last_dirty_rects_exposes_real_coords_and_clears_on_invalidation()
     let _ = backend.invalidate(InvalidationReason::AccessLost, "revoked");
     assert!(backend.last_dirty_rects().is_empty());
 }
+
+#[test]
+fn fallback_display_summary_prefers_explicit_display_id() {
+    let cfg = SckConfig {
+        display: 0,
+        display_id: Some(777),
+        resolution: Some(Resolution::new(1920, 1080)),
+        ..SckConfig::default()
+    };
+    let summary = fallback_display_summary_with(&cfg, None, None);
+    assert_eq!(summary.id, DisplayId(777));
+}
+
+#[test]
+fn pick_display_errors_when_explicit_display_id_is_missing() {
+    assert!(pick_display(&[], 0, None).is_none());
+    assert!(pick_display(&[], 0, Some(42)).is_none());
+
+    let ids = [100u32, 200u32, 300u32];
+    // 未指定 display_id 且 index=0：选主屏 200
+    assert_eq!(pick_display_index(&ids, 0, None, 200), Some(1));
+    // 指定存在的 display_id=300（即使 index=0）：精确选中 300
+    assert_eq!(pick_display_index(&ids, 0, Some(300), 200), Some(2));
+    // 指定不存在的 display_id=999：必须返回 None，绝不静默回退主屏 200
+    assert_eq!(pick_display_index(&ids, 0, Some(999), 200), None);
+}

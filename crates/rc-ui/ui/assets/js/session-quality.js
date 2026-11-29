@@ -647,6 +647,8 @@
             return;
           }
           if (group === 'bitrate') {
+            var prevPreset = state.currentBitratePreset || 'auto';
+            var prevAutoBps = state.lastAutoBitrateSentBps || 0;
             if (val === 'auto') {
               state.currentBitratePreset = 'auto';
               var autoBps =
@@ -659,34 +661,69 @@
                   : 14000000;
               if (IS_TAURI) {
                 state.lastAutoBitrateSentBps = autoBps;
-                if (typeof Bridge.saveStreamPrefs === 'function') {
-                  Bridge.saveStreamPrefs({
-                    bitratePreset: 'auto',
-                    bitrateBps: autoBps
-                  }).catch(function () {});
-                }
-                Bridge.sessionCommand({ type: 'set_bitrate', bps: autoBps }).catch(function () {
-                  if (state.lastAutoBitrateSentBps === autoBps) {
-                    state.lastAutoBitrateSentBps = 0;
+                var revertAuto = function (err) {
+                  if (state.currentBitratePreset === 'auto') {
+                    syncBitrateMenuUi(prevPreset);
                   }
-                });
-                toast('已切换码率：自动 (' + Math.round(autoBps / 1000000) + ' Mbps)');
+                  state.lastAutoBitrateSentBps = prevAutoBps;
+                  toast('切换码率失败：' + String(err || '未知错误'));
+                };
+                var opsAuto = [];
+                if (typeof Bridge.saveStreamPrefs === 'function') {
+                  opsAuto.push(
+                    Bridge.saveStreamPrefs({
+                      bitratePreset: 'auto',
+                      bitrateBps: autoBps
+                    })
+                  );
+                }
+                if (state.realSessionActive && state.sessionLifecycleState === 'active') {
+                  opsAuto.push(Bridge.sessionCommand({ type: 'set_bitrate', bps: autoBps }));
+                }
+                if (opsAuto.length > 0) {
+                  Promise.all(opsAuto)
+                    .then(function () {
+                      toast('已切换码率：自动 (' + Math.round(autoBps / 1000000) + ' Mbps)');
+                    })
+                    .catch(revertAuto);
+                } else {
+                  toast('已切换码率：自动 (' + Math.round(autoBps / 1000000) + ' Mbps)');
+                }
                 return;
               }
             } else if (BITRATE_BPS[val]) {
               state.currentBitratePreset = val;
               state.lastAutoBitrateSentBps = 0;
               if (IS_TAURI) {
+                var targetBps = BITRATE_BPS[val];
+                var revertFixed = function (err) {
+                  if (state.currentBitratePreset === val) {
+                    syncBitrateMenuUi(prevPreset);
+                  }
+                  state.lastAutoBitrateSentBps = prevAutoBps;
+                  toast('切换码率失败：' + String(err || '未知错误'));
+                };
+                var opsFixed = [];
                 if (typeof Bridge.saveStreamPrefs === 'function') {
-                  Bridge.saveStreamPrefs({
-                    bitratePreset: val,
-                    bitrateBps: BITRATE_BPS[val]
-                  }).catch(function () {});
+                  opsFixed.push(
+                    Bridge.saveStreamPrefs({
+                      bitratePreset: val,
+                      bitrateBps: targetBps
+                    })
+                  );
                 }
-                Bridge.sessionCommand({ type: 'set_bitrate', bps: BITRATE_BPS[val] }).catch(
-                  function () {}
-                );
-                toast('已切换码率');
+                if (state.realSessionActive && state.sessionLifecycleState === 'active') {
+                  opsFixed.push(Bridge.sessionCommand({ type: 'set_bitrate', bps: targetBps }));
+                }
+                if (opsFixed.length > 0) {
+                  Promise.all(opsFixed)
+                    .then(function () {
+                      toast('已切换码率');
+                    })
+                    .catch(revertFixed);
+                } else {
+                  toast('已切换码率');
+                }
                 return;
               }
             }

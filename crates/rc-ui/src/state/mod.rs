@@ -140,6 +140,8 @@ pub struct AppState {
     pub host_version: Mutex<Option<(u64, rc_ui::updater::RemoteHostVersion)>>,
     /// W3 终端密码登录钥匙串异步串行工作器。
     pub keychain: rc_ui::keychain::KeychainWorker,
+    /// 防系统休眠（caffeinate）进程句柄管理器。
+    pub keep_awake: rc_ui::power::KeepAwakeManager,
     /// 单调递增会话代际号分配器（从 1 开始）。
     next_session_id: AtomicU64,
     /// §6.0 mock 设备表（侧栏 3 台）。
@@ -184,6 +186,7 @@ impl Drop for AppState {
         {
             handle.stop();
         }
+        self.keep_awake.stop();
         if let Some(ref dir) = self.test_temp_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -286,6 +289,7 @@ impl AppState {
             self_update_cancel: Arc::new(AtomicBool::new(false)),
             host_version: Mutex::new(None),
             keychain: rc_ui::keychain::KeychainWorker::new(),
+            keep_awake: rc_ui::power::KeepAwakeManager::new(),
             next_session_id: AtomicU64::new(1),
             devices: default_mock_devices(),
             dropped_unmapped_keys: AtomicU64::new(0),

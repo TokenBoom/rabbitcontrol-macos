@@ -222,6 +222,7 @@ pub(crate) fn stop_host_service(state: &AppState, blocking: bool) -> HostStatusS
 /// 应用退出或主窗口销毁时幂等回收认证维护线程、被控端服务、局域网发现线程与信令服务器客户端。
 pub(crate) fn shutdown_host_and_lan(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state.keep_awake.stop();
     stop_shortcut_tap_runtime(&state);
     disconnect_active_session(app);
     window::close_all_child_windows(app);

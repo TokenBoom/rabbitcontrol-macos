@@ -209,37 +209,53 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                     active.set_terminal_cooldown(0, std::time::Instant::now());
                                     emit_active_state = true;
                                 }
-                                SessionUpdate::DisplayConfig { width, height, .. }
-                                    if width > 0 && height > 0 =>
-                                {
-                                    let prev_size = active.video_size;
-                                    active.set_video_size(width, height);
-                                    active.meta.width = width;
-                                    active.meta.height = height;
-                                    if let Some((pw, ph)) = prev_size {
-                                        if pw > 0 && ph > 0 {
-                                            let prev_ratio = f64::from(pw) / f64::from(ph);
-                                            let next_ratio = f64::from(width) / f64::from(height);
-                                            if (prev_ratio - next_ratio).abs() > 0.01 {
-                                                auto_fit_req = Some((width, height));
+                                ref dc @ SessionUpdate::DisplayConfig { width, height, .. } => {
+                                    active.last_display_config = Some(dc.clone());
+                                    if width > 0 && height > 0 {
+                                        let prev_size = active.video_size;
+                                        active.set_video_size(width, height);
+                                        active.meta.width = width;
+                                        active.meta.height = height;
+                                        if let Some((pw, ph)) = prev_size {
+                                            if pw > 0 && ph > 0 {
+                                                let prev_ratio = f64::from(pw) / f64::from(ph);
+                                                let next_ratio = f64::from(width) / f64::from(height);
+                                                if (prev_ratio - next_ratio).abs() > 0.01 {
+                                                    auto_fit_req = Some((width, height));
+                                                }
+                                            }
+                                        }
+                                        if let Some(stage_frame) = active.last_stage_frame {
+                                            let eff = active.effective_layer_frame(stage_frame);
+                                            let (eff_w, eff_h) = active.capped_stage_rect_size(eff);
+                                            if eff_w > 0 && eff_h > 0 {
+                                                active.handle.send(
+                                                    rc_ui::session_bridge::SessionCommand::StageRect {
+                                                        width: eff_w,
+                                                        height: eff_h,
+                                                    },
+                                                );
+                                            }
+                                            if let Some(lease) = active.layer_state.attached_lease() {
+                                                sync_layer_req = Some((sid, lease, eff));
                                             }
                                         }
                                     }
-                                    if let Some(stage_frame) = active.last_stage_frame {
-                                        let eff = active.effective_layer_frame(stage_frame);
-                                        let (eff_w, eff_h) = active.capped_stage_rect_size(eff);
-                                        if eff_w > 0 && eff_h > 0 {
-                                            active.handle.send(
-                                                rc_ui::session_bridge::SessionCommand::StageRect {
-                                                    width: eff_w,
-                                                    height: eff_h,
-                                                },
-                                            );
-                                        }
-                                        if let Some(lease) = active.layer_state.attached_lease() {
-                                            sync_layer_req = Some((sid, lease, eff));
-                                        }
-                                    }
+                                }
+                                ref upd_cache @ SessionUpdate::PrivacyState { .. } => {
+                                    active.last_privacy_state = Some(upd_cache.clone());
+                                }
+                                ref upd_cache @ SessionUpdate::HostMuteState { .. } => {
+                                    active.last_host_mute_state = Some(upd_cache.clone());
+                                }
+                                ref upd_cache @ SessionUpdate::MouseModeState { .. } => {
+                                    active.last_mouse_mode_state = Some(upd_cache.clone());
+                                }
+                                ref upd_cache @ SessionUpdate::DisplaysState { .. } => {
+                                    active.last_displays_state = Some(upd_cache.clone());
+                                }
+                                ref upd_cache @ SessionUpdate::CursorShapeState { .. } => {
+                                    active.cache_cursor_shape_state(upd_cache.clone());
                                 }
                                 SessionUpdate::Wallpaper { data_url } => {
                                     if !active.meta.device_key.is_empty() {
@@ -435,6 +451,7 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                     | SessionUpdate::HostMuteState { .. }
                                     | SessionUpdate::MouseModeState { .. }
                                     | SessionUpdate::DisplaysState { .. }
+                                    | SessionUpdate::CursorShapeState { .. }
                                     | SessionUpdate::VirtualDisplayError { .. }
                                     | SessionUpdate::HostVersion(_)
                                     | SessionUpdate::RemoteUpdateStatus(_)

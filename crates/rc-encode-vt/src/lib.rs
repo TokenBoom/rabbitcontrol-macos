@@ -152,6 +152,19 @@ pub(crate) struct ContentAdaptiveRateController {
     frames_since_decay: u32,
 }
 
+/// 帧级内容自适应码率规划结果（先规划再写 FFI，仅在 FFI 成功后由 [`ContentAdaptiveRateController::commit_frame_change`] 落盘）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameRatePlan {
+    pub(crate) next_bps: Option<u32>,
+    next_active_bps: u32,
+    next_last_frame_ts_us: Option<u32>,
+    next_low_demand_streak: u32,
+    next_low_demand_since_ts_us: Option<u32>,
+    next_last_decay_ts_us: Option<u32>,
+    next_frames_since_decay: u32,
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl ContentAdaptiveRateController {
     /// 连续低变动帧最小帧数防抖阈值。
@@ -209,6 +222,17 @@ impl ContentAdaptiveRateController {
         }
     }
 
+    /// 手动切档时立即重置低变动衰减状态并将 `ceiling_bps` / `active_bps` 同步拉至 `ceiling_bps`。
+    pub(crate) fn reset_manual_ceiling(&mut self, ceiling_bps: u32) {
+        let c = ceiling_bps.max(1);
+        self.ceiling_bps = c;
+        self.active_bps = c;
+        self.low_demand_streak = 0;
+        self.low_demand_since_ts_us = None;
+        self.last_decay_ts_us = None;
+        self.frames_since_decay = 0;
+    }
+
     /// 保证局部文本锐利度的最低码率底线（永不超过 `ceiling_bps`）。
     fn crisp_text_floor_bps(&self) -> u32 {
         let (per_pixel_num, per_pixel_den, min_bps, max_bps) = match self.codec {
@@ -228,6 +252,7 @@ impl ContentAdaptiveRateController {
     }
 
     /// 编码前评估本帧目标码率：仅当需要调整 VideoToolbox `AverageBitRate` 时返回 `Some(next_bps)`。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on_frame(
         &mut self,
         dirty: Option<rc_types::Rect>,
@@ -238,6 +263,7 @@ impl ContentAdaptiveRateController {
     }
 
     /// 异步流水线版：允许在仍有在途帧时推迟向下衰减、仅放行上升/IDR 即时攻击，确保状态与 VT 实际码率严格同步。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on_frame_with_decay(
         &mut self,
         dirty: Option<rc_types::Rect>,
@@ -245,12 +271,31 @@ impl ContentAdaptiveRateController {
         force_idr: bool,
         allow_decay: bool,
     ) -> Option<u32> {
+        let plan = self.plan_frame_change(dirty, frame_ts_us, force_idr, allow_decay);
+        self.commit_frame_change(plan, true);
+        plan.next_bps
+    }
+
+    /// 无副作用规划单帧内容自适应码率变更；需在 FFI 写入成功后再调用 [`Self::commit_frame_change`]。
+    pub(crate) fn plan_frame_change(
+        &self,
+        dirty: Option<rc_types::Rect>,
+        frame_ts_us: u32,
+        force_idr: bool,
+        allow_decay: bool,
+    ) -> FrameRatePlan {
         let prev_ts = self.last_frame_ts_us;
         let dt_us = prev_ts
             .map(|prev| frame_ts_us.wrapping_sub(prev))
             .unwrap_or(0);
         let ts_saturated = prev_ts == Some(u32::MAX) && frame_ts_us == u32::MAX;
-        self.last_frame_ts_us = Some(frame_ts_us);
+
+        let mut next_active_bps = self.active_bps;
+        let mut next_low_demand_streak = self.low_demand_streak;
+        let mut next_low_demand_since_ts_us = self.low_demand_since_ts_us;
+        let mut next_last_decay_ts_us = self.last_decay_ts_us;
+        let mut next_frames_since_decay = self.frames_since_decay;
+        let mut next_bps = None;
 
         // 无脏区信息时保守保持 100% ceiling（不误伤全帧压测/未知脏区场景）；
         // 显式零面积 Rect(0,0,0,0) 表示 SCK 上报零变动，映射为 0.0（绝不误判为 100% 满载）。
@@ -284,78 +329,93 @@ impl ContentAdaptiveRateController {
 
         // 1) 即时抬升（1 帧攻击）：大变动/IDR 立即恢复目标码率，避免任何模糊拖影。
         if force_idr || desired_bps > self.active_bps {
-            self.low_demand_streak = 0;
-            self.low_demand_since_ts_us = None;
-            self.frames_since_decay = 0;
+            next_low_demand_streak = 0;
+            next_low_demand_since_ts_us = None;
+            next_frames_since_decay = 0;
             if u64::from(desired_bps).saturating_mul(100)
                 >= u64::from(self.active_bps).saturating_mul(112)
                 || (desired_bps == self.ceiling_bps && self.active_bps < self.ceiling_bps)
             {
-                self.active_bps = desired_bps;
-                self.last_decay_ts_us = Some(frame_ts_us);
-                return Some(self.active_bps);
+                next_active_bps = desired_bps;
+                next_last_decay_ts_us = Some(frame_ts_us);
+                next_bps = Some(next_active_bps);
             }
-            return None;
+        } else if allow_decay {
+            // 2) 平滑衰减：连续低变动帧达标、持续时间 >= 600ms 且经过冷却窗口后温和回落。
+            if desired_bps < self.active_bps {
+                if next_low_demand_streak == 0 {
+                    next_low_demand_since_ts_us = Some(frame_ts_us);
+                }
+                next_low_demand_streak = next_low_demand_streak.saturating_add(1);
+                next_frames_since_decay = next_frames_since_decay.saturating_add(1);
+                let hold_ok = if ts_saturated {
+                    next_low_demand_streak >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
+                } else {
+                    next_low_demand_since_ts_us.map_or(true, |since| {
+                        frame_ts_us.wrapping_sub(since) >= Self::DECAY_HOLD_US
+                    })
+                };
+                let cooldown_ok = if ts_saturated {
+                    next_frames_since_decay >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
+                } else {
+                    next_last_decay_ts_us.map_or(true, |last| {
+                        frame_ts_us.wrapping_sub(last) >= Self::DECAY_COOLDOWN_US
+                    })
+                };
+                if next_low_demand_streak >= Self::DECAY_STREAK_MIN && hold_ok && cooldown_ok {
+                    // 每拍温和向 desired_bps 靠拢 max(25% 差值, 10% 当前码率)，差值不足 10% 时不再重复写属性，
+                    // 减少动态改码率触发频率与画质波动。
+                    let gap = self.active_bps.saturating_sub(desired_bps);
+                    let min_gap = ((u64::from(self.active_bps) * 10) / 100).max(1) as u32;
+                    if gap >= min_gap {
+                        let min_step = ((u64::from(self.active_bps) * 10) / 100).max(1);
+                        let step = ((u64::from(gap) * 25) / 100).max(min_step) as u32;
+                        let candidate = self.active_bps.saturating_sub(step).max(desired_bps);
+                        next_active_bps = candidate;
+                        next_last_decay_ts_us = Some(frame_ts_us);
+                        next_frames_since_decay = 0;
+                        next_bps = Some(next_active_bps);
+                    }
+                }
+            } else {
+                next_low_demand_streak = 0;
+                next_low_demand_since_ts_us = None;
+                next_frames_since_decay = 0;
+            }
         }
 
-        // 2) 平滑衰减：连续低变动帧达标、持续时间 >= 600ms 且经过冷却窗口后温和回落。
-        if !allow_decay {
-            return None;
+        FrameRatePlan {
+            next_bps,
+            next_active_bps,
+            next_last_frame_ts_us: Some(frame_ts_us),
+            next_low_demand_streak,
+            next_low_demand_since_ts_us,
+            next_last_decay_ts_us,
+            next_frames_since_decay,
         }
-        if desired_bps < self.active_bps {
-            if self.low_demand_streak == 0 {
-                self.low_demand_since_ts_us = Some(frame_ts_us);
-            }
-            self.low_demand_streak = self.low_demand_streak.saturating_add(1);
-            self.frames_since_decay = self.frames_since_decay.saturating_add(1);
-            if self.low_demand_streak < Self::DECAY_STREAK_MIN {
-                return None;
-            }
-            let hold_ok = if ts_saturated {
-                self.low_demand_streak >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
-            } else {
-                self.low_demand_since_ts_us.map_or(true, |since| {
-                    frame_ts_us.wrapping_sub(since) >= Self::DECAY_HOLD_US
-                })
-            };
-            if !hold_ok {
-                return None;
-            }
-            let cooldown_ok = if ts_saturated {
-                self.frames_since_decay >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
-            } else {
-                self.last_decay_ts_us.map_or(true, |last| {
-                    frame_ts_us.wrapping_sub(last) >= Self::DECAY_COOLDOWN_US
-                })
-            };
-            if !cooldown_ok {
-                return None;
-            }
-            // 每拍温和向 desired_bps 靠拢 max(25% 差值, 10% 当前码率)，差值不足 10% 时不再重复写属性，
-            // 减少动态改码率触发频率与画质波动。
-            let gap = self.active_bps.saturating_sub(desired_bps);
-            let min_gap = ((u64::from(self.active_bps) * 10) / 100).max(1) as u32;
-            if gap < min_gap {
-                return None;
-            }
-            let min_step = ((u64::from(self.active_bps) * 10) / 100).max(1);
-            let step = ((u64::from(gap) * 25) / 100).max(min_step) as u32;
-            let candidate = self.active_bps.saturating_sub(step).max(desired_bps);
-            self.active_bps = candidate;
-            self.last_decay_ts_us = Some(frame_ts_us);
-            self.frames_since_decay = 0;
-            return Some(self.active_bps);
-        } else {
-            self.low_demand_streak = 0;
-            self.low_demand_since_ts_us = None;
-            self.frames_since_decay = 0;
+    }
+
+    /// 按 FFI 结果提交规划：若 `next_bps` 存在但 FFI 写入失败（`applied == false`），
+    /// 保留原有 `active_bps` 与衰减计时器不变，仅推进 `last_frame_ts_us`，杜绝状态脱节。
+    pub(crate) fn commit_frame_change(&mut self, plan: FrameRatePlan, applied: bool) {
+        self.last_frame_ts_us = plan.next_last_frame_ts_us;
+        if applied || plan.next_bps.is_none() {
+            self.active_bps = plan.next_active_bps;
+            self.low_demand_streak = plan.next_low_demand_streak;
+            self.low_demand_since_ts_us = plan.next_low_demand_since_ts_us;
+            self.last_decay_ts_us = plan.next_last_decay_ts_us;
+            self.frames_since_decay = plan.next_frames_since_decay;
         }
-        None
     }
 
     #[cfg(test)]
     pub(crate) fn active_bps(&self) -> u32 {
         self.active_bps
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ceiling_bps(&self) -> u32 {
+        self.ceiling_bps
     }
 }
 
@@ -604,6 +664,30 @@ impl VtEncoder {
         }
         Ok(buffer)
     }
+
+    /// 先规划内容自适应码率变更，仅在 VideoToolbox `AverageBitRate` FFI 成功后再落盘控制器状态。
+    fn apply_content_adaptive_bitrate(
+        &mut self,
+        dirty: Option<rc_types::Rect>,
+        frame_ts_us: u32,
+        force_idr: bool,
+    ) {
+        let plan = self
+            .rate_ctrl
+            .plan_frame_change(dirty, frame_ts_us, force_idr, true);
+        let applied = if let Some(next_bps) = plan.next_bps {
+            match self.session.set_average_bitrate_only(next_bps) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("[rc-encode-vt] dynamic AverageBitRate({next_bps}) failed: {err}");
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        self.rate_ctrl.commit_frame_change(plan, applied);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -628,12 +712,7 @@ impl Encoder for VtEncoder {
         }
 
         let force = force_idr || self.idr_requested || self.first_frame_pending;
-        if let Some(next_bps) = self
-            .rate_ctrl
-            .on_frame(frame.dirty, frame.timestamp.0, force)
-        {
-            let _ = self.session.set_average_bitrate_only(next_bps);
-        }
+        self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force);
         let started = Instant::now();
         let output = match self.session.encode(
             frame.timestamp.0,
@@ -701,6 +780,20 @@ impl Encoder for VtEncoder {
         Ok(())
     }
 
+    fn set_bitrate_manual(&mut self, bps: u32) -> Result<()> {
+        if bps == 0 {
+            return Err(Error::InvalidConfig(
+                "rc-encode-vt: bitrate must be > 0".to_string(),
+            ));
+        }
+        self.session
+            .set_bitrate_with_ceiling(bps, bps)
+            .map_err(Error::Encoder)?;
+        self.cfg.bitrate_bps = bps;
+        self.rate_ctrl.reset_manual_ceiling(bps);
+        Ok(())
+    }
+
     fn request_idr(&mut self) {
         self.idr_requested = true;
     }
@@ -735,12 +828,7 @@ impl Encoder for VtEncoder {
         let force = force_idr || self.idr_requested || self.first_frame_pending;
         // 解除 `in_flight_count() == 0` 饥饿锁：2/3-deep 流水线稳态在途常非 0，
         // 若按在途为 0 门控会永久阻塞内容自适应码率衰减；由控制器自身 600ms hold + 500ms cooldown 节制写频率。
-        if let Some(next_bps) = self
-            .rate_ctrl
-            .on_frame(frame.dirty, frame.timestamp.0, force)
-        {
-            let _ = self.session.set_average_bitrate_only(next_bps);
-        }
+        self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force);
         self.session
             .submit_encode(
                 token,

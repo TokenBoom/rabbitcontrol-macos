@@ -35,7 +35,120 @@
       }
     });
 
-    /* ── 外设：鼠标模式 & 系统快捷键 & 快捷键例外弹窗 ─────────── */
+    /* ── 外设：鼠标模式 & 光标可见性（WindowServer CSS/DOM 硬件光标层）& 系统快捷键 ── */
+    var MAX_CURSOR_CACHE_ENTRIES = 64;
+    var cursorShapeCache = new Map();
+
+    function decodeBase64Bytes(b64) {
+      if (typeof atob !== 'function') return null;
+      try {
+        var bin = atob(b64);
+        var out = new Uint8ClampedArray(bin.length);
+        for (var i = 0; i < bin.length; i++) {
+          out[i] = bin.charCodeAt(i);
+        }
+        return out;
+      } catch (_err) {
+        return null;
+      }
+    }
+
+    function cacheCursorShapeIfReady(cs) {
+      if (!cs || !cs.hasCustomShape || !cs.shapeId) return;
+      if (typeof cs.rgbaB64 !== 'string' || !cs.rgbaB64 || !(cs.width > 0) || !(cs.height > 0)) {
+        return;
+      }
+      var w = Math.round(Number(cs.width));
+      var h = Math.round(Number(cs.height));
+      if (!(w > 0 && h > 0 && w <= 512 && h <= 512)) return;
+      var bytes = decodeBase64Bytes(cs.rgbaB64);
+      if (!bytes || bytes.length !== w * h * 4) return;
+
+      var srcCanvas = document.createElement('canvas');
+      srcCanvas.width = w;
+      srcCanvas.height = h;
+      var srcCtx = typeof srcCanvas.getContext === 'function' ? srcCanvas.getContext('2d') : null;
+      if (!srcCtx || typeof srcCtx.createImageData !== 'function') return;
+      var imgData = srcCtx.createImageData(w, h);
+      if (!imgData || !imgData.data) return;
+      if (typeof imgData.data.set === 'function') {
+        imgData.data.set(bytes);
+      } else {
+        for (var i = 0; i < bytes.length; i++) imgData.data[i] = bytes[i];
+      }
+      srcCtx.putImageData(imgData, 0, 0);
+
+      var outW = w;
+      var outH = h;
+      var outCanvas = srcCanvas;
+      if (w > 36 || h > 36) {
+        outW = Math.max(1, Math.round(w / 2));
+        outH = Math.max(1, Math.round(h / 2));
+        outCanvas = document.createElement('canvas');
+        outCanvas.width = outW;
+        outCanvas.height = outH;
+        var outCtx = typeof outCanvas.getContext === 'function' ? outCanvas.getContext('2d') : null;
+        if (!outCtx || typeof outCtx.drawImage !== 'function') return;
+        outCtx.drawImage(srcCanvas, 0, 0, outW, outH);
+      }
+
+      var chx = Math.max(0, Math.min(outW - 1, Math.round((Number(cs.hotspotX) || 0) * (outW / w))));
+      var chy = Math.max(0, Math.min(outH - 1, Math.round((Number(cs.hotspotY) || 0) * (outH / h))));
+      var dataUrl = typeof outCanvas.toDataURL === 'function' ? outCanvas.toDataURL('image/png') : '';
+      if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/') !== 0) return;
+
+      var key = String(cs.shapeId);
+      var cssVal = 'url("' + dataUrl + '") ' + chx + ' ' + chy + ', auto';
+      if (cursorShapeCache.has(key)) {
+        cursorShapeCache.delete(key);
+      }
+      while (cursorShapeCache.size >= MAX_CURSOR_CACHE_ENTRIES) {
+        var oldest = cursorShapeCache.keys().next().value;
+        if (oldest === undefined) break;
+        cursorShapeCache.delete(oldest);
+      }
+      cursorShapeCache.set(key, cssVal);
+    }
+
+    function clearCursorShapeCache() {
+      cursorShapeCache.clear();
+    }
+
+    function syncCursorVisibility() {
+      var mm = peripheralsState.mouseMode || 'smart';
+      var activeCtrl = Boolean(
+        state.realSessionActive && state.sessionLifecycleState === 'active' && !state.watchMode
+      );
+      var cs = state.cursorShapeState || { visible: true, hasCustomShape: false, shapeId: 0 };
+      var remoteCursor = mm === 'remote';
+      var hideDom = false;
+      var stageCursor = '';
+      if (remoteCursor) {
+        hideDom = true;
+      } else if (mm === 'smart' && activeCtrl) {
+        if (cs.visible === false) {
+          hideDom = true;
+        } else if (cs.hasCustomShape && cs.shapeId) {
+          var cachedCss = cursorShapeCache.get(String(cs.shapeId));
+          if (cachedCss) {
+            stageCursor = cachedCss;
+          }
+        }
+      }
+      if (dom.stage && dom.stage.style && dom.stage.style.cursor !== stageCursor) {
+        dom.stage.style.cursor = stageCursor;
+      }
+      dom.stage.classList.toggle('is-remote-cursor', remoteCursor);
+      dom.stage.classList.toggle('is-cursor-hidden', hideDom);
+      dom.stage.classList.toggle('is-smart-cursor', mm === 'smart');
+      dom.stage.classList.toggle('is-local-cursor', mm === 'local');
+    }
+
+    function onCursorShapeState(cs) {
+      cacheCursorShapeIfReady(cs);
+      syncCursorVisibility();
+    }
+
     function syncPeripheralsUi() {
       if (dom.optSendSysShortcutsBtn) {
         var on = Boolean(peripheralsState.sendSystemShortcuts);
@@ -58,11 +171,14 @@
           }
         );
       }
-      dom.stage.classList.toggle('is-remote-cursor', mm === 'remote');
+      syncCursorVisibility();
     }
 
-    function applyMouseMode(mode, persist, showToast) {
-      var prevMode = peripheralsState.mouseMode;
+    function applyMouseMode(mode, persist, showToast, rollbackOverride) {
+      var prevMode =
+        rollbackOverride && typeof rollbackOverride.mouseMode === 'string'
+          ? rollbackOverride.mouseMode
+          : peripheralsState.mouseMode;
       var norm = mode === 'remote' || mode === 'local' ? mode : 'smart';
       peripheralsState.mouseMode = norm;
       syncPeripheralsUi();
@@ -86,9 +202,22 @@
       }
     }
 
-    function applySystemShortcuts(enabled, exceptions, persist, showToast, customSuccessToast) {
-      var prevEnabled = peripheralsState.sendSystemShortcuts;
-      var prevExceptions = peripheralsState.shortcutExceptions.slice();
+    function applySystemShortcuts(
+      enabled,
+      exceptions,
+      persist,
+      showToast,
+      customSuccessToast,
+      rollbackOverride
+    ) {
+      var prevEnabled =
+        rollbackOverride && typeof rollbackOverride.sendSystemShortcuts === 'boolean'
+          ? rollbackOverride.sendSystemShortcuts
+          : peripheralsState.sendSystemShortcuts;
+      var prevExceptions =
+        rollbackOverride && Array.isArray(rollbackOverride.shortcutExceptions)
+          ? rollbackOverride.shortcutExceptions.slice()
+          : peripheralsState.shortcutExceptions.slice();
       peripheralsState.sendSystemShortcuts = Boolean(enabled);
       if (Array.isArray(exceptions)) {
         peripheralsState.shortcutExceptions = exceptions.slice();
@@ -767,6 +896,9 @@
       }
     });
 
+    ctx.fn.onCursorShapeState = onCursorShapeState;
+    ctx.fn.clearCursorShapeCache = clearCursorShapeCache;
+    ctx.fn.syncCursorVisibility = syncCursorVisibility;
     ctx.fn.syncPeripheralsUi = syncPeripheralsUi;
     ctx.fn.applyMouseMode = applyMouseMode;
     ctx.fn.applySystemShortcuts = applySystemShortcuts;

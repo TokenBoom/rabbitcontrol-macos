@@ -110,6 +110,18 @@ fn main() {
                 detected_proxy = true;
             }
             app.state::<AppState>().set_service_proxy(detected_proxy);
+            if !detected_proxy {
+                let awake_mode = app
+                    .state::<AppState>()
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keep_awake_mode
+                    .clone();
+                if let Err(err) = app.state::<AppState>().keep_awake.apply_mode(&awake_mode) {
+                    eprintln!("[rc-ui] 启动恢复防休眠状态失败（mode={awake_mode}）：{err}");
+                }
+            }
 
             #[cfg(target_os = "macos")]
             {

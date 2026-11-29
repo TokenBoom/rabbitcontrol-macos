@@ -30,17 +30,40 @@
         return;
       }
       state.initialSessionPrefsApplied = true;
+      var rb = state.startupAutoApplyRollbacks;
+      state.startupAutoApplyRollbacks = null;
       if (privacyState.mode && privacyState.mode !== 'off') {
-        ctx.fn.applyPrivacyMode(privacyState.mode, privacyState.preset, null, false, false);
+        ctx.fn.applyPrivacyMode(
+          privacyState.mode,
+          privacyState.preset,
+          null,
+          false,
+          false,
+          rb ? rb.privacy : null
+        );
       }
       if (hostAudioState.muted) {
-        ctx.fn.applyHostSystemMute(true, hostAudioState.restoreOnExit, false, false);
+        ctx.fn.applyHostSystemMute(
+          true,
+          hostAudioState.restoreOnExit,
+          false,
+          false,
+          null,
+          rb ? rb.hostAudio : null
+        );
       }
       if (peripheralsState.mouseMode && peripheralsState.mouseMode !== 'smart') {
-        ctx.fn.applyMouseMode(peripheralsState.mouseMode, false, false);
+        ctx.fn.applyMouseMode(peripheralsState.mouseMode, false, false, rb ? rb.mouse : null);
       }
       if (peripheralsState.sendSystemShortcuts) {
-        ctx.fn.applySystemShortcuts(true, peripheralsState.shortcutExceptions, false, false);
+        ctx.fn.applySystemShortcuts(
+          true,
+          peripheralsState.shortcutExceptions,
+          false,
+          false,
+          null,
+          rb ? rb.shortcuts : null
+        );
       }
     }
 
@@ -120,6 +143,23 @@
       state.hasDisplayConfig = false;
       state.pendingUserResTarget = null;
       state.pendingUserCodecTarget = null;
+      state.userPinnedCodec = null;
+      state.cursorShapeState = {
+        visible: true,
+        hasCustomShape: false,
+        shapeId: 0,
+        width: 0,
+        height: 0,
+        hotspotX: 0,
+        hotspotY: 0,
+        rgbaB64: null
+      };
+      if (typeof ctx.fn.clearCursorShapeCache === 'function') {
+        ctx.fn.clearCursorShapeCache();
+      }
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
+      }
       state.prevDisplayWidth = 0;
       state.prevDisplayHeight = 0;
       state.lastAutoBitrateSentBps = 0;
@@ -143,7 +183,7 @@
       ctx.fn.resetRemoteUpdateState(state.sessionSwitchingPending);
     }
 
-    function applyMediaStreamActive(data) {
+    function applyMediaStreamActive(data, isMediaResumed) {
       var backendStr = typeof data.backend === 'string' ? data.backend : '';
       state.hasHardwareVideo = backendStr.indexOf('metal') !== -1;
       ctx.fn.setHasVideo(state.hasHardwareVideo);
@@ -152,9 +192,12 @@
       var negW = Number(data.width);
       var negH = Number(data.height);
       var negFps = Number(data.fps);
-      if (isFinite(negW) && negW > 0) streamState.width = negW;
-      if (isFinite(negH) && negH > 0) streamState.height = negH;
-      if (isFinite(negFps) && negFps > 0) {
+      var allowDimsUpdate = !state.hasDisplayConfig || Boolean(isMediaResumed) || !(streamState.width > 0);
+      if (allowDimsUpdate) {
+        if (isFinite(negW) && negW > 0) streamState.width = negW;
+        if (isFinite(negH) && negH > 0) streamState.height = negH;
+      }
+      if (isFinite(negFps) && negFps > 0 && (!state.hasDisplayConfig || Boolean(isMediaResumed))) {
         streamState.fps = negFps;
         ctx.fn.syncFpsMenuUi(negFps);
       }
@@ -164,8 +207,15 @@
         streamState.presets = ctx.fn.buildFallbackPresets(streamState.width, streamState.height);
       }
       ctx.fn.renderAllResolutionLists();
-      if (dom.hudRows.length >= 8 && data.width && data.height) {
+      if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
+        dom.hudRows[7].textContent = ctx.fn.formatHudResolution(
+          streamState.width + 'x' + streamState.height
+        );
+      } else if (dom.hudRows.length >= 8 && data.width && data.height) {
         dom.hudRows[7].textContent = ctx.fn.formatHudResolution(data.width + 'x' + data.height);
+      }
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
       }
       applySavedSessionPrefsIfReady();
       ctx.fn.requestSessionDisplaysOnce();
@@ -300,6 +350,9 @@
       }
       state.sessionLifecycleState = 'active';
       state.realSessionActive = true;
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
+      }
       applySavedSessionPrefsIfReady();
       ctx.fn.maybeSyncAutoBitrate();
       ctx.fn.requestSessionDisplaysOnce();
@@ -359,6 +412,9 @@
         state.hasHardwareVideo = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        if (typeof ctx.fn.syncCursorVisibility === 'function') {
+          ctx.fn.syncCursorVisibility();
+        }
         ctx.fn.showStageOverlay(
           'ended',
           '接管当前设备',
@@ -408,6 +464,9 @@
       state.degradedVideoNotice = false;
       ctx.fn.setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
+      }
       if (isUserDisconnectReason(rawReason)) {
         state.sessionSwitchingPending = false;
         state.sessionSwitchAttempts = 0;
@@ -509,6 +568,9 @@
         state.hasHardwareVideo = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        if (typeof ctx.fn.syncCursorVisibility === 'function') {
+          ctx.fn.syncCursorVisibility();
+        }
         var attempt = Number(data.attempt) || 1;
         var maxAttempts = Number(data.max_attempts || data.maxAttempts) || 8;
         var recReason = data.reason ? String(data.reason) : '';
@@ -536,7 +598,7 @@
         state.seenAnyConnected = true;
         ctx.fn.stopLocalTicker();
         state.realSessionActive = true;
-        applyMediaStreamActive(data);
+        applyMediaStreamActive(data, true);
         return;
       }
       if (upd.kind === 'negotiated') {
@@ -564,7 +626,7 @@
           ? String(data.peer_cert_fingerprint)
           : '';
         ctx.fn.syncTransportUi(data.transport);
-        applyMediaStreamActive(data);
+        applyMediaStreamActive(data, false);
         return;
       }
       if (upd.kind === 'privacy_state') {
@@ -590,6 +652,29 @@
         if (typeof data.mode === 'string' && data.mode) {
           peripheralsState.mouseMode = data.mode;
           ctx.fn.syncPeripheralsUi();
+        }
+        return;
+      }
+      if (upd.kind === 'cursor_shape_state') {
+        state.cursorShapeState = {
+          visible: data.visible !== false,
+          hasCustomShape: Boolean(data.has_custom_shape || data.hasCustomShape),
+          shapeId: Number(data.shape_id || data.shapeId || 0),
+          width: Number(data.width || 0),
+          height: Number(data.height || 0),
+          hotspotX: Number(data.hotspot_x != null ? data.hotspot_x : data.hotspotX || 0),
+          hotspotY: Number(data.hotspot_y != null ? data.hotspot_y : data.hotspotY || 0),
+          rgbaB64:
+            typeof data.rgba_b64 === 'string'
+              ? data.rgba_b64
+              : typeof data.rgbaB64 === 'string'
+                ? data.rgbaB64
+                : null
+        };
+        if (typeof ctx.fn.onCursorShapeState === 'function') {
+          ctx.fn.onCursorShapeState(state.cursorShapeState);
+        } else if (typeof ctx.fn.syncCursorVisibility === 'function') {
+          ctx.fn.syncCursorVisibility();
         }
         return;
       }
@@ -749,6 +834,24 @@
             linkSecurityState.encryptConnection = prefs.defaultEncryptConnection;
             ctx.fn.syncLinkSecurityUi();
           }
+          state.startupAutoApplyRollbacks = {
+            privacy: {
+              mode: privacyState.mode,
+              preset: privacyState.preset,
+              customDataUrl: privacyState.customDataUrl
+            },
+            hostAudio: {
+              muted: hostAudioState.muted,
+              restoreOnExit: hostAudioState.restoreOnExit
+            },
+            mouse: {
+              mouseMode: peripheralsState.mouseMode
+            },
+            shortcuts: {
+              sendSystemShortcuts: peripheralsState.sendSystemShortcuts,
+              shortcutExceptions: peripheralsState.shortcutExceptions.slice()
+            }
+          };
           if (typeof prefs.privacyMode === 'string') {
             privacyState.mode = prefs.privacyMode;
           }
@@ -840,6 +943,17 @@
           linkSecurityState.transport = info.transport;
         }
         ctx.fn.syncLinkSecurityUi();
+        if (typeof info.watchOnly === 'boolean') {
+          ctx.fn.setWatchMode(info.watchOnly);
+        }
+        if (typeof info.audioEnabled === 'boolean') {
+          state.remoteAudioMuted = !info.audioEnabled;
+          ctx.fn.syncSecurityState();
+        }
+        if (typeof info.clipboardEnabled === 'boolean') {
+          state.clipboardEnabled = info.clipboardEnabled;
+          ctx.fn.syncClipboardMenuUi();
+        }
         if (info.toolPermissions) {
           ctx.fn.applyToolPermissionsData(info.toolPermissions);
         }

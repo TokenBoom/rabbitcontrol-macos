@@ -102,6 +102,9 @@
           }
         );
       }
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
+      }
     }
 
     function syncConnectionModeUi(mode) {
@@ -248,6 +251,7 @@
     }
 
     function applyHudVisibility(show, persist) {
+      var prevVisible = dom.hudEl ? !dom.hudEl.hidden : true;
       var visible = Boolean(show);
       if (dom.hudEl) {
         dom.hudEl.hidden = !visible;
@@ -258,7 +262,10 @@
         if (check) check.hidden = !visible;
       }
       if (persist && IS_TAURI && typeof Bridge.saveStreamPrefs === 'function') {
-        Bridge.saveStreamPrefs({ showHud: visible }).catch(function () {});
+        Bridge.saveStreamPrefs({ showHud: visible }).catch(function (err) {
+          applyHudVisibility(prevVisible, false);
+          toast('保存悬浮窗显示设置失败：' + String(err || '未知错误'));
+        });
       }
     }
 

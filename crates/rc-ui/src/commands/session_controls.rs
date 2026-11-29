@@ -102,6 +102,21 @@ pub fn save_privacy_custom_image(
     privacy_file_to_data_url(&filename).ok_or_else(|| "保存隐私屏保图片后读取失败".to_string())
 }
 
+/// 校验当前不存在处于活动态的观看模式会话；观看模式下禁止修改任何被控端设置。
+pub(crate) fn ensure_active_session_not_watch_only(
+    state: &AppState,
+    action_label: &str,
+) -> Result<(), String> {
+    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    if slot
+        .as_ref()
+        .is_some_and(|active| !active.disconnecting && active.watch_only)
+    {
+        return Err(format!("观看模式下不可修改被控端{action_label}"));
+    }
+    Ok(())
+}
+
 /// IPC 命令：设置当前远控会话的防窥模式并持久化偏好。
 #[tauri::command]
 pub fn set_session_privacy_mode(
@@ -113,6 +128,7 @@ pub fn set_session_privacy_mode(
 ) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
+    ensure_active_session_not_watch_only(&state, "防窥隐私设置")?;
     let norm_mode = match mode.trim() {
         "privacy" => "privacy",
         "black" => "black",
@@ -224,6 +240,7 @@ pub fn set_session_host_mute(
 ) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
+    ensure_active_session_not_watch_only(&state, "声音与静音设置")?;
     let eff_restore = restore_on_exit.unwrap_or_else(|| {
         state
             .prefs
@@ -404,6 +421,7 @@ pub fn set_session_peripherals(
 ) -> Result<AppPrefs, String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
+    ensure_active_session_not_watch_only(&state, "外设与快捷键设置")?;
     let do_persist = persist.unwrap_or(true);
     let (prev_prefs_snapshot, next_prefs) = if do_persist {
         let prefs_path = app_prefs::default_prefs_path();

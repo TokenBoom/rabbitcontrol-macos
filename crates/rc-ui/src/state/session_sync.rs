@@ -216,6 +216,10 @@ pub struct ActiveSessionInfo {
     pub peer_cert_fingerprint: Option<String>,
     /// 当前会话生效的工具通道权限（供主窗/会话窗/文件传输窗实时门控）。
     pub tool_permissions: ToolPermissionsSnapshot,
+    /// 当前会话远端音频接收开关（用于 S1 窗口重建或快照同步时保持静音态）。
+    pub audio_enabled: bool,
+    /// 当前会话双向剪贴板开关（用于 S1 窗口重建或快照同步）。
+    pub clipboard_enabled: bool,
 }
 
 impl ActiveSessionInfo {
@@ -242,6 +246,8 @@ impl ActiveSessionInfo {
             mtls_active: false,
             peer_cert_fingerprint: None,
             tool_permissions: meta.tool_permissions,
+            audio_enabled: meta.audio_enabled,
+            clipboard_enabled: meta.clipboard_enabled,
         }
     }
 
@@ -263,6 +269,8 @@ impl ActiveSessionInfo {
             mtls_active: false,
             peer_cert_fingerprint: None,
             tool_permissions: meta.tool_permissions,
+            audio_enabled: meta.audio_enabled,
+            clipboard_enabled: meta.clipboard_enabled,
         }
     }
 }
@@ -299,6 +307,20 @@ pub struct ActiveSession<H = SessionHandle> {
     pub terminal_auto_unlock_in_flight: bool,
     /// 单调递增终端解锁操作代际号：防止自动解锁异步读钥匙串间隙被手动提交或状态切换竞争复用。
     pub terminal_unlock_seq: u64,
+    /// 最近一次被控端显示器/编码能力配置（M1：供 S1 晚挂载重放，防快速局域网连接丢 HiDPI/HEVC/AV1 能力）。
+    pub last_display_config: Option<SessionUpdate>,
+    /// 最近一次被控端隐私遮罩状态（供 S1 晚挂载重放）。
+    pub last_privacy_state: Option<SessionUpdate>,
+    /// 最近一次被控端静音状态（供 S1 晚挂载重放）。
+    pub last_host_mute_state: Option<SessionUpdate>,
+    /// 最近一次被控端鼠标模式状态（供 S1 晚挂载重放）。
+    pub last_mouse_mode_state: Option<SessionUpdate>,
+    /// 最近一次被控端显示器列表（供 S1 晚挂载重放）。
+    pub last_displays_state: Option<SessionUpdate>,
+    /// 最近一次被控端光标形状/可见状态（供 S1 晚挂载重放）。
+    pub last_cursor_shape_state: Option<SessionUpdate>,
+    /// 按 `shape_id` 有界缓存最近 64 个光标 RGBA8 Base64 数据（供重复 `shape_id` 时重放 S1 快照）。
+    pub last_cursor_shape_rgba: Vec<(u64, String)>,
     /// 会话控制端元数据。
     pub meta: ActiveSessionMeta,
 }
@@ -322,6 +344,13 @@ impl<H> ActiveSession<H> {
             pending_terminal_remember: None,
             terminal_auto_unlock_in_flight: false,
             terminal_unlock_seq: 0,
+            last_display_config: None,
+            last_privacy_state: None,
+            last_host_mute_state: None,
+            last_mouse_mode_state: None,
+            last_displays_state: None,
+            last_cursor_shape_state: None,
+            last_cursor_shape_rgba: Vec::new(),
             meta: ActiveSessionMeta::default(),
         }
     }
@@ -365,6 +394,39 @@ impl<H> ActiveSession<H> {
         self.meta = meta;
     }
 
+    /// 缓存最新光标状态及 `shape_id -> rgba_b64` 像素（若重复复用同一 `shape_id` 而无新像素则自动补齐以供 S1 重放）。
+    pub fn cache_cursor_shape_state(&mut self, mut upd: SessionUpdate) {
+        if let SessionUpdate::CursorShapeState {
+            shape_id,
+            ref mut rgba_b64,
+            ..
+        } = upd
+        {
+            if shape_id != 0 {
+                if let Some(b64) = rgba_b64.as_ref() {
+                    if let Some(pos) = self
+                        .last_cursor_shape_rgba
+                        .iter()
+                        .position(|(id, _)| *id == shape_id)
+                    {
+                        self.last_cursor_shape_rgba.remove(pos);
+                    }
+                    if self.last_cursor_shape_rgba.len() >= 64 {
+                        self.last_cursor_shape_rgba.remove(0);
+                    }
+                    self.last_cursor_shape_rgba.push((shape_id, b64.clone()));
+                } else if let Some((_, cached)) = self
+                    .last_cursor_shape_rgba
+                    .iter()
+                    .find(|(id, _)| *id == shape_id)
+                {
+                    *rgba_b64 = Some(cached.clone());
+                }
+            }
+        }
+        self.last_cursor_shape_state = Some(upd);
+    }
+
     /// 导出前端展示所需的会话状态快照。
     pub fn info(&self) -> ActiveSessionInfo {
         if self.disconnecting {
@@ -386,6 +448,8 @@ impl<H> ActiveSession<H> {
             mtls_active: self.meta.mtls_active,
             peer_cert_fingerprint: self.meta.peer_cert_fingerprint.clone(),
             tool_permissions: self.meta.tool_permissions,
+            audio_enabled: self.meta.audio_enabled,
+            clipboard_enabled: self.meta.clipboard_enabled,
         }
     }
 
@@ -680,19 +744,38 @@ pub fn current_session_snapshot<H>(
         .map(|(_, upd)| upd.clone())
 }
 
-/// 在单次 `session -> last_session_update` 锁内原子读取当前活动会话的状态快照与缓存的被控端锁屏/挂起状态。
+/// `session_snapshot` 返回的辅助会话状态缓存（供 S1 晚挂载重放）。
+#[derive(Debug, Clone, Default)]
+pub struct CachedSessionAuxUpdates {
+    /// 最近一次屏幕锁定/挂起状态（仅当为锁定或挂起时有值）。
+    pub screen_state: Option<(bool, bool)>,
+    /// 最近一次被控端显示器/编码能力配置。
+    pub display_config: Option<SessionUpdate>,
+    /// 最近一次被控端隐私遮罩状态。
+    pub privacy_state: Option<SessionUpdate>,
+    /// 最近一次被控端静音状态。
+    pub host_mute_state: Option<SessionUpdate>,
+    /// 最近一次被控端鼠标模式状态。
+    pub mouse_mode_state: Option<SessionUpdate>,
+    /// 最近一次被控端显示器列表。
+    pub displays_state: Option<SessionUpdate>,
+    /// 最近一次被控端光标形状/可见状态。
+    pub cursor_shape_state: Option<SessionUpdate>,
+}
+
+/// 在单次 `session -> last_session_update` 锁内原子读取当前活动会话的状态快照与缓存辅助状态。
 ///
-/// 若当前无活动会话或会话已进入 `disconnecting`，返回 `(None, None)`，避免双锁竞态或向已断开会话重放陈旧状态。
-pub fn current_session_snapshot_and_screen_state<H>(
+/// 若当前无活动会话或会话已进入 `disconnecting`，返回 `(None, CachedSessionAuxUpdates::default())`。
+pub fn current_session_snapshot_and_aux<H>(
     session_slot: &Mutex<Option<ActiveSession<H>>>,
     snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
-) -> (Option<SessionUpdate>, Option<(bool, bool)>) {
+) -> (Option<SessionUpdate>, CachedSessionAuxUpdates) {
     let guard = session_slot.lock().unwrap_or_else(|e| e.into_inner());
     let Some(active) = guard.as_ref() else {
-        return (None, None);
+        return (None, CachedSessionAuxUpdates::default());
     };
     if active.disconnecting {
-        return (None, None);
+        return (None, CachedSessionAuxUpdates::default());
     }
     let snap = snapshot_slot
         .lock()
@@ -700,10 +783,30 @@ pub fn current_session_snapshot_and_screen_state<H>(
         .as_ref()
         .filter(|(snap_sid, _)| *snap_sid == active.id)
         .map(|(_, upd)| upd.clone());
-    let screen_state = active
-        .host_screen_state
-        .filter(|(locked, suspended)| *locked || *suspended);
-    (snap, screen_state)
+    let aux = CachedSessionAuxUpdates {
+        screen_state: active
+            .host_screen_state
+            .filter(|(locked, suspended)| *locked || *suspended),
+        display_config: active.last_display_config.clone(),
+        privacy_state: active.last_privacy_state.clone(),
+        host_mute_state: active.last_host_mute_state.clone(),
+        mouse_mode_state: active.last_mouse_mode_state.clone(),
+        displays_state: active.last_displays_state.clone(),
+        cursor_shape_state: active.last_cursor_shape_state.clone(),
+    };
+    (snap, aux)
+}
+
+/// 在单次 `session -> last_session_update` 锁内原子读取当前活动会话的状态快照与缓存的被控端锁屏/挂起状态。
+///
+/// 若当前无活动会话或会话已进入 `disconnecting`，返回 `(None, None)`，避免双锁竞态或向已断开会话重放陈旧状态。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn current_session_snapshot_and_screen_state<H>(
+    session_slot: &Mutex<Option<ActiveSession<H>>>,
+    snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
+) -> (Option<SessionUpdate>, Option<(bool, bool)>) {
+    let (snap, aux) = current_session_snapshot_and_aux(session_slot, snapshot_slot);
+    (snap, aux.screen_state)
 }
 
 /// 轮询器发射 `"session://update"` 与 W2/W3/W4 工具事件前复核代际号（U-H3 + H11）：

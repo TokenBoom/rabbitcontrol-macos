@@ -15,11 +15,16 @@
 // 见模块文档：本模块是 crate 内唯一允许 unsafe 的地方。
 #![allow(unsafe_code)]
 
+mod cursor_probe;
 mod dirty_rects;
 mod display_power;
 pub(crate) mod privacy_and_virtual;
 mod stream_handler;
 pub(crate) mod system_auth;
+
+pub(crate) use cursor_probe::poll_host_cursor_shape;
+#[cfg(test)]
+use cursor_probe::{fnv1a_cursor_shape_id, scale_hotspot_to_pixels, unpremultiply_bgra_in_place};
 
 #[cfg(test)]
 use dirty_rects::{
@@ -52,8 +57,6 @@ use stream_handler::{nserror_message, RcSckStreamHandler};
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -332,6 +335,15 @@ pub(crate) struct DisplaySnapshot {
     self_windows: Vec<Retained<SCWindow>>,
 }
 
+/// 按真实物理像素宽度与逻辑点宽度计算显示器缩放倍数（Retina 通常为 `2.0`，非 Retina 为 `1.0`）。
+pub(crate) fn compute_display_scale(backing_w: u32, logical_w: u32) -> f32 {
+    if logical_w > 0 && backing_w >= logical_w {
+        (backing_w as f32 / logical_w as f32).max(1.0)
+    } else {
+        1.0
+    }
+}
+
 /// 枚举所有可采集显示器（异步获取 `SCShareableContent`，坑 5）。
 pub(crate) fn enumerate_displays() -> Result<Vec<DisplaySnapshot>, String> {
     let content = fetch_shareable_content(Duration::from_secs(3))?;
@@ -374,20 +386,22 @@ pub(crate) fn enumerate_displays() -> Result<Vec<DisplaySnapshot>, String> {
         .map(|display| {
             // SAFETY: width/height/frame/displayID 均为纯 getter。
             unsafe {
-                let backing_w = display.width() as u32;
-                let backing_h = display.height() as u32;
+                let display_id = display.displayID();
                 let frame = display.frame();
-                // 逻辑宽度只用来推 scale（Retina 为 2.0）；请求的输出分辨率
-                // 由 sck.rs 按 backing/scale 下采样计算（M9）。
                 let logical_w = frame.size.width.round().max(1.0) as u32;
-                let scale = if logical_w > 0 {
-                    backing_w as f32 / logical_w as f32
-                } else {
-                    1.0
-                };
+                let logical_h = frame.size.height.round().max(1.0) as u32;
+                let fallback_backing = Resolution::new(
+                    (display.width() as u32).max(logical_w).max(2),
+                    (display.height() as u32).max(logical_h).max(2),
+                )
+                .to_even();
+                // `SCDisplay.width()/height()` 返回逻辑点尺寸而非物理像素，
+                // 必须通过 `CGDisplayCopyDisplayMode` 获取真实 backing 像素后再推导 scale（M8）。
+                let backing = display_backing_resolution(display_id).unwrap_or(fallback_backing);
+                let scale = compute_display_scale(backing.width, logical_w);
                 DisplaySnapshot {
-                    display_id: display.displayID(),
-                    backing: Resolution::new(backing_w, backing_h),
+                    display_id,
+                    backing,
                     scale,
                     display,
                     privacy_windows: privacy_windows.clone(),
@@ -501,23 +515,14 @@ fn make_configuration(
         config.setHeight(target.height as usize);
         config.setScalesToFit(true);
     }
-    // minimumFrameInterval：60Hz 带 10% vsync 抖动容差（15_000us），120Hz+ 用 kCMTimeZero
-    // 按显示器原生高刷率采集（见 minimum_frame_interval_us）；静止画面下回调仍不触发（契约 C1）。
+    // minimumFrameInterval：<120fps 保留 10% vsync 抖动容差，>=120fps 按 1_000_000 / fps
+    // 严格遵守目标高刷间隔（见 minimum_frame_interval_us）；静止画面下回调仍不触发（契约 C1）。
     let interval_us = minimum_frame_interval_us(fps);
-    let min_interval = if interval_us == 0 {
-        CMTime {
-            epoch: 0,
-            flags: CMTimeFlags::Valid,
-            value: 0,
-            timescale: 1,
-        }
-    } else {
-        CMTime {
-            epoch: 0,
-            flags: CMTimeFlags::Valid,
-            value: interval_us,
-            timescale: 1_000_000,
-        }
+    let min_interval = CMTime {
+        epoch: 0,
+        flags: CMTimeFlags::Valid,
+        value: interval_us,
+        timescale: 1_000_000,
     };
     // SAFETY: 纯属性 setter。
     unsafe { config.setMinimumFrameInterval(min_interval) };

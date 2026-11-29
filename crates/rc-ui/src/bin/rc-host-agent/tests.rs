@@ -196,6 +196,7 @@ fn start_signal_syncs_live_host_signal_client_on_start_replace_and_clear() {
         last_offline_disk_check: std::time::Instant::now(),
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
+        keep_awake: rc_ui::power::KeepAwakeManager::new(),
         signal_sync_log: Some(Arc::clone(&sync_log)),
     };
 
@@ -350,6 +351,7 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
         last_offline_disk_check: std::time::Instant::now(),
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
+        keep_awake: rc_ui::power::KeepAwakeManager::new(),
         signal_sync_log: None,
     };
 
@@ -541,6 +543,7 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
         last_offline_disk_check: std::time::Instant::now(),
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
+        keep_awake: rc_ui::power::KeepAwakeManager::new(),
         signal_sync_log: None,
     };
 

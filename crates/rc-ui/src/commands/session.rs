@@ -167,7 +167,7 @@ pub(crate) fn disconnect_active_session_with_lock(
         (slot.take(), should_lock, new_epoch)
     };
     if let Some(session) = old {
-        if should_lock {
+        if should_lock && !session.watch_only {
             session.handle.request_lock_on_disconnect();
         }
         let _ = session.handle.tools().detach_all_terminals();
@@ -784,6 +784,7 @@ pub async fn open_session(
         fps: req_fps,
         bitrate_bps: req_bitrate_bps,
         prefer_hardware: cfg.prefer_hardware,
+        prefer_hardware_decode: cfg.prefer_hardware,
         clipboard_enabled: cfg.clipboard_enabled,
         audio_enabled: if effective_headless {
             false

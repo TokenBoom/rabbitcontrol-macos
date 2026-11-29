@@ -91,10 +91,19 @@
       syncSecurityState();
     }
 
-    function applyPrivacyMode(mode, preset, customDataUrl, persist, showToast) {
-      var prevMode = privacyState.mode;
-      var prevPreset = privacyState.preset;
-      var prevCustom = privacyState.customDataUrl;
+    function applyPrivacyMode(mode, preset, customDataUrl, persist, showToast, rollbackOverride) {
+      var prevMode =
+        rollbackOverride && typeof rollbackOverride.mode === 'string'
+          ? rollbackOverride.mode
+          : privacyState.mode;
+      var prevPreset =
+        rollbackOverride && typeof rollbackOverride.preset === 'string'
+          ? rollbackOverride.preset
+          : privacyState.preset;
+      var prevCustom =
+        rollbackOverride && typeof rollbackOverride.customDataUrl === 'string'
+          ? rollbackOverride.customDataUrl
+          : privacyState.customDataUrl;
       var normMode = mode === 'privacy' || mode === 'black' ? mode : 'off';
       var effPreset = ns.normalizePrivacyPreset(preset || privacyState.preset || 'preset-1');
       privacyState.mode = normMode;
@@ -138,9 +147,22 @@
       }
     }
 
-    function applyHostSystemMute(muted, restoreOnExit, persist, showToast, customSuccessToast) {
-      var prevMuted = hostAudioState.muted;
-      var prevRestore = hostAudioState.restoreOnExit;
+    function applyHostSystemMute(
+      muted,
+      restoreOnExit,
+      persist,
+      showToast,
+      customSuccessToast,
+      rollbackOverride
+    ) {
+      var prevMuted =
+        rollbackOverride && typeof rollbackOverride.muted === 'boolean'
+          ? rollbackOverride.muted
+          : hostAudioState.muted;
+      var prevRestore =
+        rollbackOverride && typeof rollbackOverride.restoreOnExit === 'boolean'
+          ? rollbackOverride.restoreOnExit
+          : hostAudioState.restoreOnExit;
       hostAudioState.muted = Boolean(muted);
       if (typeof restoreOnExit === 'boolean') {
         hostAudioState.restoreOnExit = restoreOnExit;
@@ -277,13 +299,23 @@
     }
 
     function applyLockOnExit(enabled, persist, showToast) {
+      var prevChecked = dom.secLock ? Boolean(dom.secLock.checked) : false;
       var on = Boolean(enabled);
       if (dom.secLock) dom.secLock.checked = on;
       syncSecurityState();
       if (persist && IS_TAURI && typeof Bridge.saveStreamPrefs === 'function') {
-        Bridge.saveStreamPrefs({ lockOnExit: on }).catch(function () {});
-      }
-      if (showToast) {
+        Bridge.saveStreamPrefs({ lockOnExit: on })
+          .then(function () {
+            if (showToast) {
+              toast(on ? '已开启远程结束后被控端自动锁屏' : '已关闭远程结束后被控端自动锁屏');
+            }
+          })
+          .catch(function (err) {
+            if (dom.secLock) dom.secLock.checked = prevChecked;
+            syncSecurityState();
+            toast('保存自动锁屏设置失败：' + String(err || '未知错误'));
+          });
+      } else if (showToast) {
         toast(on ? '已开启远程结束后被控端自动锁屏' : '已关闭远程结束后被控端自动锁屏');
       }
     }
@@ -297,22 +329,38 @@
         toast('锁屏指令将在远控连接后生效');
         return false;
       }
-      Bridge.sessionCommand({ type: 'lock_remote_screen' }).catch(function () {});
-      toast('已发送锁屏指令至被控端');
+      Bridge.sessionCommand({ type: 'lock_remote_screen' })
+        .then(function () {
+          toast('已发送锁屏指令至被控端');
+        })
+        .catch(function (err) {
+          toast('发送锁屏指令失败：' + String(err || '未知错误'));
+        });
       return true;
     }
 
     function applyRemoteAudioMuted(muted, showToast) {
-      state.remoteAudioMuted = Boolean(muted);
+      var prevMuted = state.remoteAudioMuted;
+      var nextMuted = Boolean(muted);
+      state.remoteAudioMuted = nextMuted;
       syncSecurityState();
       if (IS_TAURI && typeof Bridge.sessionCommand === 'function') {
         Bridge.sessionCommand({
           type: 'set_audio_muted',
-          muted: state.remoteAudioMuted
-        }).catch(function () {});
-      }
-      if (showToast) {
-        toast(state.remoteAudioMuted ? '已暂停播放远端声音' : '已恢复播放远端声音');
+          muted: nextMuted
+        })
+          .then(function () {
+            if (showToast) {
+              toast(nextMuted ? '已暂停播放远端声音' : '已恢复播放远端声音');
+            }
+          })
+          .catch(function (err) {
+            state.remoteAudioMuted = prevMuted;
+            syncSecurityState();
+            toast('切换远端声音失败：' + String(err || '未知错误'));
+          });
+      } else if (showToast) {
+        toast(nextMuted ? '已暂停播放远端声音' : '已恢复播放远端声音');
       }
     }
 

@@ -401,16 +401,27 @@
           e.preventDefault();
           var action = item.getAttribute('data-action');
           if (action === 'clipboard') {
-            state.clipboardEnabled = !state.clipboardEnabled;
+            var prevClipboard = state.clipboardEnabled;
+            var nextClipboard = !prevClipboard;
+            state.clipboardEnabled = nextClipboard;
             ctx.fn.syncClipboardMenuUi();
+            closePopover();
             if (IS_TAURI) {
               Bridge.sessionCommand({
                 type: 'set_clipboard_enabled',
-                enabled: state.clipboardEnabled
-              }).catch(function () {});
+                enabled: nextClipboard
+              })
+                .then(function () {
+                  toast(nextClipboard ? '已开启剪贴板同步' : '已关闭剪贴板同步');
+                })
+                .catch(function (err) {
+                  state.clipboardEnabled = prevClipboard;
+                  ctx.fn.syncClipboardMenuUi();
+                  toast('切换剪贴板同步失败：' + String(err || '未知错误'));
+                });
+            } else {
+              toast(nextClipboard ? '已开启剪贴板同步' : '已关闭剪贴板同步');
             }
-            toast(state.clipboardEnabled ? '已开启剪贴板同步' : '已关闭剪贴板同步');
-            closePopover();
             return;
           }
           if (action === 'fullscreen') {

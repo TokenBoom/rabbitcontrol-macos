@@ -12,6 +12,7 @@ pub mod keychain;
 pub mod metal_attach;
 pub mod network_monitor;
 pub mod permissions;
+pub mod power;
 pub mod service_ipc;
 pub mod service_manager;
 pub mod status_bar;

@@ -158,6 +158,8 @@ pub(crate) struct CompressionSession {
     last_bitrate_bps: u32,
     /// 最近一次生效的硬峰值上限基准 `ceiling_bps`（`DataRateLimits` 始终锚定峰值天花板，不被内容自适应短时衰减收紧）。
     last_ceiling_bps: u32,
+    /// 最近一次生效的 `MinAllowedFrameQP` 档位（与 `last_ceiling_bps` 各自独立跟踪，避免某一项被拒绝导致状态错位）。
+    last_min_qp: i32,
     /// 非连续 `CMBlockBuffer` 时的可复用提取暂存区（常规连续缓冲走零拷贝切片）。
     extract_scratch: Vec<u8>,
 }

@@ -1,0 +1,255 @@
+//! macOS 系统鼠标光标可见性与形状探测（AppKit `NSCursor` + CoreGraphics）。
+//!
+//! 供智能鼠标模式（`"smart"`）低频轮询当前系统光标形状（箭头 / I-Beam / 手型 / 调整大小等），
+//! 经控制通道同步给远端 Metal 渲染器本地叠加，避免被控端录屏烧录光标。
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use objc2::encode::{Encoding, RefEncode};
+use objc2::msg_send;
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+use crate::HostCursorInfo;
+
+/// 不透明 CoreGraphics `CGImage` 标记类型，用于匹配 `-[NSImage CGImageForProposedRect:context:hints:]`
+/// 的 `^{CGImage=}` ObjC 运行时编码校验。
+#[repr(C)]
+struct CGImageOpaque {
+    _private: [u8; 0],
+}
+
+// SAFETY: `CGImageOpaque` 为零大小不透明结构体，指针编码精确对应 CoreGraphics `CGImageRef` (`^{CGImage=}`)。
+unsafe impl RefEncode for CGImageOpaque {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGImage", &[]));
+}
+
+/// `kCGImageAlphaPremultipliedFirst` (2) | `kCGBitmapByteOrder32Little` (2 << 12) = BGRA8 premultiplied.
+const BITMAP_INFO_BGRA8_PREMUL: u32 = 2 | (2 << 12);
+
+/// 光标位图宽高防御上限（与核心层 `MAX_CURSOR_DIM = 512` 对齐）。
+const MAX_CURSOR_DIM: usize = 512;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGCursorIsVisible() -> u8;
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGImageGetWidth(image: *const CGImageOpaque) -> usize;
+    fn CGImageGetHeight(image: *const CGImageOpaque) -> usize;
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *const c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *const CGImageOpaque);
+    fn CGContextRelease(ctx: *mut c_void);
+}
+
+struct ColorSpaceGuard(NonNull<c_void>);
+
+impl Drop for ColorSpaceGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` 由 `CGColorSpaceCreateDeviceRGB` 返回 +1 所有权引用，此处配对释放。
+        unsafe { CGColorSpaceRelease(self.0.as_ptr()) };
+    }
+}
+
+struct BitmapContextGuard(NonNull<c_void>);
+
+impl Drop for BitmapContextGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` 由 `CGBitmapContextCreate` 返回 +1 所有权引用，此处配对释放。
+        unsafe { CGContextRelease(self.0.as_ptr()) };
+    }
+}
+
+/// 将 CoreGraphics `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little` 预乘 BGRA8
+/// 原地还原为直通 alpha BGRA8（与 `rc-render-macos` Metal 光标着色器匹配）。
+pub(crate) fn unpremultiply_bgra_in_place(bgra: &mut [u8]) {
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a16 = u16::from(a);
+            let half = a16 / 2;
+            px[0] = ((u16::from(px[0]) * 255 + half) / a16).min(255) as u8;
+            px[1] = ((u16::from(px[1]) * 255 + half) / a16).min(255) as u8;
+            px[2] = ((u16::from(px[2]) * 255 + half) / a16).min(255) as u8;
+        }
+    }
+}
+
+/// 基于尺寸、热点与 BGRA 像素计算稳定的非零 64 位 FNV-1a 光标形状指纹。
+pub(crate) fn fnv1a_cursor_shape_id(
+    width: u32,
+    height: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    bgra: &[u8],
+) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    let mut hash = OFFSET_BASIS;
+    for byte in width
+        .to_le_bytes()
+        .into_iter()
+        .chain(height.to_le_bytes())
+        .chain(hotspot_x.to_le_bytes())
+        .chain(hotspot_y.to_le_bytes())
+        .chain(bgra.iter().copied())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// 将点坐标热点按 `NSImage` 点尺寸与实际 `CGImage` 像素尺寸比例换算并钳制到 `[0, dim - 1]`。
+pub(crate) fn scale_hotspot_to_pixels(hotspot_pt: f64, image_pt_dim: f64, pixel_dim: u32) -> i32 {
+    if pixel_dim == 0 {
+        return 0;
+    }
+    let scaled = if hotspot_pt.is_finite() && image_pt_dim.is_finite() && image_pt_dim > 0.0 {
+        (hotspot_pt * (f64::from(pixel_dim) / image_pt_dim)).round()
+    } else if hotspot_pt.is_finite() {
+        hotspot_pt.round()
+    } else {
+        0.0
+    };
+    let max_idx = (pixel_dim - 1) as i64;
+    (scaled as i64).clamp(0, max_idx) as i32
+}
+
+/// 探测当前 macOS 系统光标可见性与直通 BGRA8 像素形状快照。
+///
+/// - 光标隐藏时返回 `visible = false, shape_id = 0, bgra = []`；
+/// - 非图形桌面 / Headless 会话下若 `NSCursor` 不可用则返回 `None`。
+pub(crate) fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
+    // SAFETY: `CGCursorIsVisible` 为无参 CoreGraphics 只读查询函数。
+    let visible = unsafe { CGCursorIsVisible() != 0 };
+    if !visible {
+        return Some(HostCursorInfo {
+            visible: false,
+            shape_id: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bgra: Vec::new(),
+        });
+    }
+
+    objc2::rc::autoreleasepool(|_| {
+        let ns_cursor_cls = AnyClass::get(c"NSCursor")?;
+        // SAFETY: `currentSystemCursor` / `currentCursor` 为 `NSCursor` 类方法，
+        // 返回 autoreleased `NSCursor*`（或 null），存活于外层 `autoreleasepool`。
+        let cursor: *mut AnyObject = unsafe {
+            let sys: *mut AnyObject = msg_send![ns_cursor_cls, currentSystemCursor];
+            if sys.is_null() {
+                msg_send![ns_cursor_cls, currentCursor]
+            } else {
+                sys
+            }
+        };
+        if cursor.is_null() {
+            return None;
+        }
+
+        // SAFETY: `cursor` 非空且为有效的 `NSCursor*`；`image` / `hotSpot` 为标准只读属性。
+        let (image, hot_spot): (*mut AnyObject, CGPoint) =
+            unsafe { (msg_send![cursor, image], msg_send![cursor, hotSpot]) };
+        if image.is_null() {
+            return None;
+        }
+
+        // SAFETY: `image` 非空且为有效的 `NSImage*`。
+        let img_size: CGSize = unsafe { msg_send![image, size] };
+        if !img_size.width.is_finite()
+            || !img_size.height.is_finite()
+            || img_size.width <= 0.0
+            || img_size.height <= 0.0
+        {
+            return None;
+        }
+
+        let mut proposed_rect = CGRect::new(CGPoint::new(0.0, 0.0), img_size);
+        // SAFETY: `proposed_rect` 为栈上有效 `CGRect`，`context`/`hints` 允许传 null，
+        // 返回非保留的 `CGImageRef`（在当前 `autoreleasepool` 与 `image` 存活期内有效）。
+        let cg_image: *const CGImageOpaque = unsafe {
+            msg_send![
+                image,
+                CGImageForProposedRect: std::ptr::addr_of_mut!(proposed_rect),
+                context: std::ptr::null_mut::<AnyObject>(),
+                hints: std::ptr::null::<AnyObject>()
+            ]
+        };
+        if cg_image.is_null() {
+            return None;
+        }
+
+        // SAFETY: `cg_image` 非空且指向有效的 `CGImageRef`。
+        let (w_usize, h_usize) = unsafe { (CGImageGetWidth(cg_image), CGImageGetHeight(cg_image)) };
+        if w_usize == 0 || h_usize == 0 || w_usize > MAX_CURSOR_DIM || h_usize > MAX_CURSOR_DIM {
+            return None;
+        }
+        let width = w_usize as u32;
+        let height = h_usize as u32;
+        let bytes_per_row = w_usize.checked_mul(4)?;
+        let total_bytes = bytes_per_row.checked_mul(h_usize)?;
+        let mut bgra = vec![0u8; total_bytes];
+
+        // SAFETY: `CGColorSpaceCreateDeviceRGB` 无参构造，返回 +1 所有权交由 `ColorSpaceGuard`。
+        let color_space = ColorSpaceGuard(NonNull::new(unsafe { CGColorSpaceCreateDeviceRGB() })?);
+        // SAFETY: `bgra` 缓冲区长度 `total_bytes == bytes_per_row * h_usize` 且在 `ctx` 生命周期内固定不变，
+        // `color_space` 为有效的设备 RGB 色彩空间，`BITMAP_INFO_BGRA8_PREMUL` 为 CoreGraphics 支持的 32 位 BGRA 布局。
+        let ctx_ptr = unsafe {
+            CGBitmapContextCreate(
+                bgra.as_mut_ptr().cast::<c_void>(),
+                w_usize,
+                h_usize,
+                8,
+                bytes_per_row,
+                color_space.0.as_ptr(),
+                BITMAP_INFO_BGRA8_PREMUL,
+            )
+        };
+        let ctx = BitmapContextGuard(NonNull::new(ctx_ptr)?);
+        let draw_rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width as f64, height as f64),
+        );
+        // SAFETY: `ctx` 与 `cg_image` 均有效，`draw_rect` 为有限宽高矩形。
+        unsafe { CGContextDrawImage(ctx.0.as_ptr(), draw_rect, cg_image) };
+        drop(ctx);
+        drop(color_space);
+
+        unpremultiply_bgra_in_place(&mut bgra);
+        let hotspot_x = scale_hotspot_to_pixels(hot_spot.x, img_size.width, width);
+        let hotspot_y = scale_hotspot_to_pixels(hot_spot.y, img_size.height, height);
+        let shape_id = fnv1a_cursor_shape_id(width, height, hotspot_x, hotspot_y, &bgra);
+
+        Some(HostCursorInfo {
+            visible: true,
+            shape_id,
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            bgra,
+        })
+    })
+}

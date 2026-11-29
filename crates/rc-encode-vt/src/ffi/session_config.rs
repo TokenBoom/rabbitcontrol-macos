@@ -89,7 +89,7 @@ pub(crate) struct SessionParams {
     pub fps: u32,
     /// 0 = 无限 GOP（不自动插关键帧，按需 IDR）。
     pub gop_len: u32,
-    /// 预设映射：Preset::Fastest / Fast → true（速度优先）。
+    /// 预设微调：由 `speed_over_quality_for` 按编解码器与 [`rc_encode::Preset`] 映射得到。
     pub speed_over_quality: bool,
 }
 
@@ -117,24 +117,37 @@ pub(crate) fn use_low_latency_rate_control(width: u32, height: u32, fps: u32) ->
 /// VideoToolbox 感知质量提示默认值（Optional / best-effort，范围 `0.0..=1.0`）。
 const DEFAULT_VT_QUALITY: f64 = 0.70;
 
-/// 常规/自动码率上限阈值（40 Mbps）：在此以内启用 QP=24 感知底线，
-/// 杜绝 VideoToolbox ABR 在平移/桌面场景下把码率挥霍在人眼不可分辨的 QP 8–16 噪声上；
-/// 用户主动拉高至 60/100/150 Mbps 超高档位时放宽至 QP=18 保留近无损余量。
-pub(crate) const HIGH_BITRATE_QP_FLOOR_THRESHOLD_BPS: u32 = 40_000_000;
-/// 默认/常规码率档位下启用的感知 QP 下限（兼顾清晰 Retina 文本与低带宽）。
-pub(crate) const DEFAULT_MIN_ALLOWED_FRAME_QP: i32 = 24;
-/// 用户选择 `> 40 Mbps`（60M/100M/150M）超高码率档位时的近无损 QP 下限。
-pub(crate) const ULTRA_BITRATE_MIN_ALLOWED_FRAME_QP: i32 = 18;
+/// 5 档 `MinAllowedFrameQP` 感知底线阈值（对应 4M / 8M / 14M / 30M / 60M+ 档位），
+/// 防止 VideoToolbox ABR 在不同带宽档位下将码率挥霍在人眼不可分辨的极低 QP 噪声上，同时保留超高档近无损余量。
+pub(crate) const QP_TIER_4M_MAX_BPS: u32 = 5_000_000;
+pub(crate) const QP_TIER_8M_MAX_BPS: u32 = 10_000_000;
+pub(crate) const QP_TIER_14M_MAX_BPS: u32 = 24_000_000;
+pub(crate) const QP_TIER_30M_MAX_BPS: u32 = 40_000_000;
+pub(crate) const QP_TIER_4M: i32 = 30;
+pub(crate) const QP_TIER_8M: i32 = 27;
+pub(crate) const QP_TIER_14M: i32 = 24;
+pub(crate) const QP_TIER_30M: i32 = 21;
+pub(crate) const QP_TIER_ULTRA: i32 = 16;
 /// `kVTQPModulationLevel_Disable`（VideoToolbox `VTCompressionProperties.h`，macOS 15.0+）。
 pub(crate) const VT_QP_MODULATION_LEVEL_DISABLE: i32 = 0;
 
-/// 按码率上限选择 VideoToolbox `MinAllowedFrameQP` 感知底线（`<= 40M` 启用 `QP=24` 控带宽，
-/// `> 40M` 超高档放宽至 `QP=18`；`Preset::HighQuality` 仅在隔离基准 `<= 40M` 对照时同步受此底线约束）。
+/// 按码率上限选择 5 档 VideoToolbox `MinAllowedFrameQP` 感知底线：
+/// - `<= 5M` (4M): `30`
+/// - `<= 10M` (8M): `27`
+/// - `<= 24M` (14M / auto): `24`
+/// - `<= 40M` (30M): `21`
+/// - `> 40M` (60M / 100M / 150M): `16`
 pub(crate) const fn min_allowed_frame_qp_for_ceiling(ceiling_bps: u32) -> i32 {
-    if ceiling_bps > HIGH_BITRATE_QP_FLOOR_THRESHOLD_BPS {
-        ULTRA_BITRATE_MIN_ALLOWED_FRAME_QP
+    if ceiling_bps <= QP_TIER_4M_MAX_BPS {
+        QP_TIER_4M
+    } else if ceiling_bps <= QP_TIER_8M_MAX_BPS {
+        QP_TIER_8M
+    } else if ceiling_bps <= QP_TIER_14M_MAX_BPS {
+        QP_TIER_14M
+    } else if ceiling_bps <= QP_TIER_30M_MAX_BPS {
+        QP_TIER_30M
     } else {
-        DEFAULT_MIN_ALLOWED_FRAME_QP
+        QP_TIER_ULTRA
     }
 }
 
@@ -291,6 +304,7 @@ impl CompressionSession {
             is_hevc,
             last_bitrate_bps: params.bitrate_bps,
             last_ceiling_bps: params.bitrate_bps,
+            last_min_qp: min_allowed_frame_qp_for_ceiling(params.bitrate_bps),
             extract_scratch: Vec::new(),
         };
 
@@ -348,8 +362,20 @@ impl CompressionSession {
             CFNumber::new_i64(params.bitrate_bps as i64),
             "",
         )?;
-        s.try_set_data_rate_limits(params.bitrate_bps);
-        let _ = s.try_set_min_allowed_frame_qp(params.bitrate_bps);
+        if let Err(status) = s.try_set_data_rate_limits(params.bitrate_bps) {
+            eprintln!(
+                "[rc-encode-vt] DataRateLimits({}) init rejected: OSStatus {status}",
+                params.bitrate_bps
+            );
+        }
+        if let Some(status) = s.try_set_min_allowed_frame_qp(params.bitrate_bps) {
+            if status != 0 && status != K_VT_PROPERTY_NOT_SUPPORTED_ERR {
+                eprintln!(
+                    "[rc-encode-vt] MinAllowedFrameQP({}) init rejected: OSStatus {status}",
+                    min_allowed_frame_qp_for_ceiling(params.bitrate_bps)
+                );
+            }
+        }
         if !low_latency_rc {
             // macOS 15+ 默认启用 SpatialAdaptiveQPLevel=Default 帧级空间 QP 预分析，
             // 在 3024×1964@120 HEVC 下会把单帧编码 P50 拖到 ~25ms；关闭后降至 ~13ms (-47%) 且画质基本持平。
@@ -387,10 +413,25 @@ impl CompressionSession {
         let _ = s.set_value_status(VtKey::TransferFunction, tf709);
         let _ = s.set_value_status(VtKey::YCbCrMatrix, ym709);
 
-        // 预设微调（速度优先）：不是延迟红线（RealTime 已经保证延迟），
-        // 个别编码器可能不支持（头文件标注 Optional），失败容忍。
-        if params.speed_over_quality {
-            let _ = s.set_boolean(VtKey::PrioritizeEncodingSpeedOverQuality, true, "");
+        // 预设微调（速度 vs 画质倾向）：不是延迟红线（RealTime 已经保证延迟），
+        // 显式写入 true 或 false，避免 `!speed_over_quality` 时依赖 VT 默认值。
+        match s.set_value_status(
+            VtKey::PrioritizeEncodingSpeedOverQuality,
+            CFBoolean::new(params.speed_over_quality),
+        ) {
+            Ok(0) | Ok(K_VT_PROPERTY_NOT_SUPPORTED_ERR) => {}
+            Ok(status) => {
+                eprintln!(
+                    "[rc-encode-vt] PrioritizeEncodingSpeedOverQuality={} failed: OSStatus {status}",
+                    params.speed_over_quality
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[rc-encode-vt] PrioritizeEncodingSpeedOverQuality={} key error: {err}",
+                    params.speed_over_quality
+                );
+            }
         }
         // 显式关闭编码器省电优化，避免长时间 120fps 运行触发 Apple 媒体引擎节能降频（Optional，失败容忍）。
         let _ = s.set_boolean(VtKey::MaximizePowerEfficiency, false, "");
@@ -447,8 +488,11 @@ impl CompressionSession {
     }
 
     /// 尽力设置 1 秒硬峰值码率上限（`1.35× ceiling_bps`），严格低于核心层 Pacer `2.0×` 排空速率，
-    /// 抑制瞬时码率暴冲导致队列积压（Optional，不支持时静默忽略）。
-    fn try_set_data_rate_limits(&mut self, bps: u32) {
+    /// 抑制瞬时码率暴冲导致队列积压：
+    /// - `Ok(true)`: 设置成功 (`OSStatus == 0`)；
+    /// - `Ok(false)`: 当前编码器不支持该属性 (`kVTPropertyNotSupportedErr = -12900`)；
+    /// - `Err(status)`: 构造失败或编码器拒绝该值（非 `-12900`）。
+    fn try_set_data_rate_limits(&mut self, bps: u32) -> Result<bool, OSStatus> {
         let peak_bytes_per_sec = data_rate_limits_bytes_per_sec(bps);
         let bytes_num = CFNumber::new_i64(peak_bytes_per_sec);
         let duration_num = CFNumber::new_f64(1.0);
@@ -465,9 +509,43 @@ impl CompressionSession {
                 &kCFTypeArrayCallBacks,
             )
         }) else {
-            return;
+            return Err(-1);
         };
-        let _ = self.set_value_status(VtKey::DataRateLimits, &*arr);
+        match self.set_value_status(VtKey::DataRateLimits, &*arr) {
+            Ok(0) => Ok(true),
+            Ok(K_VT_PROPERTY_NOT_SUPPORTED_ERR) => Ok(false),
+            Ok(status) => Err(status),
+            Err(_) => Err(-1),
+        }
+    }
+
+    fn apply_data_rate_limits(&mut self, ceiling_bps: u32) -> bool {
+        match self.try_set_data_rate_limits(ceiling_bps) {
+            Ok(_) => true,
+            Err(status) => {
+                eprintln!(
+                    "[rc-encode-vt] DataRateLimits({ceiling_bps}) rejected: OSStatus {status}"
+                );
+                false
+            }
+        }
+    }
+
+    fn apply_min_allowed_frame_qp_if_changed(&mut self, ceiling_bps: u32) {
+        let target_qp = min_allowed_frame_qp_for_ceiling(ceiling_bps);
+        if target_qp == self.last_min_qp {
+            return;
+        }
+        match self.try_set_min_allowed_frame_qp(ceiling_bps) {
+            None | Some(0) | Some(K_VT_PROPERTY_NOT_SUPPORTED_ERR) => {
+                self.last_min_qp = target_qp;
+            }
+            Some(status) => {
+                eprintln!(
+                    "[rc-encode-vt] MinAllowedFrameQP({target_qp}) rejected: OSStatus {status}"
+                );
+            }
+        }
     }
 
     /// 尽力设置 `MinAllowedFrameQP`（Optional，不支持或旧系统缺失符号时返回 `None`/非 0 状态码）。
@@ -549,35 +627,35 @@ impl CompressionSession {
     /// 升天花板时先放宽 `DataRateLimits` 再抬高 `AverageBitRate`，降天花板时先降 `AverageBitRate` 再收紧
     /// `DataRateLimits`，避免出现瞬态 `AverageBitRate > DataRateLimits` 倒挂；
     /// 当仅 `avg_bps` 低于 `ceiling_bps`（内容自适应降载）时，`DataRateLimits` 仍锚定 `ceiling_bps`。
+    /// `last_ceiling_bps` / `last_min_qp` 仅在 FFI 实际接受（或编码器明确不支持 `-12900`）时更新，
+    /// 拒绝时保留旧值并记录日志，杜绝状态脱节。
     pub(crate) fn set_bitrate_with_ceiling(
         &mut self,
         avg_bps: u32,
         ceiling_bps: u32,
     ) -> Result<(), String> {
         if ceiling_bps > self.last_ceiling_bps {
-            self.try_set_data_rate_limits(ceiling_bps);
+            if self.apply_data_rate_limits(ceiling_bps) {
+                self.last_ceiling_bps = ceiling_bps;
+            }
             self.set_number(
                 VtKey::AverageBitRate,
                 CFNumber::new_i64(avg_bps as i64),
                 " (set_bitrate)",
             )?;
+            self.last_bitrate_bps = avg_bps;
         } else {
             self.set_number(
                 VtKey::AverageBitRate,
                 CFNumber::new_i64(avg_bps as i64),
                 " (set_bitrate)",
             )?;
-            if ceiling_bps != self.last_ceiling_bps {
-                self.try_set_data_rate_limits(ceiling_bps);
+            self.last_bitrate_bps = avg_bps;
+            if ceiling_bps != self.last_ceiling_bps && self.apply_data_rate_limits(ceiling_bps) {
+                self.last_ceiling_bps = ceiling_bps;
             }
         }
-        if min_allowed_frame_qp_for_ceiling(ceiling_bps)
-            != min_allowed_frame_qp_for_ceiling(self.last_ceiling_bps)
-        {
-            let _ = self.try_set_min_allowed_frame_qp(ceiling_bps);
-        }
-        self.last_bitrate_bps = avg_bps;
-        self.last_ceiling_bps = ceiling_bps;
+        self.apply_min_allowed_frame_qp_if_changed(ceiling_bps);
         Ok(())
     }
 }

@@ -305,6 +305,14 @@ impl Renderer for MetalRenderer {
         // 本地叠加，光标位置滞后为 0。
         self.state.cursor = CursorState { pos, visible };
     }
+
+    fn set_cursor_shape(&mut self, shape: &CursorShape) -> Result<()> {
+        MetalRenderer::set_cursor_shape(self, shape)
+    }
+
+    fn set_cursor_compositing(&mut self, on: bool) {
+        MetalRenderer::set_cursor_compositing(self, on);
+    }
 }
 
 impl MetalRenderer {
@@ -537,6 +545,21 @@ mod tests {
         // 注：非法形状在 CursorShape::new 构造期即被拒（无非法实例可造，
         // 见 rc-render cursor::tests::shape_validation_rejects_invalid）；
         // 渲染器侧的 validate() 调用是防御性的第二道闸。
+
+        // 通过 `dyn Renderer` trait 对象调用必须同样生效（`session_bridge` 经 `Box<dyn Renderer>` 下发）。
+        let hand = solid_shape(3, 8, 8, (1, 1), [0, 255, 0, 255]);
+        {
+            let trait_obj: &mut dyn Renderer = &mut r;
+            trait_obj
+                .set_cursor_shape(&hand)
+                .expect("dyn Renderer::set_cursor_shape 必须上传新形状");
+            trait_obj.set_cursor_compositing(false);
+        }
+        assert_eq!(r.cursor_shape_id(), Some(3));
+        assert_eq!(r.cursor_shape_uploads(), 3);
+        assert!(!r.cursor_compositing_enabled());
+        (&mut r as &mut dyn Renderer).set_cursor_compositing(true);
+        assert!(r.cursor_compositing_enabled());
     }
 
     /// D7 真实混合（GPU 像素级证明）：黑底视频帧 + 白色不透明光标 →

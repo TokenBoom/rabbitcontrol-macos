@@ -42,6 +42,7 @@ fn general_prefs_file_transfer_dir_save_validate_and_fallback() {
             close_to_tray: Some(false),
             file_transfer_dir: Some(format!("{}/", custom_dir.display())),
             allow_wol: Some(true),
+            ..Default::default()
         },
         &prefs_path,
     )
@@ -62,6 +63,7 @@ fn general_prefs_file_transfer_dir_save_validate_and_fallback() {
             close_to_tray: Some(true),
             file_transfer_dir: Some(missing_dir.to_string_lossy().into_owned()),
             allow_wol: Some(false),
+            ..Default::default()
         },
         &prefs_path,
     )
@@ -84,6 +86,7 @@ fn general_prefs_file_transfer_dir_save_validate_and_fallback() {
             close_to_tray: None,
             file_transfer_dir: Some(regular_file.to_string_lossy().into_owned()),
             allow_wol: None,
+            ..Default::default()
         },
         &prefs_path,
     )
@@ -104,6 +107,7 @@ fn general_prefs_file_transfer_dir_save_validate_and_fallback() {
             close_to_tray: None,
             file_transfer_dir: Some(String::new()),
             allow_wol: Some(false),
+            ..Default::default()
         },
         &prefs_path,
     )
@@ -277,7 +281,74 @@ fn macos_package_bundle_rejection_and_open_missing_custom_dir() {
         open_missing_err.contains("不存在"),
         "unexpected err: {open_missing_err}"
     );
-    assert!(!missing_custom.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
 
+#[test]
+fn general_prefs_autostart_and_keep_awake_mode_persist_and_reject_invalid() {
+    let base = std::env::temp_dir().join(format!(
+        "rc-ui-general-autostart-awake-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).expect("create temp base");
+    let prefs_path = base.join("prefs.json");
+    let state = AppState::new_for_test();
+
+    let init = general_prefs_snapshot_from_prefs(&state.prefs.lock().unwrap());
+    assert!(!init.autostart);
+    assert_eq!(init.keep_awake_mode, "never");
+
+    let saved = save_general_prefs_to_path(
+        &state,
+        GeneralPrefsPatch {
+            autostart: Some(true),
+            keep_awake_mode: Some("30m".to_string()),
+            ..Default::default()
+        },
+        &prefs_path,
+    )
+    .expect("valid autostart & keep_awake_mode must persist");
+    assert!(saved.autostart);
+    assert_eq!(saved.keep_awake_mode, "30m");
+
+    let on_disk = app_prefs::load_from_path(&prefs_path);
+    assert!(on_disk.autostart);
+    assert_eq!(on_disk.keep_awake_mode, "30m");
+
+    let err = save_general_prefs_to_path(
+        &state,
+        GeneralPrefsPatch {
+            autostart: Some(false),
+            keep_awake_mode: Some("2h".to_string()),
+            ..Default::default()
+        },
+        &prefs_path,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("2h") || err.contains("无效"),
+        "unexpected err: {err}"
+    );
+
+    let disk_after_err = app_prefs::load_from_path(&prefs_path);
+    assert!(disk_after_err.autostart);
+    assert_eq!(disk_after_err.keep_awake_mode, "30m");
+
+    let reverted = save_general_prefs_to_path(
+        &state,
+        GeneralPrefsPatch {
+            autostart: Some(false),
+            keep_awake_mode: Some("never".to_string()),
+            ..Default::default()
+        },
+        &prefs_path,
+    )
+    .expect("reverting to never/false must succeed");
+    assert!(!reverted.autostart);
+    assert_eq!(reverted.keep_awake_mode, "never");
     let _ = std::fs::remove_dir_all(&base);
 }

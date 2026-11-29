@@ -265,7 +265,7 @@ impl SckBackend {
         .map_err(unknown_capture_error)?;
 
         self.display = DisplaySummary {
-            id: DisplayId(self.config.display),
+            id: DisplayId(snapshot.display_id),
             resolution: target,
             scale: snapshot.scale,
         };
@@ -605,7 +605,7 @@ fn fallback_display_summary_with(
         .filter(|s| s.is_finite() && *s >= 1.0)
         .unwrap_or(1.0);
     DisplaySummary {
-        id: DisplayId(config.display),
+        id: DisplayId(config.display_id.unwrap_or(config.display)),
         resolution,
         scale,
     }
@@ -620,29 +620,40 @@ fn fallback_display_summary(config: &SckConfig) -> DisplaySummary {
     )
 }
 
-/// 按配置挑选显示器：优先精确匹配 `display_id`，其次 `index == 0` 匹配主显示器，否则取第 `index` 个。
+/// 按配置在显示器 ID 列表中挑选目标索引：
+/// - 指定 `display_id` 时严格精确匹配（未找到返回 `None`，绝不静默回退主屏）；
+/// - 否则 `index == 0` 优先匹配 `main_id`（不存在时取 `0`），其余取 `index`。
+fn pick_display_index(
+    display_ids: &[u32],
+    index: u32,
+    display_id: Option<u32>,
+    main_id: u32,
+) -> Option<usize> {
+    if display_ids.is_empty() {
+        return None;
+    }
+    if let Some(target_id) = display_id {
+        return display_ids.iter().position(|&id| id == target_id);
+    }
+    if index == 0 {
+        display_ids.iter().position(|&id| id == main_id).or(Some(0))
+    } else {
+        (index as usize)
+            .lt(&display_ids.len())
+            .then_some(index as usize)
+    }
+}
+
+/// 按配置挑选显示器：若指定 `display_id` 则严格精确匹配（未找到返回 `None`，绝不静默回退主屏）；
+/// 否则 `index == 0` 匹配主显示器，其余取第 `index` 个。
 fn pick_display(
     displays: &[ffi::DisplaySnapshot],
     index: u32,
     display_id: Option<u32>,
 ) -> Option<&ffi::DisplaySnapshot> {
-    if displays.is_empty() {
-        return None;
-    }
-    if let Some(target_id) = display_id {
-        if let Some(found) = displays.iter().find(|d| d.display_id == target_id) {
-            return Some(found);
-        }
-    }
-    if index == 0 {
-        let main_id = ffi::main_display_id();
-        displays
-            .iter()
-            .find(|d| d.display_id == main_id)
-            .or_else(|| displays.first())
-    } else {
-        displays.get(index as usize)
-    }
+    let ids: Vec<u32> = displays.iter().map(|d| d.display_id).collect();
+    let idx = pick_display_index(&ids, index, display_id, ffi::main_display_id())?;
+    displays.get(idx)
 }
 
 /// M9：计算 SCK 输出分辨率 —— 物理分辨率按 scale 下采样到逻辑分辨率，

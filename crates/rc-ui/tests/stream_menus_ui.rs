@@ -56,9 +56,27 @@ fn stream_menus_html_css_js_contracts_hold() {
         "id=\"screen-main-res-list\"",
         "id=\"screen-res-list\"",
         "id=\"screen-more-menu\"",
+        "data-value=\"4m\"",
     ] {
         assert!(html.contains(id), "session.html 缺少 {id}");
     }
+    assert!(html.contains("流畅 4M"), "session.html 缺少 流畅 4M 文案");
+    assert!(
+        css.contains(".sn-stage.is-cursor-hidden"),
+        "session.css 缺少 .sn-stage.is-cursor-hidden 样式"
+    );
+    let settings_html =
+        std::fs::read_to_string(ui.join("settings.html")).expect("读取 settings.html");
+    assert!(
+        !settings_html.contains("opt-drag-send") && !settings_html.contains("rc.settings.v1"),
+        "settings.html 不得残留伪开关 opt-drag-send 或 rc.settings.v1 localStorage"
+    );
+    let overlay_js =
+        std::fs::read_to_string(ui.join("assets/js/overlay.js")).expect("读取 overlay.js");
+    assert!(
+        !overlay_js.contains("data-rc-power") && !overlay_js.contains("openConfirm"),
+        "overlay.js 不得残留伪重启/关机开关"
+    );
 
     assert!(
         css.contains(".sn-submenu--fps-more"),
@@ -288,6 +306,8 @@ const sandbox = {
     addEventListener: (t, fn) => (docListeners[t] ||= []).push(fn),
   },
   URLSearchParams,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  Uint8ClampedArray,
   console,
 };
 sandbox.window.window = sandbox.window;
@@ -552,7 +572,7 @@ screenResAdvisoryHintEl.hidden = true;
 
 const qualityEl = reg("quality-menu", "section", "sn-popover sn-submenu");
 qualityEl.hidden = true;
-for (const brVal of ["auto", "150m", "100m", "60m", "30m", "14m", "8m"]) {
+for (const brVal of ["auto", "150m", "100m", "60m", "30m", "14m", "8m", "4m"]) {
   const b = reg(null, "button", "sn-submenu__item", {
     "data-group": "bitrate",
     "data-value": brVal,
@@ -640,6 +660,8 @@ const sandbox = {
     addEventListener: () => {},
   },
   URLSearchParams,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  Uint8ClampedArray,
   console,
 };
 sandbox.window.window = sandbox.window;
@@ -874,10 +896,13 @@ for (const s of sessionScripts) {
   });
   assert.strictEqual(toastEl.textContent, "当前分辨率：1512×982（物理输出 3024×1964）");
 
-  // 7) 切到固定档 14m 后再切回 auto，应即时按当前流尺寸计算并保存 bitrateBps=36000000
+  // 7) 切到固定档 4m / 14m 后再切回 auto，应即时按当前流尺寸计算并保存 bitrateBps=36000000
   const brOpts = qualityEl.querySelectorAll('.sn-submenu__item[data-group="bitrate"]');
   const autoBrOpt = brOpts.find((el) => el.getAttribute("data-value") === "auto");
+  const m4BrOpt = brOpts.find((el) => el.getAttribute("data-value") === "4m");
   const m14BrOpt = brOpts.find((el) => el.getAttribute("data-value") === "14m");
+  m4BrOpt.dispatchEvent({ type: "click" });
+  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 4000000);
   m14BrOpt.dispatchEvent({ type: "click" });
   assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 14000000);
   autoBrOpt.dispatchEvent({ type: "click" });
@@ -938,6 +963,287 @@ for (const s of sessionScripts) {
     assert!(
         out.status.success(),
         "Node HiDPI/AutoBitrate DOM 行为测试失败:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn three_mode_cursor_visibility_and_startup_rollback_in_node_dom_harness() {
+    let ui = ui_dir();
+    let script = r#"
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const uiDir = process.env.RC_UI_DIR;
+const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
+const scriptMatches = [...html.matchAll(/<script\s+src="([^"]+)"><\/script>/g)];
+const sessionScripts = scriptMatches
+  .map((m) => m[1])
+  .filter((rel) => !rel.endsWith("/bridge.js") && rel !== "assets/js/bridge.js")
+  .map((rel) => ({ rel, code: fs.readFileSync(path.join(uiDir, rel), "utf8") }));
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach((c) => this.set.add(c)); }
+  remove(...cs) { cs.forEach((c) => this.set.delete(c)); }
+  toggle(c, f) {
+    if (f === undefined) {
+      if (this.set.has(c)) { this.set.delete(c); return false; }
+      this.set.add(c); return true;
+    }
+    if (f) this.set.add(c); else this.set.delete(c);
+    return Boolean(f);
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class MockEl {
+  constructor(tag = "div", id = null) {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.attrs = {};
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.checked = false;
+    this.value = "off";
+    this.textContent = "";
+    this.style = {};
+    this.listeners = {};
+    this.classList = new MockClassList(this);
+  }
+  set className(v) {
+    this.classList.set = new Set(String(v || "").split(/\s+/).filter(Boolean));
+  }
+  get className() { return [...this.classList.set].join(" "); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  addEventListener(t, cb) { (this.listeners[t] = this.listeners[t] || []).push(cb); }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel === "[data-mouse-mode]" && ch.getAttribute("data-mouse-mode") != null) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector() { return null; }
+  closest() { return null; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 720 }; }
+  getContext(kind) {
+    if (this.tagName !== "CANVAS" || kind !== "2d") return null;
+    const canvas = this;
+    return {
+      createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+      putImageData(img) { canvas._img = img; },
+      drawImage() {},
+    };
+  }
+  toDataURL(mime) {
+    return `data:${mime};base64,MOCK_${this.width}x${this.height}`;
+  }
+}
+
+const byId = new Map();
+function reg(id, tag = "div") {
+  const el = new MockEl(tag, id);
+  if (id) byId.set(id, el);
+  return el;
+}
+
+const winEl = reg("session-window");
+const stageEl = reg("session-stage");
+const toastEl = reg("sn-toast");
+const hudEl = reg("session-hud");
+for (let i = 0; i < 8; i++) hudEl.appendChild(reg(null, "span"));
+const secPrivacy = reg("sec-privacy", "select");
+secPrivacy.value = "off";
+const secMute = reg("sec-mute", "input");
+const secLock = reg("sec-lock", "input");
+const mouseModeMenu = reg("mouse-mode-menu", "section");
+for (const m of ["smart", "remote", "local"]) {
+  const b = reg(null, "button");
+  b.setAttribute("data-mouse-mode", m);
+  mouseModeMenu.appendChild(b);
+}
+const menuMouseModeVal = reg("menu-mouse-mode-val", "span");
+
+let sessionUpdateCb = null;
+const sandbox = {
+  window: {
+    location: { search: "", hash: "" },
+    addEventListener: () => {},
+    getComputedStyle: () => ({ lineHeight: "20px" }),
+    setTimeout, clearTimeout,
+    setInterval: () => 1, clearInterval: () => {},
+    RCBridge: {
+      isTauri: true,
+      onSessionUpdate: (cb) => { sessionUpdateCb = cb; return Promise.resolve(); },
+      sessionSnapshot: () => Promise.resolve(null),
+      getAppPrefs: () => Promise.resolve({
+        privacyMode: "black",
+        hostMuteOnConnect: true,
+        mouseMode: "local",
+        bitratePreset: "4m",
+        bitrateBps: 4000000,
+        fps: 60
+      }),
+      setSessionPrivacyMode: () => Promise.reject("观看模式下不可修改被控端防窥隐私设置"),
+      setSessionHostMute: () => Promise.reject("观看模式下不可修改被控端声音与静音设置"),
+      setSessionPeripherals: () => Promise.reject("观看模式下不可修改被控端外设与快捷键设置"),
+      saveStreamPrefs: () => Promise.resolve({}),
+      sessionCommand: () => Promise.resolve(),
+      stageRect: () => Promise.resolve(),
+      listSessionDisplays: () => Promise.resolve(),
+      sendInputEvent: () => Promise.resolve(),
+    },
+  },
+  document: {
+    readyState: "complete",
+    body: reg("body"),
+    title: "",
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    createElement: (tag) => new MockEl(tag),
+    createElementNS: (_ns, tag) => new MockEl(tag),
+    addEventListener: () => {},
+  },
+  URLSearchParams,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  Uint8ClampedArray,
+  console,
+};
+sandbox.window.window = sandbox.window;
+const vmCtx = vm.createContext(sandbox);
+for (const s of sessionScripts) {
+  vm.runInContext(s.code, vmCtx, { filename: s.rel });
+}
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 1) M4: 启动自动应用失败时，必须回滚到 pre-prefs 默认值 ("off" / false / "smart")
+  sessionUpdateCb({ kind: "negotiated", data: { width: 1920, height: 1080, fps: 60, watch_only: false } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.strictEqual(secPrivacy.value, "off", "M4 rollback must reset privacy select to off");
+  assert.strictEqual(secMute.checked, false, "M4 rollback must reset host mute to false");
+  assert.strictEqual(menuMouseModeVal.textContent, "智能鼠标", "M4 rollback must reset mouseMode to smart");
+
+  // 2) 智能鼠标 + CursorShapeState：WindowServer CSS/DOM 硬件光标路径（含 Retina 2x 缩放与 shapeId 缓存复用）
+  assert(!stageEl.classList.contains("is-cursor-hidden"), "smart with no custom shape keeps local DOM fallback visible");
+  assert.strictEqual(stageEl.style.cursor || "", "");
+  const rgba64 = Buffer.alloc(64 * 64 * 4, 255).toString("base64");
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 101,
+      width: 64,
+      height: 64,
+      hotspot_x: 16,
+      hotspot_y: 12,
+      rgba_b64: rgba64,
+    },
+  });
+  assert(!stageEl.classList.contains("is-cursor-hidden"), "smart + visible custom shape uses CSS cursor without hiding stage");
+  assert.strictEqual(
+    stageEl.style.cursor,
+    'url("data:image/png;base64,MOCK_32x32") 8 6, auto',
+    "Retina 64x64 cursor downscales to 32x32 CSS cursor with scaled hotspot"
+  );
+
+  // 2b) 切到另一个 shape_id 后再切回 101（rgba_b64 = null）应命中前端缓存
+  const rgba24 = Buffer.alloc(24 * 24 * 4, 200).toString("base64");
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 102,
+      width: 24,
+      height: 24,
+      hotspot_x: 4,
+      hotspot_y: 5,
+      rgba_b64: rgba24,
+    },
+  });
+  assert.strictEqual(stageEl.style.cursor, 'url("data:image/png;base64,MOCK_24x24") 4 5, auto');
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 101,
+      width: 64,
+      height: 64,
+      hotspot_x: 16,
+      hotspot_y: 12,
+      rgba_b64: null,
+    },
+  });
+  assert.strictEqual(
+    stageEl.style.cursor,
+    'url("data:image/png;base64,MOCK_32x32") 8 6, auto',
+    "repeat shape_id with rgba_b64=null must hit CSS cursor cache"
+  );
+
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: false, has_custom_shape: false, shape_id: 0, width: 0, height: 0, hotspot_x: 0, hotspot_y: 0, rgba_b64: null },
+  });
+  assert(stageEl.classList.contains("is-cursor-hidden"), "smart + visible=false hides DOM cursor");
+  assert.strictEqual(stageEl.style.cursor, "");
+
+  // 3) 观看模式下 smart 不隐藏本地 DOM 光标，也不套用自定义 CSS 光标
+  sessionUpdateCb({ kind: "negotiated", data: { width: 1920, height: 1080, fps: 60, watch_only: true } });
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: true, has_custom_shape: true, shape_id: 101, width: 64, height: 64, hotspot_x: 16, hotspot_y: 12, rgba_b64: null },
+  });
+  assert(!stageEl.classList.contains("is-cursor-hidden"), "watch_only must keep local DOM cursor visible in smart mode");
+  assert.strictEqual(stageEl.style.cursor, "");
+
+  // 4) 使用主控端鼠标 (local) 即使远端 visible=false 也绝不隐藏本地 DOM 光标
+  sessionUpdateCb({ kind: "negotiated", data: { width: 1920, height: 1080, fps: 60, watch_only: false } });
+  sessionUpdateCb({ kind: "mouse_mode_state", data: { mode: "local" } });
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: false, has_custom_shape: true, shape_id: 101, width: 64, height: 64, hotspot_x: 16, hotspot_y: 12, rgba_b64: null },
+  });
+  assert(!stageEl.classList.contains("is-cursor-hidden"), "local mode never hides local DOM cursor");
+  assert(stageEl.classList.contains("is-local-cursor"));
+  assert.strictEqual(stageEl.style.cursor, "");
+
+  // 5) 使用被控端鼠标 (remote) 隐藏本地 DOM 光标
+  sessionUpdateCb({ kind: "mouse_mode_state", data: { mode: "remote" } });
+  assert(stageEl.classList.contains("is-remote-cursor") && stageEl.classList.contains("is-cursor-hidden"));
+  assert.strictEqual(stageEl.style.cursor, "");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .env("RC_UI_DIR", &ui)
+        .output()
+        .expect("执行 node 校验脚本失败（需安装 Node.js）");
+    assert!(
+        out.status.success(),
+        "Node 3-mode cursor & M4 rollback DOM 测试失败:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

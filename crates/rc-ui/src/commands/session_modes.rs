@@ -322,6 +322,7 @@ pub async fn set_session_connection_mode(
         fps: meta.fps,
         bitrate_bps: meta.bitrate_bps,
         prefer_hardware: meta.prefer_hardware,
+        prefer_hardware_decode: meta.prefer_hardware,
         clipboard_enabled: meta.clipboard_enabled,
         audio_enabled: if meta.tools_only {
             false
@@ -579,6 +580,7 @@ pub async fn set_session_mtls_mode(
         fps: meta.fps,
         bitrate_bps: meta.bitrate_bps,
         prefer_hardware: meta.prefer_hardware,
+        prefer_hardware_decode: meta.prefer_hardware,
         clipboard_enabled: meta.clipboard_enabled,
         audio_enabled: if meta.tools_only {
             false
@@ -611,22 +613,20 @@ pub async fn set_session_mtls_mode(
 /// 1) 当前代次正在自动重连 → `SessionUpdate::Reconnecting`；
 /// 2) 当前代次正在信令/安全协商 → `SessionUpdate::Connecting`；
 /// 3) 当前代次存在不可恢复终态错误 → `SessionUpdate::Ended { recoverable: false }`。
-pub(crate) fn resolve_session_snapshot(
+pub(crate) fn resolve_session_snapshot_with_aux(
     state: &AppState,
-) -> (Option<SessionUpdate>, Option<(bool, bool)>) {
-    let (snap, cached_screen_state) = state::current_session_snapshot_and_screen_state(
-        &state.session,
-        &state.last_session_update,
-    );
+) -> (Option<SessionUpdate>, state::CachedSessionAuxUpdates) {
+    let (snap, aux) =
+        state::current_session_snapshot_and_aux(&state.session, &state.last_session_update);
     if snap.is_some() {
-        return (snap, cached_screen_state);
+        return (snap, aux);
     }
     let has_live_session = {
         let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().is_some_and(|a| !a.disconnecting)
     };
     if has_live_session {
-        return (None, cached_screen_state);
+        return (None, aux);
     }
     let cur_epoch = state.session_open_epoch.load(Ordering::Acquire);
     if state.is_auto_reconnect_active() {
@@ -637,7 +637,7 @@ pub(crate) fn resolve_session_snapshot(
                 max_attempts: AUTO_RECONNECT_MAX_ATTEMPTS,
                 reason,
             }),
-            None,
+            state::CachedSessionAuxUpdates::default(),
         );
     }
     if state.is_connecting_current_epoch() {
@@ -653,7 +653,7 @@ pub(crate) fn resolve_session_snapshot(
                 phase: rc_ui::session_bridge::ConnectPhase::Connecting,
                 watch_only,
             }),
-            None,
+            state::CachedSessionAuxUpdates::default(),
         );
     }
     if let Some((err_epoch, reason, stored_ui_error)) = state
@@ -671,22 +671,48 @@ pub(crate) fn resolve_session_snapshot(
                     recoverable: false,
                     ui_error,
                 }),
-                None,
+                state::CachedSessionAuxUpdates::default(),
             );
         }
     }
-    (None, cached_screen_state)
+    (None, aux)
 }
 
-/// IPC 命令：拉取最近一次会话状态快照（Review M8 + U-H2 / U-H3：
-/// 在单次 `session` 锁内校验 `!disconnecting` 与匹配 `sid`，同时原子取出缓存的被控端锁屏/挂起状态；
-/// 若处于锁屏或采集挂起态，则向 S1 窗口补发一次 `host_screen_state`；
-/// 若当前活动会话有工具权限限制，亦补发一次 `tool_permissions_updated`；
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn resolve_session_snapshot(
+    state: &AppState,
+) -> (Option<SessionUpdate>, Option<(bool, bool)>) {
+    let (snap, aux) = resolve_session_snapshot_with_aux(state);
+    (snap, aux.screen_state)
+}
+
+/// IPC 命令：拉取最近一次会话状态快照（Review M8 + U-H2 / U-H3 + M1：
+/// 在单次 `session` 锁内校验 `!disconnecting` 与匹配 `sid`，同时原子取出缓存的辅助会话状态；
+/// 补发最近一次 `DisplayConfig`（含 `client_supports_av1`）、外设/隐私/静音/显示器/光标状态及锁屏/工具权限；
 /// 若当前无活动会话但处于重连中 / 协商中 / 当前代次终态失败，则补发对应状态避免 S1 永久转圈）。
 #[tauri::command]
 pub fn session_snapshot(app: AppHandle, state: State<'_, AppState>) -> Option<SessionUpdate> {
-    let (snap, cached_screen_state) = resolve_session_snapshot(&state);
-    if let Some((locked, capture_suspended)) = cached_screen_state {
+    let (snap, aux) = resolve_session_snapshot_with_aux(&state);
+    if let Some(ref dc) = aux.display_config {
+        let payload = crate::main_app::serialize_session_update_for_ui(
+            dc,
+            crate::main_app::local_client_supports_hardware_av1_decode(),
+        );
+        let _ = app.emit_to("session", "session://update", &payload);
+    }
+    for cached in [
+        aux.privacy_state.as_ref(),
+        aux.host_mute_state.as_ref(),
+        aux.mouse_mode_state.as_ref(),
+        aux.displays_state.as_ref(),
+        aux.cursor_shape_state.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = app.emit_to("session", "session://update", cached);
+    }
+    if let Some((locked, capture_suspended)) = aux.screen_state {
         let _ = app.emit_to(
             "session",
             "session://update",
@@ -726,8 +752,9 @@ pub(super) enum DisconnectCommandOutcome {
     AlreadyDisconnecting,
     /// 已向无图层的活动会话发送 `Disconnect`。
     SentNow,
-    /// 活动会话持有 Metal 图层租约，需先在主线程摘除再按 `sid` 发送 `Disconnect`。
-    NeedsMainThreadDetach(u64, rc_ui::session_bridge::LayerLease),
+    /// 活动会话持有 Metal 图层租约，需先在主线程摘除再按 `sid` 发送 `Disconnect`；
+    /// 第 3 个字段标记是否在断开时请求锁定被控端屏幕（观看模式恒为 `false`）。
+    NeedsMainThreadDetach(u64, rc_ui::session_bridge::LayerLease, bool),
 }
 
 pub(super) fn prepare_disconnect_command(
@@ -748,10 +775,11 @@ pub(super) fn prepare_disconnect_command(
         return DisconnectCommandOutcome::AlreadyDisconnecting;
     }
     active.disconnecting = true;
+    let should_lock = lock_on_exit && !active.watch_only;
     if let Some(lease) = active.layer_state.take_lease() {
-        DisconnectCommandOutcome::NeedsMainThreadDetach(active.id, lease)
+        DisconnectCommandOutcome::NeedsMainThreadDetach(active.id, lease, should_lock)
     } else {
-        if lock_on_exit {
+        if should_lock {
             active.handle.request_lock_on_disconnect();
         }
         active.handle.send(SessionCommand::Disconnect);
@@ -783,8 +811,74 @@ impl<'de> serde::Deserialize<'de> for SessionCommandArg {
     }
 }
 
+/// 将非 `Disconnect` 控制命令转发给活动会话并同步 `active.meta` 与 `last_session_params`（便于离线单测）。
+pub(super) fn forward_session_command_inner(
+    state: &AppState,
+    cmd: SessionCommand,
+) -> Result<Option<ActiveSessionInfo>, String> {
+    let mut emit_active_state_info: Option<ActiveSessionInfo> = None;
+    let (watch_only, next_meta) = {
+        let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = slot.as_mut().filter(|a| !a.disconnecting) else {
+            return Err("当前无活动远控会话".to_string());
+        };
+        if matches!(cmd, SessionCommand::LockRemoteScreen) && active.watch_only {
+            return Err("观看模式下不可锁定被控端屏幕".to_string());
+        }
+        let mut meta_changed = false;
+        let mut info_changed = false;
+        match &cmd {
+            SessionCommand::SetBitrate { bps } => {
+                if active.meta.bitrate_bps != *bps {
+                    active.meta.bitrate_bps = *bps;
+                    meta_changed = true;
+                }
+            }
+            SessionCommand::SetStreamParams { width, height, fps } => {
+                if *width > 0 {
+                    active.meta.width = *width;
+                }
+                if *height > 0 {
+                    active.meta.height = *height;
+                }
+                if *fps > 0 {
+                    active.meta.fps = *fps;
+                }
+                meta_changed = true;
+            }
+            SessionCommand::SetAudioMuted { muted } => {
+                let next_audio_enabled = !*muted;
+                if active.meta.audio_enabled != next_audio_enabled {
+                    active.meta.audio_enabled = next_audio_enabled;
+                    meta_changed = true;
+                    info_changed = true;
+                }
+            }
+            SessionCommand::SetClipboardEnabled { enabled }
+                if active.meta.clipboard_enabled != *enabled =>
+            {
+                active.meta.clipboard_enabled = *enabled;
+                meta_changed = true;
+                info_changed = true;
+            }
+            _ => {}
+        }
+        let watch_only = active.watch_only;
+        let next_meta = meta_changed.then(|| active.meta.clone());
+        if info_changed {
+            emit_active_state_info = Some(active.info());
+        }
+        active.handle.send(cmd);
+        (watch_only, next_meta)
+    };
+    if let Some(meta) = next_meta {
+        save_last_session_params(state, watch_only, meta);
+    }
+    Ok(emit_active_state_info)
+}
+
 /// IPC 命令：转发低频控制命令（`Disconnect` / `SetBitrate` / `StageRect` /
-/// `SetClipboardEnabled` / `SetAudioMuted`）。
+/// `SetClipboardEnabled` / `SetAudioMuted` / `LockRemoteScreen`）。
 ///
 /// 收到 `Disconnect` 时先在主线程摘除已挂载的 `CAMetalLayer`，再发送 `Disconnect`
 /// 让会话线程走 `Bye` 优雅收尾并经轮询器推送 `Ended`（T21 U10 / 坑 2）。
@@ -813,13 +907,13 @@ pub fn session_command(
                         &session_ended_user_cancelled("已主动断开远控会话"),
                     );
                 }
-                DisconnectCommandOutcome::NeedsMainThreadDetach(sid, lease) => {
+                DisconnectCommandOutcome::NeedsMainThreadDetach(sid, lease, should_lock) => {
                     let app_clone = app.clone();
                     let _ = app.run_on_main_thread(move || {
                         metal_attach::detach_leased_layer(&lease);
                         let st = app_clone.state::<AppState>();
                         let _ = state::finish_disconnect_on_main_thread(&st.session, sid, |h| {
-                            if lock_on_exit {
+                            if should_lock {
                                 h.request_lock_on_disconnect();
                             }
                             h.send(SessionCommand::Disconnect);
@@ -832,11 +926,8 @@ pub fn session_command(
             }
         }
         other => {
-            let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = slot.as_ref() {
-                if !active.disconnecting {
-                    active.handle.send(other);
-                }
+            if let Some(info) = forward_session_command_inner(&state, other)? {
+                let _ = app.emit("session://active-state", &info);
             }
         }
     }

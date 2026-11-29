@@ -84,7 +84,8 @@
     '60m': 60000000,
     '30m': 30000000,
     '14m': 14000000,
-    '8m': 8000000
+    '8m': 8000000,
+    '4m': 4000000
   };
 
   var DEFAULT_MOCK_PRESETS = [
@@ -549,6 +550,17 @@
         shortcutExceptions: [],
         mouseMode: 'smart'
       },
+      cursorShapeState: {
+        visible: true,
+        hasCustomShape: false,
+        shapeId: 0,
+        width: 0,
+        height: 0,
+        hotspotX: 0,
+        hotspotY: 0,
+        rgbaB64: null
+      },
+      startupAutoApplyRollbacks: null,
       displaysState: {
         displays: [],
         activeDisplayId: 0

@@ -493,14 +493,34 @@ pub(crate) fn list_online_displays() -> Vec<OnlineDisplayInfo> {
     out
 }
 
-/// 创建一个新的 macOS 虚拟显示器（借助 CoreGraphics `CGVirtualDisplay`）。
+/// 规划虚拟显示器通告的刷新率列表（首位为默认激活档，并附带 `60.0` / `120.0` 候选模式）。
+pub(crate) fn virtual_display_refresh_modes(requested_hz: Option<f64>) -> Vec<f64> {
+    let valid_req = requested_hz.filter(|hz| hz.is_finite() && (24.0..=240.0).contains(hz));
+    match valid_req {
+        Some(hz) if (hz - 60.0).abs() >= 0.01 => vec![hz, 60.0],
+        _ => vec![60.0, 120.0],
+    }
+}
+
+/// 创建一个新的 macOS 虚拟显示器（默认通告 60Hz / 120Hz 模式，借助 CoreGraphics `CGVirtualDisplay`）。
 pub(crate) fn create_virtual_display(
     width: u32,
     height: u32,
     hidpi: bool,
 ) -> Result<OnlineDisplayInfo, String> {
+    create_virtual_display_with_refresh(width, height, hidpi, None)
+}
+
+/// 创建一个指定目标刷新率的 macOS 虚拟显示器（若高刷模式被系统拒绝则自动回退 `60.0Hz`）。
+pub(crate) fn create_virtual_display_with_refresh(
+    width: u32,
+    height: u32,
+    hidpi: bool,
+    requested_refresh_hz: Option<f64>,
+) -> Result<OnlineDisplayInfo, String> {
     let w = width.clamp(640, 3840) & !1;
     let h = height.clamp(480, 2160) & !1;
+    let refresh_modes = virtual_display_refresh_modes(requested_refresh_hz);
 
     let Some(desc_cls) = AnyClass::get(c"CGVirtualDisplayDescriptor") else {
         return Err("当前 macOS 系统未导出 CGVirtualDisplayDescriptor".to_string());
@@ -516,6 +536,9 @@ pub(crate) fn create_virtual_display(
     };
     let Some(ns_array_cls) = AnyClass::get(c"NSArray") else {
         return Err("Foundation NSArray 不可用".to_string());
+    };
+    let Some(ns_mut_array_cls) = AnyClass::get(c"NSMutableArray") else {
+        return Err("Foundation NSMutableArray 不可用".to_string());
     };
 
     static NEXT_VDISP_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -566,31 +589,53 @@ pub(crate) fn create_virtual_display(
             return Err("系统拒绝创建 CGVirtualDisplay（可能受当前会话/权限限制）".to_string());
         }
 
-        let mode_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
-        let mode: *mut AnyObject = msg_send![
-            mode_alloc,
-            initWithWidth: w,
-            height: h,
-            refreshRate: 60.0f64
-        ];
-        if mode.is_null() {
+        let modes_arr: *mut AnyObject =
+            msg_send![ns_mut_array_cls, arrayWithCapacity: refresh_modes.len()];
+        for hz in &refresh_modes {
+            let mode_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+            let mode: *mut AnyObject = msg_send![
+                mode_alloc,
+                initWithWidth: w,
+                height: h,
+                refreshRate: *hz
+            ];
+            if !mode.is_null() {
+                let _: () = msg_send![modes_arr, addObject: mode];
+                let _: () = msg_send![mode, release];
+            }
+        }
+        let mode_count: usize = msg_send![modes_arr, count];
+        if mode_count == 0 {
             let _: () = msg_send![vd, release];
             return Err("构造 CGVirtualDisplayMode 失败".to_string());
         }
 
-        let modes_arr: *mut AnyObject = msg_send![ns_array_cls, arrayWithObject: mode];
         let settings_alloc: *mut AnyObject = msg_send![settings_cls, alloc];
         let settings: *mut AnyObject = msg_send![settings_alloc, init];
         if settings.is_null() {
-            let _: () = msg_send![mode, release];
             let _: () = msg_send![vd, release];
             return Err("构造 CGVirtualDisplaySettings 失败".to_string());
         }
         let _: () = msg_send![settings, setHiDPI: if hidpi { 1u32 } else { 0u32 }];
         let _: () = msg_send![settings, setModes: modes_arr];
-        let applied: Bool = msg_send![vd, applySettings: settings];
+        let mut applied: Bool = msg_send![vd, applySettings: settings];
+        if !applied.as_bool() && refresh_modes.len() > 1 {
+            // 若系统或 GPU 拒绝自定义/高刷模式，回退单一 60.0Hz 模式重试。
+            let fb_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+            let fb_mode: *mut AnyObject = msg_send![
+                fb_alloc,
+                initWithWidth: w,
+                height: h,
+                refreshRate: 60.0f64
+            ];
+            if !fb_mode.is_null() {
+                let fb_arr: *mut AnyObject = msg_send![ns_array_cls, arrayWithObject: fb_mode];
+                let _: () = msg_send![settings, setModes: fb_arr];
+                applied = msg_send![vd, applySettings: settings];
+                let _: () = msg_send![fb_mode, release];
+            }
+        }
         let _: () = msg_send![settings, release];
-        let _: () = msg_send![mode, release];
         if !applied.as_bool() {
             let _: () = msg_send![vd, release];
             return Err("应用虚拟显示器分辨率配置失败".to_string());

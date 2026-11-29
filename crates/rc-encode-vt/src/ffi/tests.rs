@@ -246,11 +246,25 @@ fn vt_output_callback_routes_sync_and_pipelined_separately() {
 
 #[test]
 fn min_allowed_frame_qp_tiers_cover_weak_net_and_boundary() {
-    assert_eq!(min_allowed_frame_qp_for_ceiling(1_000_000), 24);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(1_000_000), 30);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(4_000_000), 30);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(5_000_000), 30);
+
+    assert_eq!(min_allowed_frame_qp_for_ceiling(5_000_001), 27);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(8_000_000), 27);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(10_000_000), 27);
+
+    assert_eq!(min_allowed_frame_qp_for_ceiling(10_000_001), 24);
     assert_eq!(min_allowed_frame_qp_for_ceiling(14_000_000), 24);
-    assert_eq!(min_allowed_frame_qp_for_ceiling(40_000_000), 24);
-    assert_eq!(min_allowed_frame_qp_for_ceiling(40_000_001), 18);
-    assert_eq!(min_allowed_frame_qp_for_ceiling(120_000_000), 18);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(24_000_000), 24);
+
+    assert_eq!(min_allowed_frame_qp_for_ceiling(24_000_001), 21);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(30_000_000), 21);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(40_000_000), 21);
+
+    assert_eq!(min_allowed_frame_qp_for_ceiling(40_000_001), 16);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(60_000_000), 16);
+    assert_eq!(min_allowed_frame_qp_for_ceiling(120_000_000), 16);
 }
 
 #[test]

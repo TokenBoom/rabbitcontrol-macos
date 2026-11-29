@@ -183,19 +183,27 @@ fn mode_metrics(mode: *const c_void) -> Option<(u32, u32, u32, u32, u32, bool)> 
     Some((w, h, pw, ph, refresh_hz, is_hidpi))
 }
 
-/// 查询指定显示器的真实物理像素分辨率（backing pixels，优先读取 `CGDisplayCopyDisplayMode`）。
+/// 查询指定显示器的真实物理像素分辨率（backing pixels，优先读取 `CGDisplayCopyDisplayMode`，回退 `CGDisplay::pixels_wide/high`）。
 pub(super) fn display_backing_resolution(display_id: u32) -> Option<Resolution> {
     // SAFETY: 纯只读查询当前显示模式，返回 +1 所有权 CF 对象或 null，交由 CfOwned 自动释放。
-    let mode = CfOwned::from_raw(unsafe { raw::CGDisplayCopyDisplayMode(display_id) })?;
-    // SAFETY: mode 为有效 CGDisplayModeRef。
-    let (pw, ph) = unsafe {
-        (
-            raw::CGDisplayModeGetPixelWidth(mode.as_ptr()),
-            raw::CGDisplayModeGetPixelHeight(mode.as_ptr()),
-        )
-    };
-    let w = u32::try_from(pw).ok()?;
-    let h = u32::try_from(ph).ok()?;
+    let mode_ptr = unsafe { raw::CGDisplayCopyDisplayMode(display_id) };
+    if let Some(mode) = CfOwned::from_raw(mode_ptr) {
+        // SAFETY: mode 为有效 CGDisplayModeRef。
+        let (pw, ph) = unsafe {
+            (
+                raw::CGDisplayModeGetPixelWidth(mode.as_ptr()),
+                raw::CGDisplayModeGetPixelHeight(mode.as_ptr()),
+            )
+        };
+        if let (Ok(w), Ok(h)) = (u32::try_from(pw), u32::try_from(ph)) {
+            if w >= 2 && h >= 2 {
+                return Some(Resolution::new(w, h).to_even());
+            }
+        }
+    }
+    let cg_disp = core_graphics::display::CGDisplay::new(display_id);
+    let w = u32::try_from(cg_disp.pixels_wide()).ok()?;
+    let h = u32::try_from(cg_disp.pixels_high()).ok()?;
     if w < 2 || h < 2 {
         return None;
     }

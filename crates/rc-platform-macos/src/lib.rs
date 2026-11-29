@@ -640,6 +640,27 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
             DeviceHardwareInfo::default()
         }
     }
+
+    fn poll_host_cursor_shape(&self) -> Option<rc_client_core::platform::HostCursorSnapshot> {
+        #[cfg(target_os = "macos")]
+        {
+            rc_capture_macos::poll_host_cursor_shape().map(|c| {
+                rc_client_core::platform::HostCursorSnapshot {
+                    visible: c.visible,
+                    shape_id: c.shape_id,
+                    width: c.width,
+                    height: c.height,
+                    hotspot_x: c.hotspot_x,
+                    hotspot_y: c.hotspot_y,
+                    bgra: c.bgra,
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

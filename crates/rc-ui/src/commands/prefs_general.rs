@@ -14,7 +14,7 @@ use super::host::sync_prefs_from_disk_if_proxy;
 use super::server_prefs::apply_wol_state_to_signal;
 use super::service_lifecycle::notify_background_services_reload;
 
-/// 常规窗口行为、文件存储路径与远程开机偏好快照（IPC `camelCase`）。
+/// 常规窗口行为、文件存储路径、开机自启、防休眠与远程开机偏好快照（IPC `camelCase`）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeneralPrefsSnapshot {
@@ -26,6 +26,10 @@ pub struct GeneralPrefsSnapshot {
     pub file_transfer_dir_is_default: bool,
     /// 是否允许通过 Wake-on-LAN 远程开机启动本机。
     pub allow_wol: bool,
+    /// 是否在用户登录桌面时自动启动 GUI 客户端。
+    pub autostart: bool,
+    /// 防系统休眠策略（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
+    pub keep_awake_mode: String,
 }
 
 /// 常规偏好增量更新补丁（IPC `camelCase`）。
@@ -38,6 +42,10 @@ pub struct GeneralPrefsPatch {
     pub file_transfer_dir: Option<String>,
     /// 是否允许通过 Wake-on-LAN 远程开机启动本机。
     pub allow_wol: Option<bool>,
+    /// 是否在用户登录桌面时自动启动 GUI 客户端。
+    pub autostart: Option<bool>,
+    /// 防系统休眠策略（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
+    pub keep_awake_mode: Option<String>,
 }
 
 pub(super) fn general_prefs_snapshot_from_prefs(prefs: &AppPrefs) -> GeneralPrefsSnapshot {
@@ -49,6 +57,8 @@ pub(super) fn general_prefs_snapshot_from_prefs(prefs: &AppPrefs) -> GeneralPref
             .into_owned(),
         file_transfer_dir_is_default: prefs.is_default_file_transfer_dir(),
         allow_wol: prefs.allow_wol,
+        autostart: prefs.autostart,
+        keep_awake_mode: prefs.keep_awake_mode.clone(),
     }
 }
 
@@ -188,6 +198,12 @@ pub(super) fn save_general_prefs_to_path(
     if let Some(allow_wol) = patch.allow_wol {
         next.allow_wol = allow_wol;
     }
+    if let Some(autostart) = patch.autostart {
+        next.autostart = autostart;
+    }
+    if let Some(ref mode) = patch.keep_awake_mode {
+        next.apply_keep_awake_mode(mode)?;
+    }
 
     let mut updated_transfer_dir: Option<PathBuf> = None;
     if let Some(raw_dir) = patch.file_transfer_dir {
@@ -234,14 +250,50 @@ pub fn get_general_prefs(state: State<'_, AppState>) -> GeneralPrefsSnapshot {
     general_prefs_snapshot_from_prefs(&prefs)
 }
 
-/// IPC 命令：保存常规偏好至 `prefs.json`。
+/// IPC 命令：保存常规偏好至 `prefs.json` 并应用系统侧副作用（开机自启 / 防休眠）。
 #[tauri::command]
 pub fn save_general_prefs(
     patch: GeneralPrefsPatch,
     state: State<'_, AppState>,
 ) -> Result<GeneralPrefsSnapshot, String> {
     state.require_unlocked()?;
-    let snap = save_general_prefs_to_path(&state, patch, &app_prefs::default_prefs_path())?;
+    let prefs_path = app_prefs::default_prefs_path();
+    let prev = sync_prefs_from_disk_if_proxy(&state);
+    let autostart_patch = patch.autostart;
+    let awake_patch = patch.keep_awake_mode.clone();
+
+    let snap = save_general_prefs_to_path(&state, patch, &prefs_path)?;
+
+    if let Some(enabled) = autostart_patch {
+        if let Err(err) = rc_ui::power::apply_autostart(enabled) {
+            let _ = save_general_prefs_to_path(
+                &state,
+                GeneralPrefsPatch {
+                    autostart: Some(prev.autostart),
+                    ..Default::default()
+                },
+                &prefs_path,
+            );
+            return Err(err);
+        }
+    }
+
+    if let Some(ref mode) = awake_patch {
+        if !state.is_service_proxy() {
+            if let Err(err) = state.keep_awake.apply_mode(mode) {
+                let _ = save_general_prefs_to_path(
+                    &state,
+                    GeneralPrefsPatch {
+                        keep_awake_mode: Some(prev.keep_awake_mode),
+                        ..Default::default()
+                    },
+                    &prefs_path,
+                );
+                return Err(err);
+            }
+        }
+    }
+
     notify_background_services_reload(&state, false);
     Ok(snap)
 }

@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.12`（workspace `0.2.12`；完成全仓 `>1,200L` 模块拆分与测试外置、`rc-encode-vt` `DataRateLimits 1.35×` 与轻载平滑收敛 `0.55×/0.25×/0.20×`、`"auto"` 固定 `14 Mbps` 起步、JS XSS 门禁扩展至 `terminal*.js`；`rc-decode-vt` 固定至 `apple-media v0.2.11`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.14`（`CORE_ABI_VERSION = 2`；含全仓 `>1,200L` 模块拆分、Opt Group A `Transport::send_datagrams_owned` / `QueuedPacket`、`QuicTransport::poll` 唤醒序列修复、`DATAGRAM_SEND_BUFFER_BYTES = 512 KiB`、`HostPipeline` `idr_in_flight` + `Rebuilt` 保留、`ControllerPipeline` `evict_older_than` 乱序容忍、`HostSession` `negotiated_bitrate_cap` 与 `ClientSession::set_manual_bitrate_cap` 重连恢复、`recommended_auto_bitrate_bps` `10M/14M/16M/24M/36M` 档位） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer `2.0×` 降延迟、HiDPI 1:1 物理采集与 `display_width/display_height/display_hidpi` + `HudSnapshot` 逻辑/物理双分辨率、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.14`（workspace `0.2.14`；含 5 档 QP 阶梯、`流畅 4M` 8 档码率预设、UU 三模式鼠标与 WindowServer CSS/DOM 硬件光标、`poll_host_cursor_shape`、`S1 DisplayConfig`/外设/音频/剪贴板快照同步与启动回滚修复、`watch_only` 硬化、W1 真实 `#opt-autostart` LaunchAgent 与 `#opt-awake` `caffeinate` 防休眠、清除伪拖拽/伪重启开关；`rc-decode-vt` 固定至 `apple-media v0.2.13`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.16`（`CORE_ABI_VERSION = 2`；含 `set_bitrate_manual`、`settle_bw` 上限钳制、`Rebuilt` 状态重放、`BridgeTransport` 队列守卫、`SessionCommand::RequestIdr`、`UiSessionConfig::prefer_hardware_decode`、`AppPrefs::{autostart, keep_awake_mode}`、`"4m"` 预设、UU 三模式光标协议与 `SessionUpdate::CursorShapeState`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer `2.0×` 降延迟、HiDPI 1:1 物理采集与 `display_width/display_height/display_hidpi` + `HudSnapshot` 逻辑/物理双分辨率、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.11` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.14`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.13` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.16`，含 `resolve_system_proxy` 与 `SPS + PPS` 参数集变更重建） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -25,7 +25,7 @@
 1. `rc_pipeline::register_platform_provider(...)`（`PlatformMediaProvider`）：采集、编码、解码、硬件渲染器、主机单调时钟、线程 QoS、编解码与静帧细化能力上报；
 2. `rc_audio::register_audio_provider(...)`（`AudioBackendProvider`）：系统音频采集与静音播控；
 3. `rc_session::register_clipboard_provider(...)`：剪贴板读写与变更监听；
-4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等。
+4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、被控端光标可见性与形状探测（`poll_host_cursor_shape`，经 `CGCursorIsVisible` + `NSCursor.currentSystemCursor` 提取 BGRA8 与 `shape_id`）、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等。
 
 ### 1.2 进程与可执行文件角色（前后台分离 + 独立被控托盘 + 诊断 CLI）
 
@@ -163,7 +163,8 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::
    - 能力真实上报：支持硬件端到端协商（例：macOS 上报 H.264/HEVC 硬编 + M3+ AV1/HEVC/H.264 硬解，**绝不虚报未支持的编码格式**；Windows NVENC/QSV/AMF 或 Android MediaCodec 可按实际硬编/硬解能力上报）；
    - 内置**会话级编解码熔断器**（解码失败或过载按 `(Codec, ResolutionTier)` 自动降级并锁定不闪烁）；
    - 控制中心「画质」子菜单提供：
-     - **7 档码率预设**：**自动 `auto`（默认，建连固定以 `14M` 起步不继承旧版存量高额偏好，入流后按实时流像素率经 `recommended_auto_bitrate_bps` 分档动态调整上限：`10M` / `14M` / `16M` / `24M` / `36M`，如 `3024×1964@60` 给 `16M`、`3024×1964@120` 给 `36M` 上限，日常桌面/UFO 借 `MinAllowedFrameQP=24` 自适应收敛在 `1–6 Mbps`）** / 极致 `150M` / 旗舰 `100M` / 臻享 `60M` / 原画 `30M` / 超清 `14M` / 高清 `8M`；
+     - **8 档码率预设**：**自动 `auto`（默认，建连固定以 `14M` 起步不继承旧版存量高额偏好，入流后按实时流像素率经 `recommended_auto_bitrate_bps` 分档动态调整上限：`10M` / `14M` / `16M` / `24M` / `36M`，如 `3024×1964@60` 给 `16M`、`3024×1964@120` 给 `36M` 上限，日常桌面/UFO 借 `MinAllowedFrameQP=24` 自适应收敛在 `1–6 Mbps`）** / 极致 `150M` / 旗舰 `100M` / 臻享 `60M` / 原画 `30M` / 超清 `14M` / 高清 `8M` / **流畅 `4M`**（`4_000_000` bps）；`UiSessionConfig` 透传独立 `prefer_hardware_decode`；
+     - **S1 会话状态快照同步与回滚**：`poller.rs` 缓存并经 `session_snapshot` 重放 `DisplayConfig`（含 `client_supports_av1`）、`PrivacyState`、`HostMuteState`、`MouseModeState`、`DisplaysState`、`CursorShapeState`；`session_command` 同步刷新 `active.meta` 与 `last_session_params`（切出/重开 S1 保留静音/剪贴板/码率/分辨率/帧率，重连从 `AppPrefs` 刷新 `fps`/`bitrate_bps`）；启动自动应用失败时正确回滚至 pre-prefs 初始态；
      - **7 档帧率预设（两级收起，`#11`）**：外层仅展示常用 `120` / `90` / `60`（默认）/ `30` 帧，`144` / `240` / `380` 帧收起至二级「更多帧率（`#menu-fps-more`）」悬浮菜单（选中高刷档时外层「更多帧率」与内层档位同步勾选回显）；
      - **编解码器选择**：`AV1（高清省流）`（按本机解码能力 fail-closed）/ `HEVC (H.265)（高刷推荐）` / `H.264（兼容）`。
 3. **多显示器、虚拟屏与 Retina 1:1 物理清晰度匹配（`#11` + `v0.2.11`）**
@@ -190,13 +191,16 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::
 1. **高精度鼠标、连续平滑滚轮与三种光标模式**
    - 按 `aspect-fit` 视口做归一化亚像素坐标映射；前端 `session.js` 缓存 `stage` 尺寸并做 `pointermove` 前沿 0ms + 4ms rAF 合批（按钮/键盘事件前强制 flush），后端 `send_input_event` 通过原子门禁镜像与独立 `ActiveInputTarget`、`SessionInputHandle` 彻底解耦 `session`/`prefs`/`server`/`auth` 与滚轮状态锁，配合 `BoundedInputQueue` 空转非空唤醒传输与 `InputBatcher` 高频（1 kHz）合批实现零卡顿直通注入；
    - **像素级连续平滑滚轮与向后兼容回退**：`session.js` 透传 `delta_mode`（`0=像素`/`1=行`/`2=页`）并在 rAF/6ms 微批中前沿 0ms 放行合并；`rc-client-core::WheelAccumulator` 跨事件累积亚像素/亚行余数，当被控端通过 `HostFlags::SUPPORTS_PIXEL_SCROLL` 协商支持时发送 `InputEvent::MouseWheelPixel`（`rc-input-macos` 通过 `ScrollEventUnit::PIXEL` + `kCGScrollWheelEventIsContinuous = 1` 注入），连接旧版被控端或收到 `delta_mode = 1/2` 时自动无损累积并回退至 `MouseWheel` 行单位；
-   - **三种鼠标模式**：`智能鼠标` / `使用被控端鼠标` / `使用主控端鼠标`。
+   - **三种鼠标模式（对齐 UU 远控语义 + `SessionUpdate::CursorShapeState`）**：
+     - `智能鼠标（smart，默认）`：被控端隐藏视频流内鼠标并经 `poll_host_cursor_shape`（`CGCursorIsVisible` + `NSCursor` 图像/热点/FNV-1a `shape_id` 探测）下发 `CursorShapeState { visible, has_custom_shape, shape_id, width, height, hotspot_x, hotspot_y, rgba_b64 }`；控制端关闭 Metal 光标合成，改由 WindowServer CSS/DOM 硬件光标层按 `shape_id` 缓存渲染 PNG 异形指针（含 Retina 2x 缩放与静屏 120Hz 跟手），`visible = false` 时隐藏光标，无自定义形状或观看模式下安全回退系统本地光标；
+     - `使用被控端鼠标（remote）`：被控端保留画面内鼠标，隐藏主控端本地 DOM 光标（`is-remote-cursor`），适合全屏游戏等 3D 指针锁定场景；
+     - `使用主控端鼠标（local）`：被控端隐藏鼠标，主控端始终显示本地系统 DOM 指针，不受远端 `CursorShapeState` 隐藏提示影响。
 2. **键盘与快捷键映射**
    - 无粘滞修饰键注入（完整跟踪并释放 `Shift`/`Option`/`Control`/`Command`）；
    - 支持**「发送系统快捷键到被控端」**开关 + 自定义快捷键配置弹窗；
    - 控制中心**常用系统组合键一键发送**：`Spotlight (⌘Space)`、`切换应用 (⌘Tab)`、`强制退出应用 (⌥⌘Esc)`、`截屏 (⇧⌘3)`、`锁定屏幕 (⌃⌘Q)`。
 3. **会话级安全与被控端防窥模式**
-   - **观看模式（`set_session_watch_only`）**：控制端只看不注入输入；
+   - **观看模式（`set_session_watch_only`，严格硬化）**：控制端只看不注入输入；活动会话处于 `watch_only` 时，后端明确拒绝 `set_session_privacy_mode`、`set_session_host_mute`、`set_session_peripherals` 与 `LockRemoteScreen`（返回 `Err` 供前端回滚而不污染 `prefs`），且断开观看会话时绝不触发 `lock_on_exit` 锁定被控端屏幕；
    - **立即锁定被控端屏幕（`⌃⌘Q`）** 与 **远程结束后自动锁屏**；
    - **被控端防窥模式（`set_session_privacy_mode`）**：支持 `不启用` / `隐私屏保`（可上传、裁剪预览自定义图片 `get_privacy_custom_image` / `save_privacy_custom_image`）/ `黑屏防窥`；
    - **会话内加密连接 (mTLS) 开关（`set_session_mtls_mode`）**（默认开启）。
@@ -217,7 +221,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::
 ### 7.1 W2 文件传输（13 个 Tauri 命令 + `file://event`）
 - **双栏浏览**：本机（`file_list_local` / `file_mkdir_local` / `file_rename_local` / `file_delete_local`）与远端（`file_list_remote` / `file_mkdir_remote` / `file_rename_remote` / `file_delete_remote`）对称浏览与目录管理；
 - **双向并发传输**：支持多选全选、批量上传（`file_upload`）、下载（`file_download`）、单任务取消（`file_cancel`）、清理已完成（`file_clear_finished`）与移除记录（`file_remove_transfer`）；
-- **存储与拖拽增强**：支持在 W1 设置接收目录（`pick_transfer_storage_dir` / `open_transfer_storage_dir`）与拖拽文件浮窗开关；实时受 `ToolPermissions.allow_file_transfer` 门控。
+- **存储增强**：支持在 W1 设置接收目录（`pick_transfer_storage_dir` / `open_transfer_storage_dir`）；实时受 `ToolPermissions.allow_file_transfer` 门控。
 
 ### 7.2 W3 远程终端（18 个 Tauri 命令 + `terminal://event`）
 - **浅色会话列表首屏与状态横幅修复（`v0.2.3`）**：展示当前活跃 PTY 会话与历史列表，`...` 溢出菜单支持**「重命名（`terminal_rename`）」**与**「终止会话（`terminal_close`）」**；准确区分初始连接中（「连接中…」/「正在检查远控连接状态…」）与真实断连提示，统一由 `.tm-mgr-banner` CSS 类渲染且严禁 `.innerHTML` / `.insertAdjacentHTML` 与内联 `style.display`；
@@ -268,12 +272,11 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::
 
 | 分栏 | 设置项 | 存储与生效机制 |
 |---|---|---|
-| **常规** | 开机自启动 | 本地偏好 + 系统启动项 |
-| **常规** | 让这台 Mac 保持唤醒状态（永不 / 10m / 30m / 1h） | 防休眠断言设置 |
+| **常规** | 开机自启动（`#opt-autostart`） | `AppPrefs.autostart` + 用户级 `~/Library/LaunchAgents/com.rabbitcontrol.autostart.plist`（零提权 `plutil`/`launchctl`，安装系统服务时自动说明共存语义） |
+| **常规** | 让这台 Mac 保持唤醒状态（`#opt-awake`：永不 / `10m` / `30m` / `1h`） | `AppPrefs.keep_awake_mode` + `KeepAwakeManager`（零 `unsafe` 托管 `/usr/bin/caffeinate -i -t <secs> -w <pid>`，`rc-ui` 独立模式与 `rc-host-agent` Aqua 会话协同生效，退出或切回 `never` 自动回收） |
 | **常规** | 关闭窗口时（隐藏到菜单栏 / 退出程序） | `AppPrefs.close_to_tray`（独立模式隐藏主窗并切 `Accessory` 隐去 Dock 图标，启用后台服务时锁定为仅留 `rc-host-agent` 菜单栏图标；若仍有活跃会话/工具窗则延后收口） |
 | **常规** | 允许通过远程开机启动（WoL） | `AppPrefs.allow_wol`（实时开关主网卡 MAC 采集与上报） |
 | **常规** | 系统级后台被控服务（安装 / 卸载 / 状态 / FileVault 说明） | `launchd` Daemon/Agent + 整体退出 `quit_app_completely` |
-| **常规** | 被控时拖拽文件显示发送浮窗 | 本地设置 |
 | **常规** | 移动设备传输文件存储路径（修改路径 / 打开文件夹） | `AppPrefs.file_transfer_dir`（热同步至主机引擎，含防穿越校验） |
 | **安全** | 默认开启加密连接 (mTLS) | `AppPrefs.encrypt_by_default` |
 | **安全** | 被远程协助时允许文件互传 | `AppPrefs.allow_assist_file_transfer`（热同步运行中的主进程与后台 Agent） |
@@ -283,6 +286,8 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::
 | **网络** | PCP v2 / UPnP / NAT-PMP 端口映射开关与实时外网映射状态 | `AppPrefs.upnp_enabled` |
 | **网络** | 代理设置（不使用 / 系统代理 / 手动 SOCKS5 & HTTP CONNECT + 认证脱敏 + 清除已存密码） | `AppPrefs.proxy` + 活跃信令即时重连 |
 | **网络** | 更新镜像加速前缀 | HTTPS 前缀校验落盘 |
+
+> **零伪开关门禁**：已清理 W1 伪开关 `#opt-drag-send`、废弃 `localStorage("rc.settings.v1")` 与 O1 浮层伪重启/关机确认弹窗（`overlay.js`），W1 与 O1 全部设置与操作均绑定真实后端 IPC。
 
 ---
 

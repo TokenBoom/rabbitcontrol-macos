@@ -68,6 +68,7 @@ pub(crate) struct AgentInner {
     pub(crate) last_offline_disk_check: std::time::Instant,
     pub(crate) p2p_port_leases: HashMap<u64, ExternalP2pPortLease>,
     pub(crate) next_p2p_lease_id: u64,
+    pub(crate) keep_awake: rc_ui::power::KeepAwakeManager,
     #[cfg(test)]
     pub(crate) signal_sync_log: Option<Arc<Mutex<Vec<Option<usize>>>>>,
 }
@@ -80,6 +81,15 @@ impl AgentInner {
         let cfg = server_config::load_from_path(&server_config::default_config_path());
         let prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
         rc_ui::proxy::set_global_proxy_config(prefs.proxy.clone());
+        let keep_awake = rc_ui::power::KeepAwakeManager::new();
+        if session_type != ServiceSessionType::LoginWindow {
+            if let Err(err) = keep_awake.apply_mode(&prefs.keep_awake_mode) {
+                eprintln!(
+                    "[rc-host-agent] 启动应用防休眠失败（mode={}）：{err}",
+                    prefs.keep_awake_mode
+                );
+            }
+        }
         let certs_dir = cert_manager::default_certs_dir();
         let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir)?);
         let auth = Arc::new(AuthSessionManager::new(
@@ -122,6 +132,7 @@ impl AgentInner {
             last_offline_disk_check: std::time::Instant::now(),
             p2p_port_leases: HashMap::new(),
             next_p2p_lease_id: 1,
+            keep_awake,
             #[cfg(test)]
             signal_sync_log: None,
         })
@@ -442,6 +453,14 @@ impl AgentInner {
         let prev_allow_wol = self.prefs.allow_wol;
         self.prefs = next_prefs;
         rc_ui::proxy::set_global_proxy_config(self.prefs.proxy.clone());
+        if self.session_type == ServiceSessionType::LoginWindow {
+            self.keep_awake.stop();
+        } else if let Err(err) = self.keep_awake.apply_mode(&self.prefs.keep_awake_mode) {
+            eprintln!(
+                "[rc-host-agent] 重载防休眠策略失败（mode={}）：{err}",
+                self.prefs.keep_awake_mode
+            );
+        }
         let (pw, custom) = resolve_host_password_mode(
             self.session_type,
             self.prefs.custom_host_password.clone(),

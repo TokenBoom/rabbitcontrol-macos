@@ -707,12 +707,12 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
                     Some((active.watch_only, active.meta.clone()));
                 info_to_emit = Some(active.info());
             }
-            // 从无头工具会话升级为 S1 远控窗口：恢复远端音频播放、同步最新显示器列表。
-            if active.meta.audio_enabled {
-                active.handle.send(
-                    rc_client_core::session_bridge::SessionCommand::SetAudioMuted { muted: false },
-                );
-            }
+            // 从无头工具会话升级为 S1 远控窗口：按当前会话静音偏好同步远端音频状态、同步最新显示器列表。
+            active.handle.send(
+                rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
+                    muted: !active.meta.audio_enabled,
+                },
+            );
             active
                 .handle
                 .send_display_ctrl(rc_client_core::display_ctrl::DisplayControlMsg::ListDisplays);

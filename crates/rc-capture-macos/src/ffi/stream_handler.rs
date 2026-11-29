@@ -2,7 +2,6 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -294,15 +293,15 @@ pub(crate) fn host_time_us() -> u64 {
 
 /// 计算传给 `SCStreamConfiguration::setMinimumFrameInterval` 的帧间隔（微秒）。
 ///
-/// - `fps >= 120`：返回 `0`（对应 Apple 文档 `kCMTimeZero`），按显示器原生高刷节拍交付，
-///   避免 120Hz ProMotion 下轻微抖动触发 SCK 节流丢帧（`skip_src`）；
+/// - `fps >= 120`：按真实帧周期 `1_000_000 / fps` 下发（如 120fps → `8_333µs`，
+///   144fps → `6_944µs`，240fps → `4_166µs`），尊重调用方指定的目标高刷上限；
 /// - `fps < 120`：取标称间隔的 90%（`900_000 / fps`）：
 ///   - 60fps → `15_000µs`（严格落在 120Hz `8.33ms` / 80Hz `12.5ms` 与 60Hz `16.67ms` 之间，
 ///     既挡掉 ProMotion 8.33ms/12.5ms 倍频/微扰帧，又保留 `1.67ms` 抖动容差，实测 `S2` 锁定 ~61fps）；
 ///   - 30fps → `30_000µs`（保留 `3.33ms` 抖动容差）。
 pub(crate) fn minimum_frame_interval_us(fps: u32) -> i64 {
     if fps >= 120 {
-        return 0;
+        return (1_000_000 / i64::from(fps)).max(1);
     }
     let fps = i64::from(fps.max(1));
     (900_000 / fps).max(1)
@@ -341,7 +340,6 @@ pub(super) struct HandlerIvars {
     mailbox: FrameMailbox,
     output_res: Resolution,
     backing_res: Resolution,
-    dirty_in_backing_space: AtomicBool,
 }
 
 define_class!(
@@ -415,12 +413,8 @@ define_class!(
                 return;
             };
             let ivars = self.ivars();
-            let (dirty_ratio, dirty_rects) = compute_dirty_info(
-                dirty_stats,
-                ivars.output_res,
-                ivars.backing_res,
-                &ivars.dirty_in_backing_space,
-            );
+            let (dirty_ratio, dirty_rects) =
+                compute_dirty_info(dirty_stats, ivars.output_res, ivars.backing_res);
             // 最新帧优先：直接覆写单槽，被覆盖的旧 CVPixelBuffer 立刻 Drop 归还 SCK 池，
             // 绝不阻塞回调队列。
             ivars.mailbox.push_frame(FramePayload {
@@ -459,7 +453,6 @@ impl RcSckStreamHandler {
             mailbox,
             output_res,
             backing_res,
-            dirty_in_backing_space: AtomicBool::new(false),
         });
         // SAFETY: this 是 alloc 出来的本类实例，调用超类 init 完成 NSObject
         // 初始化并移交所有权（返回 +1 的 Retained）。
