@@ -304,14 +304,15 @@ pub(crate) fn merge_dirty_rects(
 }
 
 /// 将 `DirtyRectStats` 统一换算为：
-/// 1. 供码控使用的脏区面积占比 `dirty_ratio`（`0.0..=1.0`，保持原有算法零改动）；
-/// 2. 经源显示像素坐标系 / 输出分辨率统一坐标映射与裁剪后的有界真实脏区列表（上限 [`MAX_DIRTY_RECTS`]，
+/// 1. 供码控使用的脏区面积占比 `dirty_ratio`（`0.0..=1.0`）；
+/// 2. 经输出像素坐标系（及必要时的 backing 像素回退映射）裁剪后的有界真实脏区列表（上限 [`MAX_DIRTY_RECTS`]，
 ///    超限时收敛为精确最小包围盒）。
 ///
-/// ScreenCaptureKit 的 `SCStreamFrameInfoDirtyRects` 在 Retina 屏下采样流中从第 0 帧起即以
-/// 显示器原生 backing 像素坐标上报；直接以预先获取的 `backing_res`（当 `backing_res >= output_res`
-/// 时无条件采用 `backing_res`）作为源坐标系与分母，消除左上象限首帧 4× 面积高估与坐标翻倍；
-/// 若分母不可用或存在未知元素，返回 `(None, None)`（保守按全帧处理）。
+/// 真机实测表明 ScreenCaptureKit 的 `SCStreamFrameInfoDirtyRects` 在配置了自定义 `width`/`height`
+/// 的下采样流（如 `1512×982` / `2816×1824`）中直接以输出像素坐标系 `output_res` 上报；仅当原始矩形坐标
+/// 明显超出 `output_res`（`> 1.05×`）且 `backing_res` 有效时才按 `backing_res -> output_res` 比例回退缩放，
+/// 既避免把已为输出像素的脏区误缩 `output_res / backing_res`（导致右侧动区漏失效与面积低估），
+/// 又兼容旧版系统可能上报 backing 坐标的情形。
 pub(super) fn compute_dirty_info(
     stats: Option<DirtyRectStats>,
     output_res: Resolution,
@@ -326,17 +327,15 @@ pub(super) fn compute_dirty_info(
     if !area.is_finite() || area <= 0.0 || output_res.width == 0 || output_res.height == 0 {
         return (None, None);
     }
-    let has_valid_backing = backing_res.width >= 2 && backing_res.height >= 2;
-    let src_res = if !has_valid_backing {
-        output_res
-    } else if backing_res.width >= output_res.width && backing_res.height >= output_res.height {
+    let has_larger_backing = backing_res.width >= output_res.width
+        && backing_res.height >= output_res.height
+        && (backing_res.width > output_res.width || backing_res.height > output_res.height);
+    let exceeds_output = stats.max_extent.0 > f64::from(output_res.width) * 1.05
+        || stats.max_extent.1 > f64::from(output_res.height) * 1.05;
+    let src_res = if exceeds_output && has_larger_backing {
         backing_res
-    } else if stats.max_extent.0 > f64::from(backing_res.width) * 1.05
-        || stats.max_extent.1 > f64::from(backing_res.height) * 1.05
-    {
-        output_res
     } else {
-        backing_res
+        output_res
     };
     let denom = f64::from(src_res.width) * f64::from(src_res.height);
     if denom <= 0.0 {

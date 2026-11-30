@@ -447,16 +447,20 @@ fn make_dirty_stats(
 fn compute_dirty_ratio_handles_output_and_backing_coordinates() {
     let out = Resolution::new(1512, 982);
     let backing = Resolution::new(3024, 1964);
-    // 1) Retina 下采样流第 0 帧即便是左上象限局部更新（max_extent <= out），也直接按 backing 像素空间计算（无 4× 误判）
-    let frame0_top_left = compute_dirty_ratio(
-        Some(make_dirty_stats(true, Some(302.0 * 196.0), (400.0, 400.0))),
+    // 1) 真机 SCK 下采样流上报输出像素坐标（max_extent <= out）：直接按 output_res 计算精确面积占比（无 4× 低估）
+    let frame0_output_space = compute_dirty_ratio(
+        Some(make_dirty_stats(
+            true,
+            Some(1512.0 * 307.0),
+            (1512.0, 755.0),
+        )),
         out,
         backing,
     )
-    .expect("frame 0 top-left ratio");
+    .expect("output-space dirty ratio");
     assert!(
-        (frame0_top_left - 0.01).abs() < 0.002,
-        "expected ~1% on frame 0 top-left in backing space, got {frame0_top_left}"
+        (frame0_output_space - (307.0 / 982.0)).abs() < 0.002,
+        "expected ~31.3% in output space, got {frame0_output_space}"
     );
 
     // 2) 非 Retina 1:1 流（backing == output）按输出/原生尺寸计算
@@ -471,7 +475,7 @@ fn compute_dirty_ratio_handles_output_and_backing_coordinates() {
         "expected ~1%, got {non_retina}"
     );
 
-    // 3) 大区域更新同样按 backing 像素空间计算（50%）
+    // 3) 若原始脏区坐标超出 output_res（> 1.05×，如旧版系统上报 backing 像素坐标）：回退按 backing 像素空间计算（50%）
     let back_half = compute_dirty_ratio(
         Some(make_dirty_stats(
             true,
@@ -493,6 +497,57 @@ fn compute_dirty_ratio_handles_output_and_backing_coordinates() {
         compute_dirty_ratio(Some(make_dirty_stats(true, None, (0.0, 0.0))), out, backing),
         None
     );
+
+    // 5) 边界校验：无效 backing（0×0 / 1×1）、放大流（backing < output）与 1.05× 阈值边界绝不反向放大脏区
+    let upscaled_out = Resolution::new(1920, 1080);
+    let smaller_backing = Resolution::new(1280, 720);
+    let (up_ratio, up_rects) = compute_dirty_info(
+        Some(make_dirty_stats(
+            true,
+            Some(400.0 * 200.0),
+            (2100.0, 1150.0),
+        )),
+        upscaled_out,
+        smaller_backing,
+    );
+    assert!(
+        up_ratio.is_some_and(|r| (r - (400.0 * 200.0 / (1920.0 * 1080.0))).abs() < 0.002),
+        "upscaled stream (backing < output) must never divide by smaller backing, got {up_ratio:?}"
+    );
+    let _ = up_rects;
+    let zero_backing_ratio = compute_dirty_ratio(
+        Some(make_dirty_stats(
+            true,
+            Some(1512.0 * 491.0),
+            (1600.0, 500.0),
+        )),
+        out,
+        Resolution::new(0, 0),
+    )
+    .expect("zero backing fallback");
+    assert!((zero_backing_ratio - 0.5).abs() < 0.01);
+    let boundary_inside = compute_dirty_ratio(
+        Some(make_dirty_stats(
+            true,
+            Some(1512.0 * 491.0),
+            (1512.0 * 1.04, 982.0),
+        )),
+        out,
+        backing,
+    )
+    .expect("within 1.05x stays output space");
+    assert!((boundary_inside - 0.5).abs() < 0.01);
+    let boundary_outside = compute_dirty_ratio(
+        Some(make_dirty_stats(
+            true,
+            Some(1512.0 * 1964.0),
+            (1512.0 * 1.06, 982.0),
+        )),
+        out,
+        backing,
+    )
+    .expect("exceeding 1.05x uses larger backing");
+    assert!((boundary_outside - 0.5).abs() < 0.01);
 
     // 5) FrameMailbox 覆写旧帧时合并脏区占比（防止大场景切换帧被后续小闪烁帧覆盖）
     let mb = FrameMailbox::<u64>::new();
@@ -593,27 +648,27 @@ fn dirty_rects_from_dict_maps_backing_coords_and_collapses_over_limit_to_exact_b
     let dirty_key: *const c_void =
         unsafe { std::ptr::addr_of!(*SCStreamFrameInfoDirtyRects) }.cast();
 
-    // 1) 第 0 帧即便是左上象限局部脏区（max_extent <= out），也直接按 backing 映射为输出坐标（零首帧 4× 误差）
-    let top_left = [NSValue::new(CGRect::new(
-        CGPoint::new(200.0, 300.0),
-        CGSize::new(100.0, 80.0),
+    // 1) 输出像素空间脏区（真机 SCK 在 1512×982 / 2816×1824 下直接上报输出像素坐标）：1:1 无损映射，绝不误缩
+    let out_strip = [NSValue::new(CGRect::new(
+        CGPoint::new(0.0, 448.0),
+        CGSize::new(1512.0, 307.0),
     ))];
-    let arr_tl = NSArray::from_retained_slice(&top_left);
+    let arr_tl = NSArray::from_retained_slice(&out_strip);
     let arr_tl_ptr: *const c_void = Retained::as_ptr(&arr_tl).cast();
     // SAFETY: dict 与 arr_tl_ptr 均为有效 CF/ObjC 对象。
     unsafe { CFMutableDictionary::set_value(Some(dict), dirty_key, arr_tl_ptr) };
     let (ratio_tl, rects_tl) =
         compute_dirty_info(dirty_rect_stats_from_dict(dict.as_ref()), out, backing);
     assert!(
-        ratio_tl.is_some_and(|r| (r - (8000.0 / (3024.0 * 1964.0))).abs() < 1e-4),
-        "frame 0 top-left ratio must use backing denominator, got {ratio_tl:?}"
+        ratio_tl.is_some_and(|r| (r - (307.0 / 982.0)).abs() < 1e-3),
+        "output-space strip ratio must use output denominator, got {ratio_tl:?}"
     );
     assert_eq!(
         rects_tl.as_ref().map(DirtyRectBuf::as_slice),
-        Some([Rect::new(100, 150, 50, 40)].as_slice())
+        Some([Rect::new(0, 448, 1512, 307)].as_slice())
     );
 
-    // 2) 多区域 Retina backing 坐标脏区映射至输出像素坐标系
+    // 2) 多区域 Retina backing 坐标脏区（max_extent > output_res * 1.05）回退按 backing -> output 比例映射
     let backing_rects = [
         NSValue::new(CGRect::new(
             CGPoint::new(1600.0, 1000.0),
@@ -652,10 +707,9 @@ fn dirty_rects_from_dict_maps_backing_coords_and_collapses_over_limit_to_exact_b
     let many_stats = dirty_rect_stats_from_dict(dict.as_ref()).expect("20 rects stats");
     assert!(many_stats.overflowed);
     let (_, collapsed) = compute_dirty_info(Some(many_stats), out, backing);
-    // backing 包围盒: x in [800, 800+19*20+20 = 1200], y in [600, 600+19*10+20 = 810]
-    // 映射到 out (0.5x): x in [400, 600] (w=200), y in [300, 405] (h=105)
+    // 全部位于 output_res (1512×982) 内：精确包围盒 x in [800, 1200] (w=400), y in [600, 810] (h=210)
     let collapsed = collapsed.expect("over-limit dirty rects must collapse to exact bbox");
-    assert_eq!(collapsed.as_slice(), &[Rect::new(400, 300, 200, 105)]);
+    assert_eq!(collapsed.as_slice(), &[Rect::new(800, 600, 400, 210)]);
     assert!(collapsed.as_slice()[0].x > 0 && collapsed.as_slice()[0].y > 0);
 }
 
@@ -1134,4 +1188,230 @@ fn still_snapshot_source_converts_bgra_and_nv12_bt709_to_rgba8() {
 
     source.clear();
     assert!(source.snapshot_still_frame().is_none());
+}
+
+#[test]
+fn neon_nv12_and_bgra_match_bt709_float_reference_across_aligned_and_tail_widths() {
+    fn ref_nv12_pixel(y: u8, u: u8, v: u8, full_range: bool) -> [u8; 4] {
+        const Y_VIDEO_SCALE: f32 = 255.0 / 219.0;
+        const UV_VIDEO_SCALE: f32 = 255.0 / 224.0;
+        let y_val = f32::from(y);
+        let u_val = f32::from(u);
+        let v_val = f32::from(v);
+        let (yy, cb, cr) = if full_range {
+            (y_val, u_val - 128.0, v_val - 128.0)
+        } else {
+            (
+                (y_val - 16.0) * Y_VIDEO_SCALE,
+                (u_val - 128.0) * UV_VIDEO_SCALE,
+                (v_val - 128.0) * UV_VIDEO_SCALE,
+            )
+        };
+        [
+            (yy + 1.5748 * cr).round().clamp(0.0, 255.0) as u8,
+            (yy - 0.1873 * cb - 0.4681 * cr).round().clamp(0.0, 255.0) as u8,
+            (yy + 1.8556 * cb).round().clamp(0.0, 255.0) as u8,
+            255,
+        ]
+    }
+
+    // 覆盖 16 像素对齐宽度与各种奇偶/非对齐尾部宽度（含 stride 填充与极值 Y/U/V）
+    for &(w, h) in &[
+        (1usize, 1usize),
+        (15, 3),
+        (16, 2),
+        (17, 3),
+        (31, 4),
+        (32, 4),
+        (67, 5),
+    ] {
+        let uv_w = w.div_ceil(2);
+        let uv_h = h.div_ceil(2);
+        let y_stride = w + 7;
+        let uv_stride = uv_w * 2 + 6;
+        let mut y_plane = vec![0u8; y_stride * h];
+        let mut uv_plane = vec![0u8; uv_stride * uv_h];
+        for r in 0..h {
+            for c in 0..w {
+                y_plane[r * y_stride + c] = ((r * 53 + c * 17) & 0xFF) as u8;
+            }
+        }
+        for r in 0..uv_h {
+            for c in 0..uv_w {
+                uv_plane[r * uv_stride + c * 2] = ((r * 37 + c * 29 + 11) & 0xFF) as u8;
+                uv_plane[r * uv_stride + c * 2 + 1] = ((r * 71 + c * 43 + 97) & 0xFF) as u8;
+            }
+        }
+        for full_range in [false, true] {
+            let got = still_snapshot::nv12_bt709_to_rgba8(
+                &y_plane, y_stride, &uv_plane, uv_stride, uv_w, uv_h, w, h, full_range,
+            )
+            .expect("nv12 conversion must succeed");
+            assert_eq!(got.len(), w * h * 4);
+            for r in 0..h {
+                for c in 0..w {
+                    let y = y_plane[r * y_stride + c];
+                    let uv_y = (r / 2).min(uv_h - 1);
+                    let uv_x = (c / 2).min(uv_w - 1) * 2;
+                    let u = uv_plane[uv_y * uv_stride + uv_x];
+                    let v = uv_plane[uv_y * uv_stride + uv_x + 1];
+                    let expected = ref_nv12_pixel(y, u, v, full_range);
+                    let off = (r * w + c) * 4;
+                    for ch in 0..4 {
+                        let diff = got[off + ch].abs_diff(expected[ch]);
+                        assert!(
+                            diff <= 1,
+                            "w={w} h={h} full={full_range} ({c},{r}) ch={ch}: got={} expected={} (y={y},u={u},v={v})",
+                            got[off + ch],
+                            expected[ch]
+                        );
+                    }
+                }
+            }
+        }
+
+        // 同步校验 BGRA -> RGBA NEON + 标量尾部完全字节一致
+        let bgra_stride = w * 4 + 12;
+        let mut bgra = vec![0u8; bgra_stride * h];
+        for r in 0..h {
+            for c in 0..w {
+                let off = r * bgra_stride + c * 4;
+                bgra[off] = ((c * 13 + r) & 0xFF) as u8;
+                bgra[off + 1] = ((c * 29 + r * 3) & 0xFF) as u8;
+                bgra[off + 2] = ((c * 47 + r * 7) & 0xFF) as u8;
+                bgra[off + 3] = 200;
+            }
+        }
+        let rgba = still_snapshot::bgra_to_rgba8(&bgra, w, h, bgra_stride)
+            .expect("bgra_to_rgba8 must succeed");
+        assert_eq!(rgba.len(), w * h * 4);
+        for r in 0..h {
+            for c in 0..w {
+                let soff = r * bgra_stride + c * 4;
+                let doff = (r * w + c) * 4;
+                assert_eq!(
+                    &rgba[doff..doff + 4],
+                    &[bgra[soff + 2], bgra[soff + 1], bgra[soff], bgra[soff + 3]]
+                );
+            }
+        }
+    }
+
+    // 补充边界 1：紧密步幅（y_stride == w, uv_stride == uv_w*2, bgra_stride == w*4）+ uv_width < width/2 截断尾部
+    for &(w, h, uv_w) in &[(32usize, 2usize, 16usize), (33, 3, 8), (40, 2, 7)] {
+        let uv_h = h.div_ceil(2);
+        let y_plane: Vec<u8> = (0..w * h).map(|i| ((i * 23 + 7) & 0xFF) as u8).collect();
+        let uv_plane: Vec<u8> = (0..uv_w * 2 * uv_h)
+            .map(|i| ((i * 41 + 19) & 0xFF) as u8)
+            .collect();
+        for full_range in [false, true] {
+            let got = still_snapshot::nv12_bt709_to_rgba8(
+                &y_plane,
+                w,
+                &uv_plane,
+                uv_w * 2,
+                uv_w,
+                uv_h,
+                w,
+                h,
+                full_range,
+            )
+            .expect("tight-stride / narrow-uv nv12 conversion");
+            for r in 0..h {
+                for c in 0..w {
+                    let y = y_plane[r * w + c];
+                    let uv_y = (r / 2).min(uv_h - 1);
+                    let uv_x = (c / 2).min(uv_w - 1) * 2;
+                    let expected = ref_nv12_pixel(
+                        y,
+                        uv_plane[uv_y * uv_w * 2 + uv_x],
+                        uv_plane[uv_y * uv_w * 2 + uv_x + 1],
+                        full_range,
+                    );
+                    let off = (r * w + c) * 4;
+                    for ch in 0..4 {
+                        assert!(got[off + ch].abs_diff(expected[ch]) <= 1);
+                    }
+                }
+            }
+        }
+        let tight_bgra: Vec<u8> = (0..w * h * 4).map(|i| (i & 0xFF) as u8).collect();
+        let tight_rgba =
+            still_snapshot::bgra_to_rgba8(&tight_bgra, w, h, w * 4).expect("tight bgra");
+        for i in 0..w * h {
+            let o = i * 4;
+            assert_eq!(
+                &tight_rgba[o..o + 4],
+                &[
+                    tight_bgra[o + 2],
+                    tight_bgra[o + 1],
+                    tight_bgra[o],
+                    tight_bgra[o + 3]
+                ]
+            );
+        }
+    }
+
+    // 补充边界 2：极值饱和角点网格（0/16/128/235/255 × 0/16/128/240/255 × 0/16/128/240/255）
+    // 同步校验 NEON 16 像素快路径与 Q10 标量公式逐字节一致（diff == 0）且距 BT.709 浮点 <= 1 LSB。
+    let ys = [0u8, 16, 128, 235, 255];
+    let uvs = [0u8, 16, 128, 240, 255];
+    let mut corner_y = Vec::new();
+    let mut corner_uv = Vec::new();
+    for &y in &ys {
+        for &u in &uvs {
+            for &v in &uvs {
+                // 每组写入 2 个相同亮度像素共享 1 对 UV，组成 250 像素（覆盖 15×16 NEON 块 + 10 像素标量尾部）
+                corner_y.push(y);
+                corner_y.push(y);
+                corner_uv.push(u);
+                corner_uv.push(v);
+            }
+        }
+    }
+    let cw = corner_y.len();
+    let cuv_w = corner_uv.len() / 2;
+    for full_range in [false, true] {
+        let got = still_snapshot::nv12_bt709_to_rgba8(
+            &corner_y,
+            cw,
+            &corner_uv,
+            cuv_w * 2,
+            cuv_w,
+            1,
+            cw,
+            1,
+            full_range,
+        )
+        .expect("corner grid");
+        let (y_bias, cy, cr_r, cb_g, cr_g, cb_b) = if full_range {
+            (0i32, 1024, 1613, -192, -479, 1900)
+        } else {
+            (16i32, 1192, 1836, -218, -546, 2163)
+        };
+        for c in 0..cw {
+            let y = corner_y[c];
+            let u = corner_uv[(c / 2) * 2];
+            let v = corner_uv[(c / 2) * 2 + 1];
+            let yy = (i32::from(y) - y_bias) * cy;
+            let cb = i32::from(u) - 128;
+            let cr = i32::from(v) - 128;
+            let q10_exact = [
+                ((yy + cr * cr_r + 512) >> 10).clamp(0, 255) as u8,
+                ((yy + cb * cb_g + cr * cr_g + 512) >> 10).clamp(0, 255) as u8,
+                ((yy + cb * cb_b + 512) >> 10).clamp(0, 255) as u8,
+                255,
+            ];
+            let off = c * 4;
+            assert_eq!(
+                &got[off..off + 4],
+                &q10_exact,
+                "NEON and Q10 scalar must be bit-exact at full={full_range} y={y} u={u} v={v}"
+            );
+            let fref = ref_nv12_pixel(y, u, v, full_range);
+            for ch in 0..4 {
+                assert!(got[off + ch].abs_diff(fref[ch]) <= 1);
+            }
+        }
+    }
 }

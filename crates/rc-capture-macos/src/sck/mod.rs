@@ -597,6 +597,10 @@ impl CaptureBackend for SckBackend {
     fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
         Some(Arc::clone(&self.still_source) as Arc<dyn StillSnapshotSource>)
     }
+
+    fn is_realtime_source(&self) -> bool {
+        true
+    }
 }
 
 impl SckBackend {
