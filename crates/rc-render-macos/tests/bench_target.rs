@@ -245,6 +245,10 @@ fn main() {
                 layer_ptr as *mut _,
                 MetalRendererConfig {
                     size,
+                    // 保持 vsync=false，避免与上层接收小窗同屏合成时触发 macOS ProMotion
+                    // VSync 滑拍（实测 fullscreen vsync=true 仅 108–109fps）；由下方网格锚定
+                    // 节拍器严格按目标帧率推进。
+                    vsync: false,
                     ..MetalRendererConfig::default()
                 },
             )
@@ -464,7 +468,16 @@ fn main() {
                 } else {
                     wait_until(next_tick);
                 }
-                next_tick = Instant::now() + tick;
+                if mode == Mode::Anim {
+                    // 网格锚定推进（落后超 1 拍即重锚，避免卡顿后连发 3 帧撞进同一扫描周期）。
+                    next_tick += tick;
+                    let now = Instant::now();
+                    if next_tick + tick < now {
+                        next_tick = now + tick;
+                    }
+                } else {
+                    next_tick = Instant::now() + tick;
+                }
 
                 let packed = packed_input.load(Ordering::Acquire);
                 let recv_us = event_recv_us.load(Ordering::Relaxed);

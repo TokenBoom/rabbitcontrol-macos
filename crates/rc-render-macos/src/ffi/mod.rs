@@ -446,6 +446,10 @@ impl GpuContext {
     }
 
     /// vsync 开关（`displaySyncEnabled`，D2）。
+    ///
+    /// 保持 `maximumDrawableCount = 3`：实测 macOS 120Hz ProMotion 下 `maximumDrawableCount = 2`
+    /// 因 WindowServer 回收 drawable 的合成期略超 1 拍（~9.1ms），连续提交每 ~10 帧滑拍 1 次
+    /// （109 fps / 1% Low 掉到 60 fps），因此无论是否开 VSync 均保留三缓冲。
     pub(crate) fn set_display_sync(&self, on: bool) {
         // 绑定层安全方法。
         self.layer.setDisplaySyncEnabled(on);

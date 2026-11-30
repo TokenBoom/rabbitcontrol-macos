@@ -833,4 +833,48 @@ mod e6_cache_tests {
             assert_eq!(ctrl.active_offset(), 0);
         }
     }
+
+    #[test]
+    fn dynamic_motion_qp_is_disabled_for_high_refresh_or_in_flight_pipeline() {
+        assert!(allow_dynamic_motion_qp(60, 0));
+        assert!(allow_dynamic_motion_qp(30, 0));
+        assert!(!allow_dynamic_motion_qp(60, 1));
+        assert!(!allow_dynamic_motion_qp(60, 2));
+        assert!(!allow_dynamic_motion_qp(90, 0));
+        assert!(!allow_dynamic_motion_qp(120, 0));
+        assert!(!allow_dynamic_motion_qp(120, 3));
+    }
+
+    #[test]
+    fn full_screen_motion_resets_low_demand_streak_even_when_decay_is_gated() {
+        let cfg = EncoderConfig {
+            codec: rc_encode::Codec::Hevc,
+            resolution: Resolution::new(1920, 1080),
+            fps: 120,
+            bitrate_bps: 20_000_000,
+            ..EncoderConfig::default()
+        };
+        let mut ctrl = ContentAdaptiveRateController::new(&cfg);
+        let small = Some(rc_types::Rect::new(0, 0, 16, 16));
+        let full = None;
+
+        // 11 帧低变动累积（未达 12 帧触发衰减），总时长超过 600ms。
+        for i in 0..11u32 {
+            let plan = ctrl.plan_frame_change(small, i * 100_000, false, true);
+            assert_eq!(plan.next_bps, None);
+            ctrl.commit_frame_change(plan, true);
+        }
+
+        // 在途满载期间（allow_decay = false）发生全屏运动，必须清空 low_demand_streak。
+        let motion_plan = ctrl.plan_frame_change(full, 1_100_000, false, false);
+        assert_eq!(motion_plan.next_bps, None);
+        ctrl.commit_frame_change(motion_plan, true);
+
+        // 随后首帧低变动（即使 allow_decay = true）绝不能立刻穿透 600ms/12 帧保持窗触发衰减。
+        let after_motion = ctrl.plan_frame_change(small, 1_200_000, false, true);
+        assert_eq!(
+            after_motion.next_bps, None,
+            "全屏运动（即使 in_flight>0）必须重置低变动累积，不得在下帧立刻衰减"
+        );
+    }
 }

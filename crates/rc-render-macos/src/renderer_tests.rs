@@ -599,3 +599,34 @@ fn still_overlay_rejects_invalid_patches_without_allocating() {
     }
     assert!(!r.gpu.has_still_overlay_texture());
 }
+
+#[test]
+fn anti_burst_pacer_absorbs_early_bursts_without_delaying_wakeup_or_60fps() {
+    let mut p = AntiBurstPacer::new(120);
+    let t0 = Instant::now();
+    // 首帧零等待
+    assert_eq!(p.compute_wait(t0), Duration::ZERO);
+    // 紧邻 5.5ms 早到突发帧：补齐至 ~8.33ms（等待 ~2.83ms，不超过半周期 4.16ms）
+    let w_early = p.compute_wait(t0 + Duration::from_micros(5_500));
+    assert!(w_early >= Duration::from_micros(2_700) && w_early <= Duration::from_micros(3_000));
+    // 60fps 流（间隔 16.67ms >= 2T）：零等待重锚
+    assert_eq!(
+        p.compute_wait(t0 + Duration::from_micros(30_000)),
+        Duration::ZERO
+    );
+    // 极端连发（0.5ms 后立即到）：等待严格封顶 <= T/2 (~4.16ms)
+    let w_cap = p.compute_wait(t0 + Duration::from_micros(30_500));
+    assert!(w_cap <= Duration::from_micros(4_200));
+
+    // 晚到帧（dt = 15.5ms，介于 T 与 2T 之间）必须以真实提交时刻重锚，
+    // 紧随其后 5.5ms 追赶突发帧仍须得到间隔保护，避免撞进同一扫描周期。
+    let t_late_base = t0 + Duration::from_micros(100_000);
+    assert_eq!(p.compute_wait(t_late_base), Duration::ZERO);
+    let t_late = t_late_base + Duration::from_micros(15_500);
+    assert_eq!(p.compute_wait(t_late), Duration::ZERO);
+    let w_catchup = p.compute_wait(t_late + Duration::from_micros(5_500));
+    assert!(
+        w_catchup >= Duration::from_micros(2_700) && w_catchup <= Duration::from_micros(3_000),
+        "晚到帧后的紧邻追赶突发应等待 ~2.83ms，实际 {w_catchup:?}"
+    );
+}

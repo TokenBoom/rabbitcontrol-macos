@@ -1,11 +1,11 @@
 //! 单场景采集 → 编码 → 解码 → Metal 呈现主循环与探针窗遥测收集。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::UdpSocket;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rc_capture::{CaptureBackend, CapturedFrame};
@@ -13,7 +13,7 @@ use rc_capture_macos::{
     promote_current_thread_qos, read_pixel_buffer_y_region, CaptureFrameTiming, SckBackend,
     SckConfig,
 };
-use rc_decode::{DecodeOutput, Decoder};
+use rc_decode::{DecodeOutput, DecodeSubmitStatus, Decoder};
 use rc_decode_vt::{VtDecoder, VtDecoderConfig};
 use rc_encode::{Codec, EncodedFrame, Encoder, EncoderConfig, Preset};
 use rc_encode_vt::VtEncoder;
@@ -263,6 +263,23 @@ pub(super) fn run_single_scenario(
         })
         .map_err(|e| format!("启动 UDP 接收线程失败：{e}"))?;
 
+    struct UdpRxGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for UdpRxGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let udp_guard = UdpRxGuard {
+        stop: Arc::clone(&stop_udp),
+        handle: Some(udp_thread),
+    };
+
     let _target_guard = BenchTargetGuard::spawn(target_bin, mode, fps, udp_addr)?;
 
     // 等待探针窗上屏第一帧再启动管线。
@@ -335,22 +352,28 @@ pub(super) fn run_single_scenario(
         }
     })));
 
+    renderer.set_pacing_fps(if suite == BenchSuite::S1StaticIdle {
+        None
+    } else {
+        Some(fps.max(120))
+    });
+
     // 采集统计容器。
-    let mut a1_samples = Vec::new();
-    let mut a2_samples = Vec::new();
-    let mut a3_samples = Vec::new();
-    let mut a4_samples = Vec::new();
     let mut captured_count = 0u64;
-    let mut decoded_count = 0u64;
     let mut barcode_decoded_frames = 0u64;
     let mut skipped_source_frames = 0u64;
-    let mut last_a1_frame_id: Option<u16> = None;
+    let dedup_same_screen_anim = matches!(suite, BenchSuite::S2Motion60 | BenchSuite::S3Motion120);
 
     // 单槽最新帧交接通道，保证采集线程与编解码线程解耦。
     let cap_slot = Arc::new((Mutex::new(None::<CapturedBenchFrame>), Condvar::new()));
     let cap_stop = Arc::new(AtomicBool::new(false));
     let cap_slot_prod = Arc::clone(&cap_slot);
     let cap_stop_prod = Arc::clone(&cap_stop);
+
+    // 编码线程 → 解码呈现线程有界通道（与生产 ControllerPipeline async_decode 同构，解除单线程阻塞与吞帧）。
+    let (dec_tx, dec_rx) = mpsc::sync_channel::<(EncodedFrame, InflightMeta, u64)>(3);
+    let need_idr_from_dec = Arc::new(AtomicBool::new(false));
+    let need_idr_dec_tx = Arc::clone(&need_idr_from_dec);
 
     let (step_tx, step_rx) = std::sync::mpsc::channel::<StepEvent>();
     let drag_points = Arc::new(Mutex::new(Vec::<(u64, f64, f64)>::new()));
@@ -382,10 +405,14 @@ pub(super) fn run_single_scenario(
     );
     let is_mixed_suite = suite == BenchSuite::S16MixedWorkflowTtff;
 
+    type DecodeThreadStats = (u64, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>);
+
     let run_start = Instant::now();
-    let actual_duration = std::thread::scope(|scope| -> Result<f64, String> {
-        let cap_handle = scope.spawn(|| -> u64 {
+    let scope_res = std::thread::scope(|scope| -> Result<(f64, u64, DecodeThreadStats), String> {
+        let cap_handle = scope.spawn(|| -> (u64, u64) {
             promote_current_thread_qos();
+            let mut last_anim_fid: Option<u16> = None;
+            let mut slot_overwrites = 0u64;
             while !cap_stop_prod.load(Ordering::Relaxed) {
                 match capture.next_frame(Duration::from_millis(20)) {
                     Ok(Some(frame)) => {
@@ -405,8 +432,21 @@ pub(super) fn run_single_scenario(
                                     h - BARCODE_OFFSET_Y,
                                 )
                             });
+                        if dedup_same_screen_anim {
+                            if let Some(bc) = barcode {
+                                // 单机同屏测试时接收小窗 present 会额外唤醒 WindowServer 导致 SCK
+                                // 对同一源帧二次回调（实测 148fps）；双机无此现象，按 frame_id 去重剔除自唤醒伪影。
+                                if last_anim_fid == Some(bc.frame_id) {
+                                    continue;
+                                }
+                                last_anim_fid = Some(bc.frame_id);
+                            }
+                        }
                         let (lock, cvar) = &*cap_slot_prod;
                         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_some() {
+                            slot_overwrites += 1;
+                        }
                         *slot = Some(CapturedBenchFrame {
                             frame,
                             timing,
@@ -418,7 +458,261 @@ pub(super) fn run_single_scenario(
                     Err(_) => break,
                 }
             }
-            capture.mailbox_overwrites()
+            (capture.mailbox_overwrites(), slot_overwrites)
+        });
+
+        // 独立解码 + 呈现线程：使用 VtDecoder 2-deep 流水线异步解码，且每帧按 FIFO 全部上屏（不吞帧）。
+        let telemetry_dec = Arc::clone(&telemetry);
+        let pending_presents_dec = Arc::clone(&pending_presents);
+        let renderer: &mut MetalRenderer = &mut *renderer;
+        let dec_pres_handle = scope.spawn(move || -> DecodeThreadStats {
+            promote_current_thread_qos();
+            let mut a1_samples = Vec::new();
+            let mut a2_samples = Vec::new();
+            let mut a3_samples = Vec::new();
+            let mut a4_samples = Vec::new();
+            let mut decoded_count = 0u64;
+            let mut last_a1_frame_id: Option<u16> = None;
+            let mut present_tag = 1u64;
+            let mut dec_tok = 1u64;
+            let mut dec_in_flight: VecDeque<(u64, InflightMeta, u64)> = VecDeque::with_capacity(2);
+            let mut rx_closed = false;
+
+            let mut handle_decoded =
+                |res: rc_types::Result<DecodeOutput>,
+                 meta: InflightMeta,
+                 encode_done_us: u64,
+                 renderer: &mut MetalRenderer| {
+                    match res {
+                        Ok(DecodeOutput::Frame(decoded)) => {
+                            let decode_done_us = media_time_us();
+                            decoded_count += 1;
+                            let (pkt_opt, ev_recv) = if let Some(bc) = meta.barcode {
+                                let t = telemetry_dec.lock().unwrap_or_else(|e| e.into_inner());
+                                let pkt = t.by_frame_id.get(&bc.frame_id).copied();
+                                let ev_recv =
+                                    pkt.map(|p| p.event_recv_us).filter(|&v| v > 0).or_else(|| {
+                                        t.by_event_seq
+                                            .get(&bc.event_seq)
+                                            .map(|p| p.event_recv_us)
+                                            .filter(|&v| v > 0)
+                                    });
+                                (pkt, ev_recv)
+                            } else {
+                                (None, None)
+                            };
+                            let src_presented_us = pkt_opt.map(|p| p.src_presented_us);
+
+                            if let Some(src_us) = src_presented_us {
+                                let frame_id = meta.barcode.map(|b| b.frame_id);
+                                let is_fresh_s6 = suite != BenchSuite::S6IdleWakeup
+                                    || (frame_id != last_a1_frame_id
+                                        && meta.capture_timing.pts_us.saturating_sub(src_us)
+                                            <= 200_000);
+                                if is_fresh_s6 {
+                                    a1_samples
+                                        .push(meta.capture_timing.pts_us.saturating_sub(src_us));
+                                    a4_samples.push(meta.encode_start_us.saturating_sub(src_us));
+                                }
+                                if let Some(fid) = frame_id {
+                                    last_a1_frame_id = Some(fid);
+                                }
+                            }
+                            a2_samples.push(meta.capture_timing.pts_to_callback_us());
+                            a3_samples.push(meta.capture_timing.mailbox_wait_us());
+
+                            if suite != BenchSuite::S1StaticIdle {
+                                let pending_meta = PendingPresentMeta {
+                                    barcode: meta.barcode,
+                                    src_presented_us,
+                                    event_recv_us: ev_recv,
+                                    sck_cb_us: meta.capture_timing.callback_us,
+                                    encode_done_us,
+                                    decode_done_us,
+                                    click_down_seq: pkt_opt.map_or(0, |p| p.click_down_seq),
+                                    click_count: pkt_opt.map_or(0, |p| p.click_count),
+                                    scroll_seq: pkt_opt.map_or(0, |p| p.scroll_seq),
+                                    key_down_seq: pkt_opt.map_or(0, |p| p.key_down_seq),
+                                    key_up_seq: pkt_opt.map_or(0, |p| p.key_up_seq),
+                                    last_key_mods: pkt_opt.map_or(0, |p| p.last_key_mods),
+                                    key_is_down: pkt_opt.is_some_and(|p| p.key_is_down),
+                                    key_recv_us: pkt_opt.map(|p| p.key_recv_us).filter(|&v| v > 0),
+                                };
+                                let tag = present_tag;
+                                present_tag = present_tag.wrapping_add(1);
+                                pending_presents_dec
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(tag, pending_meta);
+                                renderer.set_next_frame_tag(tag);
+                                let _ = renderer.present(decoded);
+                            }
+                        }
+                        Ok(DecodeOutput::Nothing) => {}
+                        Ok(DecodeOutput::NeedKeyframe) | Err(_) => {
+                            need_idr_dec_tx.store(true, Ordering::Release);
+                        }
+                    }
+                };
+
+            let mut rx_closed_at: Option<Instant> = None;
+
+            loop {
+                let mut did_work = false;
+                // 1) 非阻塞收割全部已就绪 2-deep 解码帧并按序上屏。
+                while !dec_in_flight.is_empty() {
+                    match decoder.recv_decoded(Duration::ZERO) {
+                        Ok(Some((tok, res))) => {
+                            did_work = true;
+                            if let Some(pos) = dec_in_flight.iter().position(|(t, _, _)| *t == tok)
+                            {
+                                if let Some((_, meta, enc_us)) = dec_in_flight.remove(pos) {
+                                    handle_decoded(res, meta, enc_us, renderer);
+                                }
+                            }
+                            // 若底层 VtDecoder 因超时/瞬态失败重置会话，立即清空僵尸 token 防死锁或退出挂死。
+                            if decoder.in_flight_count() == 0 && !dec_in_flight.is_empty() {
+                                dec_in_flight.clear();
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            dec_in_flight.clear();
+                            let _ = decoder.flush();
+                            need_idr_dec_tx.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+
+                // 2) 非阻塞拉取编码帧提交至 2-deep 解码流水线。
+                while !rx_closed
+                    && (!decoder.supports_pipelined_decode() || dec_in_flight.len() < 2)
+                {
+                    match dec_rx.try_recv() {
+                        Ok((encoded, meta, enc_us)) => {
+                            did_work = true;
+                            if decoder.supports_pipelined_decode() {
+                                let tok = dec_tok;
+                                dec_tok = dec_tok.wrapping_add(1);
+                                match decoder.submit_decode(
+                                    tok,
+                                    &encoded.data,
+                                    encoded.kind,
+                                    Timestamp(u32::MAX),
+                                ) {
+                                    Ok(DecodeSubmitStatus::Submitted) => {
+                                        dec_in_flight.push_back((tok, meta, enc_us));
+                                    }
+                                    Ok(DecodeSubmitStatus::NeedKeyframe) | Err(_) => {
+                                        if decoder.in_flight_count() == 0 {
+                                            dec_in_flight.clear();
+                                        }
+                                        need_idr_dec_tx.store(true, Ordering::Release);
+                                    }
+                                }
+                            } else {
+                                let res = decoder.decode(
+                                    &encoded.data,
+                                    encoded.kind,
+                                    Timestamp(u32::MAX),
+                                );
+                                handle_decoded(res, meta, enc_us, renderer);
+                                break;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            rx_closed = true;
+                            rx_closed_at.get_or_insert_with(Instant::now);
+                            break;
+                        }
+                    }
+                }
+
+                if rx_closed
+                    && (dec_in_flight.is_empty()
+                        || rx_closed_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(200)))
+                {
+                    break;
+                }
+
+                if !did_work {
+                    if !dec_in_flight.is_empty() {
+                        let wait = if dec_in_flight.len() < 2 && !rx_closed {
+                            Duration::from_micros(250)
+                        } else {
+                            Duration::from_millis(2)
+                        };
+                        match decoder.recv_decoded(wait) {
+                            Ok(Some((tok, res))) => {
+                                if let Some(pos) =
+                                    dec_in_flight.iter().position(|(t, _, _)| *t == tok)
+                                {
+                                    if let Some((_, meta, enc_us)) = dec_in_flight.remove(pos) {
+                                        handle_decoded(res, meta, enc_us, renderer);
+                                    }
+                                }
+                                if decoder.in_flight_count() == 0 && !dec_in_flight.is_empty() {
+                                    dec_in_flight.clear();
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                dec_in_flight.clear();
+                                let _ = decoder.flush();
+                                need_idr_dec_tx.store(true, Ordering::Release);
+                            }
+                        }
+                    } else {
+                        match dec_rx.recv_timeout(Duration::from_millis(5)) {
+                            Ok((encoded, meta, enc_us)) => {
+                                if decoder.supports_pipelined_decode() {
+                                    let tok = dec_tok;
+                                    dec_tok = dec_tok.wrapping_add(1);
+                                    match decoder.submit_decode(
+                                        tok,
+                                        &encoded.data,
+                                        encoded.kind,
+                                        Timestamp(u32::MAX),
+                                    ) {
+                                        Ok(DecodeSubmitStatus::Submitted) => {
+                                            dec_in_flight.push_back((tok, meta, enc_us));
+                                        }
+                                        Ok(DecodeSubmitStatus::NeedKeyframe) | Err(_) => {
+                                            if decoder.in_flight_count() == 0 {
+                                                dec_in_flight.clear();
+                                            }
+                                            need_idr_dec_tx.store(true, Ordering::Release);
+                                        }
+                                    }
+                                } else {
+                                    let res = decoder.decode(
+                                        &encoded.data,
+                                        encoded.kind,
+                                        Timestamp(u32::MAX),
+                                    );
+                                    handle_decoded(res, meta, enc_us, renderer);
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                rx_closed = true;
+                                rx_closed_at.get_or_insert_with(Instant::now);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = decoder.flush();
+            (
+                decoded_count,
+                a1_samples,
+                a2_samples,
+                a3_samples,
+                a4_samples,
+            )
         });
 
         let inj_stop_th = Arc::clone(&inj_stop);
@@ -565,12 +859,12 @@ pub(super) fn run_single_scenario(
             None
         };
 
+        // 与生产 HostPipeline 对齐：>=120fps 采用 3-deep 编码流水线，<120fps 采用 2-deep。
+        let max_enc_in_flight: usize = if fps >= 120 { 3 } else { 2 };
         let mut token_seq = 1u64;
-        let mut present_tag = 1u64;
         let mut in_flight: HashMap<u64, InflightMeta> = HashMap::new();
         let mut first_frame = true;
         let mut prev_frame_id: Option<u16> = None;
-        let mut carried: Option<(u64, EncodedFrame, u64)> = None;
 
         while let Some(rem) = duration.checked_sub(run_start.elapsed()) {
             if rem <= Duration::from_millis(250) {
@@ -579,20 +873,26 @@ pub(super) fn run_single_scenario(
             if rem.is_zero() {
                 break;
             }
+            if need_idr_from_dec.swap(false, Ordering::AcqRel) {
+                encoder.request_idr();
+            }
             let mut did_work = false;
 
-            // 1) 非阻塞排空全部已就绪编码帧（含上一拍 VT 唤醒帧），按序解码保参考链；暂缓调用 `present`，
-            //    先让 Step 2 把刚采集的新帧提交进 VT 编码硬件并行处理。
-            let mut ready_batch: Vec<(u64, EncodedFrame, u64)> = Vec::with_capacity(2);
-            if let Some(item) = carried.take() {
-                ready_batch.push(item);
-            }
+            // 1) 非阻塞排空全部已就绪编码帧并送入独立解码/呈现线程。
+            let mut dec_disconnected = false;
             loop {
                 match encoder.recv_encoded(Duration::ZERO) {
                     Ok(Some((tok, Ok(encoded)))) => {
-                        ready_batch.push((tok, encoded, media_time_us()));
+                        did_work = true;
+                        if let Some(meta) = in_flight.remove(&tok) {
+                            if dec_tx.send((encoded, meta, media_time_us())).is_err() {
+                                dec_disconnected = true;
+                                break;
+                            }
+                        }
                     }
                     Ok(Some((tok, Err(_)))) => {
+                        did_work = true;
                         in_flight.remove(&tok);
                         encoder.request_idr();
                     }
@@ -604,135 +904,58 @@ pub(super) fn run_single_scenario(
                     }
                 }
             }
-            let mut last_present = None;
-            if !ready_batch.is_empty() {
-                did_work = true;
-                for (tok, encoded, encode_done_us) in ready_batch {
-                    let Some(meta) = in_flight.remove(&tok) else {
-                        continue;
-                    };
-                    match decoder.decode(&encoded.data, encoded.kind, Timestamp(u32::MAX)) {
-                        Ok(DecodeOutput::Frame(decoded)) => {
-                            let decode_done_us = media_time_us();
-                            decoded_count += 1;
-                            let (pkt_opt, ev_recv) = if let Some(bc) = meta.barcode {
-                                let t = telemetry.lock().unwrap_or_else(|e| e.into_inner());
-                                let pkt = t.by_frame_id.get(&bc.frame_id).copied();
-                                let ev_recv =
-                                    pkt.map(|p| p.event_recv_us).filter(|&v| v > 0).or_else(|| {
-                                        t.by_event_seq
-                                            .get(&bc.event_seq)
-                                            .map(|p| p.event_recv_us)
-                                            .filter(|&v| v > 0)
-                                    });
-                                (pkt, ev_recv)
-                            } else {
-                                (None, None)
-                            };
-                            let src_presented_us = pkt_opt.map(|p| p.src_presented_us);
-
-                            if let Some(src_us) = src_presented_us {
-                                let frame_id = meta.barcode.map(|b| b.frame_id);
-                                let is_fresh_s6 = suite != BenchSuite::S6IdleWakeup
-                                    || (frame_id != last_a1_frame_id
-                                        && meta.capture_timing.pts_us.saturating_sub(src_us)
-                                            <= 200_000);
-                                if is_fresh_s6 {
-                                    a1_samples
-                                        .push(meta.capture_timing.pts_us.saturating_sub(src_us));
-                                    a4_samples.push(meta.encode_start_us.saturating_sub(src_us));
-                                }
-                                if let Some(fid) = frame_id {
-                                    last_a1_frame_id = Some(fid);
-                                }
-                            }
-                            a2_samples.push(meta.capture_timing.pts_to_callback_us());
-                            a3_samples.push(meta.capture_timing.mailbox_wait_us());
-
-                            if suite != BenchSuite::S1StaticIdle {
-                                let pending_meta = PendingPresentMeta {
-                                    barcode: meta.barcode,
-                                    src_presented_us,
-                                    event_recv_us: ev_recv,
-                                    sck_cb_us: meta.capture_timing.callback_us,
-                                    encode_done_us,
-                                    decode_done_us,
-                                    click_down_seq: pkt_opt.map_or(0, |p| p.click_down_seq),
-                                    click_count: pkt_opt.map_or(0, |p| p.click_count),
-                                    scroll_seq: pkt_opt.map_or(0, |p| p.scroll_seq),
-                                    key_down_seq: pkt_opt.map_or(0, |p| p.key_down_seq),
-                                    key_up_seq: pkt_opt.map_or(0, |p| p.key_up_seq),
-                                    last_key_mods: pkt_opt.map_or(0, |p| p.last_key_mods),
-                                    key_is_down: pkt_opt.is_some_and(|p| p.key_is_down),
-                                    key_recv_us: pkt_opt.map(|p| p.key_recv_us).filter(|&v| v > 0),
-                                };
-                                last_present = Some((decoded, pending_meta));
-                            }
-                        }
-                        Ok(DecodeOutput::Nothing) => {}
-                        Ok(DecodeOutput::NeedKeyframe) | Err(_) => {
-                            encoder.request_idr();
-                        }
-                    }
-                }
+            if dec_disconnected {
+                break;
             }
 
-            // 2) 每轮最多从采集单槽取 1 帧先提交 VT 编码（在 `renderer.present()` 之前启动硬件并行编码）。
-            if in_flight.len() < 2 {
+            // 2) 从采集单槽取帧提交 VT 异步编码（上限 max_enc_in_flight，不阻塞于解码或 nextDrawable）。
+            while in_flight.len() < max_enc_in_flight {
                 let next_cap = {
                     let (lock, _) = &*cap_slot;
                     let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
                     slot.take()
                 };
-                if let Some(item) = next_cap {
-                    did_work = true;
-                    captured_count += 1;
-                    if let Some(bc) = item.barcode {
-                        barcode_decoded_frames += 1;
-                        if let Some(prev) = prev_frame_id {
-                            let diff = bc.frame_id.wrapping_sub(prev);
-                            if diff > 1 && diff < 1000 {
-                                skipped_source_frames += u64::from(diff - 1);
-                            }
+                let Some(item) = next_cap else {
+                    break;
+                };
+                did_work = true;
+                captured_count += 1;
+                if let Some(bc) = item.barcode {
+                    barcode_decoded_frames += 1;
+                    if let Some(prev) = prev_frame_id {
+                        // bench_target 的 frame_id 在 1..=65_534 闭环递增，按模 65_534 求差避免回绕多计 2 帧。
+                        let diff = if bc.frame_id >= prev {
+                            bc.frame_id - prev
+                        } else {
+                            65_534u16.saturating_sub(prev).saturating_add(bc.frame_id)
+                        };
+                        if diff > 1 && diff < 1000 {
+                            skipped_source_frames += u64::from(diff - 1);
                         }
-                        prev_frame_id = Some(bc.frame_id);
                     }
-                    let encode_start_us = media_time_us();
-                    let tok = token_seq;
-                    token_seq += 1;
-                    let deadline = Timestamp(item.frame.timestamp.0.saturating_add(100_000));
-                    if encoder
-                        .submit_encode(tok, &item.frame, first_frame, deadline)
-                        .is_ok()
-                    {
-                        first_frame = false;
-                        in_flight.insert(
-                            tok,
-                            InflightMeta {
-                                barcode: item.barcode,
-                                capture_timing: item.timing,
-                                encode_start_us,
-                            },
-                        );
-                    }
+                    prev_frame_id = Some(bc.frame_id);
+                }
+                let encode_start_us = media_time_us();
+                let tok = token_seq;
+                token_seq += 1;
+                let deadline = Timestamp(item.frame.timestamp.0.saturating_add(100_000));
+                if encoder
+                    .submit_encode(tok, &item.frame, first_frame, deadline)
+                    .is_ok()
+                {
+                    first_frame = false;
+                    in_flight.insert(
+                        tok,
+                        InflightMeta {
+                            barcode: item.barcode,
+                            capture_timing: item.timing,
+                            encode_start_us,
+                        },
+                    );
                 }
             }
 
-            // 2.5) 提交编码后再上屏最后一帧已解码输出，避免 `nextDrawable()` 拖慢下一帧编码提交。
-            if let Some((decoded, pending_meta)) = last_present {
-                let tag = present_tag;
-                present_tag = present_tag.wrapping_add(1);
-                pending_presents
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(tag, pending_meta);
-                renderer.set_next_frame_tag(tag);
-                let _ = renderer.present(decoded);
-            }
-
-            // 3) 无推进时精确等待：
-            //    - in_flight < 2：等 cap_slot Condvar（新采集帧 <0.05ms 唤醒；in_flight==1 时上限 1ms 及时回访 Step 1 收割 VT）
-            //    - in_flight >= 2：等 VT recv_encoded(<=1ms)（VT 回调 Condvar 立刻唤醒）
+            // 3) 无推进时短等：与生产 HostPipeline encode_loop 对齐（有在途帧优先由 VT 回调即时唤醒）。
             if !did_work {
                 let Some(rem_wait) = duration.checked_sub(run_start.elapsed()) else {
                     break;
@@ -740,19 +963,19 @@ pub(super) fn run_single_scenario(
                 if rem_wait.is_zero() {
                     break;
                 }
-                if in_flight.len() < 2 {
-                    let wait_ms = if in_flight.is_empty() { 10 } else { 1 };
-                    let (lock, cvar) = &*cap_slot;
-                    let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.is_none() {
-                        let _ = cvar
-                            .wait_timeout(slot, rem_wait.min(Duration::from_millis(wait_ms)))
-                            .unwrap_or_else(|e| e.into_inner());
-                    }
-                } else {
-                    match encoder.recv_encoded(rem_wait.min(Duration::from_millis(1))) {
+                if !in_flight.is_empty() {
+                    let wait = if in_flight.len() < max_enc_in_flight {
+                        Duration::from_micros(250)
+                    } else {
+                        Duration::from_millis(2)
+                    };
+                    match encoder.recv_encoded(rem_wait.min(wait)) {
                         Ok(Some((tok, Ok(encoded)))) => {
-                            carried = Some((tok, encoded, media_time_us()));
+                            if let Some(meta) = in_flight.remove(&tok) {
+                                if dec_tx.send((encoded, meta, media_time_us())).is_err() {
+                                    break;
+                                }
+                            }
                         }
                         Ok(Some((tok, Err(_)))) => {
                             in_flight.remove(&tok);
@@ -764,6 +987,14 @@ pub(super) fn run_single_scenario(
                             encoder.request_idr();
                         }
                     }
+                } else {
+                    let (lock, cvar) = &*cap_slot;
+                    let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        let _ = cvar
+                            .wait_timeout(slot, rem_wait.min(Duration::from_millis(5)))
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
                 }
             }
         }
@@ -771,6 +1002,28 @@ pub(super) fn run_single_scenario(
         inj_stop.store(true, Ordering::Release);
         cap_stop.store(true, Ordering::Release);
         cap_slot.1.notify_all();
+        // 排空已在途编码帧再关闭解码通道（使用 try_send 避免收尾阶段超 drain_dl 阻塞）。
+        let drain_dl = Instant::now() + Duration::from_millis(100);
+        while !in_flight.is_empty() && Instant::now() < drain_dl {
+            match encoder.recv_encoded(Duration::from_millis(5)) {
+                Ok(Some((tok, Ok(encoded)))) => {
+                    if let Some(meta) = in_flight.remove(&tok) {
+                        if matches!(
+                            dec_tx.try_send((encoded, meta, media_time_us())),
+                            Err(mpsc::TrySendError::Disconnected(_))
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                Ok(Some((tok, Err(_)))) => {
+                    in_flight.remove(&tok);
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        drop(dec_tx);
         if let Some(h) = mouse_handle {
             h.join()
                 .map_err(|_| "鼠标基准激励线程 panic".to_string())??;
@@ -786,18 +1039,29 @@ pub(super) fn run_single_scenario(
         if let Some(h) = inj_handle {
             let _ = h.join();
         }
-        let overwrites = cap_handle.join().unwrap_or(0);
-        let _ = overwrites;
-        Ok(run_start.elapsed().as_secs_f64())
-    })?;
+        let (_, slot_overwrites) = cap_handle.join().unwrap_or((0, 0));
+        let dec_stats = dec_pres_handle
+            .join()
+            .map_err(|_| "基准解码呈现线程 panic".to_string())?;
+        Ok((
+            run_start.elapsed().as_secs_f64(),
+            slot_overwrites,
+            dec_stats,
+        ))
+    });
 
-    // 等待最后在途 `addPresentedHandler` 回调落袋。
+    // 等待最后在途 `addPresentedHandler` 回调落袋，并无论成败均恢复渲染器状态与回收 UDP 线程。
     std::thread::sleep(Duration::from_millis(40));
     renderer.set_present_timing_sink(None);
-    stop_udp.store(true, Ordering::Release);
-    let _ = udp_thread.join();
+    renderer.set_pacing_fps(None);
+    drop(udp_guard);
 
-    let mailbox_overwrites = capture.mailbox_overwrites();
+    let (actual_duration, cap_slot_overwrites, dec_stats) = scope_res?;
+    let (decoded_count, a1_samples, a2_samples, a3_samples, a4_samples) = dec_stats;
+
+    let mailbox_overwrites = capture
+        .mailbox_overwrites()
+        .saturating_add(cap_slot_overwrites);
     drop(capture);
 
     let obs_list = presented_obs

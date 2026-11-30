@@ -334,47 +334,47 @@ impl ContentAdaptiveRateController {
                 next_last_decay_ts_us = Some(frame_ts_us);
                 next_bps = Some(next_active_bps);
             }
+        } else if desired_bps >= self.active_bps {
+            // 满载运动或需求回升至当前码率时，无论是否在途（allow_decay=false），都必须清空低变动累积计数，
+            // 防止多秒全屏运动后首帧空闲立刻穿透 600ms/12 帧保持窗误衰减。
+            next_low_demand_streak = 0;
+            next_low_demand_since_ts_us = None;
+            next_frames_since_decay = 0;
         } else if allow_decay {
             // 2) 平滑衰减：连续低变动帧达标、持续时间 >= 600ms 且经过冷却窗口后温和回落。
-            if desired_bps < self.active_bps {
-                if next_low_demand_streak == 0 {
-                    next_low_demand_since_ts_us = Some(frame_ts_us);
-                }
-                next_low_demand_streak = next_low_demand_streak.saturating_add(1);
-                next_frames_since_decay = next_frames_since_decay.saturating_add(1);
-                let hold_ok = if ts_saturated {
-                    next_low_demand_streak >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
-                } else {
-                    next_low_demand_since_ts_us.map_or(true, |since| {
-                        frame_ts_us.wrapping_sub(since) >= Self::DECAY_HOLD_US
-                    })
-                };
-                let cooldown_ok = if ts_saturated {
-                    next_frames_since_decay >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
-                } else {
-                    next_last_decay_ts_us.map_or(true, |last| {
-                        frame_ts_us.wrapping_sub(last) >= Self::DECAY_COOLDOWN_US
-                    })
-                };
-                if next_low_demand_streak >= Self::DECAY_STREAK_MIN && hold_ok && cooldown_ok {
-                    // 每拍温和向 desired_bps 靠拢 max(25% 差值, 10% 当前码率)，差值不足 10% 时不再重复写属性，
-                    // 减少动态改码率触发频率与画质波动。
-                    let gap = self.active_bps.saturating_sub(desired_bps);
-                    let min_gap = ((u64::from(self.active_bps) * 10) / 100).max(1) as u32;
-                    if gap >= min_gap {
-                        let min_step = ((u64::from(self.active_bps) * 10) / 100).max(1);
-                        let step = ((u64::from(gap) * 25) / 100).max(min_step) as u32;
-                        let candidate = self.active_bps.saturating_sub(step).max(desired_bps);
-                        next_active_bps = candidate;
-                        next_last_decay_ts_us = Some(frame_ts_us);
-                        next_frames_since_decay = 0;
-                        next_bps = Some(next_active_bps);
-                    }
-                }
+            if next_low_demand_streak == 0 {
+                next_low_demand_since_ts_us = Some(frame_ts_us);
+            }
+            next_low_demand_streak = next_low_demand_streak.saturating_add(1);
+            next_frames_since_decay = next_frames_since_decay.saturating_add(1);
+            let hold_ok = if ts_saturated {
+                next_low_demand_streak >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
             } else {
-                next_low_demand_streak = 0;
-                next_low_demand_since_ts_us = None;
-                next_frames_since_decay = 0;
+                next_low_demand_since_ts_us.map_or(true, |since| {
+                    frame_ts_us.wrapping_sub(since) >= Self::DECAY_HOLD_US
+                })
+            };
+            let cooldown_ok = if ts_saturated {
+                next_frames_since_decay >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
+            } else {
+                next_last_decay_ts_us.map_or(true, |last| {
+                    frame_ts_us.wrapping_sub(last) >= Self::DECAY_COOLDOWN_US
+                })
+            };
+            if next_low_demand_streak >= Self::DECAY_STREAK_MIN && hold_ok && cooldown_ok {
+                // 每拍温和向 desired_bps 靠拢 max(25% 差值, 10% 当前码率)，差值不足 10% 时不再重复写属性，
+                // 减少动态改码率触发频率与画质波动。
+                let gap = self.active_bps.saturating_sub(desired_bps);
+                let min_gap = ((u64::from(self.active_bps) * 10) / 100).max(1) as u32;
+                if gap >= min_gap {
+                    let min_step = ((u64::from(self.active_bps) * 10) / 100).max(1);
+                    let step = ((u64::from(gap) * 25) / 100).max(min_step) as u32;
+                    let candidate = self.active_bps.saturating_sub(step).max(desired_bps);
+                    next_active_bps = candidate;
+                    next_last_decay_ts_us = Some(frame_ts_us);
+                    next_frames_since_decay = 0;
+                    next_bps = Some(next_active_bps);
+                }
             }
         }
 
@@ -809,15 +809,27 @@ impl VtEncoder {
     }
 
     /// 先规划内容自适应码率与 Opt B1 运动自适应 QP 变更，仅在 FFI 写入成功后提交控制器状态。
+    ///
+    /// 真机实测（Apple M1 Pro `1512×982@120 H.264` & `3024×1964@120 HEVC`）：
+    /// 异步流水线在途（`in_flight > 0`）期间调用 `VTSessionSetProperty` 写入 `AverageBitRate`
+    /// 或 `MinAllowedFrameQP` 会同步阻塞 **`3.0–5.5 ms`** 排空硬件编码管线，导致编码输出
+    /// `1% Low` 从 `81–85 fps` 暴跌至 `50.5–60.0 fps`（且 3K HEVC P50 延迟抬升 `+8.4 ms`）。
+    ///
+    /// 因此：
+    /// - 仅在 `in_flight == 0`（空闲/低频静载间隙）允许内容自适应码率向下衰减，运动满载期零写属性；
+    /// - `fps >= 90` 高刷流禁用运行期动态 QP 抖动（`fps < 90` 亦仅在 `in_flight == 0` 切换），
+    ///   同时保留「静载衰减后遇大变动/IDR 一次性即时回拉至 `ceiling_bps`」的零模糊恢复能力。
     fn apply_content_adaptive_bitrate(
         &mut self,
         dirty: Option<rc_types::Rect>,
         frame_ts_us: u32,
         force_idr: bool,
+        in_flight: usize,
     ) {
+        let allow_decay = in_flight == 0;
         let plan = self
             .rate_ctrl
-            .plan_frame_change(dirty, frame_ts_us, force_idr, true);
+            .plan_frame_change(dirty, frame_ts_us, force_idr, allow_decay);
         let applied = if let Some(next_bps) = plan.next_bps {
             match self.session.set_average_bitrate_only(next_bps) {
                 Ok(()) => true,
@@ -831,13 +843,30 @@ impl VtEncoder {
         };
         self.rate_ctrl.commit_frame_change(plan, applied);
 
-        let qp_plan = self.motion_qp.plan_frame(dirty, force_idr);
-        let qp_applied = match qp_plan.target_qp {
-            Some(target_qp) => self.session.set_min_allowed_frame_qp_value(target_qp),
-            None => true,
-        };
-        self.motion_qp.commit_frame(qp_plan, qp_applied);
+        if self.cfg.fps < 90 {
+            let qp_plan = self.motion_qp.plan_frame(dirty, force_idr);
+            // `in_flight > 0` 时禁止向上抬升 QP 触发同步写属性停顿，但始终允许平静帧清空连击计数，
+            // 以及在 `force_idr` / 冷静帧需要 1 帧回落（`next_offset < active_offset`）时立即归零恢复清晰度。
+            let is_downward_reset = qp_plan.next_offset < self.motion_qp.active_offset;
+            let qp_applied = match qp_plan.target_qp {
+                Some(target_qp)
+                    if allow_dynamic_motion_qp(self.cfg.fps, in_flight) || is_downward_reset =>
+                {
+                    self.session.set_min_allowed_frame_qp_value(target_qp)
+                }
+                Some(_) => false,
+                None => true,
+            };
+            self.motion_qp.commit_frame(qp_plan, qp_applied);
+        }
     }
+}
+
+/// 判定当前帧是否允许触发运行期动态 `MinAllowedFrameQP` 切换：
+/// 高刷流（`fps >= 90`）与存在在途硬件编码帧（`in_flight > 0`）时禁止写属性，避免 3–5.5ms 管线同步卡顿。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const fn allow_dynamic_motion_qp(fps: u32, in_flight: usize) -> bool {
+    fps < 90 && in_flight == 0
 }
 
 #[cfg(target_os = "macos")]
@@ -862,7 +891,7 @@ impl Encoder for VtEncoder {
         }
 
         let force = force_idr || self.idr_requested || self.first_frame_pending;
-        self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force);
+        self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force, 0);
         let started = Instant::now();
         let output = match self.session.encode(
             frame.timestamp.0,
@@ -991,9 +1020,8 @@ impl Encoder for VtEncoder {
             }
         }
         let force = force_idr || self.idr_requested || self.first_frame_pending;
-        // 解除 `in_flight_count() == 0` 饥饿锁：2/3-deep 流水线稳态在途常非 0，
-        // 若按在途为 0 门控会永久阻塞内容自适应码率衰减；由控制器自身 600ms hold + 500ms cooldown 节制写频率。
-        self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force);
+        let in_flight = self.session.in_flight_count();
+        self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force, in_flight);
         self.session
             .submit_encode(
                 token,

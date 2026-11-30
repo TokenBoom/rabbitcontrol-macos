@@ -4,7 +4,7 @@
 //! 调用都在 [`crate::ffi`]（那里集中了全部 `unsafe`）。
 
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rc_capture::FrameTexture;
 use rc_decode::DecodedFrame;
@@ -80,6 +80,73 @@ impl MetalRendererConfig {
     }
 }
 
+/// `vsync = false` 下的轻量防突发节拍平滑器（纯 Rust，零分配、零锁）。
+///
+/// 在不开启 `displaySyncEnabled = true`（避免 macOS WindowServer 合成管线吃掉 +19–27ms 延迟）
+/// 的前提下，吸收编码/网络/解码链路带来的早到突发帧（两帧间隔过近 `< T` 撞进同一扫描周期
+/// 导致 `presentedTime == 0` 丢弃与 `7.5ms` 亚周期抖动）：
+/// - 空闲/首帧/唤醒（距上帧 `>= 2T`）：0ms 立即放行，不增加任何首帧/跟手延迟；
+/// - 正常或略晚到达（`now >= prev + T`）：0ms 立即放行并软锚定；
+/// - 过早紧贴前帧到达（`now < prev + T`）：最多等待 `min(prev + T - now, T / 2)` 错开同一 VSync。
+#[derive(Debug, Clone)]
+pub(crate) struct AntiBurstPacer {
+    period: Duration,
+    next_slot: Option<Instant>,
+}
+
+impl AntiBurstPacer {
+    pub(crate) fn new(fps: u32) -> Self {
+        let clamped = fps.clamp(30, 480);
+        let period = Duration::from_nanos(1_000_000_000 / u64::from(clamped));
+        Self {
+            period,
+            next_slot: None,
+        }
+    }
+
+    pub(crate) fn compute_wait(&mut self, now: Instant) -> Duration {
+        let Some(prev) = self.next_slot else {
+            self.next_slot = Some(now);
+            return Duration::ZERO;
+        };
+        if now.saturating_duration_since(prev) >= self.period.saturating_mul(2) {
+            self.next_slot = Some(now);
+            return Duration::ZERO;
+        }
+        let target = prev + self.period;
+        if now < target {
+            let max_wait = self.period / 2;
+            let wait = (target - now).min(max_wait);
+            self.next_slot = Some(now + wait);
+            wait
+        } else {
+            // 晚到帧以真实提交时刻 `now` 重锚，绝不把 `next_slot` 锚在过去，
+            // 否则紧随其后的追赶突发帧会被误判为无需等待而撞进同一扫描周期。
+            self.next_slot = Some(now);
+            Duration::ZERO
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.next_slot = None;
+    }
+}
+
+fn pace_sleep_until(target: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= target {
+            return;
+        }
+        let rem = target - now;
+        if rem > Duration::from_micros(300) {
+            std::thread::sleep(rem - Duration::from_micros(300));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// Metal 呈现器：离屏 `CAMetalLayer` + `CVMetalTextureCache` 零拷贝采样。
 ///
 /// 延迟红线见 crate 文档（D1/D2/D6/D7/D8）。
@@ -97,6 +164,8 @@ pub struct MetalRenderer {
     last_present_cost_us: u64,
     /// 是否正在叠加静帧无损补帧纹理（D10；常态 false 时零采样、零显存分配）。
     has_still_overlay: bool,
+    /// 可选 `vsync=false` 轻量防突发节拍平滑器（默认 `None`，不干扰裸吞吐基准）。
+    pacer: Option<AntiBurstPacer>,
 }
 
 impl MetalRenderer {
@@ -122,6 +191,7 @@ impl MetalRenderer {
             presents: 0,
             last_present_cost_us: 0,
             has_still_overlay: false,
+            pacer: None,
         })
     }
 
@@ -153,6 +223,7 @@ impl MetalRenderer {
             presents: 0,
             last_present_cost_us: 0,
             has_still_overlay: false,
+            pacer: None,
         })
     }
 
@@ -239,6 +310,15 @@ impl MetalRenderer {
         self.session_start
     }
 
+    /// 开启或关闭 `vsync = false` 下的轻量防突发节拍平滑器（传 `None` 关闭）。
+    ///
+    /// 设为 `Some(120)` 可在不开启系统 VSync（避免 +19–27ms WindowServer 排队延迟）的前提下，
+    /// 抑制紧邻 `< 8.33ms` 突发帧在合成器互踩导致的 `presentedTime == 0` 丢帧与亚周期抖动；
+    /// 对 60fps 流（间隔 ~16.7ms）零等待。
+    pub fn set_pacing_fps(&mut self, fps: Option<u32>) {
+        self.pacer = fps.filter(|&f| f > 0).map(AntiBurstPacer::new);
+    }
+
     /// 注册真实 GPU 扫描上屏时间戳回调（仅 `bench-metrics`，生产构建屏蔽）。
     #[cfg(feature = "bench-metrics")]
     pub fn set_present_timing_sink(&mut self, sink: Option<crate::ffi::PresentTimingSink>) {
@@ -254,16 +334,24 @@ impl MetalRenderer {
 
 impl Renderer for MetalRenderer {
     fn present(&mut self, frame: DecodedFrame) -> Result<Timestamp> {
-        let call_start = Instant::now();
-
-        // D1 零拷贝：只接受 CVPixelBuffer 变体；CPU 帧宁可报错也不偷偷走
-        // CPU 上传路径（那是另一张卡的兜底，混进来会让延迟特性不可预期）。
+        // D1 零拷贝：先校验 CVPixelBuffer 变体，非法帧直接拒收，不触发节拍等待或污染 pacer 状态。
         let FrameTexture::CVPixelBuffer(ptr) = frame.texture else {
             return Err(Error::InvalidFrame(format!(
                 "rc-render-macos 只支持 CVPixelBuffer 零拷贝路径（D1），收到 {:?}",
                 frame.texture
             )));
         };
+
+        if !self.state.vsync {
+            if let Some(pacer) = self.pacer.as_mut() {
+                let now = Instant::now();
+                let wait = pacer.compute_wait(now);
+                if !wait.is_zero() {
+                    pace_sleep_until(now + wait);
+                }
+            }
+        }
+        let call_start = Instant::now();
 
         // 包装失败 = 帧本身的问题（格式 / 尺寸 / 非 Metal 兼容）→ InvalidFrame。
         let (source, keep) = self
@@ -305,6 +393,13 @@ impl Renderer for MetalRenderer {
     fn set_vsync(&mut self, on: bool) {
         self.state.vsync = on;
         self.gpu.set_display_sync(on);
+        if let Some(pacer) = self.pacer.as_mut() {
+            pacer.reset();
+        }
+    }
+
+    fn set_pacing_fps(&mut self, fps: Option<u32>) {
+        MetalRenderer::set_pacing_fps(self, fps);
     }
 
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
