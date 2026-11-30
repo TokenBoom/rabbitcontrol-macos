@@ -53,6 +53,9 @@ use rc_render::cursor::{CursorRect, CursorShape};
 
 use crate::shader::{self, CursorUniforms};
 
+mod still_overlay;
+use still_overlay::StillOverlayPlane;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 源帧的零拷贝包装（D1）
 // ─────────────────────────────────────────────────────────────────────────────
@@ -256,6 +259,8 @@ struct Pipelines {
     nv12_full: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// 光标本地叠加（D7）：直通 alpha 采样 + SourceAlpha 混合。
     cursor: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// 静帧无损补帧叠加（D10）：RGBA8Unorm 最近邻采样 + SourceAlpha 混合。
+    still_overlay: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
 
 /// 拥有 Metal 呈现所需的全部系统对象。
@@ -275,6 +280,12 @@ pub(crate) struct GpuContext {
     /// 是为了搭 [`GpuContext`] 既有的 Send 声明便车——光标纹理只在本
     /// 上下文内存活，不单独穿越线程边界。
     cursor_plane: Option<CursorPlane>,
+    /// D10 静帧无损叠加纹理（仅首次 `apply_still_tile` 时惰性分配）。
+    still_overlay: Option<StillOverlayPlane>,
+    /// 逻辑清空标志：`clear_still_tiles` O(1) 置 true，下次写入新 tile 时才真正清零 GPU 纹理。
+    still_overlay_needs_clear: bool,
+    /// 最近一次成功呈现帧的 +1 retain 引用（仅用于静态屏补帧即时重呈现）。
+    last_frame: Option<(CFRetained<CVPixelBuffer>, (u32, u32))>,
     /// 离屏基准渲染目标纹理（仅 [`MetalOffscreenSink`] 按需创建，复用同一设备与管线）。
     offscreen_target: Option<MetalTexture>,
     /// 是否已注册真实上屏回调（无回调时热路径跳过 `Mutex` 加锁，仅 `bench-metrics` 启用）。
@@ -391,6 +402,9 @@ impl GpuContext {
             pipelines,
             render_pass,
             cursor_plane: None,
+            still_overlay: None,
+            still_overlay_needs_clear: false,
+            last_frame: None,
             offscreen_target: None,
             #[cfg(feature = "bench-metrics")]
             has_present_sink: AtomicBool::new(false),
@@ -567,7 +581,15 @@ impl GpuContext {
             // SAFETY: nn 非空且指向合法 CVPixelBuffer（调用方契约）。
             unsafe { CFRetained::retain(nn) }
         };
+        self.wrap_retained_buffer(buffer, declared)
+    }
 
+    /// 把已 retain 的 `CVPixelBuffer` 零拷贝包装成采样纹理。
+    pub(crate) fn wrap_retained_buffer(
+        &self,
+        buffer: CFRetained<CVPixelBuffer>,
+        declared: (u32, u32),
+    ) -> Result<(FrameSource, FrameKeepAlive), String> {
         // 以下 getter 均为绑定层安全函数（只读，引用由 CFRetained 保证存活）。
         let actual = (
             CVPixelBufferGetWidth(&buffer) as u32,
@@ -689,6 +711,7 @@ impl GpuContext {
         source: FrameSource,
         keep: FrameKeepAlive,
         overlay: Option<CursorDraw>,
+        has_still_overlay: bool,
     ) -> Result<(), String> {
         autoreleasepool(|_| {
             // 离屏 layer 也能取 drawable；为空通常是层不可见 / 尺寸为 0 /
@@ -696,7 +719,7 @@ impl GpuContext {
             let drawable = self.next_drawable().ok_or_else(|| {
                 "nextDrawable 返回空（层不可见 / drawableSize 为 0 / 设备异常）".to_string()
             })?;
-            self.draw_present_commit(&drawable, source, keep, overlay)
+            self.draw_present_commit(&drawable, source, keep, overlay, has_still_overlay)
         })
     }
 
@@ -720,6 +743,7 @@ impl GpuContext {
         source: FrameSource,
         keep: FrameKeepAlive,
         overlay: Option<CursorDraw>,
+        has_still_overlay: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
         // SAFETY: 索引 0 在 colorAttachments 有效范围内（系统固定 4 个槽位）。
         let att = unsafe {
@@ -739,7 +763,7 @@ impl GpuContext {
         att.setTexture(None);
         let enc = enc_opt.ok_or_else(|| "renderCommandEncoder 创建失败（设备异常）".to_string())?;
 
-        self.encode_frame(&enc, &source, &overlay);
+        self.encode_frame(&enc, &source, &overlay, has_still_overlay);
         enc.endEncoding();
 
         let release = std::cell::Cell::new(Some((source, keep, overlay)));
@@ -759,9 +783,16 @@ impl GpuContext {
         source: FrameSource,
         keep: FrameKeepAlive,
         overlay: Option<CursorDraw>,
+        has_still_overlay: bool,
     ) -> Result<(), String> {
         autoreleasepool(|_| {
-            let cmd = self.prepare_render_cmd(&drawable.texture(), source, keep, overlay)?;
+            let cmd = self.prepare_render_cmd(
+                &drawable.texture(),
+                source,
+                keep,
+                overlay,
+                has_still_overlay,
+            )?;
             let drawable_ref: &ProtocolObject<dyn MTLDrawable> = drawable.as_ref();
             #[cfg(feature = "bench-metrics")]
             if self.has_present_sink.load(Ordering::Acquire) {
@@ -825,27 +856,29 @@ impl GpuContext {
         &mut self,
         source: FrameSource,
         keep: FrameKeepAlive,
+        has_still_overlay: bool,
     ) -> Result<(), String> {
         let Some(target) = self.offscreen_target.clone() else {
             return Err("离屏 Metal 目标纹理未初始化".to_string());
         };
         autoreleasepool(|_| {
-            let cmd = self.prepare_render_cmd(&target, source, keep, None)?;
+            let cmd = self.prepare_render_cmd(&target, source, keep, None, has_still_overlay)?;
             cmd.commit();
             Ok(())
         })
     }
 
-    /// 编码一帧的绘制序列：视频全屏 quad → 可选光标本地叠加（D7）。
+    /// 编码一帧的绘制序列：视频全屏 quad → 可选静帧无损叠加（D10）→ 可选光标本地叠加（D7）。
     ///
     /// 光标矩形由 CPU 侧「当下」缓存位置算出（vertex bytes），不进视频
     /// 管线；叠加在视频之后、同一渲染通道内（blend: SourceAlpha /
     /// OneMinusSourceAlpha，管线在 [`build_pipelines`] 里配）。
-    fn encode_frame(
+    pub(crate) fn encode_frame(
         &self,
         enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         source: &FrameSource,
         overlay: &Option<CursorDraw>,
+        has_still_overlay: bool,
     ) {
         match source {
             FrameSource::Bgra { .. } => enc.setRenderPipelineState(&self.pipelines.bgra),
@@ -874,6 +907,23 @@ impl GpuContext {
         unsafe {
             enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4)
         };
+
+        // D10：静帧无损补帧叠加（在视频 quad 之上、光标之下；无静帧叠加时零开销跳过）。
+        if has_still_overlay && !self.still_overlay_needs_clear {
+            if let Some(still) = &self.still_overlay {
+                enc.setRenderPipelineState(&self.pipelines.still_overlay);
+                // SAFETY: 索引 0 在 fragment 纹理表有效范围内（管线只用 1 个槽位）。
+                unsafe { enc.setFragmentTexture_atIndex(Some(&*still.texture), 0) };
+                // SAFETY: 顶点数 4 与 vs_quad TriangleStrip 拓扑一致，无顶点缓冲依赖。
+                unsafe {
+                    enc.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::TriangleStrip,
+                        0,
+                        4,
+                    )
+                };
+            }
+        }
 
         // D7：光标本地叠加（视频 quad 之后）。
         if let Some(cur) = overlay {
@@ -943,6 +993,7 @@ fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Result<Pipelines, 
     let fs_nv12_full = function("fs_nv12_full")?;
     let vs_cursor = function("vs_cursor")?;
     let fs_cursor = function("fs_cursor")?;
+    let fs_still_overlay = function("fs_still_overlay")?;
 
     let make = |vertex: &Retained<ProtocolObject<dyn MTLFunction>>,
                 fragment: &Retained<ProtocolObject<dyn MTLFunction>>,
@@ -980,6 +1031,8 @@ fn build_pipelines(device: &ProtocolObject<dyn MTLDevice>) -> Result<Pipelines, 
         nv12_full: make(&vs, &fs_nv12_full, false)?,
         // 光标管线：独立 vs（矩形经 vertex bytes 传入）+ alpha 混合。
         cursor: make(&vs_cursor, &fs_cursor, true)?,
+        // 静帧无损补帧叠加管线：全屏 quad + RGBA8Unorm 最近邻采样 + alpha 混合。
+        still_overlay: make(&vs, &fs_still_overlay, true)?,
     })
 }
 

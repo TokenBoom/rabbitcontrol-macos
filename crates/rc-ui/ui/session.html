@@ -430,6 +430,14 @@
     </button>
     <p class="sn-submenu__hint sn-submenu__hint--warn" id="quality-advisory-hint" hidden></p>
     <div class="sn-menu__sep" role="separator" aria-hidden="true"></div>
+    <button type="button" class="sn-submenu__item" role="menuitemcheckbox" id="opt-still-refinement"
+            aria-checked="true"
+            title="画面静止约 0.5 秒后无损锐化模糊文字与细节（静态零额外编码开销）">
+      <span class="sn-check"><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
+      <span class="sn-menu__label">静止画面无损文字锐化</span>
+      <span class="sn-menu__shortcut" id="still-refinement-status" hidden>对端暂不支持</span>
+    </button>
+    <div class="sn-menu__sep" role="separator" aria-hidden="true"></div>
     <div class="sn-submenu__block">
       <div class="sn-submenu__block-label">连接模式</div>
       <div class="sn-seg" id="conn-mode-seg" role="radiogroup" aria-label="连接模式">

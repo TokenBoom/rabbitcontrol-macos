@@ -20,13 +20,19 @@
 //!
 //! 本文件不含 unsafe —— 所有 ObjC/FFI 交互都在 [`crate::ffi`]。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rc_capture::{CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason};
+use rc_capture::{
+    CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason,
+    StillSnapshotSource,
+};
 use rc_types::{CaptureSeq, DisplayId, Error, Rect, Resolution, Result, Timestamp};
 
-use crate::ffi::{self, FrameEvent, FrameMailbox, FramePayload, StreamHandles};
+use crate::ffi::{
+    self, FrameEvent, FrameMailbox, FramePayload, SckStillSnapshotSource, StreamHandles,
+};
 
 /// SCK 后端配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +104,94 @@ impl CaptureFrameTiming {
 /// （配合上层 500ms 退避约 4 秒），避免解锁/唤醒瞬态失败误杀整个会话。
 const MAX_POST_LOCK_GRACE_RETRIES: u8 = 8;
 
+/// 最近一次远程用户输入事件时间戳（`CMClockGetHostTimeClock()` 微秒域），供 Sparse-120 节流零延迟旁路。
+static LAST_INPUT_ACTIVITY_US: AtomicU64 = AtomicU64::new(0);
+
+/// 记录一次远端用户输入活动（输入线程 / `InputInjector` 热路径调用，单次原子写入零锁零阻塞）。
+pub(crate) fn notify_input_activity() {
+    let now_us = ffi::host_time_us().max(1);
+    LAST_INPUT_ACTIVITY_US.store(now_us, Ordering::Release);
+}
+
+#[inline]
+fn last_input_activity_us() -> u64 {
+    LAST_INPUT_ACTIVITY_US.load(Ordering::Acquire)
+}
+
+/// Sparse-120 (`40fps_clamped`) 采集节流状态机（Opt B2）：
+/// - 仅当 `target_fps >= 90`、连续 `>= 24` 帧且持续 `>= 250ms` 为 `<5%` 小面积变化、
+///   且 `>= 500ms` 无远端输入活动时，将稀疏背景动画采集节流至 `40fps`（`24_000µs` 步长，对应 120Hz 每 3 拍 1 帧）；
+/// - 任意输入活动、脏区 `>= 5%`（含 `None` 全屏/未知）均 **0ms 瞬时旁路** 并立即清空稀疏计数。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Sparse120Pacer {
+    sparse_streak: u32,
+    sparse_since_pts_us: Option<u64>,
+    last_emitted_pts_us: Option<u64>,
+}
+
+impl Sparse120Pacer {
+    const MIN_FPS: u32 = 90;
+    const MAX_SPARSE_DIRTY_RATIO: f32 = 0.05;
+    const ENGAGE_MIN_STREAK: u32 = 24;
+    const ENGAGE_HOLD_US: u64 = 250_000;
+    const INPUT_BYPASS_WINDOW_US: u64 = 500_000;
+    /// 24ms 阈值严格落在 120Hz 2 拍（16.67ms）与 3 拍（25.0ms）之间，稳定锁定 `40fps`。
+    const THROTTLED_INTERVAL_US: u64 = 24_000;
+
+    pub(crate) fn reset(&mut self) {
+        self.sparse_streak = 0;
+        self.sparse_since_pts_us = None;
+        self.last_emitted_pts_us = None;
+    }
+
+    pub(crate) fn should_emit(
+        &mut self,
+        target_fps: u32,
+        dirty_ratio: Option<f32>,
+        pts_us: u64,
+        now_host_us: u64,
+        last_input_us: u64,
+    ) -> bool {
+        if target_fps < Self::MIN_FPS {
+            self.reset();
+            self.last_emitted_pts_us = Some(pts_us);
+            return true;
+        }
+        let recent_input = last_input_us > 0
+            && now_host_us.saturating_sub(last_input_us) < Self::INPUT_BYPASS_WINDOW_US;
+        let large_or_unknown_dirty = match dirty_ratio {
+            Some(r) if r.is_finite() => r >= Self::MAX_SPARSE_DIRTY_RATIO,
+            _ => true,
+        };
+        if recent_input || large_or_unknown_dirty {
+            self.sparse_streak = 0;
+            self.sparse_since_pts_us = None;
+            self.last_emitted_pts_us = Some(pts_us);
+            return true;
+        }
+
+        if self.sparse_streak == 0 {
+            self.sparse_since_pts_us = Some(pts_us);
+        }
+        self.sparse_streak = self.sparse_streak.saturating_add(1);
+        let hold_ok = self
+            .sparse_since_pts_us
+            .is_some_and(|since| pts_us.saturating_sub(since) >= Self::ENGAGE_HOLD_US);
+        let engaged = self.sparse_streak >= Self::ENGAGE_MIN_STREAK && hold_ok;
+        if !engaged {
+            self.last_emitted_pts_us = Some(pts_us);
+            return true;
+        }
+        match self.last_emitted_pts_us {
+            Some(prev) if pts_us.saturating_sub(prev) < Self::THROTTLED_INTERVAL_US => false,
+            _ => {
+                self.last_emitted_pts_us = Some(pts_us);
+                true
+            }
+        }
+    }
+}
+
 /// ScreenCaptureKit 采集后端（实现 [`CaptureBackend`]）。
 ///
 /// 用 [`SckBackend::new`] 创建；失败（无显示器、无权限等）返回
@@ -134,6 +228,10 @@ pub struct SckBackend {
     /// 最近一帧采集时序快照（仅 `bench-metrics` 启用）。
     #[cfg(feature = "bench-metrics")]
     last_frame_timing: Option<CaptureFrameTiming>,
+    /// 按需静帧快照源（仅持有最新 `Arc<PixelBufferHandle>`，热路径零拷贝/零转色）。
+    still_source: Arc<SckStillSnapshotSource>,
+    /// Sparse-120 (`40fps_clamped`) 采集节流状态机。
+    sparse_pacer: Sparse120Pacer,
 }
 
 /// `display_info` 需要的显示器摘要（plain data，可跨线程）。
@@ -195,6 +293,8 @@ impl SckBackend {
             exclude_current_process,
             #[cfg(feature = "bench-metrics")]
             last_frame_timing: None,
+            still_source: Arc::new(SckStillSnapshotSource::new()),
+            sparse_pacer: Sparse120Pacer::default(),
         };
         if let Err(err) = backend.establish() {
             let asleep = ffi::is_display_asleep(backend.config.display_id);
@@ -220,6 +320,8 @@ impl SckBackend {
         self.live = None;
         self.last_buffer_info = None;
         self.last_dirty_rects.clear();
+        self.still_source.clear();
+        self.sparse_pacer.reset();
         self.invalidation = Some(InvalidationReason::SessionLocked);
         self.invalidation_msg = msg.into();
         self.post_lock_grace_retries = 0;
@@ -275,6 +377,8 @@ impl SckBackend {
         self.last_dirty_rects.clear();
         self.post_lock_grace_retries = 0;
         self.first_frame_checked = false;
+        self.still_source.clear();
+        self.sparse_pacer.reset();
         Ok(())
     }
 
@@ -283,6 +387,8 @@ impl SckBackend {
         self.live = None;
         self.last_buffer_info = None;
         self.last_dirty_rects.clear();
+        self.still_source.clear();
+        self.sparse_pacer.reset();
         self.invalidation = Some(reason);
         self.invalidation_msg = msg.into();
         reason.to_capture_error(self.invalidation_msg.clone())
@@ -358,6 +464,21 @@ impl CaptureBackend for SckBackend {
                             self.display.resolution.width, self.display.resolution.height
                         )));
                     }
+                    let _ = self.sparse_pacer.should_emit(
+                        self.config.fps,
+                        dirty_ratio,
+                        pts_us,
+                        ffi::host_time_us(),
+                        last_input_activity_us(),
+                    );
+                } else if !self.sparse_pacer.should_emit(
+                    self.config.fps,
+                    dirty_ratio,
+                    pts_us,
+                    ffi::host_time_us(),
+                    last_input_activity_us(),
+                ) {
+                    return Ok(None);
                 }
 
                 // 将 PixelBufferHandle 装入 CapturedFrame::resource_guard：
@@ -368,6 +489,8 @@ impl CaptureBackend for SckBackend {
                 })?;
                 self.last_buffer_info = Some(buffer.info());
                 let texture = FrameTexture::CVPixelBuffer(buffer.as_opaque_ptr());
+                let buffer_arc = Arc::new(buffer);
+                self.still_source.update(Arc::clone(&buffer_arc));
                 self.seq = CaptureSeq(next_seq);
                 #[cfg(feature = "bench-metrics")]
                 {
@@ -395,7 +518,7 @@ impl CaptureBackend for SckBackend {
                     dirty,
                     seq: self.seq,
                     is_repeat: false,
-                    resource_guard: Some(Arc::new(buffer)),
+                    resource_guard: Some(buffer_arc),
                 }))
             }
             Some(FrameEvent::Suspended) => Err(self.invalidation_wrap(
@@ -433,6 +556,8 @@ impl CaptureBackend for SckBackend {
         self.invalidation_msg.clear();
         self.last_buffer_info = None;
         self.last_dirty_rects.clear();
+        self.still_source.clear();
+        self.sparse_pacer.reset();
 
         if let Err(err) = self.establish() {
             let asleep = ffi::is_display_asleep(self.config.display_id);
@@ -467,6 +592,10 @@ impl CaptureBackend for SckBackend {
 
     fn last_dirty_rects(&self) -> &[Rect] {
         &self.last_dirty_rects
+    }
+
+    fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
+        Some(Arc::clone(&self.still_source) as Arc<dyn StillSnapshotSource>)
     }
 }
 

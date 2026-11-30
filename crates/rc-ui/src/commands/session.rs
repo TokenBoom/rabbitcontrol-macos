@@ -791,6 +791,7 @@ pub async fn open_session(
         } else {
             cfg.audio_enabled
         },
+        still_refinement_enabled: prefs_snap.still_refinement_enabled,
         relay_grant,
         force_relay,
         connection_mode,

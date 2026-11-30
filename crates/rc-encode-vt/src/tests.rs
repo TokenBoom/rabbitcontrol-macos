@@ -741,4 +741,75 @@ mod e6_cache_tests {
             Err(Error::InvalidConfig(_))
         ));
     }
+
+    #[test]
+    fn motion_adaptive_qp_boosts_on_sustained_motion_and_snaps_back_in_one_frame() {
+        let cfg = EncoderConfig {
+            resolution: Resolution::new(1920, 1080),
+            bitrate_bps: 30_000_000, // base MinAllowedFrameQP = 21 (> 14M)
+            ..EncoderConfig::default()
+        };
+        let mut ctrl = MotionAdaptiveQpController::new(&cfg);
+        assert_eq!(ctrl.active_offset(), 0);
+        assert_eq!(ctrl.target_qp(), 21);
+
+        let large_dirty = Some(rc_types::Rect::new(0, 0, 1920, 400)); // ~37% >= 30%
+        let mid_dirty = Some(rc_types::Rect::new(0, 0, 1920, 216)); // 20% ∈ [15%, 30%)
+        let calm_dirty = Some(rc_types::Rect::new(0, 0, 200, 100)); // ~1% < 15%
+
+        // 前 3 帧大面积运动尚未达到 4 帧阈值，保持 +0
+        for i in 0..3 {
+            let plan = ctrl.plan_frame(large_dirty, false);
+            assert_eq!(plan.target_qp, None, "第 {i} 帧不应提前升 QP");
+            ctrl.commit_frame(plan, true);
+            assert_eq!(ctrl.active_offset(), 0);
+        }
+
+        // 第 4 帧大面积运动达标 -> 上浮 +3 (21 -> 24)
+        let plan4 = ctrl.plan_frame(large_dirty, false);
+        assert_eq!(plan4.target_qp, Some(24));
+        // 若 FFI 写入失败（applied=false），active_offset 不得脱节漂移
+        ctrl.commit_frame(plan4, false);
+        assert_eq!(ctrl.active_offset(), 0);
+
+        // 下一次重算成功后真正落盘 +3
+        let plan_ok = ctrl.plan_frame(large_dirty, false);
+        assert_eq!(plan_ok.target_qp, Some(24));
+        ctrl.commit_frame(plan_ok, true);
+        assert_eq!(ctrl.active_offset(), 3);
+        assert_eq!(ctrl.target_qp(), 24);
+
+        // 中等运动 [0.15, 0.30) 滞回带内保持 +3，不频繁来回切换
+        let plan_mid = ctrl.plan_frame(mid_dirty, false);
+        assert_eq!(plan_mid.target_qp, None);
+        ctrl.commit_frame(plan_mid, true);
+        assert_eq!(ctrl.active_offset(), 3);
+
+        // 冷静小脏区 (< 0.15) 1 帧立刻回退 +0 (24 -> 21)
+        let plan_calm = ctrl.plan_frame(calm_dirty, false);
+        assert_eq!(plan_calm.target_qp, Some(21));
+        ctrl.commit_frame(plan_calm, true);
+        assert_eq!(ctrl.active_offset(), 0);
+        assert_eq!(ctrl.target_qp(), 21);
+
+        // 再次连击 4 帧 `None`（视为 1.0 全屏运动）触发 +3，随后 `force_idr` 1 帧归零
+        for _ in 0..4 {
+            let p = ctrl.plan_frame(None, false);
+            ctrl.commit_frame(p, true);
+        }
+        assert_eq!(ctrl.active_offset(), 3);
+        let plan_idr = ctrl.plan_frame(None, true);
+        assert_eq!(plan_idr.target_qp, Some(21));
+        ctrl.commit_frame(plan_idr, true);
+        assert_eq!(ctrl.active_offset(), 0);
+
+        // 码率 <= 14 Mbps 时即使连续大运动也绝不上浮 QP
+        ctrl.sync_ceiling(14_000_000);
+        for _ in 0..8 {
+            let p = ctrl.plan_frame(None, false);
+            assert_eq!(p.target_qp, None);
+            ctrl.commit_frame(p, true);
+            assert_eq!(ctrl.active_offset(), 0);
+        }
+    }
 }

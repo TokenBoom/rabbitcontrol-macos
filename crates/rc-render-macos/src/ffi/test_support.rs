@@ -143,6 +143,16 @@ pub(crate) fn render_to_bgra_readback(
     buf: &CFRetained<CVPixelBuffer>,
     overlay: Option<CursorDraw>,
 ) -> Result<Vec<u8>, String> {
+    render_to_bgra_readback_with_still(gpu, buf, overlay, false)
+}
+
+/// 同 [`render_to_bgra_readback`]，额外允许控制是否启用静帧无损叠加层。
+pub(crate) fn render_to_bgra_readback_with_still(
+    gpu: &GpuContext,
+    buf: &CFRetained<CVPixelBuffer>,
+    overlay: Option<CursorDraw>,
+    has_still_overlay: bool,
+) -> Result<Vec<u8>, String> {
     let w = CVPixelBufferGetWidth(buf);
     let h = CVPixelBufferGetHeight(buf);
     // SAFETY: 同 upload_cursor 的 descriptor 论证（w/h 来自合法缓冲）。
@@ -188,7 +198,7 @@ pub(crate) fn render_to_bgra_readback(
     let enc = cmd
         .renderCommandEncoderWithDescriptor(&pass)
         .ok_or_else(|| "renderCommandEncoder 创建失败".to_string())?;
-    gpu.encode_frame(&enc, &source, &overlay);
+    gpu.encode_frame(&enc, &source, &overlay, has_still_overlay);
     // endEncoding 是绑定层安全方法。
     enc.endEncoding();
     // commit / waitUntilCompleted 是绑定层安全方法。

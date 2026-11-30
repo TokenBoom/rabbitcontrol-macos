@@ -19,12 +19,14 @@ mod cursor_probe;
 mod dirty_rects;
 mod display_power;
 pub(crate) mod privacy_and_virtual;
+pub(crate) mod still_snapshot;
 mod stream_handler;
 pub(crate) mod system_auth;
 
 pub(crate) use cursor_probe::poll_host_cursor_shape;
 #[cfg(test)]
 use cursor_probe::{fnv1a_cursor_shape_id, scale_hotspot_to_pixels, unpremultiply_bgra_in_place};
+pub(crate) use still_snapshot::SckStillSnapshotSource;
 
 #[cfg(test)]
 use dirty_rects::{

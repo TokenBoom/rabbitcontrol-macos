@@ -211,12 +211,11 @@ impl PlatformMediaProvider for MacosMediaProvider {
     }
 
     fn refinement_capability(&self) -> RefinementCapability {
-        // 如实上报当前 macOS 侧静帧无损补帧能力状态：
-        // 协议层与 QOI 解码格式已对齐，但当前仍维持 SCK(NV12/420v)→VideoToolbox 主视频零拷贝热路径；
-        // 待真机按 `BENCHMARK_MACOS.md` 实测 `SCK(BGRA)→VT` 与 Metal 叠加色差达标后再翻开
-        // `supported: true`，绝不虚报未就绪能力。
+        // Phase 3 Wave B2：macOS 受控端已就绪静帧无损补帧能力：
+        // - SCK 仍维持 NV12/420v 零拷贝热路径，仅在停帧时按需把保留帧转 Rgba8 编码 QOI；
+        // - `true_rgb_capture: false` 如实反映视频源为 NV12 转出而非原生 4:4:4 RGB。
         RefinementCapability {
-            supported: false,
+            supported: true,
             true_rgb_capture: false,
             formats: vec!["qoi".into()],
         }
@@ -550,7 +549,7 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         {
             rc_input_macos::InputBridge::for_main_display()
                 .ok()
-                .map(|b| Box::new(b) as Box<dyn InputInjector>)
+                .map(|b| Box::new(InputActivityInjector(b)) as Box<dyn InputInjector>)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1024,6 +1023,29 @@ pub fn parse_ifconfig_all_primary_mac(output: &str, preferred_if: Option<&str>) 
         .collect();
     en_candidates.sort_by_key(|&(idx, active, _)| (!active, idx));
     en_candidates.first().map(|&(_, _, mac)| mac.to_string())
+}
+
+/// 输入注入活动包装：每次向受控端注入真机键鼠事件时同步通知采集层重置 `Sparse120Pacer` 稀疏退避，
+/// 确保用户开始移动鼠标或按键的当帧即 0ms 回切 120Hz 全速采集。
+#[cfg(target_os = "macos")]
+struct InputActivityInjector(rc_input_macos::InputBridge);
+
+#[cfg(target_os = "macos")]
+impl InputInjector for InputActivityInjector {
+    fn inject(&mut self, events: &[rc_input::InputEvent]) -> Result<()> {
+        if !events.is_empty() {
+            rc_capture_macos::notify_input_activity();
+        }
+        self.0.inject(events)
+    }
+
+    fn set_screen_size(&mut self, w: u32, h: u32) {
+        self.0.set_screen_size(w, h);
+    }
+
+    fn set_screen_bounds(&mut self, origin_x: f64, origin_y: f64, w: u32, h: u32) {
+        self.0.set_screen_bounds(origin_x, origin_y, w, h);
+    }
 }
 
 /// 幂等注册全部 macOS 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。

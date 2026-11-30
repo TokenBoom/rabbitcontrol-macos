@@ -979,3 +979,125 @@ fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
         }
     }
 }
+
+#[test]
+fn still_snapshot_source_converts_bgra_and_nv12_bt709_to_rgba8() {
+    use objc2_core_video::{
+        kCVPixelFormatType_32BGRA, kCVReturnSuccess, CVPixelBuffer, CVPixelBufferCreate,
+        CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+        CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane,
+        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    };
+    use rc_capture::StillSnapshotSource;
+
+    // 1) 纯逻辑：BGRA8 -> RGBA8 通道交换与步幅裁剪
+    let bgra_src = [10u8, 20, 30, 255, 40, 50, 60, 255, 99, 99, 99, 99];
+    let rgba = still_snapshot::bgra_to_rgba8(&bgra_src, 2, 1, 12).expect("bgra_to_rgba8");
+    assert_eq!(rgba, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+
+    // 2) 纯逻辑：NV12 BT.709 video-range 黑/白像素精确还原
+    let y_plane = [16u8, 235, 16, 235];
+    let uv_plane = [128u8, 128];
+    let rgba_nv12 =
+        still_snapshot::nv12_bt709_to_rgba8(&y_plane, 2, &uv_plane, 2, 1, 1, 2, 2, false)
+            .expect("nv12 video range");
+    assert_eq!(&rgba_nv12[0..4], &[0, 0, 0, 255]);
+    assert_eq!(&rgba_nv12[4..8], &[255, 255, 255, 255]);
+
+    // 3) 真实 CVPixelBuffer ('420v') 经 SckStillSnapshotSource 转换
+    let source = SckStillSnapshotSource::new();
+    assert!(source.snapshot_still_frame().is_none());
+
+    let mut pb_nv12: *mut CVPixelBuffer = std::ptr::null_mut();
+    // SAFETY: 出参指针合法，创建 4x4 '420v' 缓冲用于测试转码。
+    let rv = unsafe {
+        CVPixelBufferCreate(
+            None,
+            4,
+            4,
+            PIXEL_FORMAT_420V,
+            None,
+            NonNull::from(&mut pb_nv12),
+        )
+    };
+    assert_eq!(rv, kCVReturnSuccess);
+    // SAFETY: 创建成功返回 +1 所有权。
+    let pb_nv12 = unsafe { CFRetained::from_raw(NonNull::new(pb_nv12).unwrap()) };
+    // SAFETY: 锁定并写入测试 Y/UV 平面，随后配对解锁。
+    unsafe {
+        assert_eq!(
+            CVPixelBufferLockBaseAddress(&pb_nv12, CVPixelBufferLockFlags::empty()),
+            kCVReturnSuccess
+        );
+        let y_ptr = CVPixelBufferGetBaseAddressOfPlane(&pb_nv12, 0) as *mut u8;
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb_nv12, 0);
+        for row in 0..4 {
+            std::ptr::write_bytes(y_ptr.add(row * y_stride), 235, 4);
+        }
+        let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(&pb_nv12, 1) as *mut u8;
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&pb_nv12, 1);
+        for row in 0..2 {
+            std::ptr::write_bytes(uv_ptr.add(row * uv_stride), 128, 4);
+        }
+        assert_eq!(
+            CVPixelBufferUnlockBaseAddress(&pb_nv12, CVPixelBufferLockFlags::empty()),
+            kCVReturnSuccess
+        );
+    }
+
+    source.update(Arc::new(PixelBufferHandle(pb_nv12)));
+    let frame = source
+        .snapshot_still_frame()
+        .expect("NV12 静帧快照必须成功");
+    assert_eq!(frame.format, rc_types::PixelFormat::Rgba8);
+    assert_eq!((frame.width, frame.height, frame.stride), (4, 4, 16));
+    assert_eq!(&frame.data[0..4], &[255, 255, 255, 255]);
+
+    // 4) 真实 CVPixelBuffer ('BGRA') 转换并清空
+    let mut pb_bgra: *mut CVPixelBuffer = std::ptr::null_mut();
+    // SAFETY: 出参指针合法，创建 2x2 'BGRA' 缓冲用于测试转码。
+    let rv2 = unsafe {
+        CVPixelBufferCreate(
+            None,
+            2,
+            2,
+            kCVPixelFormatType_32BGRA,
+            None,
+            NonNull::from(&mut pb_bgra),
+        )
+    };
+    assert_eq!(rv2, kCVReturnSuccess);
+    // SAFETY: 创建成功返回 +1 所有权。
+    let pb_bgra = unsafe { CFRetained::from_raw(NonNull::new(pb_bgra).unwrap()) };
+    // SAFETY: 锁定写入 BGRA=[12, 34, 56, 255]，随后配对解锁。
+    unsafe {
+        assert_eq!(
+            CVPixelBufferLockBaseAddress(&pb_bgra, CVPixelBufferLockFlags::empty()),
+            kCVReturnSuccess
+        );
+        let ptr = CVPixelBufferGetBaseAddress(&pb_bgra) as *mut u8;
+        let stride = CVPixelBufferGetBytesPerRow(&pb_bgra);
+        for row in 0..2 {
+            for col in 0..2 {
+                let px = ptr.add(row * stride + col * 4);
+                *px.add(0) = 12;
+                *px.add(1) = 34;
+                *px.add(2) = 56;
+                *px.add(3) = 255;
+            }
+        }
+        assert_eq!(
+            CVPixelBufferUnlockBaseAddress(&pb_bgra, CVPixelBufferLockFlags::empty()),
+            kCVReturnSuccess
+        );
+    }
+    source.update(Arc::new(PixelBufferHandle(pb_bgra)));
+    let frame_bgra = source
+        .snapshot_still_frame()
+        .expect("BGRA 静帧快照必须成功");
+    assert_eq!(frame_bgra.format, rc_types::PixelFormat::Rgba8);
+    assert_eq!(&frame_bgra.data[0..4], &[56, 34, 12, 255]);
+
+    source.clear();
+    assert!(source.snapshot_still_frame().is_none());
+}

@@ -299,13 +299,7 @@ impl ContentAdaptiveRateController {
 
         // 无脏区信息时保守保持 100% ceiling（不误伤全帧压测/未知脏区场景）；
         // 显式零面积 Rect(0,0,0,0) 表示 SCK 上报零变动，映射为 0.0（绝不误判为 100% 满载）。
-        let dirty_ratio = match dirty {
-            Some(rect) => {
-                let area = u64::from(rect.width).saturating_mul(u64::from(rect.height));
-                (area as f64 / self.frame_pixels.max(1) as f64).clamp(0.0, 1.0)
-            }
-            None => 1.0,
-        };
+        let dirty_ratio = dirty_area_ratio(dirty, self.frame_pixels);
 
         // 温和平滑缩放：以 VT 原生 VBR + 真实 VFR PTS 为基础，在持续小脏区/静载时进一步收敛上限
         //（0.55× / 0.25× / 稀疏 0.20×），并由 crisp_text_floor_bps 兜底清晰度、大变动 1 帧即时回拉，
@@ -419,6 +413,132 @@ impl ContentAdaptiveRateController {
     }
 }
 
+/// 把 `dirty` 矩形归一化为全屏面积比例 `[0.0, 1.0]`；`None` 视为全屏（`1.0`）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn dirty_area_ratio(dirty: Option<rc_types::Rect>, frame_pixels: u64) -> f64 {
+    match dirty {
+        Some(rect) => {
+            let area = u64::from(rect.width).saturating_mul(u64::from(rect.height));
+            (area as f64 / frame_pixels.max(1) as f64).clamp(0.0, 1.0)
+        }
+        None => 1.0,
+    }
+}
+
+/// Opt B1 运动自适应 `MinAllowedFrameQP` 规划结果（先规划、FFI 成功后再提交，防止状态脱节）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MotionQpPlan {
+    pub(crate) target_qp: Option<i32>,
+    next_streak: u32,
+    next_offset: i32,
+}
+
+/// Opt B1：高码率（`ceiling_bps > 14 Mbps`）持续大面积运动（`dirty_ratio >= 0.30` 连续 >= 4 帧）
+/// 时把 `MinAllowedFrameQP` 上浮 `+3` 换取更稳定低复杂度帧间消耗；
+/// 在 `force_idr`、冷静帧（`dirty_ratio < 0.15`）或码率降回 `<= 14 Mbps` 时 **1 帧立刻归零**。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct MotionAdaptiveQpController {
+    frame_pixels: u64,
+    ceiling_bps: u32,
+    large_motion_streak: u32,
+    active_offset: i32,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MotionAdaptiveQpController {
+    const HIGH_BITRATE_THRESHOLD_BPS: u32 = 14_000_000;
+    const LARGE_MOTION_DIRTY_RATIO: f64 = 0.30;
+    const CALM_DIRTY_RATIO: f64 = 0.15;
+    const LARGE_MOTION_STREAK_MIN: u32 = 4;
+    const MOTION_QP_BOOST: i32 = 3;
+
+    pub(crate) fn new(cfg: &EncoderConfig) -> Self {
+        Self {
+            frame_pixels: u64::from(cfg.resolution.width.max(1))
+                .saturating_mul(u64::from(cfg.resolution.height.max(1))),
+            ceiling_bps: cfg.bitrate_bps.max(1),
+            large_motion_streak: 0,
+            active_offset: 0,
+        }
+    }
+
+    pub(crate) fn plan_frame(
+        &self,
+        dirty: Option<rc_types::Rect>,
+        force_idr: bool,
+    ) -> MotionQpPlan {
+        let dirty_ratio = dirty_area_ratio(dirty, self.frame_pixels);
+        let (next_streak, next_offset) = if force_idr
+            || self.ceiling_bps <= Self::HIGH_BITRATE_THRESHOLD_BPS
+            || dirty_ratio < Self::CALM_DIRTY_RATIO
+        {
+            (0, 0)
+        } else if dirty_ratio >= Self::LARGE_MOTION_DIRTY_RATIO {
+            let streak = self
+                .large_motion_streak
+                .saturating_add(1)
+                .min(Self::LARGE_MOTION_STREAK_MIN);
+            let offset = if streak >= Self::LARGE_MOTION_STREAK_MIN {
+                Self::MOTION_QP_BOOST
+            } else {
+                self.active_offset
+            };
+            (streak, offset)
+        } else {
+            // [0.15, 0.30) 滞回带：清空连击计数，但保持已有 +0/+3 状态避免边界抽搐。
+            (0, self.active_offset)
+        };
+        let target_qp = if next_offset != self.active_offset {
+            Some(
+                ffi::min_allowed_frame_qp_for_ceiling(self.ceiling_bps).saturating_add(next_offset),
+            )
+        } else {
+            None
+        };
+        MotionQpPlan {
+            target_qp,
+            next_streak,
+            next_offset,
+        }
+    }
+
+    pub(crate) fn commit_frame(&mut self, plan: MotionQpPlan, applied: bool) {
+        self.large_motion_streak = plan.next_streak;
+        if applied || plan.target_qp.is_none() {
+            self.active_offset = plan.next_offset;
+        }
+    }
+
+    pub(crate) fn sync_ceiling(&mut self, ceiling_bps: u32) {
+        self.ceiling_bps = ceiling_bps.max(1);
+        if self.ceiling_bps <= Self::HIGH_BITRATE_THRESHOLD_BPS {
+            self.large_motion_streak = 0;
+            self.active_offset = 0;
+        }
+    }
+
+    pub(crate) fn reset_for_ceiling(&mut self, ceiling_bps: u32) {
+        self.ceiling_bps = ceiling_bps.max(1);
+        self.large_motion_streak = 0;
+        self.active_offset = 0;
+    }
+
+    pub(crate) fn target_qp(&self) -> i32 {
+        ffi::min_allowed_frame_qp_for_ceiling(self.ceiling_bps).saturating_add(self.active_offset)
+    }
+
+    pub(crate) fn clear_boost(&mut self) {
+        self.active_offset = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_offset(&self) -> i32 {
+        self.active_offset
+    }
+}
+
 /// VideoToolbox 硬件视频编码器（H.264 High / HEVC Main，实现 [`Encoder`](rc_encode::Encoder)）。
 ///
 /// - 只接受 [`FrameTexture::CVPixelBuffer`](rc_capture::FrameTexture::CVPixelBuffer)
@@ -433,6 +553,7 @@ pub struct VtEncoder {
     cfg: EncoderConfig,
     session: ffi::CompressionSession,
     rate_ctrl: ContentAdaptiveRateController,
+    motion_qp: MotionAdaptiveQpController,
     /// `request_idr` 置位，下一次成功编码消费。
     idr_requested: bool,
     /// 首个正式帧强制 IDR：E6 自检帧的输出不进管线（被丢弃），解码端
@@ -546,10 +667,12 @@ impl VtEncoder {
         })
         .map_err(Error::Encoder)?;
         let rate_ctrl = ContentAdaptiveRateController::new(&cfg);
+        let motion_qp = MotionAdaptiveQpController::new(&cfg);
         let mut encoder = Self {
             cfg,
             session,
             rate_ctrl,
+            motion_qp,
             idr_requested: false,
             first_frame_pending: true,
         };
@@ -665,7 +788,7 @@ impl VtEncoder {
         Ok(buffer)
     }
 
-    /// 先规划内容自适应码率变更，仅在 VideoToolbox `AverageBitRate` FFI 成功后再落盘控制器状态。
+    /// 先规划内容自适应码率与 Opt B1 运动自适应 QP 变更，仅在 FFI 写入成功后提交控制器状态。
     fn apply_content_adaptive_bitrate(
         &mut self,
         dirty: Option<rc_types::Rect>,
@@ -687,6 +810,13 @@ impl VtEncoder {
             true
         };
         self.rate_ctrl.commit_frame_change(plan, applied);
+
+        let qp_plan = self.motion_qp.plan_frame(dirty, force_idr);
+        let qp_applied = match qp_plan.target_qp {
+            Some(target_qp) => self.session.set_min_allowed_frame_qp_value(target_qp),
+            None => true,
+        };
+        self.motion_qp.commit_frame(qp_plan, qp_applied);
     }
 }
 
@@ -777,6 +907,11 @@ impl Encoder for VtEncoder {
         }
         self.cfg.bitrate_bps = bps;
         self.rate_ctrl.commit_ceiling_change(bps, next_active);
+        self.motion_qp.sync_ceiling(bps);
+        let target_qp = self.motion_qp.target_qp();
+        if !self.session.set_min_allowed_frame_qp_value(target_qp) {
+            self.motion_qp.clear_boost();
+        }
         Ok(())
     }
 
@@ -791,6 +926,7 @@ impl Encoder for VtEncoder {
             .map_err(Error::Encoder)?;
         self.cfg.bitrate_bps = bps;
         self.rate_ctrl.reset_manual_ceiling(bps);
+        self.motion_qp.reset_for_ceiling(bps);
         Ok(())
     }
 

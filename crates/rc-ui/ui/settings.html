@@ -144,6 +144,22 @@
           </div>
         </section>
 
+        <!-- G2 画质增强 -->
+        <section class="rc-group" aria-label="画质增强">
+          <div class="rc-setting-row">
+            <div class="rc-setting-row__main">
+              <div class="rc-setting-row__title" id="row-still-refinement">静止画面无损文字锐化</div>
+              <div class="rc-setting-row__desc" id="desc-still-refinement">开启后，远程桌面画面静止约 0.5 秒时自动无损锐化模糊文字与 UI 细节（仅在被控端支持时生效，静态零额外编码开销）。</div>
+            </div>
+            <div class="rc-setting-row__control">
+              <label class="rc-switch">
+                <input type="checkbox" id="opt-still-refinement" aria-labelledby="row-still-refinement" checked />
+                <span class="rc-switch__knob"></span>
+              </label>
+            </div>
+          </div>
+        </section>
+
         <!-- G3 -->
         <section class="rc-group" aria-label="存储路径">
           <div class="rc-setting-row">
@@ -505,6 +521,7 @@
       var optAutostart = document.getElementById("opt-autostart");
       var descAutostart = document.getElementById("desc-autostart");
       var optAwake = document.getElementById("opt-awake");
+      var optStillRefinement = document.getElementById("opt-still-refinement");
       var optCloseWindow = document.getElementById("opt-close-window");
       var optAllowWol = document.getElementById("opt-allow-wol");
       var optDownloadPath = document.getElementById("opt-download-path");
@@ -517,6 +534,7 @@
       var loadedCloseToTray = null;
       var loadedAutostart = false;
       var loadedKeepAwakeMode = "never";
+      var loadedStillRefinementEnabled = true;
       var pickingDownloadPath = false;
 
       function awakeModeLabel(mode) {
@@ -685,6 +703,48 @@
         }
       } else {
         applyDownloadPathText("~/Library/Application Support/RabbitControl/Download");
+      }
+
+      if (IS_TAURI && optStillRefinement && typeof Bridge.getAppPrefs === "function") {
+        Bridge.getAppPrefs()
+          .then(function (ap) {
+            if (ap && typeof ap.stillRefinementEnabled === "boolean") {
+              loadedStillRefinementEnabled = ap.stillRefinementEnabled;
+              optStillRefinement.checked = ap.stillRefinementEnabled;
+            }
+          })
+          .catch(function () {});
+        if (typeof Bridge.onStillRefinementPref === "function") {
+          Bridge.onStillRefinementPref(function (enabled) {
+            if (typeof enabled === "boolean") {
+              loadedStillRefinementEnabled = enabled;
+              optStillRefinement.checked = enabled;
+            }
+          });
+        }
+        optStillRefinement.addEventListener("change", function () {
+          if (typeof Bridge.saveStreamPrefs !== "function") return;
+          var prev = loadedStillRefinementEnabled;
+          var desired = Boolean(optStillRefinement.checked);
+          optStillRefinement.disabled = true;
+          Bridge.saveStreamPrefs({ stillRefinementEnabled: desired })
+            .then(function (saved) {
+              var actual =
+                saved && typeof saved.stillRefinementEnabled === "boolean"
+                  ? saved.stillRefinementEnabled
+                  : desired;
+              loadedStillRefinementEnabled = actual;
+              optStillRefinement.checked = actual;
+              toast(actual ? "已开启静止画面无损文字锐化" : "已关闭静止画面无损文字锐化");
+            })
+            .catch(function (err) {
+              optStillRefinement.checked = prev;
+              toast("保存静止画面文字锐化设置失败：" + String(err));
+            })
+            .then(function () {
+              optStillRefinement.disabled = false;
+            });
+        });
       }
 
       if (btnChangeDownloadPath) {

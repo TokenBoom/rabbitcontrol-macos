@@ -618,6 +618,19 @@ pub async fn get_app_prefs(app: AppHandle) -> Result<AppPrefs, String> {
     .map_err(|e| format!("读取应用偏好任务异常：{e}"))
 }
 
+/// 若当前存在未断开的桌面远控会话，运行期立即同步静止画面无损文字锐化开关。
+pub(crate) fn sync_live_still_refinement(state: &AppState, enabled: bool) -> bool {
+    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = slot
+        .as_ref()
+        .filter(|a| !a.disconnecting && !a.meta.tools_only)
+    else {
+        return false;
+    };
+    active.handle.set_still_refinement_enabled(enabled);
+    true
+}
+
 /// IPC 命令：增量保存远控流画质、帧率、分辨率与 HUD 显隐偏好。
 #[tauri::command]
 pub async fn save_stream_prefs(
@@ -627,14 +640,21 @@ pub async fn save_stream_prefs(
     let state_gate = app.state::<AppState>();
     state_gate.require_unlocked()?;
     state_gate.require_authenticated()?;
+    let still_refine_patch = patch.still_refinement_enabled;
     let app_for_blocking = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_blocking.state::<AppState>();
         save_stream_prefs_to_path(&state, patch, &app_prefs::default_prefs_path())
             .map(sanitize_app_prefs_for_ui)
     })
     .await
-    .map_err(|e| format!("保存偏好设置任务异常：{e}"))?
+    .map_err(|e| format!("保存偏好设置任务异常：{e}"))??;
+    if let Some(enabled) = still_refine_patch {
+        let st = app.state::<AppState>();
+        let _ = sync_live_still_refinement(&st, enabled);
+        let _ = app.emit("session://still-refinement-pref", enabled);
+    }
+    Ok(saved)
 }
 
 /// IPC 命令：获取已连接设备的历史快照与壁纸 Data URL 视图列表。

@@ -80,6 +80,14 @@ fragment float4 fs_cursor(QuadOut in [[stage_in]],
     return cursor.sample(s, in.uv);
 }
 
+// 静帧无损补帧叠加（D10）：RGBA8Unorm 最近邻采样，未覆盖区域 alpha=0，
+// 使用 nearest 避免与 alpha=0 边界线性插值出 0.5px 暗边。
+fragment float4 fs_still_overlay(QuadOut in [[stage_in]],
+                                 texture2d<float> overlay [[texture(0)]]) {
+    constexpr sampler s(address::clamp_to_edge, filter::nearest);
+    return overlay.sample(s, in.uv);
+}
+
 
 // BGRA 直通（单平面，plane 0）。
 fragment float4 fs_bgra(QuadOut in [[stage_in]],

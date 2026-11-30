@@ -369,6 +369,13 @@
     saveStreamPrefs: function (patch) {
       return invoke("save_stream_prefs", { patch: patch || {} });
     },
+    onStillRefinementPref: function (cb) {
+      return listen("session://still-refinement-pref", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
     getDeviceSnapshots: function () {
       return invoke("get_device_snapshots");
     },

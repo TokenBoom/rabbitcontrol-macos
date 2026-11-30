@@ -141,6 +141,10 @@
       ctx.fn.syncLinkSecurityUi();
       state.autoAppliedSavedRes = false;
       state.hasDisplayConfig = false;
+      state.peerSupportsStillRefinement = null;
+      if (typeof ctx.fn.syncStillRefinementUi === 'function') {
+        ctx.fn.syncStillRefinementUi();
+      }
       state.pendingUserResTarget = null;
       state.pendingUserCodecTarget = null;
       state.userPinnedCodec = null;
@@ -278,6 +282,16 @@
       }
       streamState.clientSupportsAv1 =
         typeof data.client_supports_av1 === 'boolean' ? data.client_supports_av1 : false;
+      if (typeof data.peer_supports_still_refinement === 'boolean') {
+        state.peerSupportsStillRefinement = data.peer_supports_still_refinement;
+      } else if (typeof data.still_refinement_supported === 'boolean') {
+        state.peerSupportsStillRefinement = data.still_refinement_supported;
+      } else if (data.refinement_caps && typeof data.refinement_caps.supported === 'boolean') {
+        state.peerSupportsStillRefinement = data.refinement_caps.supported;
+      }
+      if (typeof ctx.fn.syncStillRefinementUi === 'function') {
+        ctx.fn.syncStillRefinementUi();
+      }
       if (data.advisory && typeof data.advisory === 'object') {
         streamState.advisory = data.advisory;
       }
@@ -692,6 +706,9 @@
       }
       if (upd.kind === 'host_version') {
         ctx.fn.handleHostVersionUpdate(data);
+        if (typeof ctx.fn.syncPeerStillRefinementFromHostVersion === 'function') {
+          ctx.fn.syncPeerStillRefinementFromHostVersion(data);
+        }
         return;
       }
       if (upd.kind === 'remote_update_status') {
@@ -814,6 +831,9 @@
           if (!prefs || typeof prefs !== 'object') return;
           ctx.fn.applyHudVisibility(prefs.showHud !== false, false);
           ctx.fn.applyLockOnExit(Boolean(prefs.lockOnExit), false, false);
+          if (typeof ctx.fn.applyStillRefinementEnabled === 'function') {
+            ctx.fn.applyStillRefinementEnabled(prefs.stillRefinementEnabled !== false, false, false);
+          }
           if (prefs.bitratePreset || prefs.bitrateBps) {
             ctx.fn.syncBitrateMenuUi(prefs.bitratePreset || prefs.bitrateBps);
           } else {
@@ -992,12 +1012,29 @@
         });
       }
 
+      if (typeof Bridge.onStillRefinementPref === 'function') {
+        Bridge.onStillRefinementPref(function (enabled) {
+          if (
+            typeof enabled === 'boolean' &&
+            typeof ctx.fn.applyStillRefinementEnabled === 'function'
+          ) {
+            state.stillRefinementEnabled = enabled;
+            if (typeof ctx.fn.syncStillRefinementUi === 'function') {
+              ctx.fn.syncStillRefinementUi();
+            }
+          }
+        });
+      }
+
       if (typeof Bridge.getSessionHostVersion === 'function') {
         Bridge.getSessionHostVersion()
           .then(function (hv) {
             if (hv) {
               remoteUpdateState.hostVersion = hv;
               ctx.fn.syncRemoteUpdateUi();
+              if (typeof ctx.fn.syncPeerStillRefinementFromHostVersion === 'function') {
+                ctx.fn.syncPeerStillRefinementFromHostVersion(hv);
+              }
             }
           })
           .catch(function () {});

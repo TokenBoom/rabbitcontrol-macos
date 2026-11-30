@@ -389,6 +389,8 @@
       moreEl: document.getElementById('more-menu'),
       moreItem: document.getElementById('menu-more'),
       showHudBtn: document.getElementById('opt-show-hud'),
+      stillRefinementBtn: document.getElementById('opt-still-refinement'),
+      stillRefinementStatusEl: document.getElementById('still-refinement-status'),
       btnRemoteUpdate: document.getElementById('btn-remote-update'),
       menuRemoteUpdateSep: document.getElementById('menu-remote-update-sep'),
       btnMenuRemoteUpdate: document.getElementById('btn-menu-remote-update'),
@@ -560,6 +562,8 @@
         hotspotY: 0,
         rgbaB64: null
       },
+      stillRefinementEnabled: true,
+      peerSupportsStillRefinement: null,
       startupAutoApplyRollbacks: null,
       displaysState: {
         displays: [],

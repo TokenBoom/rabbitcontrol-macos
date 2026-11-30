@@ -312,6 +312,11 @@ pub async fn set_session_connection_mode(
         .unwrap_or_else(|e| e.into_inner())
         .signal_client
         .clone();
+    let still_refinement_enabled = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .still_refinement_enabled;
     let (self_device_id, self_device_name, self_os) = local_controller_identity(&state);
     let ui_cfg = UiSessionConfig {
         connect_addr,
@@ -329,6 +334,7 @@ pub async fn set_session_connection_mode(
         } else {
             meta.audio_enabled
         },
+        still_refinement_enabled,
         relay_grant,
         force_relay,
         connection_mode: parsed_mode,
@@ -570,6 +576,11 @@ pub async fn set_session_mtls_mode(
         .unwrap_or_else(|e| e.into_inner())
         .signal_client
         .clone();
+    let still_refinement_enabled = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .still_refinement_enabled;
     let (self_device_id, self_device_name, self_os) = local_controller_identity(&state);
     let ui_cfg = UiSessionConfig {
         connect_addr,
@@ -587,6 +598,7 @@ pub async fn set_session_mtls_mode(
         } else {
             meta.audio_enabled
         },
+        still_refinement_enabled,
         relay_grant,
         force_relay: meta.force_relay,
         connection_mode: meta.connection_mode,
@@ -868,7 +880,11 @@ pub(super) fn forward_session_command_inner(
         if info_changed {
             emit_active_state_info = Some(active.info());
         }
-        active.handle.send(cmd);
+        if let SessionCommand::SetStillRefinementEnabled { enabled } = cmd {
+            active.handle.set_still_refinement_enabled(enabled);
+        } else {
+            active.handle.send(cmd);
+        }
         (watch_only, next_meta)
     };
     if let Some(meta) = next_meta {

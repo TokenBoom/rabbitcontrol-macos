@@ -533,25 +533,36 @@ impl CompressionSession {
 
     fn apply_min_allowed_frame_qp_if_changed(&mut self, ceiling_bps: u32) {
         let target_qp = min_allowed_frame_qp_for_ceiling(ceiling_bps);
+        let _ = self.set_min_allowed_frame_qp_value(target_qp);
+    }
+
+    /// 按需更新 `MinAllowedFrameQP`（精确值），仅在 FFI 实际接受（或编码器不支持 `-12900`）时落盘 `last_min_qp`。
+    pub(crate) fn set_min_allowed_frame_qp_value(&mut self, target_qp: i32) -> bool {
         if target_qp == self.last_min_qp {
-            return;
+            return true;
         }
-        match self.try_set_min_allowed_frame_qp(ceiling_bps) {
+        match self.try_set_min_allowed_frame_qp_value(target_qp) {
             None | Some(0) | Some(K_VT_PROPERTY_NOT_SUPPORTED_ERR) => {
                 self.last_min_qp = target_qp;
+                true
             }
             Some(status) => {
                 eprintln!(
                     "[rc-encode-vt] MinAllowedFrameQP({target_qp}) rejected: OSStatus {status}"
                 );
+                false
             }
         }
     }
 
     /// 尽力设置 `MinAllowedFrameQP`（Optional，不支持或旧系统缺失符号时返回 `None`/非 0 状态码）。
     fn try_set_min_allowed_frame_qp(&mut self, ceiling_bps: u32) -> Option<OSStatus> {
+        self.try_set_min_allowed_frame_qp_value(min_allowed_frame_qp_for_ceiling(ceiling_bps))
+    }
+
+    fn try_set_min_allowed_frame_qp_value(&mut self, target_qp: i32) -> Option<OSStatus> {
         let key = raw::optional_min_allowed_frame_qp_key()?;
-        let qp = CFNumber::new_i32(min_allowed_frame_qp_for_ceiling(ceiling_bps));
+        let qp = CFNumber::new_i32(target_qp);
         // SAFETY: `self.session` 为本包装拥有的合法会话；`key` 由 `dlsym` 解析为只读 SDK `CFString` 常量；
         // `qp` 为栈上存活的有效 `CFNumber`。
         Some(unsafe {

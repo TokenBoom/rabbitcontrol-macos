@@ -56,11 +56,17 @@ fn stream_menus_html_css_js_contracts_hold() {
         "id=\"screen-main-res-list\"",
         "id=\"screen-res-list\"",
         "id=\"screen-more-menu\"",
+        "id=\"opt-still-refinement\"",
+        "id=\"still-refinement-status\"",
         "data-value=\"4m\"",
     ] {
         assert!(html.contains(id), "session.html 缺少 {id}");
     }
     assert!(html.contains("流畅 4M"), "session.html 缺少 流畅 4M 文案");
+    assert!(
+        html.contains("静止画面无损文字锐化"),
+        "session.html 缺少 静止画面无损文字锐化 开关"
+    );
     assert!(
         css.contains(".sn-stage.is-cursor-hidden"),
         "session.css 缺少 .sn-stage.is-cursor-hidden 样式"
@@ -70,6 +76,12 @@ fn stream_menus_html_css_js_contracts_hold() {
     assert!(
         !settings_html.contains("opt-drag-send") && !settings_html.contains("rc.settings.v1"),
         "settings.html 不得残留伪开关 opt-drag-send 或 rc.settings.v1 localStorage"
+    );
+    assert!(
+        settings_html.contains("id=\"opt-still-refinement\"")
+            && settings_html.contains("静止画面无损文字锐化")
+            && settings_html.contains("stillRefinementEnabled"),
+        "settings.html 缺少静止画面无损文字锐化开关与保存接线"
     );
     let overlay_js =
         std::fs::read_to_string(ui.join("assets/js/overlay.js")).expect("读取 overlay.js");
@@ -1062,7 +1074,7 @@ function reg(id, tag = "div") {
 
 const winEl = reg("session-window");
 const stageEl = reg("session-stage");
-const toastEl = reg("sn-toast");
+const toastEl = reg("session-toast");
 const hudEl = reg("session-hud");
 for (let i = 0; i < 8; i++) hudEl.appendChild(reg(null, "span"));
 const secPrivacy = reg("sec-privacy", "select");
@@ -1244,6 +1256,229 @@ for (const s of sessionScripts) {
     assert!(
         out.status.success(),
         "Node 3-mode cursor & M4 rollback DOM 测试失败:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn still_refinement_menu_toggle_peer_capability_and_rollback_in_node_dom_harness() {
+    let ui = ui_dir();
+    let script = r#"
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const uiDir = process.env.RC_UI_DIR;
+const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
+const scriptMatches = [...html.matchAll(/<script\s+src="([^"]+)"><\/script>/g)];
+const sessionScripts = scriptMatches
+  .map((m) => m[1])
+  .filter((rel) => !rel.endsWith("/bridge.js") && rel !== "assets/js/bridge.js")
+  .map((rel) => ({ rel, code: fs.readFileSync(path.join(uiDir, rel), "utf8") }));
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach((c) => this.set.add(c)); }
+  remove(...cs) { cs.forEach((c) => this.set.delete(c)); }
+  toggle(c, f) {
+    if (f === undefined) {
+      if (this.set.has(c)) { this.set.delete(c); return false; }
+      this.set.add(c); return true;
+    }
+    if (f) this.set.add(c); else this.set.delete(c);
+    return Boolean(f);
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class MockEl {
+  constructor(tag = "div", id = null, className = "", attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.attrs = { ...attrs };
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.textContent = "";
+    this.style = {};
+    this.listeners = {};
+    this.classList = new MockClassList(this);
+    this.className = className;
+  }
+  set className(v) { this.classList.set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
+  get className() { return [...this.classList.set].join(" "); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  addEventListener(t, cb) { (this.listeners[t] = this.listeners[t] || []).push(cb); }
+  dispatchEvent(ev) {
+    const evt = { type: ev.type, target: this, preventDefault: () => {}, stopPropagation: () => {} };
+    for (const cb of (this.listeners[ev.type] || [])) cb.call(this, evt);
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const groupMatch = sel.match(/\[data-group="([^"]+)"\]/);
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (sel.includes(".sn-submenu__item") && ch.classList.contains("sn-submenu__item")) {
+          if (groupMatch) {
+            if (ch.getAttribute("data-group") === groupMatch[1]) out.push(ch);
+          } else if (!sel.includes("[data-group]") || ch.hasAttribute("data-group")) {
+            out.push(ch);
+          }
+        }
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) {
+    if (sel === ".sn-check") return this.children.find((c) => c.classList.contains("sn-check")) || null;
+    return null;
+  }
+  closest() { return null; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 720 }; }
+}
+
+const byId = new Map();
+function reg(id, tag = "div", cls = "", attrs = {}) {
+  const el = new MockEl(tag, id, cls, attrs);
+  if (id) byId.set(id, el);
+  return el;
+}
+
+const winEl = reg("session-window");
+const stageEl = reg("session-stage");
+const toastEl = reg("session-toast");
+const hudEl = reg("session-hud");
+for (let i = 0; i < 8; i++) hudEl.appendChild(reg(null, "span"));
+const qualityEl = reg("quality-menu", "section", "sn-popover sn-submenu");
+const optStill = reg("opt-still-refinement", "button", "sn-submenu__item", {
+  role: "menuitemcheckbox",
+  "aria-checked": "true",
+});
+const stillCk = reg(null, "span", "sn-check");
+const stillLbl = reg(null, "span", "sn-menu__label");
+stillLbl.textContent = "静止画面无损文字锐化";
+const stillStatus = reg("still-refinement-status", "span", "sn-menu__shortcut");
+stillStatus.hidden = true;
+stillStatus.textContent = "对端暂不支持";
+optStill.appendChild(stillCk);
+optStill.appendChild(stillLbl);
+optStill.appendChild(stillStatus);
+qualityEl.appendChild(optStill);
+
+let sessionUpdateCb = null;
+let rejectNextSave = false;
+const savedPatches = [];
+const sentCmds = [];
+const sandbox = {
+  window: {
+    location: { search: "", hash: "" },
+    addEventListener: () => {},
+    getComputedStyle: () => ({ lineHeight: "20px" }),
+    setTimeout, clearTimeout,
+    setInterval: () => 1, clearInterval: () => {},
+    RCBridge: {
+      isTauri: true,
+      onSessionUpdate: (cb) => { sessionUpdateCb = cb; return Promise.resolve(); },
+      sessionSnapshot: () => Promise.resolve(null),
+      getAppPrefs: () => Promise.resolve({ stillRefinementEnabled: false, bitratePreset: "auto", fps: 60 }),
+      saveStreamPrefs: (patch) => {
+        if (rejectNextSave) return Promise.reject("disk readonly");
+        savedPatches.push(patch);
+        return Promise.resolve({ stillRefinementEnabled: Boolean(patch.stillRefinementEnabled) });
+      },
+      sessionCommand: (cmd) => { sentCmds.push(cmd); return Promise.resolve(); },
+      stageRect: () => Promise.resolve(),
+      listSessionDisplays: () => Promise.resolve(),
+      sendInputEvent: () => Promise.resolve(),
+    },
+  },
+  document: {
+    readyState: "complete",
+    body: reg("body"),
+    title: "",
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    createElement: (tag) => new MockEl(tag),
+    createElementNS: (_ns, tag) => new MockEl(tag),
+    addEventListener: () => {},
+  },
+  URLSearchParams,
+  console,
+};
+sandbox.window.window = sandbox.window;
+const vmCtx = vm.createContext(sandbox);
+for (const s of sessionScripts) {
+  vm.runInContext(s.code, vmCtx, { filename: s.rel });
+}
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 25));
+  assert.strictEqual(optStill.getAttribute("aria-checked"), "false", "initial prefs must sync false");
+  assert.strictEqual(stillCk.hidden, true);
+  assert.strictEqual(stillStatus.hidden, true);
+
+  // 1) Active session + click toggles true -> persists StreamPrefsPatch & dispatches live sessionCommand
+  sessionUpdateCb({ kind: "negotiated", data: { width: 1920, height: 1080, fps: 60, watch_only: false } });
+  optStill.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(optStill.getAttribute("aria-checked"), "true");
+  assert.strictEqual(stillCk.hidden, false);
+  assert.strictEqual(
+    JSON.stringify(savedPatches[savedPatches.length - 1]),
+    JSON.stringify({ stillRefinementEnabled: true })
+  );
+  assert.strictEqual(
+    JSON.stringify(sentCmds[sentCmds.length - 1]),
+    JSON.stringify({ type: "set_still_refinement_enabled", enabled: true })
+  );
+
+  // 2) Legacy peer HostVersion (<0.2.15 macOS, incl. Track A 0.2.14) surfaces unsupported badge/tooltip without blocking local pref save
+  sessionUpdateCb({ kind: "host_version", data: { version: "0.2.14", arch: "arm64", os: "macos", updateCapable: true, isOwnerSession: true } });
+  assert.strictEqual(stillStatus.hidden, false, "0.2.14 peer must show unsupported badge");
+  assert(optStill.title.includes("暂不支持"), "tooltip must note unsupported peer");
+  optStill.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(optStill.getAttribute("aria-checked"), "false");
+  assert.strictEqual(
+    JSON.stringify(savedPatches[savedPatches.length - 1]),
+    JSON.stringify({ stillRefinementEnabled: false })
+  );
+
+  // 2b) Track B peer HostVersion (>=0.2.15 macOS) reports supported and hides unsupported badge
+  sessionUpdateCb({ kind: "host_version", data: { version: "0.2.15", arch: "arm64", os: "macos", updateCapable: true, isOwnerSession: true } });
+  assert.strictEqual(stillStatus.hidden, true, "0.2.15 peer must hide unsupported badge");
+  assert(!optStill.title.includes("暂不支持"), "0.2.15 peer tooltip must not report unsupported");
+
+  // 3) Save failure rolls back UI checkmark cleanly
+  rejectNextSave = true;
+  optStill.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(optStill.getAttribute("aria-checked"), "false", "failed save must roll back aria-checked");
+  assert(toastEl.textContent.includes("失败"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .env("RC_UI_DIR", &ui)
+        .output()
+        .expect("执行 node 校验脚本失败（需安装 Node.js）");
+    assert!(
+        out.status.success(),
+        "Node still-refinement DOM 行为测试失败:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

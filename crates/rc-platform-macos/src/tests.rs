@@ -111,12 +111,12 @@ fn encoder_rejects_av1_and_decoder_follows_hardware_av1_probe() {
 }
 
 #[test]
-fn refinement_capability_reports_honest_unready_status() {
+fn refinement_capability_reports_wave_b2_qoi_support() {
     let provider = MacosMediaProvider;
     let cap = provider.refinement_capability();
     assert!(
-        !cap.supported,
-        "真机实测 SCK(BGRA)→VT 与 Metal 叠加色差达标前绝不得虚报 supported = true"
+        cap.supported,
+        "Wave B2 已接通 macOS StillSnapshotSource + Metal RGBA8 叠加层，应声明 supported = true"
     );
     assert!(
         !cap.true_rgb_capture,

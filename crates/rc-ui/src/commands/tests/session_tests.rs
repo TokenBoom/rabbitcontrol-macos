@@ -927,3 +927,54 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
     assert!(aux2.display_config.is_none());
     assert!(aux2.cursor_shape_state.is_none());
 }
+
+#[test]
+fn still_refinement_live_sync_and_command_dispatch() {
+    use crate::commands::server_prefs::sync_live_still_refinement;
+
+    let state = AppState::new_for_test();
+    assert!(!sync_live_still_refinement(&state, false));
+    assert!(forward_session_command_inner(
+        &state,
+        SessionCommand::SetStillRefinementEnabled { enabled: false }
+    )
+    .is_err());
+
+    // tools_only 会话跳过静止锐化下发。
+    let tools_handle = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    });
+    let mut tools_active = ActiveSession::new(401, tools_handle, false);
+    tools_active.meta.tools_only = true;
+    *state.session.lock().unwrap() = Some(tools_active);
+    assert!(!sync_live_still_refinement(&state, false));
+
+    // 桌面活动会话同步成功，并允许 via session_command 热切。
+    let desktop_handle = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        still_refinement_enabled: false,
+        ..Default::default()
+    });
+    let mut desktop_active = ActiveSession::new(402, desktop_handle, false);
+    desktop_active.meta.tools_only = false;
+    *state.session.lock().unwrap() = Some(desktop_active);
+
+    assert!(sync_live_still_refinement(&state, true));
+    assert!(forward_session_command_inner(
+        &state,
+        SessionCommand::SetStillRefinementEnabled { enabled: false }
+    )
+    .is_ok());
+
+    state
+        .session
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .disconnecting = true;
+    assert!(!sync_live_still_refinement(&state, true));
+}

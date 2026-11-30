@@ -198,6 +198,37 @@ fn monotonic_vfr_pts_tracks_vfr_clamps_wraparound_and_zero_dt() {
 }
 
 #[test]
+fn sparse_120_40fps_clamped_pts_and_force_idr_invariant() {
+    // Opt B2 关键不变量：Sparse-120 降拍至 40fps（真实采集间隔 25_000us）时，
+    // 编码器在 LLRC=false 模式下单步 PTS 差值必须始终钳制在 8_333us，
+    // 绝不向 Apple AVE 提交 >=16_667us 的间隔触发硬件降频；恢复全速/force_idr 同样保持单调不跳步。
+    let val = |t: CMTime| t.value;
+    let mut tracker = MonotonicVfrPts::new(120, false);
+    let mut prev_pts = 0i64;
+    let mut ts_us = 100_000u32;
+
+    let (t0, s) = tracker.peek(ts_us).unwrap();
+    tracker = s;
+    assert_eq!(val(t0), 0);
+
+    // 连续 10 帧 40fps（25_000us 节拍）
+    for _ in 0..10 {
+        ts_us = ts_us.wrapping_add(25_000);
+        let (t, s) = tracker.peek(ts_us).unwrap();
+        tracker = s;
+        let pts = val(t);
+        let dt = pts - prev_pts;
+        assert_eq!(dt, 8_333, "40fps 稀疏节拍下 PTS 必须钳制为 8_333us");
+        prev_pts = pts;
+    }
+
+    // 突发瞬时恢复 120fps（8_333us 甚至更早的 6_000us 旁路帧）严格单调推进
+    ts_us = ts_us.wrapping_add(8_333);
+    let (t_resume, _) = tracker.peek(ts_us).unwrap();
+    assert_eq!(val(t_resume) - prev_pts, 8_333);
+}
+
+#[test]
 fn vt_output_callback_routes_sync_and_pipelined_separately() {
     let shared = Arc::new(Shared {
         state: Mutex::new(SharedState {

@@ -85,6 +85,16 @@ pub fn host_time_us() -> u64 {
     ffi::host_time_us()
 }
 
+/// 通知采集层发生了远端用户输入事件（用于 Sparse-120 `40fps_clamped` 节流的 0ms 瞬时旁路）。
+///
+/// 非 macOS 平台为零开销空操作。
+pub fn notify_input_activity() {
+    #[cfg(target_os = "macos")]
+    {
+        sck::notify_input_activity();
+    }
+}
+
 /// 查询当前主显示器的逻辑分辨率（单位：点，已按偶数对齐）。
 ///
 /// 同步查询 `CGDisplay::main().bounds()`，不触发屏幕录制权限弹窗；供被控端在握手阶段

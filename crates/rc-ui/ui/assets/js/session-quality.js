@@ -396,6 +396,82 @@
       }
     }
 
+    function syncStillRefinementUi() {
+      var on = Boolean(state.stillRefinementEnabled);
+      var unsupportedByPeer = state.peerSupportsStillRefinement === false;
+      if (dom.stillRefinementBtn) {
+        dom.stillRefinementBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+        dom.stillRefinementBtn.classList.toggle('is-peer-unsupported', unsupportedByPeer);
+        dom.stillRefinementBtn.title = unsupportedByPeer
+          ? '当前被控端暂不支持静止画面无损文字锐化；开关偏好仍会保留并在连接支持的设备时生效'
+          : '画面静止约 0.5 秒后无损锐化模糊文字与细节（静态零额外编码开销）';
+        var ck = dom.stillRefinementBtn.querySelector('.sn-check');
+        if (ck) ck.hidden = !on;
+      }
+      if (dom.stillRefinementStatusEl) {
+        dom.stillRefinementStatusEl.hidden = !unsupportedByPeer;
+      }
+    }
+
+    function syncPeerStillRefinementFromHostVersion(hv) {
+      if (!hv || typeof hv !== 'object') return;
+      if (typeof hv.stillRefinementSupported === 'boolean') {
+        state.peerSupportsStillRefinement = hv.stillRefinementSupported;
+      } else if (hv.os === 'macos' && typeof hv.version === 'string' && hv.version) {
+        state.peerSupportsStillRefinement = !ns.isNewerSemver('0.2.15', hv.version);
+      }
+      syncStillRefinementUi();
+    }
+
+    function applyStillRefinementEnabled(enabled, persist, showToast) {
+      var prev = Boolean(state.stillRefinementEnabled);
+      var next = Boolean(enabled);
+      state.stillRefinementEnabled = next;
+      syncStillRefinementUi();
+      if (IS_TAURI) {
+        var ops = [];
+        if (persist !== false && typeof Bridge.saveStreamPrefs === 'function') {
+          ops.push(Bridge.saveStreamPrefs({ stillRefinementEnabled: next }));
+        }
+        if (
+          state.realSessionActive &&
+          state.sessionLifecycleState === 'active' &&
+          typeof Bridge.sessionCommand === 'function'
+        ) {
+          ops.push(
+            Bridge.sessionCommand({
+              type: 'set_still_refinement_enabled',
+              enabled: next
+            })
+          );
+        }
+        if (ops.length > 0) {
+          Promise.all(ops)
+            .then(function () {
+              if (!showToast) return;
+              if (state.peerSupportsStillRefinement === false) {
+                toast(
+                  next
+                    ? '已保存静止画面无损文字锐化设置（当前被控端暂不支持，将在支持的设备生效）'
+                    : '已关闭静止画面无损文字锐化'
+                );
+              } else {
+                toast(next ? '已开启静止画面无损文字锐化' : '已关闭静止画面无损文字锐化');
+              }
+            })
+            .catch(function (err) {
+              state.stillRefinementEnabled = prev;
+              syncStillRefinementUi();
+              toast('设置静止画面文字锐化失败：' + String(err || '未知错误'));
+            });
+          return;
+        }
+      }
+      if (showToast) {
+        toast(next ? '已开启静止画面无损文字锐化' : '已关闭静止画面无损文字锐化');
+      }
+    }
+
     function syncAdvisoryHints() {
       var msg = '';
       if (!IS_TAURI || state.hasDisplayConfig) {
@@ -517,6 +593,13 @@
             dom.fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group]')
           )
         );
+      }
+      if (dom.stillRefinementBtn) {
+        dom.stillRefinementBtn.addEventListener('click', function (e) {
+          e.preventDefault();
+          applyStillRefinementEnabled(!state.stillRefinementEnabled, true, true);
+        });
+        syncStillRefinementUi();
       }
       options.forEach(function (opt) {
         opt.addEventListener('click', function () {
@@ -751,6 +834,9 @@
     ctx.fn.formatRecommendedTarget = formatRecommendedTarget;
     ctx.fn.formatHudResolution = formatHudResolution;
     ctx.fn.syncCodecMenuUi = syncCodecMenuUi;
+    ctx.fn.syncStillRefinementUi = syncStillRefinementUi;
+    ctx.fn.syncPeerStillRefinementFromHostVersion = syncPeerStillRefinementFromHostVersion;
+    ctx.fn.applyStillRefinementEnabled = applyStillRefinementEnabled;
     ctx.fn.syncAdvisoryHints = syncAdvisoryHints;
     ctx.fn.buildHighRefreshSwitchToast = buildHighRefreshSwitchToast;
   }

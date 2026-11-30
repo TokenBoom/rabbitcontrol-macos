@@ -9,8 +9,8 @@ use std::time::Instant;
 use rc_capture::FrameTexture;
 use rc_decode::DecodedFrame;
 use rc_render::cursor::{cursor_rect, CursorShape};
-use rc_render::Renderer;
-use rc_types::{Error, Result, Timestamp};
+use rc_render::{Renderer, StillTilePatch};
+use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 
 use crate::ffi::{CursorDraw, GpuContext};
 use rc_render::CursorState;
@@ -95,6 +95,8 @@ pub struct MetalRenderer {
     presents: u64,
     /// 最近一次 present 调用的耗时（微秒，诊断用）。
     last_present_cost_us: u64,
+    /// 是否正在叠加静帧无损补帧纹理（D10；常态 false 时零采样、零显存分配）。
+    has_still_overlay: bool,
 }
 
 impl MetalRenderer {
@@ -119,6 +121,7 @@ impl MetalRenderer {
             session_start,
             presents: 0,
             last_present_cost_us: 0,
+            has_still_overlay: false,
         })
     }
 
@@ -149,6 +152,7 @@ impl MetalRenderer {
             session_start,
             presents: 0,
             last_present_cost_us: 0,
+            has_still_overlay: false,
         })
     }
 
@@ -266,6 +270,7 @@ impl Renderer for MetalRenderer {
             .gpu
             .wrap_buffer(ptr, (frame.width, frame.height))
             .map_err(Error::InvalidFrame)?;
+        let frame_buf = keep.buffer().clone();
 
         // D7：光标本地叠加——用「当下」缓存的位置算矩形（不进视频管线，
         // 位置滞后为 0）；合成关 / 光标隐藏 / 无形状 / 完全在目标外 → None。
@@ -274,11 +279,13 @@ impl Renderer for MetalRenderer {
         // 呈现失败 = device-lost 类（nextDrawable 空 / 命令缓冲失败）→
         // 可恢复错误（D6）：上层重建渲染器后继续，绝不 panic。
         self.gpu
-            .draw_and_present(source, keep, overlay)
+            .draw_and_present(source, keep, overlay, self.has_still_overlay)
             .map_err(|msg| Error::Capture {
                 recoverable: true,
                 msg: format!("render present: {msg}"),
             })?;
+        self.gpu
+            .remember_last_frame(frame_buf, (frame.width, frame.height));
 
         // D8：打点在 present 调用返回之后（commit 返回 ≠ 上屏完成，与
         // Windows Present(0) 返回时刻语义一致；在入口打点会偏小）。
@@ -313,6 +320,73 @@ impl Renderer for MetalRenderer {
     fn set_cursor_compositing(&mut self, on: bool) {
         MetalRenderer::set_cursor_compositing(self, on);
     }
+
+    fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
+        let canvas = self.gpu.last_frame_size().unwrap_or(self.state.size);
+        validate_still_tile_patch(patch, canvas)?;
+        self.gpu
+            .upload_still_tile(patch.rect, patch.format, &patch.pixels, canvas)
+            .map_err(|msg| Error::Capture {
+                recoverable: true,
+                msg: format!("render still overlay upload: {msg}"),
+            })?;
+        self.has_still_overlay = true;
+        // 静态屏下视频不会立刻推送新帧，用已保留的上一帧尽力重呈现一次。
+        let cursor = self.cursor_overlay();
+        let _ = self.gpu.re_present_last_frame(cursor, true);
+        Ok(())
+    }
+
+    fn invalidate_still_tiles(&mut self, rects: &[Rect]) {
+        if !self.has_still_overlay || rects.is_empty() {
+            return;
+        }
+        self.gpu.invalidate_still_tiles(rects);
+    }
+
+    fn clear_still_tiles(&mut self) {
+        self.has_still_overlay = false;
+        self.gpu.mark_still_overlay_cleared();
+    }
+}
+
+/// 校验静帧补丁（矩形非空/不越界、格式为 Rgba8/Bgra8、像素字节数精确匹配）。
+fn validate_still_tile_patch(patch: &StillTilePatch, canvas: (u32, u32)) -> Result<()> {
+    if patch.rect.width == 0 || patch.rect.height == 0 {
+        return Err(Error::InvalidFrame(format!(
+            "still tile rect must be non-empty, got {:?}",
+            patch.rect
+        )));
+    }
+    if !matches!(patch.format, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+        return Err(Error::InvalidFrame(format!(
+            "still tile requires Rgba8/Bgra8, got {:?}",
+            patch.format
+        )));
+    }
+    let Some(x_end) = patch.rect.x.checked_add(patch.rect.width) else {
+        return Err(Error::InvalidFrame("still tile rect x overflow".into()));
+    };
+    let Some(y_end) = patch.rect.y.checked_add(patch.rect.height) else {
+        return Err(Error::InvalidFrame("still tile rect y overflow".into()));
+    };
+    if x_end > canvas.0 || y_end > canvas.1 {
+        return Err(Error::InvalidFrame(format!(
+            "still tile {:?} out of canvas bounds {canvas:?}",
+            patch.rect
+        )));
+    }
+    let expected = (patch.rect.width as usize)
+        .checked_mul(patch.rect.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| Error::InvalidFrame("still tile byte length overflow".into()))?;
+    if patch.pixels.len() != expected {
+        return Err(Error::InvalidFrame(format!(
+            "still tile pixel len {} != expected {expected}",
+            patch.pixels.len()
+        )));
+    }
+    Ok(())
 }
 
 impl MetalRenderer {
@@ -386,7 +460,7 @@ impl Renderer for MetalOffscreenSink {
             .wrap_buffer(ptr, (frame.width, frame.height))
             .map_err(Error::InvalidFrame)?;
         self.gpu
-            .draw_to_offscreen_target(source, keep)
+            .draw_to_offscreen_target(source, keep, false)
             .map_err(|msg| Error::Capture {
                 recoverable: true,
                 msg: format!("offscreen present: {msg}"),
@@ -420,433 +494,5 @@ impl Renderer for MetalOffscreenSink {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ffi;
-    use rc_types::{CpuFrame, PixelFormat};
-
-    /// 构造指向测试像素缓冲的 DecodedFrame（借用指针；缓冲由测试持有存活）。
-    fn cv_frame(
-        buf: &objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
-        w: u32,
-        h: u32,
-    ) -> DecodedFrame {
-        DecodedFrame {
-            texture: FrameTexture::CVPixelBuffer(ffi::test_support::as_opaque_ptr(buf)),
-            decode_done_ts: Timestamp(0),
-            width: w,
-            height: h,
-        }
-    }
-
-    fn cpu_frame(w: u32, h: u32) -> DecodedFrame {
-        let stride = w * 4;
-        DecodedFrame {
-            texture: FrameTexture::Cpu(CpuFrame {
-                width: w,
-                height: h,
-                format: PixelFormat::Bgra8,
-                stride,
-                data: vec![0; stride as usize * h as usize],
-            }),
-            decode_done_ts: Timestamp(0),
-            width: w,
-            height: h,
-        }
-    }
-
-    /// D7（状态部分）：光标状态缓存 + 可见性 + 合成开关。纯状态机，无 GPU。
-    #[test]
-    fn cursor_state_cache_and_visibility_updates() {
-        let mut state = RendererState {
-            size: (64, 64),
-            vsync: false,
-            cursor: CursorState::default(),
-            cursor_compositing: true,
-        };
-        // 默认：原点、可见（真实桌面会话常见初始状态）。
-        assert_eq!(state.cursor.pos, (0, 0));
-        assert!(state.cursor.visible);
-        assert!(state.cursor_compositing, "合成开关默认开");
-
-        state.cursor = CursorState {
-            pos: (10, 20),
-            visible: true,
-        };
-        assert_eq!(state.cursor.pos, (10, 20));
-        assert!(state.cursor.visible);
-
-        // 覆盖更新（缓存语义）+ 可见性切换。
-        state.cursor = CursorState {
-            pos: (30, 40),
-            visible: false,
-        };
-        assert_eq!(state.cursor.pos, (30, 40));
-        assert!(!state.cursor.visible, "隐藏光标后 visible 必须为 false");
-
-        // 合成开关独立于可见性。
-        state.cursor_compositing = false;
-        assert!(!state.cursor_compositing);
-    }
-
-    /// resize：非法尺寸（任一边为 0）拒绝且不改变状态；合法尺寸更新为
-    /// 物理像素。纯状态机，无 GPU。
-    #[test]
-    fn resize_validates_physical_pixels_gpu_free() {
-        let mut state = RendererState {
-            size: (800, 600),
-            vsync: false,
-            cursor: CursorState::default(),
-            cursor_compositing: true,
-        };
-        let err = state.apply_resize((0, 600)).expect_err("零宽必须被拒绝");
-        assert!(
-            matches!(err, Error::InvalidConfig(ref msg) if msg.contains("size")),
-            "应返回指明 size 的 InvalidConfig，实际 {err:?}"
-        );
-        assert_eq!(state.size, (800, 600), "失败的 resize 不得改变尺寸");
-
-        state.apply_resize((3840, 2160)).expect("合法尺寸必须成功");
-        assert_eq!(
-            state.size,
-            (3840, 2160),
-            "resize 直接采用物理像素（不做 DPI 换算）"
-        );
-    }
-
-    /// D7 形状缓存：同 id 不重传 GPU、换 id 才重传；非法形状被拒绝且
-    /// 不改变缓存。离屏（无窗口），需要 Metal 设备。
-    #[test]
-    fn cursor_shape_cache_uploads_once_per_shape() {
-        let mut r = MetalRenderer::new(MetalRendererConfig {
-            size: (64, 64),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备（无窗口）");
-        assert_eq!(r.cursor_shape_id(), None);
-        assert_eq!(r.cursor_shape_uploads(), 0);
-
-        let arrow = solid_shape(1, 8, 8, (0, 0), [0, 0, 255, 255]);
-        r.set_cursor_shape(&arrow).expect("合法形状必须成功");
-        assert_eq!(r.cursor_shape_id(), Some(1));
-        assert_eq!(r.cursor_shape_uploads(), 1, "首次设置 = 一次 GPU 上传");
-
-        // 同 id 重复设置：形状缓存命中，不重传。
-        r.set_cursor_shape(&arrow).expect("同 id 必须命中缓存");
-        r.set_cursor_shape(&arrow).expect("同 id 必须命中缓存");
-        assert_eq!(r.cursor_shape_uploads(), 1, "同 id 不得重传 GPU");
-
-        // 换 id（系统换光标样式）：重传一次。
-        let beam = solid_shape(2, 8, 8, (0, 0), [255, 0, 0, 255]);
-        r.set_cursor_shape(&beam).expect("新 id 必须重传");
-        assert_eq!(r.cursor_shape_id(), Some(2));
-        assert_eq!(r.cursor_shape_uploads(), 2);
-
-        // 注：非法形状在 CursorShape::new 构造期即被拒（无非法实例可造，
-        // 见 rc-render cursor::tests::shape_validation_rejects_invalid）；
-        // 渲染器侧的 validate() 调用是防御性的第二道闸。
-
-        // 通过 `dyn Renderer` trait 对象调用必须同样生效（`session_bridge` 经 `Box<dyn Renderer>` 下发）。
-        let hand = solid_shape(3, 8, 8, (1, 1), [0, 255, 0, 255]);
-        {
-            let trait_obj: &mut dyn Renderer = &mut r;
-            trait_obj
-                .set_cursor_shape(&hand)
-                .expect("dyn Renderer::set_cursor_shape 必须上传新形状");
-            trait_obj.set_cursor_compositing(false);
-        }
-        assert_eq!(r.cursor_shape_id(), Some(3));
-        assert_eq!(r.cursor_shape_uploads(), 3);
-        assert!(!r.cursor_compositing_enabled());
-        (&mut r as &mut dyn Renderer).set_cursor_compositing(true);
-        assert!(r.cursor_compositing_enabled());
-    }
-
-    /// D7 真实混合（GPU 像素级证明）：黑底视频帧 + 白色不透明光标 →
-    /// 光标矩形内为白、矩形外为黑；alpha 混合 + 半透明 + 越界裁剪全部
-    /// 用回读像素断言。渲染走与生产相同的 `encode_frame`（视频 quad +
-    /// 光标叠加），只是目标是可回读纹理（见 test_support 文档）。
-    #[test]
-    fn cursor_overlay_composites_on_gpu_readback() {
-        let mut r = MetalRenderer::new(MetalRendererConfig {
-            size: (32, 32),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备（无窗口）");
-
-        // 视频帧：纯黑（BGRA (0,0,0,255)）。
-        let frame_buf = ffi::test_support::pixel_buffer_bgra_filled(32, 32, [0, 0, 0, 255]);
-        // 光标：4x4 全白不透明，热点 (2,2) → pos (16,16) 时矩形 [14,18)²。
-        r.set_cursor_shape(&solid_shape(1, 4, 4, (2, 2), [255, 255, 255, 255]))
-            .expect("上传形状");
-        r.set_cursor((16, 16), true);
-
-        let px = |data: &[u8], x: usize, y: usize| {
-            let i = (y * 32 + x) * 4;
-            (data[i], data[i + 1], data[i + 2], data[i + 3]) // BGRA
-        };
-
-        // 1) 不透明光标：矩形内白、外黑。
-        let out =
-            ffi::test_support::render_to_bgra_readback(&r.gpu, &frame_buf, r.cursor_overlay())
-                .expect("回读渲染失败");
-        assert_eq!(px(&out, 15, 15), (255, 255, 255, 255), "光标中心必须是白色");
-        assert_eq!(px(&out, 14, 14), (255, 255, 255, 255), "矩形左上角");
-        assert_eq!(
-            px(&out, 17, 17),
-            (255, 255, 255, 255),
-            "矩形右下角（不含 18）"
-        );
-        assert_eq!(
-            px(&out, 13, 15),
-            (0, 0, 0, 255),
-            "矩形外必须是黑（视频原样）"
-        );
-        assert_eq!(px(&out, 18, 15), (0, 0, 0, 255), "矩形右边界外");
-        assert_eq!(px(&out, 0, 0), (0, 0, 0, 255), "角落");
-
-        // 2) 半透明光标（alpha=128）：SourceOver 混合 → ~50% 灰。
-        r.set_cursor_shape(&solid_shape(2, 4, 4, (2, 2), [255, 255, 255, 128]))
-            .expect("上传半透明形状");
-        let out =
-            ffi::test_support::render_to_bgra_readback(&r.gpu, &frame_buf, r.cursor_overlay())
-                .expect("回读渲染失败");
-        let (b, g, rd, a) = px(&out, 15, 15);
-        // 128/255 ≈ 0.502 → 255 * 0.502 ≈ 128。
-        assert!(
-            (120..=136).contains(&b) && (120..=136).contains(&g) && (120..=136).contains(&rd),
-            "半透明混合应为 ~50% 灰，实际 BGRA=({b},{g},{rd},{a})"
-        );
-        assert_eq!(a, 255, "目标 alpha 保持不透明");
-
-        // 3) 越界裁剪：pos (0,0)（热点 (2,2)）→ 矩形 [-2,2)²，可见 [0,2)²；
-        //    形状只有右下 2x2 落在目标内，且不拉伸。
-        r.set_cursor_shape(&solid_shape(3, 4, 4, (2, 2), [255, 255, 255, 255]))
-            .expect("上传裁剪测试形状");
-        r.set_cursor((0, 0), true);
-        let out =
-            ffi::test_support::render_to_bgra_readback(&r.gpu, &frame_buf, r.cursor_overlay())
-                .expect("回读渲染失败");
-        assert_eq!(
-            px(&out, 0, 0),
-            (255, 255, 255, 255),
-            "裁剪后剩余 2x2 仍要画出"
-        );
-        assert_eq!(px(&out, 1, 1), (255, 255, 255, 255));
-        assert_eq!(px(&out, 2, 0), (0, 0, 0, 255), "2x2 之外必须是黑");
-        assert_eq!(px(&out, 0, 2), (0, 0, 0, 255));
-
-        // 4) 完全在目标外 → overlay None（不绘制），全部黑。
-        r.set_cursor((-100, -100), true);
-        assert!(r.cursor_overlay().is_none(), "完全越界不得产生绘制");
-
-        // 5) 隐藏光标 / 关合成 → None。
-        r.set_cursor((16, 16), false);
-        assert!(r.cursor_overlay().is_none(), "隐藏光标不得产生绘制");
-        r.set_cursor((16, 16), true);
-        r.set_cursor_compositing(false);
-        assert!(r.cursor_overlay().is_none(), "合成关不得产生绘制");
-        r.set_cursor_compositing(true);
-
-        // 6) 未设置形状时 present 仍成功（无叠加）。
-        let mut r2 = MetalRenderer::new(MetalRendererConfig {
-            size: (64, 64),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备");
-        r2.set_cursor((10, 10), true);
-        assert!(r2.cursor_overlay().is_none(), "无形状时不得产生绘制");
-    }
-
-    /// 构造单色方形光标形状（测试辅助）。
-    fn solid_shape(id: u64, w: u32, h: u32, hotspot: (u32, u32), bgra: [u8; 4]) -> CursorShape {
-        CursorShape::new(id, w, h, hotspot, bgra.repeat((w * h) as usize)).expect("合法形状")
-    }
-
-    /// D1 + D8：离屏 layer 上 BGRA 帧零拷贝 present 冒烟；返回时间戳在
-    /// 「调用前采样 ~ 调用后采样」窗口内（打点在返回后，不在入口）。
-    #[test]
-    fn offscreen_present_bgra_smoke_timestamp_after_call() {
-        let mut r = MetalRenderer::new(MetalRendererConfig {
-            size: (64, 64),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备（无窗口）");
-
-        // D2：初始 vsync 关，layer 真值也是关。
-        assert!(!r.vsync());
-        assert!(
-            !r.gpu.display_sync_enabled(),
-            "layer.displaySyncEnabled 初始必须为 false"
-        );
-
-        let buf = ffi::test_support::pixel_buffer_bgra(64, 64);
-        let before = Timestamp::since(r.session_start(), Instant::now());
-        let ts = r
-            .present(cv_frame(&buf, 64, 64))
-            .expect("离屏 present 应成功");
-        let after = Timestamp::since(r.session_start(), Instant::now());
-
-        assert_eq!(r.present_count(), 1);
-        assert!(
-            ts >= before && ts <= after,
-            "D8: 呈现时间戳 {ts:?} 必须落在调用窗口 [{before:?}, {after:?}] 内（返回后打点）"
-        );
-    }
-
-    /// NV12（'420v'，SCK / VideoToolbox 的真实输出格式）零拷贝路径 +
-    /// resize 物理像素落到 layer 真值。
-    #[test]
-    fn offscreen_present_nv12_and_resize_physical_pixels() {
-        let mut r = MetalRenderer::new(MetalRendererConfig {
-            size: (320, 180),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备（无窗口）");
-
-        let buf = ffi::test_support::pixel_buffer_nv12(320, 180);
-        let ts = r
-            .present(cv_frame(&buf, 320, 180))
-            .expect("NV12 零拷贝 present 应成功");
-        assert!(ts >= Timestamp(0));
-        assert_eq!(r.present_count(), 1);
-
-        // resize：物理像素直落 drawableSize（不走 points/backingScale 换算）。
-        r.resize((1280, 720)).expect("合法 resize");
-        assert_eq!(r.size(), (1280, 720));
-        assert_eq!(
-            r.gpu.drawable_size(),
-            (1280, 720),
-            "drawableSize 必须等于物理像素"
-        );
-
-        // vsync 开关落到 layer 真值（D2 语义可翻转，仅诊断/对比测试才打开）。
-        r.set_vsync(true);
-        assert!(r.vsync());
-        assert!(r.gpu.display_sync_enabled());
-        r.set_vsync(false);
-        assert!(!r.gpu.display_sync_enabled());
-    }
-
-    /// D1 错误路径：CPU 帧被明确拒绝（不偷偷走 CPU 上传），状态不变。
-    #[test]
-    fn present_rejects_cpu_frame_without_state_change() {
-        let mut r = MetalRenderer::new(MetalRendererConfig {
-            size: (64, 64),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备（无窗口）");
-
-        let err = r.present(cpu_frame(64, 64)).expect_err("CPU 帧必须被拒绝");
-        assert!(
-            matches!(err, Error::InvalidFrame(ref msg) if msg.contains("CVPixelBuffer")),
-            "应返回指明零拷贝路径的 InvalidFrame，实际 {err:?}"
-        );
-        assert_eq!(r.present_count(), 0, "失败的 present 不计入呈现次数");
-    }
-
-    /// 错误路径：声明的帧尺寸与 CVPixelBuffer 实际尺寸不一致 → InvalidFrame。
-    #[test]
-    fn present_rejects_declared_size_mismatch() {
-        let mut r = MetalRenderer::new(MetalRendererConfig {
-            size: (64, 64),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备（无窗口）");
-
-        let buf = ffi::test_support::pixel_buffer_bgra(64, 64);
-        // 声明 320x180，实际 64x64。
-        let err = r
-            .present(cv_frame(&buf, 320, 180))
-            .expect_err("尺寸不一致必须被拒绝");
-        assert!(
-            matches!(err, Error::InvalidFrame(ref msg) if msg.contains("不一致")),
-            "应返回尺寸不一致的 InvalidFrame，实际 {err:?}"
-        );
-        assert_eq!(r.present_count(), 0);
-    }
-
-    /// 真机（D2 + 预算）：离屏 layer、vsync 关，连续 present 300 帧。
-    ///
-    /// # 两段量分开测（本机实测结论，见 concerns）
-    /// - **present 调用成本**（wrap + 编码 + presentDrawable + commit，
-    ///   drawable 在计时窗口外预取）：等价 Windows `Present(0)` 的调用耗时，
-    ///   是 D2 能控制的段，断言 P50 ≤ 2ms；
-    /// - **完整路径**（含 nextDrawable）：离屏（不挂窗口）layer 的 drawable
-    ///   回收按合成器节奏进行（本机 120Hz XDR ≈ 8.3ms/枚，与
-    ///   displaySyncEnabled 无关——该开关只作用于挂到窗口上的层），
-    ///   因此这一段只如实输出数字、不做 ≤2ms 断言；挂窗口后的完整路径
-    ///   ≤2ms 断言在 `tests/window_present.rs`（真实 NSWindow，`window-bench`
-    ///   feature——NSWindow 是 MainThreadOnly，只有 harness=false 的
-    ///   `fn main` 在主线程；本机实测 P50=0.347ms）。
-    ///
-    /// `--nocapture` 输出两段的 P50/P90/P99/max。
-    #[test]
-    #[ignore = "requires macOS + GPU session"]
-    fn present_with_vsync_off_under_2ms() {
-        let mut r = MetalRenderer::new(MetalRendererConfig {
-            size: (1920, 1080),
-            ..MetalRendererConfig::default()
-        })
-        .expect("需要可用的 Metal 设备");
-        assert!(!r.gpu.display_sync_enabled(), "vsync 必须关（D2）");
-
-        // 真实路径：NV12 1080p（SCK / VideoToolbox 输出格式）零拷贝采样。
-        let buf = ffi::test_support::pixel_buffer_nv12(1920, 1080);
-        let frame = cv_frame(&buf, 1920, 1080);
-
-        // 预热 30 帧（drawable 池 / 驱动首次提交路径），不计时。
-        for _ in 0..30 {
-            r.present(frame.clone()).expect("预热 present 失败");
-        }
-
-        const N: usize = 300;
-
-        // 段 A：present 调用成本（drawable 预取，流水线模式）。
-        let ptr = ffi::test_support::as_opaque_ptr(&buf);
-        let mut drawable = r.gpu.next_drawable().expect("预取 drawable");
-        let mut call_ms = Vec::with_capacity(N);
-        for _ in 0..N {
-            let t0 = Instant::now();
-            let (src, keep) = r.gpu.wrap_buffer(ptr, (1920, 1080)).expect("wrap 失败");
-            r.gpu
-                .draw_present_commit(&drawable, src, keep, None)
-                .expect("present 失败");
-            call_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-            // 下一帧的 drawable 在计时窗口外预取（nextDrawable 可能等
-            // CoreAnimation 回收，不属于 present 调用本身的成本）。
-            drawable = r.gpu.next_drawable().expect("预取 drawable");
-        }
-        call_ms.sort_by(|a, b| a.partial_cmp(b).expect("无 NaN"));
-        let call_p50 = call_ms[N / 2];
-        let call_p90 = call_ms[(N * 90) / 100];
-        let call_p99 = call_ms[(N * 99) / 100];
-        let call_max = call_ms[N - 1];
-        println!(
-            "present 调用(vsync off, 1080p NV12, {N} 帧, drawable 预取): \
-             P50={call_p50:.3}ms P90={call_p90:.3}ms P99={call_p99:.3}ms max={call_max:.3}ms"
-        );
-        assert!(
-            call_p50 <= 2.0,
-            "present 调用 P50={call_p50:.3}ms 超过 2ms 呈现预算（任务卡 T05 / D2）"
-        );
-
-        // 段 B：完整路径（含 nextDrawable）—— 只输出，不断言（离屏层的
-        // drawable 回收按合成器节奏，见本测试文档与 concerns）。
-        let mut full_ms = Vec::with_capacity(N);
-        for _ in 0..N {
-            let t0 = Instant::now();
-            r.present(frame.clone()).expect("计时 present 失败");
-            full_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        full_ms.sort_by(|a, b| a.partial_cmp(b).expect("无 NaN"));
-        println!(
-            "present 完整路径(含 nextDrawable, {N} 帧): P50={:.3}ms P90={:.3}ms \
-             P99={:.3}ms max={:.3}ms（离屏 drawable 回收 = 合成器节奏，预期 ~8.3ms@120Hz）",
-            full_ms[N / 2],
-            full_ms[(N * 90) / 100],
-            full_ms[(N * 99) / 100],
-            full_ms[N - 1]
-        );
-    }
-}
+#[path = "renderer_tests.rs"]
+mod tests;

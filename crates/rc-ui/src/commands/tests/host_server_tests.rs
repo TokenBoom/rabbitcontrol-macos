@@ -217,6 +217,7 @@ fn persist_allow_remote_assist_and_stream_prefs_roundtrip_in_temp_dir() {
             clear_resolution: None,
             show_hud: Some(false),
             lock_on_exit: Some(true),
+            still_refinement_enabled: Some(false),
         },
         &prefs_path,
     )
@@ -228,6 +229,7 @@ fn persist_allow_remote_assist_and_stream_prefs_roundtrip_in_temp_dir() {
     assert_eq!(updated.resolution_height, Some(800));
     assert!(!updated.show_hud);
     assert!(updated.lock_on_exit);
+    assert!(!updated.still_refinement_enabled);
 
     let reloaded = app_prefs::load_from_path(&prefs_path);
     assert_eq!(reloaded, updated);
