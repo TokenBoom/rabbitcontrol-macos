@@ -387,7 +387,7 @@ fn bench_encode_pipelined(
 
         while enc.in_flight_count() >= depth {
             match enc.recv_encoded(Duration::from_millis(200)) {
-                Ok(Some((tok, ef))) => {
+                Ok(Some((tok, Ok(ef)))) => {
                     if let Some(pos) = submitted.iter().position(|(t, _)| *t == tok) {
                         let (_, st) = submitted.remove(pos).unwrap();
                         if tok > 0 {
@@ -396,18 +396,21 @@ fn bench_encode_pipelined(
                     }
                     out_frames.push(ef);
                 }
-                Ok(None) => return Err("recv_encoded 超时".to_string()),
-                Err(rc_types::Error::EncoderDroppedFrame { .. }) => {
+                Ok(Some((tok, Err(rc_types::Error::EncoderDroppedFrame { .. })))) => {
                     dropped += 1;
-                    let _ = submitted.pop_front();
+                    if let Some(pos) = submitted.iter().position(|(t, _)| *t == tok) {
+                        let _ = submitted.remove(pos);
+                    }
                 }
+                Ok(Some((_, Err(e)))) => return Err(format!("recv_encoded 失败: {e}")),
+                Ok(None) => return Err("recv_encoded 超时".to_string()),
                 Err(e) => return Err(format!("recv_encoded 失败: {e}")),
             }
         }
     }
     while enc.in_flight_count() > 0 {
         match enc.recv_encoded(Duration::from_millis(200)) {
-            Ok(Some((tok, ef))) => {
+            Ok(Some((tok, Ok(ef)))) => {
                 if let Some(pos) = submitted.iter().position(|(t, _)| *t == tok) {
                     let (_, st) = submitted.remove(pos).unwrap();
                     if tok > 0 {
@@ -416,11 +419,14 @@ fn bench_encode_pipelined(
                 }
                 out_frames.push(ef);
             }
-            Ok(None) => return Err("recv_encoded 排空超时".to_string()),
-            Err(rc_types::Error::EncoderDroppedFrame { .. }) => {
+            Ok(Some((tok, Err(rc_types::Error::EncoderDroppedFrame { .. })))) => {
                 dropped += 1;
-                let _ = submitted.pop_front();
+                if let Some(pos) = submitted.iter().position(|(t, _)| *t == tok) {
+                    let _ = submitted.remove(pos);
+                }
             }
+            Ok(Some((_, Err(e)))) => return Err(format!("recv_encoded 排空失败: {e}")),
+            Ok(None) => return Err("recv_encoded 排空超时".to_string()),
             Err(e) => return Err(format!("recv_encoded 排空失败: {e}")),
         }
     }

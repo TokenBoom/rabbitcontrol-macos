@@ -402,12 +402,12 @@ impl ContentAdaptiveRateController {
         }
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn active_bps(&self) -> u32 {
         self.active_bps
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn ceiling_bps(&self) -> u32 {
         self.ceiling_bps
     }
@@ -652,13 +652,10 @@ fn e6_cache_insert(key: E6CacheKey) {
 
 #[cfg(target_os = "macos")]
 impl VtEncoder {
-    /// 创建编码器：配置校验 → 建会话（属性逐条落死）→ E6 启动自检（同进程按配置键缓存）。
-    ///
-    /// 任何一步失败都返回 `Err`（花屏问题在构造期暴露，而不是运行期）。
-    pub fn new(cfg: EncoderConfig) -> Result<Self> {
-        validate_supported(&cfg)?;
-        let speed_over_quality = speed_over_quality_for(&cfg);
-        let session = ffi::CompressionSession::new(&ffi::SessionParams {
+    /// 创建新 `CompressionSession`（用于构造期与全孤儿卡死后的有界会话重建）。
+    fn create_session_from_cfg(cfg: &EncoderConfig) -> Result<ffi::CompressionSession> {
+        let speed_over_quality = speed_over_quality_for(cfg);
+        ffi::CompressionSession::new(&ffi::SessionParams {
             codec: cfg.codec,
             width: cfg.resolution.width,
             height: cfg.resolution.height,
@@ -667,7 +664,28 @@ impl VtEncoder {
             gop_len: cfg.gop_len,
             speed_over_quality,
         })
-        .map_err(Error::Encoder)?;
+        .map_err(Error::Encoder)
+    }
+
+    /// 全部异步在途槽位均被超时未归还的孤儿帧占满时，安全销毁旧会话（`Invalidate` + `CFRelease`
+    /// 释放全部旧守卫）并原地重建新会话，同时置位 `idr_requested` 以新关键帧恢复。
+    fn rebuild_session_for_wedged_orphans(&mut self) -> Result<()> {
+        let mut fresh = Self::create_session_from_cfg(&self.cfg)?;
+        let ceiling_bps = self.rate_ctrl.ceiling_bps();
+        let avg_bps = self.rate_ctrl.active_bps();
+        let target_qp = self.motion_qp.preview_target_qp_for_ceiling(ceiling_bps);
+        let _ = fresh.set_bitrate_with_ceiling_and_qp(avg_bps, ceiling_bps, target_qp);
+        self.session = fresh;
+        self.idr_requested = true;
+        Ok(())
+    }
+
+    /// 创建编码器：配置校验 → 建会话（属性逐条落死）→ E6 启动自检（同进程按配置键缓存）。
+    ///
+    /// 任何一步失败都返回 `Err`（花屏问题在构造期暴露，而不是运行期）。
+    pub fn new(cfg: EncoderConfig) -> Result<Self> {
+        validate_supported(&cfg)?;
+        let session = Self::create_session_from_cfg(&cfg)?;
         let rate_ctrl = ContentAdaptiveRateController::new(&cfg);
         let motion_qp = MotionAdaptiveQpController::new(&cfg);
         let mut encoder = Self {
@@ -873,6 +891,12 @@ impl Encoder for VtEncoder {
                     msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
                 });
             }
+            Err(ffi::EncodeError::ReferenceBroken) => {
+                self.idr_requested = true;
+                return Err(Error::EncoderDroppedFrame {
+                    msg: "VideoToolbox 拦截了前驱已超时的带毒帧，等待 IDR 重建参考链".to_string(),
+                });
+            }
             Err(ffi::EncodeError::Failed(msg)) => return Err(Error::Encoder(msg)),
         };
         self.first_frame_pending = false;
@@ -957,9 +981,14 @@ impl Encoder for VtEncoder {
             return Err(Error::Timeout(Duration::ZERO));
         }
         if !self.session.can_submit() {
-            return Err(Error::Encoder(
-                "pipelined in_flight limit reached".to_string(),
-            ));
+            if self.session.all_slots_orphaned() {
+                // 所有在途槽位已沦为永久未回调孤儿帧：安全 Invalidate 并重建会话释放资源守卫。
+                self.rebuild_session_for_wedged_orphans()?;
+            } else {
+                return Err(Error::Encoder(
+                    "pipelined in_flight limit reached".to_string(),
+                ));
+            }
         }
         let force = force_idr || self.idr_requested || self.first_frame_pending;
         // 解除 `in_flight_count() == 0` 饥饿锁：2/3-deep 流水线稳态在途常非 0，
@@ -979,6 +1008,10 @@ impl Encoder for VtEncoder {
                 ffi::EncodeError::Dropped => Error::EncoderDroppedFrame {
                     msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
                 },
+                ffi::EncodeError::ReferenceBroken => Error::EncoderDroppedFrame {
+                    msg: "VideoToolbox 拦截了前驱已超时的带毒在途帧，等待 IDR 重建参考链"
+                        .to_string(),
+                },
                 ffi::EncodeError::Failed(msg) => Error::Encoder(msg),
             })?;
         self.first_frame_pending = false;
@@ -986,38 +1019,62 @@ impl Encoder for VtEncoder {
         Ok(())
     }
 
-    fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, EncodedFrame)>> {
+    fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
         let Some(out) = self.session.recv_encoded(timeout) else {
             return Ok(None);
         };
-        match out.result {
+        let token = out.token;
+        let frame_res = match out.result {
             Ok(encoded) => {
+                // 若提交时要求强插 IDR 但编码器产出的不是关键帧，保留 IDR 请求由下一帧补足。
+                if out.requested_idr && !encoded.keyframe {
+                    self.idr_requested = true;
+                }
                 let elapsed_us =
                     u32::try_from(out.started.elapsed().as_micros()).unwrap_or(u32::MAX);
-                Ok(Some((
-                    out.token,
-                    EncodedFrame {
-                        data: encoded.data,
-                        kind: if encoded.keyframe {
-                            FrameKind::Idr
-                        } else {
-                            FrameKind::P
-                        },
-                        is_keyframe: encoded.keyframe,
-                        encode_done_ts: Timestamp(out.frame_ts.saturating_add(elapsed_us)),
+                Ok(EncodedFrame {
+                    data: encoded.data,
+                    kind: if encoded.keyframe {
+                        FrameKind::Idr
+                    } else {
+                        FrameKind::P
                     },
-                )))
+                    is_keyframe: encoded.keyframe,
+                    encode_done_ts: Timestamp(out.frame_ts.saturating_add(elapsed_us)),
+                })
             }
-            // RealTime 过载丢帧：不置 idr_requested，避免无谓插关键帧。
-            Err(ffi::EncodeError::Dropped) => Err(Error::EncoderDroppedFrame {
-                msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
-            }),
-            Err(ffi::EncodeError::Failed(msg)) => Err(Error::Encoder(msg)),
+            // RealTime 过载丢帧：普通 P 帧不置 idr_requested 避免无谓插关键帧；
+            // 但若被丢弃的恰好是一张请求强制 IDR 的帧，必须补回 idr_requested 防止恢复/开场丢失 IDR。
+            Err(ffi::EncodeError::Dropped) => {
+                if out.requested_idr {
+                    self.idr_requested = true;
+                }
+                Err(Error::EncoderDroppedFrame {
+                    msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
+                })
+            }
+            // 上游看门狗超时丢弃前驱帧后，屏蔽已在途的带毒非关键帧，不发往对端解码器。
+            Err(ffi::EncodeError::ReferenceBroken) => {
+                if out.requested_idr {
+                    self.idr_requested = true;
+                }
+                Err(Error::EncoderDroppedFrame {
+                    msg: "VideoToolbox 拦截了前驱已超时的带毒在途帧，等待 IDR 重建参考链"
+                        .to_string(),
+                })
+            }
+            Err(ffi::EncodeError::Failed(msg)) => {
+                if out.requested_idr {
+                    self.idr_requested = true;
+                }
+                Err(Error::Encoder(msg))
+            }
             Err(ffi::EncodeError::Timeout) => {
                 self.idr_requested = true;
                 Err(Error::Timeout(out.started.elapsed()))
             }
-        }
+        };
+        Ok(Some((token, frame_res)))
     }
 
     fn in_flight_count(&self) -> usize {

@@ -518,7 +518,7 @@ pub(super) fn measure_cold_start_ttff(
                     }
                 }
             }
-            if let Ok(Some((_tok, encoded))) = encoder.recv_encoded(Duration::from_millis(2)) {
+            if let Ok(Some((_tok, Ok(encoded)))) = encoder.recv_encoded(Duration::from_millis(2)) {
                 // 让真实首片走一遍 QUIC Datagram 通道以对齐网络冷启动语义。
                 let slice_len = encoded.data.len().min(1088);
                 let _ = host_tx.send_datagram(&encoded.data[..slice_len]);

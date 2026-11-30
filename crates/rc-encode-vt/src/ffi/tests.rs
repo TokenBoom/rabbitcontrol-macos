@@ -100,6 +100,7 @@ fn pop_expired_in_flight_front_pops_only_past_deadline() {
             frame_ts: 10,
             started: base,
             deadline: base + Duration::from_millis(8),
+            requested_idr: false,
             _resource_guard: None,
         },
         InFlightMeta {
@@ -108,6 +109,7 @@ fn pop_expired_in_flight_front_pops_only_past_deadline() {
             frame_ts: 26,
             started: base + Duration::from_millis(16),
             deadline: base + Duration::from_millis(24),
+            requested_idr: false,
             _resource_guard: None,
         },
     ]);
@@ -117,6 +119,255 @@ fn pop_expired_in_flight_front_pops_only_past_deadline() {
     assert_eq!(expired.token, 101);
     assert_eq!(q.len(), 1);
     assert_eq!(q.front().unwrap().token, 102);
+}
+
+#[test]
+fn pipelined_in_flight_deadline_enforces_watchdog_floor() {
+    let start = Instant::now();
+    // 22ms (1080p) 与 45ms (3K/4K) 调度预算均不得作为已进入硬件编码器帧的短促强杀线，
+    // 必须至少保底 PIPELINED_IN_FLIGHT_WATCHDOG (500ms) 防止正常慢帧被误杀导致参考链断链。
+    assert_eq!(
+        pipelined_in_flight_deadline(start, 22_000),
+        start + PIPELINED_IN_FLIGHT_WATCHDOG
+    );
+    assert_eq!(
+        pipelined_in_flight_deadline(start, 45_000),
+        start + PIPELINED_IN_FLIGHT_WATCHDOG
+    );
+    // 调用方显式给出大于看门狗的预算时保留更大值。
+    assert_eq!(
+        pipelined_in_flight_deadline(start, 1_200_000),
+        start + Duration::from_millis(1_200)
+    );
+}
+
+#[test]
+fn pipelined_tracker_watchdog_timeout_gates_poisoned_p_frames_preserves_guard_and_backpressure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let base = Instant::now();
+    let mut tracker = PipelinedTracker::new(3);
+    let f0_drops = Arc::new(AtomicUsize::new(0));
+    let f1_drops = Arc::new(AtomicUsize::new(0));
+    let f2_drops = Arc::new(AtomicUsize::new(0));
+
+    // 3 帧满载提交进硬件编码器：F0(id=1), F1(id=2), F2(id=3)
+    for (idx, (id, tok, guard_ctr)) in [
+        (0u64, (1usize, 10u64, Arc::clone(&f0_drops))),
+        (1, (2, 11, Arc::clone(&f1_drops))),
+        (2, (3, 12, Arc::clone(&f2_drops))),
+    ] {
+        assert!(tracker.can_submit());
+        tracker.push(InFlightMeta {
+            submit_id: id,
+            token: tok,
+            frame_ts: (idx as u32) * 8_333,
+            started: base + Duration::from_millis(idx * 8),
+            deadline: base + Duration::from_millis(idx * 8) + PIPELINED_IN_FLIGHT_WATCHDOG,
+            requested_idr: false,
+            _resource_guard: Some(Arc::new(DropCounter(guard_ctr))),
+        });
+    }
+    assert!(!tracker.can_submit(), "3 帧满载后不得继续提交");
+
+    // 1) F0 在 45ms / 100ms 正常慢帧窗口内绝不超时。
+    assert!(tracker
+        .pop_expired_front(base + Duration::from_millis(45))
+        .is_none());
+    assert!(tracker
+        .pop_expired_front(base + Duration::from_millis(100))
+        .is_none());
+
+    // 2) 模拟极端硬件卡顿触发 500ms 看门狗：F0 弹出。
+    let expired = tracker
+        .pop_expired_front(base + PIPELINED_IN_FLIGHT_WATCHDOG)
+        .expect("到达看门狗上限应弹出队首 F0");
+    assert_eq!(expired.token, 10);
+    drop(expired);
+
+    // 关键不变量 1：F0 的像素缓冲守卫已移入 orphaned，在迟到回调到达前绝不提前释放。
+    assert_eq!(
+        f0_drops.load(Ordering::SeqCst),
+        0,
+        "F0 守卫必须在迟到回调到达前保持存活"
+    );
+    assert_eq!(tracker.active_len(), 2);
+    assert_eq!(tracker.orphaned_len(), 1);
+    // 关键不变量 2：硬件实际仍占 3 帧（2 活跃 + 1 孤儿），绝不突破 max_in_flight 背压。
+    assert!(
+        !tracker.can_submit(),
+        "未归还孤儿帧必须计入硬件在途占位，禁止超额灌帧"
+    );
+    assert!(tracker.is_discarding_until_keyframe());
+
+    // 3) 随后已在途的 F1（P 帧，依赖已丢弃的 F0）回调完成：必须被屏障拦截为 ReferenceBroken！
+    let f1 = tracker.take_for_callback(2).expect("应匹配活跃在途 F1");
+    assert_eq!(f1.token, 11);
+    let gated = tracker.gate_output(EncodedOutput {
+        data: vec![0, 0, 0, 1, 0x02],
+        keyframe: false,
+    });
+    assert!(
+        matches!(gated, Err(EncodeError::ReferenceBroken)),
+        "前驱已超时，旧在途带毒 P 帧必须在编码侧拦截，禁止发往对端解码器"
+    );
+    drop(f1);
+    assert_eq!(f1_drops.load(Ordering::SeqCst), 1);
+    assert!(tracker.is_discarding_until_keyframe());
+
+    // F1 归还后硬件实际占位降为 2（F2 + 孤儿 F0）< 3，此时允许提交恢复 IDR 帧 F3。
+    assert!(tracker.can_submit());
+    tracker.push(InFlightMeta {
+        submit_id: 4,
+        token: 13,
+        frame_ts: 30_000,
+        started: base + Duration::from_millis(505),
+        deadline: base + Duration::from_millis(505) + PIPELINED_IN_FLIGHT_WATCHDOG,
+        requested_idr: true,
+        _resource_guard: None,
+    });
+
+    // 4) F0 的迟到回调终于回来：take_for_callback 回收孤儿守卫、返回 None、不解除 IDR 屏障。
+    assert!(tracker.take_for_callback(1).is_none());
+    assert_eq!(
+        f0_drops.load(Ordering::SeqCst),
+        1,
+        "迟到回调到达后应立即回收 F0 守卫"
+    );
+    assert_eq!(tracker.orphaned_len(), 0);
+    assert!(tracker.is_discarding_until_keyframe());
+
+    // 5) F2（旧在途 P 帧）回调完成：依然被拦截。
+    let f2 = tracker.take_for_callback(3).expect("应匹配活跃在途 F2");
+    assert!(matches!(
+        tracker.gate_output(EncodedOutput {
+            data: vec![0, 0, 0, 1, 0x02],
+            keyframe: false,
+        }),
+        Err(EncodeError::ReferenceBroken)
+    ));
+    drop(f2);
+    assert_eq!(f2_drops.load(Ordering::SeqCst), 1);
+
+    // 6) 新提交的 F3（IDR）回调完成：放行并解除屏障，后续 P 帧恢复正常输出。
+    let f3 = tracker.take_for_callback(4).expect("应匹配活跃在途 F3");
+    assert!(f3.requested_idr);
+    let idr_out = tracker
+        .gate_output(EncodedOutput {
+            data: vec![0, 0, 0, 1, 0x26],
+            keyframe: true,
+        })
+        .expect("IDR 必须放行并解除参考链恢复屏障");
+    assert!(idr_out.keyframe);
+    assert!(!tracker.is_discarding_until_keyframe());
+
+    // 屏障解除后正常 P 帧顺利放行。
+    assert!(tracker
+        .gate_output(EncodedOutput {
+            data: vec![0, 0, 0, 1, 0x02],
+            keyframe: false,
+        })
+        .is_ok());
+}
+
+#[test]
+fn pipelined_tracker_all_slots_orphaned_triggers_rebuild_and_releases_guards() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let now = Instant::now();
+    let expired = now - Duration::from_millis(5);
+    let mut tracker = PipelinedTracker::new(2);
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    for id in 1..=2 {
+        tracker.push(InFlightMeta {
+            submit_id: id,
+            token: id as u64,
+            frame_ts: (id as u32) * 8_333,
+            started: now - Duration::from_millis(505),
+            deadline: expired,
+            requested_idr: id == 1,
+            _resource_guard: Some(Arc::new(DropCounter(Arc::clone(&drops)))),
+        });
+    }
+
+    assert!(!tracker.all_slots_orphaned());
+    assert_eq!(tracker.pop_expired_front(now).expect("slot 1").submit_id, 1);
+    assert!(
+        !tracker.all_slots_orphaned(),
+        "还有 1 个活跃在途帧时不应提前重建"
+    );
+    assert_eq!(tracker.pop_expired_front(now).expect("slot 2").submit_id, 2);
+    assert!(
+        tracker.all_slots_orphaned(),
+        "全部 2 个在途槽位均为未归还孤儿帧时必须触发会话重建"
+    );
+    assert!(!tracker.can_submit());
+    assert_eq!(drops.load(Ordering::SeqCst), 0, "销毁旧会话前守卫仍须保活");
+
+    // 模拟销毁旧 CompressionSession：释放全部孤儿守卫。
+    tracker.clear();
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        2,
+        "旧会话清理必须释放全部守卫"
+    );
+    assert!(!tracker.all_slots_orphaned());
+    assert!(tracker.can_submit());
+}
+
+#[test]
+fn pipelined_tracker_strict_fifo_front_submit_id_ordering() {
+    let now = Instant::now();
+    let dl = now + Duration::from_millis(500);
+    let mut tracker = PipelinedTracker::new(3);
+    for id in 1..=3 {
+        tracker.push(InFlightMeta {
+            submit_id: id,
+            token: id as u64 * 10,
+            frame_ts: (id as u32) * 8_333,
+            started: now,
+            deadline: dl,
+            requested_idr: id == 1,
+            _resource_guard: None,
+        });
+    }
+    let mut ready_callbacks: HashMap<usize, u64> = HashMap::new();
+    // 模拟后提交的第 2、3 帧先回调到达。
+    ready_callbacks.insert(2, 20);
+    ready_callbacks.insert(3, 30);
+    assert_eq!(tracker.front_submit_id(), Some(1));
+    assert!(
+        !ready_callbacks.contains_key(&tracker.front_submit_id().unwrap()),
+        "队首 submit_id=1 未到时不得提前放出 submit_id=2/3"
+    );
+
+    // 队首 submit_id=1 到达后，严格按 1 -> 2 -> 3 顺序吐出。
+    ready_callbacks.insert(1, 10);
+    let mut emitted = Vec::new();
+    while let Some(front_id) = tracker.front_submit_id() {
+        let Some(v) = ready_callbacks.remove(&front_id) else {
+            break;
+        };
+        let meta = tracker.take_front().unwrap();
+        assert_eq!(meta.submit_id, front_id);
+        emitted.push(v);
+    }
+    assert_eq!(emitted, vec![10, 20, 30]);
 }
 
 #[test]

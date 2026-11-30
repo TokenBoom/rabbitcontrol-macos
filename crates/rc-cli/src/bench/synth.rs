@@ -7,7 +7,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::net::SocketAddr;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -51,6 +53,90 @@ pub struct SynthBenchCfg {
     pub codec: Codec,
     pub mode: SynthTransportMode,
     pub duration: Duration,
+    pub rtt_ms: u64,
+}
+
+/// 可选对称 UDP 延迟代理（用于复现 11 ms LAN/Wi-Fi RTT 下的 QUIC + Pacer + CC 行为）。
+struct SynthUdpDelayProxy {
+    client_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl SynthUdpDelayProxy {
+    fn spawn(host_addr: SocketAddr, rtt_ms: u64) -> Result<Self, String> {
+        let one_way = Duration::from_micros(rtt_ms.saturating_mul(500));
+        let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("proxy bind: {e}"))?;
+        let client_addr = sock.local_addr().map_err(|e| format!("proxy addr: {e}"))?;
+        let _ = sock.set_nonblocking(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("synth-udp-delay".into())
+            .spawn(move || {
+                let mut peer_client: Option<SocketAddr> = None;
+                let mut heap: BinaryHeap<Reverse<(Instant, u64, SocketAddr, Vec<u8>)>> =
+                    BinaryHeap::new();
+                let mut seq = 0u64;
+                let mut buf = [0u8; 2048];
+                while !stop_bg.load(Ordering::Acquire) {
+                    let mut did_work = false;
+                    loop {
+                        match sock.recv_from(&mut buf) {
+                            Ok((n, src)) => {
+                                did_work = true;
+                                let dst = if src == host_addr {
+                                    match peer_client {
+                                        Some(c) => c,
+                                        None => continue,
+                                    }
+                                } else {
+                                    peer_client = Some(src);
+                                    host_addr
+                                };
+                                seq = seq.wrapping_add(1);
+                                heap.push(Reverse((
+                                    Instant::now() + one_way,
+                                    seq,
+                                    dst,
+                                    buf[..n].to_vec(),
+                                )));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                    let now = Instant::now();
+                    while let Some(Reverse((due, _, _, _))) = heap.peek() {
+                        if *due > now {
+                            break;
+                        }
+                        if let Some(Reverse((_, _, dst, data))) = heap.pop() {
+                            let _ = sock.send_to(&data, dst);
+                            did_work = true;
+                        }
+                    }
+                    if !did_work {
+                        thread::sleep(Duration::from_micros(150));
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn delay proxy: {e}"))?;
+        Ok(Self {
+            client_addr,
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for SynthUdpDelayProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 mod cv_pool {
@@ -340,10 +426,14 @@ struct ScenarioStats {
     codec: Codec,
     mode: SynthTransportMode,
     elapsed_s: f64,
+    captured_frames: u64,
     encoded_frames: u64,
     displayed_frames: u64,
     dropped_frames: u64,
-    host_dropped: u64,
+    host_dropped_budget: u64,
+    host_dropped_stale: u64,
+    host_dropped_repeat: u64,
+    host_encode_errors: u64,
     ctrl_dropped: u64,
     decode_errors: u64,
     lost_in_network: u64,
@@ -355,6 +445,7 @@ struct ScenarioStats {
     dec_p95_ms: f64,
     e2e_p50_ms: f64,
     e2e_p95_ms: f64,
+    max_freeze_ms: f64,
 }
 
 fn percentile_ms(samples_us: &mut [u32], pct: f64) -> f64 {
@@ -372,6 +463,7 @@ fn run_single_scenario(
     codec: Codec,
     mode: SynthTransportMode,
     duration: Duration,
+    rtt_ms: u64,
 ) -> Result<ScenarioStats, String> {
     let origin = Instant::now();
     let clock: Arc<dyn Fn() -> u32 + Send + Sync> =
@@ -510,12 +602,23 @@ fn run_single_scenario(
         let host_addr = host_ep
             .local_addr()
             .map_err(|e| format!("host addr: {e}"))?;
+        let _delay_proxy = if rtt_ms > 0 {
+            Some(SynthUdpDelayProxy::spawn(host_addr, rtt_ms)?)
+        } else {
+            None
+        };
+        let connect_addr = _delay_proxy.as_ref().map_or(host_addr, |p| p.client_addr);
         let client_ep = QuicEndpoint::new(&NetConfig::new(Role::Controller, loop_addr), &ident)
             .map_err(|e| format!("client ep: {e}"))?;
 
         let accepter = thread::spawn(move || host_ep.accept(Duration::from_secs(5)));
         let mut client_tx = client_ep
-            .connect(host_addr, &certs, DEV_SERVER_NAME, Duration::from_secs(5))
+            .connect(
+                connect_addr,
+                &certs,
+                DEV_SERVER_NAME,
+                Duration::from_secs(5),
+            )
             .map_err(|e| format!("quic connect: {e}"))?;
         let mut host_tx = accepter
             .join()
@@ -545,6 +648,11 @@ fn run_single_scenario(
                                 break;
                             }
                         }
+                    }
+                    if let Err(e) = ctrl.tick(now_us) {
+                        eprintln!("[synth quic] ctrl.tick err: {e}");
+                        stop_rx.store(true, Ordering::Release);
+                        break;
                     }
                     if ctrl.take_keyframe_request() {
                         let _ = client_tx.send_reliable_urgent(&[1u8]);
@@ -585,9 +693,11 @@ fn run_single_scenario(
     let elapsed_s = run_start.elapsed().as_secs_f64().max(0.001);
     let mut enc_us = Vec::new();
     let mut host_cap_map = std::collections::HashMap::new();
+    let mut actual_encoded_frames: u64 = 0;
     for f in host.trace().frames() {
         if let (Some(s), Some(e)) = (f.at(Mark::EncodeStart), f.at(Mark::EncodeDone)) {
             enc_us.push(e.0.saturating_sub(s.0));
+            actual_encoded_frames = actual_encoded_frames.saturating_add(1);
         }
         if let Some(c) = f.at(Mark::Captured) {
             host_cap_map.insert(f.seq(), c.0);
@@ -596,6 +706,7 @@ fn run_single_scenario(
 
     let mut dec_us = Vec::new();
     let mut e2e_us = Vec::new();
+    let mut presented_ts_us = Vec::new();
     for f in ctrl.trace().frames() {
         if f.outcome() != Some(Outcome::Displayed) {
             continue;
@@ -604,6 +715,7 @@ fn run_single_scenario(
             dec_us.push(d.0.saturating_sub(r.0));
         }
         if let Some(pres) = f.at(Mark::Presented) {
+            presented_ts_us.push(pres.0);
             if let Some(&cap) = host_cap_map.get(&f.seq()) {
                 e2e_us.push(pres.0.saturating_sub(cap));
             } else if let Some(recv) = f.at(Mark::Received) {
@@ -611,21 +723,31 @@ fn run_single_scenario(
             }
         }
     }
+    presented_ts_us.sort_unstable();
+    let max_freeze_us = presented_ts_us
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]))
+        .max()
+        .unwrap_or(0);
 
     let host_sum = host.trace().summary();
     let ctrl_sum = ctrl.trace().summary();
     let displayed = ctrl.displayed().max(ctrl_sum.displayed);
-    let encoded = host_sum.frames;
+    let captured = host_sum.frames;
     let dropped = host_sum.dropped_total() + ctrl_sum.dropped_total();
 
     Ok(ScenarioStats {
         codec,
         mode,
         elapsed_s,
-        encoded_frames: encoded,
+        captured_frames: captured,
+        encoded_frames: actual_encoded_frames,
         displayed_frames: displayed,
         dropped_frames: dropped,
-        host_dropped: host_sum.dropped_total(),
+        host_dropped_budget: host_sum.dropped_budget,
+        host_dropped_stale: host_sum.dropped_stale,
+        host_dropped_repeat: host_sum.dropped_repeat,
+        host_encode_errors: host_sum.decode_errors,
         ctrl_dropped: ctrl_sum.dropped_total(),
         decode_errors: ctrl_sum.decode_errors,
         lost_in_network: ctrl_sum.lost_in_network,
@@ -637,6 +759,7 @@ fn run_single_scenario(
         dec_p95_ms: percentile_ms(&mut dec_us, 95.0),
         e2e_p50_ms: percentile_ms(&mut e2e_us, 50.0),
         e2e_p95_ms: percentile_ms(&mut e2e_us, 95.0),
+        max_freeze_ms: f64::from(max_freeze_us) / 1000.0,
     })
 }
 
@@ -686,35 +809,38 @@ pub fn execute_synth_bench(cfg: SynthBenchCfg) -> Result<(), String> {
     };
 
     println!(
-        "RabbitControl 合成高熵真机管线基准（codec={}, mode={}, duration={:.1}s）",
+        "RabbitControl 合成高熵真机管线基准（codec={}, mode={}, rtt={}ms, duration={:.1}s）",
         cfg.codec.as_str(),
         cfg.mode.as_str(),
+        cfg.rtt_ms,
         cfg.duration.as_secs_f64()
     );
     println!(
-        "{:<16} {:>7} {:>8} {:>9} {:>7} {:>8} {:>12} {:>12} {:>12}",
+        "{:<16} {:>7} {:>8} {:>9} {:>14} {:>8} {:>12} {:>12} {:>12} {:>10}",
         "Target",
         "Codec",
         "Mode",
         "Achieved",
-        "Disp/Enc",
+        "Disp/Enc/Cap",
         "Mbps",
         "Enc P50/95",
         "Dec P50/95",
-        "E2E P50/95"
+        "E2E P50/95",
+        "MaxFreeze"
     );
     for spec in scenarios {
         let target_label = format!("{}x{}@{}", spec.width, spec.height, spec.fps);
-        let st = run_single_scenario(spec, cfg.codec, cfg.mode, cfg.duration)?;
+        let st = run_single_scenario(spec, cfg.codec, cfg.mode, cfg.duration, cfg.rtt_ms)?;
         let achieved_fps = st.displayed_frames as f64 / st.elapsed_s;
         println!(
-            "{:<16} {:>7} {:>8} {:>6.1}fps {:>4}/{:<4} {:>6.1}M {:>5.2}/{:<5.2}ms {:>5.2}/{:<5.2}ms {:>5.2}/{:<5.2}ms (drops={} h={} c={} decerr={} lost={} c_tot={})",
+            "{:<16} {:>7} {:>8} {:>6.1}fps {:>4}/{:<4}/{:<4} {:>6.1}M {:>5.2}/{:<5.2}ms {:>5.2}/{:<5.2}ms {:>5.2}/{:<5.2}ms {:>7.2}ms (drops={} h=[b={} s={} r={} err={}] c={} decerr={} lost={} c_tot={})",
             target_label,
             st.codec.as_str(),
             st.mode.as_str(),
             achieved_fps,
             st.displayed_frames,
             st.encoded_frames,
+            st.captured_frames,
             st.actual_mbps,
             st.enc_p50_ms,
             st.enc_p95_ms,
@@ -722,8 +848,12 @@ pub fn execute_synth_bench(cfg: SynthBenchCfg) -> Result<(), String> {
             st.dec_p95_ms,
             st.e2e_p50_ms,
             st.e2e_p95_ms,
+            st.max_freeze_ms,
             st.dropped_frames,
-            st.host_dropped,
+            st.host_dropped_budget,
+            st.host_dropped_stale,
+            st.host_dropped_repeat,
+            st.host_encode_errors,
             st.ctrl_dropped,
             st.decode_errors,
             st.lost_in_network,

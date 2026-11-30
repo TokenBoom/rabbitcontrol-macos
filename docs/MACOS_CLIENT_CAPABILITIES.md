@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.17`（workspace `0.2.17`；修复 `3K@120` HEVC `PrioritizeEncodingSpeedOverQuality` 2× 编码退化与 `SCK` `120Hz+` `kCMTimeZero` 帧间隔、智能鼠标 `Image` 预加载 + 双 rAF 翻转刷新 + 键鼠激活焦点/光标矩形、真机 8 向滚轮及 `1512x982@144`/`120` TCC 门禁校验；含 `StillRefine`、稀疏 120Hz `40fps_clamped` 与 `>14M` 运动自适应 QP、UU 三模式鼠标、`watch_only` 硬化、W1 `#opt-autostart`/`#opt-awake`；`rc-decode-vt` 固定至 `apple-media v0.2.16`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.19`（`CORE_ABI_VERSION = 2`；修复 `Pacer::enqueue` `384 KiB` 保底与跨空队列 `started_frame_seq` 防半帧尾包驱逐、5ms 局域网 `10.4%` 伪丢包、滑窗 HUD 实时丢包率 `HudLossWindow` 及切路清零、`TxLossTracker` 防提前 ACK 子窗量化归零） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.18`（workspace `0.2.18`；`rc-encode-vt` 500ms 硬件看门狗解耦 + 严格 `submit_id` FIFO 保序交付 + 参考链屏障 + 全孤儿满槽自动重建会话 + `SpatialAdaptiveQPLevel=Disable` 异常诊断、`rc-cli bench synth` 真全链路漏斗 `Disp/Enc/Cap` + `MaxFreeze` + `--rtt-ms` 对称延迟代理；`core` 固定至 `v0.2.20`、`rc-decode-vt` 固定至 `apple-media v0.2.17`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.20`（`CORE_ABI_VERSION = 2`；`Encoder::recv_encoded` 错误带 `token` 精准匹配、`FrameAssembler` 8ms 乱序宽限 + 2 槽活跃 IDR 保护 + `ControllerPipeline::tick(now)`、仅本地解码成功确认 `IdrController` 恢复与优先级抢占升级、`hard_decode_errors` 防丢包误杀会话、`rc-sched` R2 预编码过期不误插 IDR、`MediaHeader::wire_seq` 按平均分片数加权整帧丢包追踪与重建重锚定、`DirectBweController` 无媒体停流升码率护栏） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.16` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.19`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.17` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.20`，识别 `kVTDecodeInfo_FrameDropped`、IDR 瞬态重建、250ms 解码看门狗重建与异步超时绝不跳过恢复 IDR/末帧） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---

@@ -1,10 +1,11 @@
 //! `VTCompressionSession` 构造、属性配置、码率调节与 VFR PTS 调度辅助。
 
-use std::collections::VecDeque;
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{
     kCFTypeArrayCallBacks, CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString,
@@ -20,7 +21,28 @@ use super::raw::{
     vt_output_callback, CallbackState, OSStatus, Shared, SharedState, VtKey,
     K_CM_VIDEO_CODEC_TYPE_H264, K_CM_VIDEO_CODEC_TYPE_HEVC, K_VT_PROPERTY_NOT_SUPPORTED_ERR,
 };
-use super::{CompressionSession, InFlightMeta};
+use super::{CompressionSession, EncodeError, EncodedOutput, InFlightMeta};
+
+/// 异步流水线已提交给 VideoToolbox 的在途帧看门狗超时下限（500 ms）。
+///
+/// 帧一旦通过 `VTCompressionSessionEncodeFrame` 进入硬件编码器，硬件便无法中途取消，
+/// 且会立即把该帧写入内部参考帧池（DPB）：
+/// - 端到端低延迟与排队上限由上游 `Scheduler` 在**编码前**通过 `max_in_flight`（R1）与
+///   `target_latency_us`（R2）控制（编码前丢帧零参考链损伤）；
+/// - 编码后若拿短促的延迟预算（如 22ms / 45ms）提前淘汰迟到回调，不仅省不下硬件工作，
+///   还会直接斩断参考帧链（已在途的后续 P 帧仍引用该帧 → 对端反复 `Missing Reference`），
+///   并因提前释放槽位向硬件超额灌帧造成正反馈雪崩；
+/// - 因此对已进入硬件的在途帧只保留防硬件/XPC 挂死的看门狗上限（`max(budget_us, 500ms)`），
+///   同时满足 E5（绝不无限阻塞）。
+pub(crate) const PIPELINED_IN_FLIGHT_WATCHDOG: Duration = Duration::from_millis(500);
+
+/// 计算异步流水线已提交帧的看门狗截止时刻（绝不低于 [`PIPELINED_IN_FLIGHT_WATCHDOG`]）。
+pub(crate) fn pipelined_in_flight_deadline(started: Instant, budget_us: u32) -> Instant {
+    let wait = Duration::from_micros(u64::from(budget_us)).max(PIPELINED_IN_FLIGHT_WATCHDOG);
+    started
+        .checked_add(wait)
+        .unwrap_or_else(|| started + Duration::from_secs(1))
+}
 
 /// 按帧率计算异步流水线编码在途帧上限（与 `HostPipeline` 对齐）：
 /// - `< 120fps`（含 60/90fps）：严格 2 帧（铁律 1，避免低中帧率在途排队拉高端到端延迟）；
@@ -36,7 +58,142 @@ pub(crate) const fn pipelined_in_flight_limit(fps: u32) -> usize {
     }
 }
 
-/// 若在途队首帧已超过编码预算截止时间，则将其原子弹出交由上层记超时并补发 IDR。
+/// 异步流水线在途追踪器：统一管理活跃在途帧、超时孤儿守卫与参考链恢复屏障。
+pub(super) struct PipelinedTracker {
+    max_in_flight: usize,
+    in_flight: VecDeque<InFlightMeta>,
+    /// 已触发看门狗超时、但 VT 硬件回调尚未归还的孤儿帧守卫：
+    /// 1. 在迟到回调真正到达（或会话销毁）前持续保活底层像素缓冲守卫；
+    /// 2. 计入硬件真实在途占位，防止超时后继续向阻塞的硬件队列超额灌帧。
+    orphaned: VecDeque<(usize, Option<Arc<dyn Any + Send + Sync>>)>,
+    /// 参考链恢复屏障：发生看门狗超时丢弃在途帧输出时置 `true`，直到下一张真正产出的
+    /// 关键帧（IDR）放行前，所有已带毒的旧在途 P 帧均在编码侧直接拦截，绝不发往对端解码器。
+    discard_until_keyframe: bool,
+}
+
+impl PipelinedTracker {
+    pub(super) fn new(max_in_flight: usize) -> Self {
+        Self {
+            max_in_flight,
+            in_flight: VecDeque::with_capacity(max_in_flight),
+            orphaned: VecDeque::new(),
+            discard_until_keyframe: false,
+        }
+    }
+
+    pub(super) fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
+    /// 对外可见的活跃在途帧数（尚未被 `recv_encoded` 收割的帧数）。
+    pub(super) fn active_len(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub(super) fn is_active_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    pub(super) fn has_orphaned(&self) -> bool {
+        !self.orphaned.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn orphaned_len(&self) -> usize {
+        self.orphaned.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_discarding_until_keyframe(&self) -> bool {
+        self.discard_until_keyframe
+    }
+
+    /// 硬件真实在途占位（活跃 + 尚未回调归还的孤儿帧）未达上限时才允许继续提交。
+    pub(super) fn can_submit(&self) -> bool {
+        self.in_flight.len() + self.orphaned.len() < self.max_in_flight
+    }
+
+    /// 全部在途槽位均已沦为未归还孤儿帧（无活跃帧、且孤儿占满 `max_in_flight`），
+    /// 表明底层 VideoToolbox 会话可能永久停滞，需安全 Invalidate 并重建会话释放资源。
+    pub(super) fn all_slots_orphaned(&self) -> bool {
+        self.in_flight.is_empty() && self.orphaned.len() >= self.max_in_flight
+    }
+
+    pub(super) fn push(&mut self, meta: InFlightMeta) {
+        self.in_flight.push_back(meta);
+    }
+
+    pub(super) fn front_submit_id(&self) -> Option<usize> {
+        self.in_flight.front().map(|m| m.submit_id)
+    }
+
+    pub(super) fn take_front(&mut self) -> Option<InFlightMeta> {
+        self.in_flight.pop_front()
+    }
+
+    pub(super) fn front_deadline(&self) -> Option<Instant> {
+        self.in_flight.front().map(|m| m.deadline)
+    }
+
+    /// 按回调携带的 `submit_id` 匹配活跃在途帧；若命中的是超时孤儿帧，则安全回收其守卫并返回 `None`。
+    #[cfg(test)]
+    pub(super) fn take_for_callback(&mut self, submit_id: usize) -> Option<InFlightMeta> {
+        if self
+            .in_flight
+            .front()
+            .is_some_and(|m| m.submit_id == submit_id)
+        {
+            return self.in_flight.pop_front();
+        }
+        if let Some(idx) = self.in_flight.iter().position(|m| m.submit_id == submit_id) {
+            return self.in_flight.remove(idx);
+        }
+        self.reap_orphan(submit_id);
+        None
+    }
+
+    /// 回收已到达迟到回调的孤儿帧守卫；返回 `true` 表示命中并移除。
+    pub(super) fn reap_orphan(&mut self, submit_id: usize) -> bool {
+        if let Some(idx) = self.orphaned.iter().position(|(id, _)| *id == submit_id) {
+            self.orphaned.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 队首帧超过看门狗截止时刻时弹出：转移像素缓冲守卫至 `orphaned` 保活并拉起参考链恢复屏障。
+    pub(super) fn pop_expired_front(&mut self, now: Instant) -> Option<InFlightMeta> {
+        let mut meta = pop_expired_in_flight_front(&mut self.in_flight, now)?;
+        let guard = meta._resource_guard.take();
+        self.orphaned.push_back((meta.submit_id, guard));
+        self.discard_until_keyframe = true;
+        Some(meta)
+    }
+
+    /// 输出参考链闸门：屏障开启时仅放行关键帧（并解除屏障），拦截一切带毒 P 帧。
+    pub(super) fn gate_output(
+        &mut self,
+        output: EncodedOutput,
+    ) -> Result<EncodedOutput, EncodeError> {
+        if output.keyframe {
+            self.discard_until_keyframe = false;
+            Ok(output)
+        } else if self.discard_until_keyframe {
+            Err(EncodeError::ReferenceBroken)
+        } else {
+            Ok(output)
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.in_flight.clear();
+        self.orphaned.clear();
+        self.discard_until_keyframe = false;
+    }
+}
+
+/// 若在途队首帧已超过看门狗截止时间，则将其原子弹出交由上层记超时并补发 IDR。
 pub(super) fn pop_expired_in_flight_front(
     in_flight: &mut VecDeque<InFlightMeta>,
     now: Instant,
@@ -294,8 +451,8 @@ impl CompressionSession {
 
         let mut s = CompressionSession {
             session,
-            max_in_flight,
-            in_flight: VecDeque::with_capacity(max_in_flight),
+            tracker: PipelinedTracker::new(max_in_flight),
+            ready_callbacks: HashMap::with_capacity(max_in_flight),
             next_submit_id: 1,
             shared,
             force_keyframe_dict,
@@ -372,7 +529,19 @@ impl CompressionSession {
         if !low_latency_rc {
             // macOS 15+ 默认启用 SpatialAdaptiveQPLevel=Default 帧级空间 QP 预分析，
             // 在 3024×1964@120 HEVC 下会把单帧编码 P50 拖到 ~25ms；关闭后降至 ~13ms (-47%) 且画质基本持平。
-            let _ = s.try_disable_spatial_adaptive_qp();
+            match s.try_disable_spatial_adaptive_qp() {
+                Some(0) | Some(K_VT_PROPERTY_NOT_SUPPORTED_ERR) => {}
+                Some(status) => {
+                    eprintln!(
+                        "[rc-encode-vt] SpatialAdaptiveQPLevel=Disable rejected: OSStatus {status}"
+                    );
+                }
+                None => {
+                    eprintln!(
+                        "[rc-encode-vt] SpatialAdaptiveQPLevel symbol unavailable on this macOS runtime"
+                    );
+                }
+            }
         }
         if is_hevc {
             // 全帧率/全分辨率 HEVC 一律关闭开放式 GOP（CRA/RASL 重排边界），避免切帧与丢包恢复期出现解码参考跨越。

@@ -653,21 +653,23 @@ mod real_machine {
             "超过 2-deep 上限必须拒绝提交"
         );
 
-        let first = encoder
+        let (first_tok, first_frame) = encoder
             .recv_encoded(Duration::from_secs(1))
             .expect("recv 1")
             .expect("first frame ready");
-        assert_eq!(first.0, 100);
-        assert!(first.1.is_keyframe, "首个正式帧必须是 IDR");
+        let first_frame = first_frame.expect("first frame ok");
+        assert_eq!(first_tok, 100);
+        assert!(first_frame.is_keyframe, "首个正式帧必须是 IDR");
         assert_eq!(encoder.in_flight_count(), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
-        let second = encoder
+        let (second_tok, second_frame) = encoder
             .recv_encoded(Duration::from_secs(1))
             .expect("recv 2")
             .expect("second frame ready");
-        assert_eq!(second.0, 101);
-        assert!(!second.1.is_keyframe, "第二帧应为 P 帧");
+        let second_frame = second_frame.expect("second frame ok");
+        assert_eq!(second_tok, 101);
+        assert!(!second_frame.is_keyframe, "第二帧应为 P 帧");
         assert_eq!(encoder.in_flight_count(), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
     }

@@ -72,6 +72,9 @@ pub struct BenchSynthArgs {
     /// 每个场景运行时长
     #[arg(long, default_value = "5s", value_parser = parse_duration)]
     pub duration: Duration,
+    /// 可选人工注入的对称网络 RTT（毫秒，仅 --mode quic 生效；0 表示不注入延迟）
+    #[arg(long, default_value_t = 0)]
+    pub rtt_ms: u64,
 }
 
 /// `bench codec` 参数。
@@ -183,6 +186,7 @@ fn run_synth(args: &BenchSynthArgs) -> CliResult<ExitCode> {
         codec,
         mode,
         duration: args.duration,
+        rtt_ms: args.rtt_ms,
     };
     execute_synth_bench(cfg)?;
     Ok(ExitCode::SUCCESS)

@@ -40,6 +40,8 @@ mod raw;
 mod session_config;
 
 use std::any::Any;
+use std::collections::HashMap;
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::fmt;
@@ -76,7 +78,9 @@ pub(crate) use session_config::{
 use raw::{lock, promote_thread_qos_once, CallbackState, Shared, CMTIME_INVALID};
 #[cfg(test)]
 use raw::{vt_output_callback, SharedState, VtKey, K_VTENCODE_INFO_FRAME_DROPPED};
-use session_config::pop_expired_in_flight_front;
+use session_config::{pipelined_in_flight_deadline, PipelinedTracker};
+#[cfg(test)]
+use session_config::{pop_expired_in_flight_front, PIPELINED_IN_FLIGHT_WATCHDOG};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 对 lib.rs 暴露的类型
@@ -91,11 +95,14 @@ pub(crate) struct EncodedOutput {
 }
 
 /// 编码失败原因（lib.rs 映射到 rc_types::Error）。
+#[derive(Debug)]
 pub(crate) enum EncodeError {
     /// 等到截止时间仍无输出（E5）。
     Timeout,
     /// 编码器丢弃了本帧（RealTime 过载）。
     Dropped,
+    /// 前驱在途帧已超时丢弃，本旧在途非关键帧已带毒，编码侧拦截不发送。
+    ReferenceBroken,
     /// VideoToolbox 报错（会话/提取失败）。
     Failed(String),
 }
@@ -105,18 +112,22 @@ impl fmt::Display for EncodeError {
         match self {
             EncodeError::Timeout => write!(f, "等待压缩输出超时"),
             EncodeError::Dropped => write!(f, "编码器丢弃了本帧（RealTime 过载）"),
+            EncodeError::ReferenceBroken => {
+                write!(f, "前驱帧已超时，拦截带毒在途帧等待 IDR 重建参考链")
+            }
             EncodeError::Failed(msg) => write!(f, "{msg}"),
         }
     }
 }
 
-/// 异步流水线单帧提交元数据：保活 SCK `resource_guard` 直到回调输出提取/丢弃或超时淘汰。
+/// 异步流水线单帧提交元数据：保活 SCK `resource_guard` 直到回调输出提取/丢弃或孤儿回收。
 struct InFlightMeta {
     submit_id: usize,
     token: u64,
     frame_ts: u32,
     started: Instant,
     deadline: Instant,
+    requested_idr: bool,
     _resource_guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -125,6 +136,7 @@ pub(crate) struct PipelinedOutput {
     pub token: u64,
     pub frame_ts: u32,
     pub started: Instant,
+    pub requested_idr: bool,
     pub result: Result<EncodedOutput, EncodeError>,
 }
 
@@ -137,10 +149,11 @@ pub(crate) struct CompressionSession {
     /// +1 的会话引用（VTCompressionSessionCreate 返回）。Drop 前必须先
     /// Invalidate（Apple 文档要求），见 [`CompressionSession::drop`]。
     session: NonNull<c_void>,
-    /// 本会话允许的最大异步流水线在途帧数（按 fps 门控：2/3/4）。
-    max_in_flight: usize,
-    /// 异步流水线在途元数据与 SCK 像素缓冲保活守卫（按提交顺序存放）。
-    in_flight: VecDeque<InFlightMeta>,
+    /// 异步流水线在途追踪器（活跃在途帧、超时孤儿守卫、参考链恢复屏障）。
+    tracker: PipelinedTracker,
+    /// 已到达但因前序提交尚未回调而暂存的乱序回调（按 `submit_id` 索引），
+    /// 保证 `recv_encoded` 严格按提交顺序（HEVC 解码依赖序）交付输出。
+    ready_callbacks: HashMap<usize, CallbackState>,
     /// 单调非零提交 ID（通过 `source_frame_refcon` 区分同步/异步回调）。
     next_submit_id: usize,
     /// 回调邮箱。必须排在 session 之后：字段按声明逆序释放，Arc 在
@@ -169,9 +182,30 @@ pub(crate) struct CompressionSession {
 unsafe impl Send for CompressionSession {}
 
 impl CompressionSession {
-    /// 异步流水线当前是否仍有空余在途槽位可提交。
-    pub(crate) fn can_submit(&self) -> bool {
-        self.in_flight.len() < self.max_in_flight
+    /// 若存在已触发看门狗超时、等待 VT 迟到回调归还的孤儿帧，则顺手回收其已完成回调与守卫。
+    pub(crate) fn reap_orphaned_callbacks(&mut self) {
+        if !self.tracker.has_orphaned() {
+            return;
+        }
+        let mut guard = lock(&self.shared.state);
+        guard
+            .pipelined
+            .retain(|(submit_id, _)| !self.tracker.reap_orphan(*submit_id));
+        drop(guard);
+        self.ready_callbacks
+            .retain(|&submit_id, _| !self.tracker.reap_orphan(submit_id));
+    }
+
+    /// 异步流水线当前是否仍有空余硬件在途槽位可提交（计入尚未回调归还的超时孤儿帧）。
+    pub(crate) fn can_submit(&mut self) -> bool {
+        self.reap_orphaned_callbacks();
+        self.tracker.can_submit()
+    }
+
+    /// 全部在途槽位均被未归还的超时孤儿帧占满（需要销毁并重建硬件编码会话释放资源）。
+    pub(crate) fn all_slots_orphaned(&mut self) -> bool {
+        self.reap_orphaned_callbacks();
+        self.tracker.all_slots_orphaned()
     }
 
     /// 编码一帧：CVPixelBuffer **零拷贝**直通 VT，等待输出最多 `wait`。
@@ -272,15 +306,15 @@ impl CompressionSession {
         }
     }
 
-    /// 当前异步流水线在途帧数（`0..=2`）。
+    /// 当前异步流水线活跃在途帧数。
     pub(crate) fn in_flight_count(&self) -> usize {
-        self.in_flight.len()
+        self.tracker.active_len()
     }
 
-    /// 2-deep 异步提交一帧到 VTCompressionSession（非阻塞，立刻返回）。
+    /// 异步流水线提交一帧到 VTCompressionSession（非阻塞，立刻返回）。
     ///
-    /// 调用方传入 `resource_guard` 保活底层 SCK `CVPixelBuffer` 直到对应输出
-    /// 被 [`Self::recv_encoded`] 提取或会话销毁；严格限制 `in_flight <= 2`。
+    /// 调用方传入 `resource_guard` 保活底层 SCK `CVPixelBuffer` 直到对应回调真正完成
+    /// 或会话销毁；硬件在途总数（活跃 + 未归还孤儿帧）严格受限于 `max_in_flight`。
     pub(crate) fn submit_encode(
         &mut self,
         token: u64,
@@ -290,10 +324,11 @@ impl CompressionSession {
         budget_us: u32,
         resource_guard: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Result<(), EncodeError> {
-        if self.in_flight.len() >= self.max_in_flight {
+        self.reap_orphaned_callbacks();
+        if !self.tracker.can_submit() {
             return Err(EncodeError::Failed(format!(
                 "pipelined in_flight limit ({}) reached",
-                self.max_in_flight
+                self.tracker.max_in_flight()
             )));
         }
         promote_thread_qos_once();
@@ -316,7 +351,7 @@ impl CompressionSession {
         let mut info_flags: u32 = 0;
         let started = Instant::now();
         // SAFETY: 会话由本包装拥有；buffer 句柄经 lib.rs 校验非空且由
-        // resource_guard 保活直到回调完成并被 recv_encoded 提取/丢弃；
+        // resource_guard 保活直到回调完成（含超时孤儿迟到回调）或会话销毁；
         // props_ptr 为 null 或指向栈上存活的 CFDictionary；source_frame_refcon
         // 为非零 submit_id（整数标签，回调不解引用）；info_flags_out 是合法出参。
         let status = unsafe {
@@ -340,23 +375,25 @@ impl CompressionSession {
         #[cfg(test)]
         latency_diag::mark_submitted();
         self.pts_tracker = next_pts_state;
-        let frame_deadline = started
-            .checked_add(Duration::from_micros(u64::from(budget_us)))
-            .unwrap_or_else(|| started + Duration::from_secs(1));
-        self.in_flight.push_back(InFlightMeta {
+        // 已进入硬件编码器的帧不可取消，使用不低于看门狗下限的截止时间，
+        // 避免拿短促的编码前调度预算误杀正常慢帧而斩断参考帧链。
+        let frame_deadline = pipelined_in_flight_deadline(started, budget_us);
+        self.tracker.push(InFlightMeta {
             submit_id,
             token,
             frame_ts,
             started,
             deadline: frame_deadline,
+            requested_idr: force_idr,
             _resource_guard: resource_guard,
         });
         Ok(())
     }
 
-    /// 接收下一帧已完成的异步编码输出（按 FIFO 提交/回调顺序），超时返回 `None`。
+    /// 接收下一帧已完成的异步编码输出（严格按提交 FIFO 顺序交付，防止乱序回调产出倒序 P 帧），超时返回 `None`。
     pub(crate) fn recv_encoded(&mut self, timeout: Duration) -> Option<PipelinedOutput> {
-        if self.in_flight.is_empty() {
+        if self.tracker.is_active_empty() {
+            self.reap_orphaned_callbacks();
             return None;
         }
         promote_thread_qos_once();
@@ -373,27 +410,23 @@ impl CompressionSession {
         let mut guard = lock(&self.shared.state);
         loop {
             while let Some((submit_id, cb_state)) = guard.pipelined.pop_front() {
-                let meta = if self
-                    .in_flight
-                    .front()
-                    .is_some_and(|m| m.submit_id == submit_id)
-                {
-                    self.in_flight.pop_front()
-                } else {
-                    self.in_flight
-                        .iter()
-                        .position(|m| m.submit_id == submit_id)
-                        .and_then(|idx| self.in_flight.remove(idx))
-                };
-                let Some(meta) = meta else {
+                if self.tracker.reap_orphan(submit_id) {
                     continue;
-                };
+                }
+                self.ready_callbacks.insert(submit_id, cb_state);
+            }
+
+            let front_id = self.tracker.front_submit_id()?;
+            if let Some(cb_state) = self.ready_callbacks.remove(&front_id) {
+                let meta = self.tracker.take_front()?;
                 drop(guard);
                 let result = match cb_state {
                     CallbackState::Ready(sample) => {
                         #[cfg(test)]
                         latency_diag::mark_woken();
-                        let out = self.extract(sample);
+                        let out = self
+                            .extract(sample)
+                            .and_then(|o| self.tracker.gate_output(o));
                         #[cfg(test)]
                         latency_diag::mark_returned();
                         out
@@ -406,43 +439,47 @@ impl CompressionSession {
                         "VideoToolbox 回调投递空状态".to_string(),
                     )),
                 };
-                // meta（及其 _resource_guard）在此处或随返回值释放前保持存活，
+                // meta（及其 _resource_guard）在此处释放前保持存活，
                 // 确保 extract 期间输入像素缓冲仍受保活保护。
                 let token = meta.token;
                 let frame_ts = meta.frame_ts;
                 let started = meta.started;
+                let requested_idr = meta.requested_idr;
                 drop(meta);
                 return Some(PipelinedOutput {
                     token,
                     frame_ts,
                     started,
+                    requested_idr,
                     result,
                 });
             }
 
-            if let Some(meta) = pop_expired_in_flight_front(&mut self.in_flight, Instant::now()) {
+            if let Some(meta) = self.tracker.pop_expired_front(Instant::now()) {
                 drop(guard);
                 return Some(PipelinedOutput {
                     token: meta.token,
                     frame_ts: meta.frame_ts,
                     started: meta.started,
+                    requested_idr: meta.requested_idr,
                     result: Err(EncodeError::Timeout),
                 });
             }
 
             let dl = deadline?;
             let effective_dl = self
-                .in_flight
-                .front()
-                .map_or(dl, |front| dl.min(front.deadline));
+                .tracker
+                .front_deadline()
+                .map_or(dl, |front| dl.min(front));
             let now = Instant::now();
             if now >= effective_dl {
-                if let Some(meta) = pop_expired_in_flight_front(&mut self.in_flight, now) {
+                if let Some(meta) = self.tracker.pop_expired_front(now) {
                     drop(guard);
                     return Some(PipelinedOutput {
                         token: meta.token,
                         frame_ts: meta.frame_ts,
                         started: meta.started,
+                        requested_idr: meta.requested_idr,
                         result: Err(EncodeError::Timeout),
                     });
                 }
@@ -673,7 +710,8 @@ impl Drop for CompressionSession {
             drop(guard);
             raw::CFRelease(self.session.as_ptr().cast_const());
         }
-        self.in_flight.clear();
+        self.ready_callbacks.clear();
+        self.tracker.clear();
     }
 }
 

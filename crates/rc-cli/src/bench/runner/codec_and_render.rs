@@ -589,8 +589,12 @@ pub(super) fn run_single_scenario(
             }
             loop {
                 match encoder.recv_encoded(Duration::ZERO) {
-                    Ok(Some((tok, encoded))) => {
+                    Ok(Some((tok, Ok(encoded)))) => {
                         ready_batch.push((tok, encoded, media_time_us()));
+                    }
+                    Ok(Some((tok, Err(_)))) => {
+                        in_flight.remove(&tok);
+                        encoder.request_idr();
                     }
                     Ok(None) => break,
                     Err(_) => {
@@ -747,8 +751,12 @@ pub(super) fn run_single_scenario(
                     }
                 } else {
                     match encoder.recv_encoded(rem_wait.min(Duration::from_millis(1))) {
-                        Ok(Some((tok, encoded))) => {
+                        Ok(Some((tok, Ok(encoded)))) => {
                             carried = Some((tok, encoded, media_time_us()));
+                        }
+                        Ok(Some((tok, Err(_)))) => {
+                            in_flight.remove(&tok);
+                            encoder.request_idr();
                         }
                         Ok(None) => {}
                         Err(_) => {
