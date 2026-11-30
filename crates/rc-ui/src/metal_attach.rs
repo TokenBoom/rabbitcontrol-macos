@@ -363,13 +363,24 @@ std::thread_local! {
 #[cfg(target_os = "macos")]
 unsafe fn remove_host_view_for_layer(layer_key: usize) {
     use objc2::msg_send;
+    use objc2::runtime::AnyObject;
 
     let removed = HOST_VIEWS.with(|map| map.borrow_mut().remove(&layer_key));
     if let Some(metal_view) = removed {
         // SAFETY: `metal_view` 为此前主线程创建的存活 `NSView`；从父视图移除后随 `Retained` 释放，
-        // 绝不触碰渲染器持有的 `CAMetalLayer` 所有权。
+        // 绝不触碰渲染器持有的 `CAMetalLayer` 所有权；随后若所属 `NSWindow` 与 `superview` 均有效，
+        // 立即通知 AppKit 重算窗口光标矩形。
         unsafe {
+            let superview: *mut AnyObject = msg_send![&*metal_view, superview];
+            let ns_win: *mut AnyObject = if !superview.is_null() {
+                msg_send![superview, window]
+            } else {
+                msg_send![&*metal_view, window]
+            };
             let _: () = msg_send![&*metal_view, removeFromSuperview];
+            if !ns_win.is_null() && !superview.is_null() {
+                let _: () = msg_send![ns_win, invalidateCursorRectsForView: superview];
+            }
         }
     }
 }
@@ -427,7 +438,8 @@ pub unsafe fn attach_layer(
     //    `host_layer` 的子层挂接（避免直接 `setLayer:` 在跨线程 `CAMetalLayer` 上不合成的问题），
     //    并以 `NSWindowBelow (-1)` 插到 `contentView` 首个子视图（`WryWebView`）下方。
     // 4. 若关联 `NSWindow` 存在，将窗口保持不透明并设为 `STAGE_BG`（`#1F2229`），避免首帧
-    //    到达前透过透明 WebView 露出桌面的其他窗口。
+    //    到达前透过透明 WebView 露出桌面的其他窗口；挂载后立即调用
+    //    `invalidateCursorRectsForView:` 促使 AppKit 免点击刷新光标矩形。
     unsafe {
         remove_host_view_for_layer(layer_key);
 
@@ -521,6 +533,9 @@ pub unsafe fn attach_layer(
         HOST_VIEWS.with(|map| {
             map.borrow_mut().insert(layer_key, metal_view);
         });
+        if !ns_win.is_null() {
+            let _: () = msg_send![ns_win, invalidateCursorRectsForView: view];
+        }
     }
 
     Ok(())

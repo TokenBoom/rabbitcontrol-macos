@@ -7,9 +7,10 @@
 # 原理：
 #   1. 使用登录钥匙串中固定的自签名代码签名证书 "RabbitControl Dev"；
 #   2. 将待测 Mach-O（rc-cli 或任意 cargo test 二进制）封装进固定路径的
-#      target/dev-app/RabbitControlDev.app（CFBundleIdentifier=com.rabbitcontrol.dev）；
+#      target/dev-app/RabbitControlDev.app（默认 CFBundleIdentifier=com.rabbitcontrol.localdev，
+#      与正式版 /Applications/RabbitControl.app 的 com.rabbitcontrol.dev 彻底隔离，防止 TCC 冲突）；
 #   3. 通过 LaunchServices (`open -n -W`) 启动，使 macOS TCC 将 Responsible Process
-#      精确归属到 com.rabbitcontrol.dev（证书哈希 + Bundle ID），重编译重签后权限永久保持。
+#      精确归属到 com.rabbitcontrol.localdev（证书哈希 + Bundle ID），重编译重签后权限永久保持。
 #
 # 用法：
 #   ./scripts/macos-dev-run.sh check-cert
@@ -21,7 +22,7 @@
 set -euo pipefail
 
 CERT_NAME="${RC_DEV_CERT:-RabbitControl Dev}"
-BUNDLE_ID="${RC_DEV_BUNDLE_ID:-com.rabbitcontrol.dev}"
+BUNDLE_ID="${RC_DEV_BUNDLE_ID:-com.rabbitcontrol.localdev}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$REPO_ROOT/target/dev-app/RabbitControlDev.app"
 EXEC_NAME="rc-dev-runner"
@@ -265,8 +266,8 @@ cmd_ui() {
         esac
     done
     pkg_args+=("--$profile")
-    "$REPO_ROOT/scripts/package-macos.sh" "${pkg_args[@]}"
-    echo "==> 通过 LaunchServices 启动 RabbitControl.app"
+    RC_BUNDLE_ID_OVERRIDE="$BUNDLE_ID" "$REPO_ROOT/scripts/package-macos.sh" "${pkg_args[@]}"
+    echo "==> 通过 LaunchServices 启动 RabbitControl.app (bundle_id=$BUNDLE_ID)"
     open -n "$REPO_ROOT/target/dev-app/RabbitControl.app"
 }
 

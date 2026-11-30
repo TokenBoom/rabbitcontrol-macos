@@ -96,6 +96,19 @@ pub(crate) fn has_visible_alpha(bgra: &[u8]) -> bool {
     bgra.chunks_exact(4).any(|px| px[3] > 0)
 }
 
+/// 构造表示当前被控端光标不可见的 [`HostCursorInfo`]。
+fn hidden_cursor_info() -> HostCursorInfo {
+    HostCursorInfo {
+        visible: false,
+        shape_id: 0,
+        width: 0,
+        height: 0,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bgra: Vec::new(),
+    }
+}
+
 /// 组装 [`HostCursorInfo`]：全透明位图直接收敛为 `visible = false, shape_id = 0`。
 pub(crate) fn finalize_cursor_info(
     width: u32,
@@ -105,15 +118,7 @@ pub(crate) fn finalize_cursor_info(
     bgra: Vec<u8>,
 ) -> HostCursorInfo {
     if width == 0 || height == 0 || !has_visible_alpha(&bgra) {
-        return HostCursorInfo {
-            visible: false,
-            shape_id: 0,
-            width: 0,
-            height: 0,
-            hotspot_x: 0,
-            hotspot_y: 0,
-            bgra: Vec::new(),
-        };
+        return hidden_cursor_info();
     }
     let shape_id = fnv1a_cursor_shape_id(width, height, hotspot_x, hotspot_y, &bgra);
     HostCursorInfo {
@@ -124,6 +129,22 @@ pub(crate) fn finalize_cursor_info(
         hotspot_x,
         hotspot_y,
         bgra,
+    }
+}
+
+/// 结合 `CGCursorIsVisible()` 与 `NSCursor` 位图探测结果收敛最终可见性：
+///
+/// 现代 macOS 上已弃用的 `CGCursorIsVisible()` 可能偶发误报 `0`；只要 `NSCursor` 能提取到
+/// 有效且非全透明的光标位图，就绝不因 `cg_visible == false` 将其隐藏。仅当 `NSCursor`
+/// 未返回有效非透明位图且 `!cg_visible`（或位图本身全透明）时，才返回 `visible = false`。
+pub(crate) fn resolve_cursor_visibility(
+    cg_visible: bool,
+    info: Option<HostCursorInfo>,
+) -> Option<HostCursorInfo> {
+    match info {
+        Some(cursor) => Some(cursor),
+        None if !cg_visible => Some(hidden_cursor_info()),
+        None => None,
     }
 }
 
@@ -175,24 +196,11 @@ pub(crate) fn scale_hotspot_to_pixels(hotspot_pt: f64, image_pt_dim: f64, pixel_
 
 /// 探测当前 macOS 系统光标可见性与直通 BGRA8 像素形状快照。
 ///
-/// - 光标隐藏时返回 `visible = false, shape_id = 0, bgra = []`；
-/// - 非图形桌面 / Headless 会话下若 `NSCursor` 不可用则返回 `None`。
+/// - 优先检查 `NSCursor.currentSystemCursor` / `currentCursor`；仅当未提取到有效非透明位图
+///   且 `CGCursorIsVisible() == 0`（或位图全透明）时才返回 `visible = false, shape_id = 0`；
+/// - 非图形桌面 / Headless 会话下若 `NSCursor` 不可用且 `CGCursorIsVisible() != 0` 则返回 `None`。
 pub(crate) fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
-    // SAFETY: `CGCursorIsVisible` 为无参 CoreGraphics 只读查询函数。
-    let visible = unsafe { CGCursorIsVisible() != 0 };
-    if !visible {
-        return Some(HostCursorInfo {
-            visible: false,
-            shape_id: 0,
-            width: 0,
-            height: 0,
-            hotspot_x: 0,
-            hotspot_y: 0,
-            bgra: Vec::new(),
-        });
-    }
-
-    objc2::rc::autoreleasepool(|_| {
+    let sampled = objc2::rc::autoreleasepool(|_| {
         let ns_cursor_cls = AnyClass::get(c"NSCursor")?;
         // SAFETY: `currentSystemCursor` / `currentCursor` 为 `NSCursor` 类方法，
         // 返回 autoreleased `NSCursor*`（或 null），存活于外层 `autoreleasepool`。
@@ -282,5 +290,9 @@ pub(crate) fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
         Some(finalize_cursor_info(
             width, height, hotspot_x, hotspot_y, bgra,
         ))
-    })
+    });
+
+    // SAFETY: `CGCursorIsVisible` 为无参 CoreGraphics 只读查询函数。
+    let cg_visible = unsafe { CGCursorIsVisible() != 0 };
+    resolve_cursor_visibility(cg_visible, sampled)
 }

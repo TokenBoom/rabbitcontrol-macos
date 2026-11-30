@@ -1532,3 +1532,280 @@ for (const s of sessionScripts) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn smart_cursor_image_preload_raf_flip_and_first_hover_refresh() {
+    let ui = ui_dir();
+    let script = r#"
+const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const uiDir = process.env.RC_UI_DIR;
+const html = fs.readFileSync(path.join(uiDir, "session.html"), "utf8");
+const scriptMatches = [...html.matchAll(/<script\s+src="([^"]+)"><\/script>/g)];
+const sessionScripts = scriptMatches
+  .map((m) => m[1])
+  .filter((rel) => !rel.endsWith("/bridge.js") && rel !== "assets/js/bridge.js")
+  .map((rel) => ({ rel, code: fs.readFileSync(path.join(uiDir, rel), "utf8") }));
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach((c) => this.set.add(c)); }
+  remove(...cs) { cs.forEach((c) => this.set.delete(c)); }
+  toggle(c, f) {
+    if (f === undefined) {
+      if (this.set.has(c)) { this.set.delete(c); return false; }
+      this.set.add(c); return true;
+    }
+    if (f) this.set.add(c); else this.set.delete(c);
+    return Boolean(f);
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+let toDataUrlCount = 0;
+class MockEl {
+  constructor(tag = "div", id = null) {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.attrs = {};
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.textContent = "";
+    this.style = {};
+    this.listeners = {};
+    this.classList = new MockClassList(this);
+  }
+  set className(v) { this.classList.set = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
+  get className() { return [...this.classList.set].join(" "); }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  addEventListener(t, cb) { (this.listeners[t] = this.listeners[t] || []).push(cb); }
+  dispatchEvent(ev) {
+    const evt = {
+      type: ev.type,
+      target: this,
+      clientX: ev.clientX || 0,
+      clientY: ev.clientY || 0,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    };
+    for (const cb of (this.listeners[ev.type] || [])) cb.call(this, evt);
+  }
+  querySelectorAll() { return []; }
+  querySelector() { return null; }
+  closest() { return null; }
+  contains() { return false; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 720 }; }
+  getContext(kind) {
+    if (this.tagName !== "CANVAS" || kind !== "2d") return null;
+    return {
+      createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+      putImageData() {},
+      drawImage() {},
+    };
+  }
+  toDataURL(mime) {
+    toDataUrlCount += 1;
+    return `data:${mime};base64,MOCK_${this.width}x${this.height}`;
+  }
+}
+
+const byId = new Map();
+function reg(id, tag = "div") {
+  const el = new MockEl(tag, id);
+  if (id) byId.set(id, el);
+  return el;
+}
+
+const winEl = reg("session-window");
+const stageEl = reg("session-stage");
+reg("session-toast");
+const hudEl = reg("session-hud");
+for (let i = 0; i < 8; i++) hudEl.appendChild(reg(null, "span"));
+
+let sessionUpdateCb = null;
+let rafNextId = 1;
+const rafQueue = new Map();
+const preloadedImages = [];
+class MockImage {
+  constructor() {
+    this.onload = null;
+    this.onerror = null;
+    this.naturalWidth = 0;
+    this._src = "";
+    preloadedImages.push(this);
+  }
+  set src(v) { this._src = v; }
+  get src() { return this._src; }
+}
+
+const windowListeners = {};
+const sandbox = {
+  Image: MockImage,
+  window: {
+    location: { search: "", hash: "" },
+    addEventListener: (t, cb) => { (windowListeners[t] = windowListeners[t] || []).push(cb); },
+    dispatchEvent: (ev) => {
+      for (const cb of (windowListeners[ev.type] || [])) cb.call(sandbox.window, ev);
+    },
+    getComputedStyle: () => ({ lineHeight: "20px" }),
+    setTimeout, clearTimeout,
+    setInterval: () => 1, clearInterval: () => {},
+    requestAnimationFrame: (cb) => {
+      const id = rafNextId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      rafQueue.delete(id);
+    },
+    RCBridge: {
+      isTauri: true,
+      onSessionUpdate: (cb) => { sessionUpdateCb = cb; return Promise.resolve(); },
+      sessionSnapshot: () => Promise.resolve(null),
+      getAppPrefs: () => Promise.resolve({ mouseMode: "smart", bitratePreset: "auto", fps: 60 }),
+      saveStreamPrefs: () => Promise.resolve({}),
+      sessionCommand: () => Promise.resolve(),
+      stageRect: () => Promise.resolve(),
+      listSessionDisplays: () => Promise.resolve(),
+      sendInputEvent: () => Promise.resolve(),
+    },
+  },
+  document: {
+    readyState: "complete",
+    body: reg("body"),
+    title: "",
+    getElementById: (id) => byId.get(id) || null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    createElement: (tag) => new MockEl(tag),
+    createElementNS: (_ns, tag) => new MockEl(tag),
+    addEventListener: () => {},
+  },
+  URLSearchParams,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  Uint8ClampedArray,
+  console,
+};
+sandbox.window.window = sandbox.window;
+const vmCtx = vm.createContext(sandbox);
+for (const s of sessionScripts) {
+  vm.runInContext(s.code, vmCtx, { filename: s.rel });
+}
+
+function flushOneRafFrame() {
+  const entries = [...rafQueue.entries()];
+  rafQueue.clear();
+  for (const [, cb] of entries) cb(16);
+}
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 25));
+  sessionUpdateCb({ kind: "negotiated", data: { width: 1920, height: 1080, fps: 60, watch_only: false } });
+
+  // 1) Image preload gating: must NOT insert into cache before img.onload or when naturalWidth == 0
+  const rgba24 = Buffer.alloc(24 * 24 * 4, 255).toString("base64");
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: true, has_custom_shape: true, shape_id: 701, width: 24, height: 24, hotspot_x: 4, hotspot_y: 5, rgba_b64: rgba24 },
+  });
+  assert.strictEqual(preloadedImages.length, 1);
+  assert.strictEqual(stageEl.style.cursor || "", "", "must wait for Image.onload before applying CSS cursor");
+
+  // Duplicate packet while preloading skips re-decode
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: true, has_custom_shape: true, shape_id: 701, width: 24, height: 24, hotspot_x: 4, hotspot_y: 5, rgba_b64: rgba24 },
+  });
+  assert.strictEqual(toDataUrlCount, 1, "in-flight preload must skip duplicate decode");
+
+  // onload with naturalWidth == 0 must NOT cache
+  preloadedImages[0].naturalWidth = 0;
+  preloadedImages[0].onload();
+  assert.strictEqual(stageEl.style.cursor || "", "");
+
+  // Valid preload completes -> caches & calls syncCursorVisibility(true) immediately
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: true, has_custom_shape: true, shape_id: 701, width: 24, height: 24, hotspot_x: 4, hotspot_y: 5, rgba_b64: rgba24 },
+  });
+  assert.strictEqual(preloadedImages.length, 2);
+  preloadedImages[1].naturalWidth = 24;
+  preloadedImages[1].onload();
+  const expectedCursor = 'url("data:image/png;base64,MOCK_24x24") 4 5, auto';
+  assert.strictEqual(stageEl.style.cursor, expectedCursor);
+
+  // Cached shape skips re-decoding on repeat updates
+  const decodeBefore = toDataUrlCount;
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: true, has_custom_shape: true, shape_id: 701, width: 24, height: 24, hotspot_x: 4, hotspot_y: 5, rgba_b64: rgba24 },
+  });
+  assert.strictEqual(toDataUrlCount, decodeBefore, "cached shape_id must skip re-decoding");
+
+  // 2) First pointermove triggers double-rAF cursor flip ('default' -> 1st rAF still 'default' -> 2nd rAF expectedCursor) without click
+  rafQueue.clear();
+  stageEl.dispatchEvent({ type: "pointermove", clientX: 50, clientY: 50 });
+  assert.strictEqual(stageEl.style.cursor, "default", "first pointermove flip must set 'default' before 1st rAF");
+  assert.strictEqual(rafQueue.size, 1);
+  flushOneRafFrame();
+  assert.strictEqual(stageEl.style.cursor, "default", "cursor must remain 'default' after 1st rAF");
+  assert.strictEqual(rafQueue.size, 1, "2nd rAF must be scheduled");
+  flushOneRafFrame();
+  assert.strictEqual(stageEl.style.cursor, expectedCursor, "2nd rAF must restore target cursor");
+  assert.strictEqual(rafQueue.size, 0);
+
+  // Second pointermove does NOT re-trigger cursor flip once flag cleared
+  await new Promise((r) => setTimeout(r, 10));
+  stageEl.dispatchEvent({ type: "pointermove", clientX: 60, clientY: 60 });
+  assert.strictEqual(stageEl.style.cursor, expectedCursor);
+  assert.strictEqual(rafQueue.size, 0);
+
+  // 3) Mid-flight cancellation during outer rAF and inner rAF via cursorRefreshSeq
+  stageEl.dispatchEvent({ type: "pointerenter" });
+  assert.strictEqual(stageEl.style.cursor, "default");
+  assert.strictEqual(rafQueue.size, 1);
+  const staleOuterEntry = [...rafQueue.entries()][0];
+  // Advance 1st rAF -> schedules inner rAF while cursor stays 'default'
+  flushOneRafFrame();
+  assert.strictEqual(stageEl.style.cursor, "default");
+  assert.strictEqual(rafQueue.size, 1);
+  const staleInnerEntry = [...rafQueue.entries()][0];
+  // Newer update arrives before inner rAF runs (visible=false -> fallback to local '')
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: false, has_custom_shape: false, shape_id: 0, width: 0, height: 0, hotspot_x: 0, hotspot_y: 0, rgba_b64: null },
+  });
+  assert.strictEqual(stageEl.style.cursor, "");
+  assert.strictEqual(rafQueue.size, 0, "stale inner rAF must be cancelled");
+  // Even if stale outer or inner rAF callbacks run directly, cursorRefreshSeq guard must ignore them
+  staleOuterEntry[1](16);
+  assert.strictEqual(rafQueue.size, 0, "stale outer rAF must not schedule inner rAF");
+  staleInnerEntry[1](32);
+  assert.strictEqual(stageEl.style.cursor, "", "cursorRefreshSeq guard must prevent stale inner rAF overwrite");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .env("RC_UI_DIR", &ui)
+        .output()
+        .expect("执行 node 校验脚本失败（需安装 Node.js）");
+    assert!(
+        out.status.success(),
+        "Node smart-cursor preload & rAF flip 测试失败:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

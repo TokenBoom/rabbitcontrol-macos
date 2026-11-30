@@ -293,15 +293,16 @@ pub(crate) fn host_time_us() -> u64 {
 
 /// 计算传给 `SCStreamConfiguration::setMinimumFrameInterval` 的帧间隔（微秒）。
 ///
-/// - `fps >= 120`：按真实帧周期 `1_000_000 / fps` 下发（如 120fps → `8_333µs`，
-///   144fps → `6_944µs`，240fps → `4_166µs`），尊重调用方指定的目标高刷上限；
+/// - `fps >= 120`：返回 `0`（由调用方映射为 `kCMTimeZero`），直接放行显示器原生高刷 VSync 节拍；
+///   真机实测若设为 `8_333µs`（120Hz 零容差），ProMotion 提前到达的 VSync 会被 SCK 丢弃，
+///   导致 `S3-motion-120` 掉至 `91.7fps`（`skipped=323`, `hitch=91.7ms/s`）；
 /// - `fps < 120`：取标称间隔的 90%（`900_000 / fps`）：
 ///   - 60fps → `15_000µs`（严格落在 120Hz `8.33ms` / 80Hz `12.5ms` 与 60Hz `16.67ms` 之间，
 ///     既挡掉 ProMotion 8.33ms/12.5ms 倍频/微扰帧，又保留 `1.67ms` 抖动容差，实测 `S2` 锁定 ~61fps）；
 ///   - 30fps → `30_000µs`（保留 `3.33ms` 抖动容差）。
 pub(crate) fn minimum_frame_interval_us(fps: u32) -> i64 {
     if fps >= 120 {
-        return (1_000_000 / i64::from(fps)).max(1);
+        return 0;
     }
     let fps = i64::from(fps.max(1));
     (900_000 / fps).max(1)

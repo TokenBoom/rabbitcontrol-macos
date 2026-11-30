@@ -38,6 +38,33 @@
     /* ── 外设：鼠标模式 & 光标可见性（WindowServer CSS/DOM 硬件光标层）& 系统快捷键 ── */
     var MAX_CURSOR_CACHE_ENTRIES = 64;
     var cursorShapeCache = new Map();
+    var preloadingCursorKeys = new Set();
+    var cursorCacheEpoch = 0;
+    var cursorRefreshRaf = 0;
+    var cursorRefreshSeq = 0;
+    var needsFirstPointerMoveCursorRefresh = false;
+    var seenFirstCursorBitmap = false;
+    var wasActiveCtrl = false;
+
+    function cancelCursorRefreshRaf() {
+      cursorRefreshSeq += 1;
+      if (cursorRefreshRaf && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(cursorRefreshRaf);
+      }
+      cursorRefreshRaf = 0;
+    }
+
+    function storeCachedCursorShape(key, cssVal) {
+      if (cursorShapeCache.has(key)) {
+        cursorShapeCache.delete(key);
+      }
+      while (cursorShapeCache.size >= MAX_CURSOR_CACHE_ENTRIES) {
+        var oldest = cursorShapeCache.keys().next().value;
+        if (oldest === undefined) break;
+        cursorShapeCache.delete(oldest);
+      }
+      cursorShapeCache.set(key, cssVal);
+    }
 
     function decodeBase64Bytes(b64) {
       if (typeof atob !== 'function') return null;
@@ -55,6 +82,12 @@
 
     function cacheCursorShapeIfReady(cs) {
       if (!cs || !cs.hasCustomShape || !cs.shapeId) return;
+      var key = String(cs.shapeId);
+      if (cursorShapeCache.has(key)) {
+        storeCachedCursorShape(key, cursorShapeCache.get(key));
+        return;
+      }
+      if (preloadingCursorKeys.has(key)) return;
       if (typeof cs.rgbaB64 !== 'string' || !cs.rgbaB64 || !(cs.width > 0) || !(cs.height > 0)) {
         return;
       }
@@ -105,21 +138,44 @@
       var dataUrl = typeof outCanvas.toDataURL === 'function' ? outCanvas.toDataURL('image/png') : '';
       if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/') !== 0) return;
 
-      var key = String(cs.shapeId);
       var cssVal = 'url("' + dataUrl + '") ' + chx + ' ' + chy + ', auto';
-      if (cursorShapeCache.has(key)) {
-        cursorShapeCache.delete(key);
+      if (typeof Image === 'function') {
+        var epoch = cursorCacheEpoch;
+        preloadingCursorKeys.add(key);
+        var img = new Image();
+        img.onload = function () {
+          preloadingCursorKeys.delete(key);
+          if (epoch !== cursorCacheEpoch) return;
+          if (img.naturalWidth > 0) {
+            storeCachedCursorShape(key, cssVal);
+            if (!seenFirstCursorBitmap) {
+              seenFirstCursorBitmap = true;
+              needsFirstPointerMoveCursorRefresh = true;
+            }
+            syncCursorVisibility(true);
+          }
+        };
+        img.onerror = function () {
+          preloadingCursorKeys.delete(key);
+        };
+        img.src = dataUrl;
+      } else {
+        storeCachedCursorShape(key, cssVal);
+        if (!seenFirstCursorBitmap) {
+          seenFirstCursorBitmap = true;
+          needsFirstPointerMoveCursorRefresh = true;
+        }
       }
-      while (cursorShapeCache.size >= MAX_CURSOR_CACHE_ENTRIES) {
-        var oldest = cursorShapeCache.keys().next().value;
-        if (oldest === undefined) break;
-        cursorShapeCache.delete(oldest);
-      }
-      cursorShapeCache.set(key, cssVal);
     }
 
     function clearCursorShapeCache() {
+      cursorCacheEpoch += 1;
       cursorShapeCache.clear();
+      preloadingCursorKeys.clear();
+      seenFirstCursorBitmap = false;
+      needsFirstPointerMoveCursorRefresh = false;
+      wasActiveCtrl = false;
+      cancelCursorRefreshRaf();
     }
 
     function syncCursorVisibility(forceRefresh) {
@@ -127,6 +183,12 @@
       var activeCtrl = Boolean(
         state.realSessionActive && state.sessionLifecycleState === 'active' && !state.watchMode
       );
+      if (activeCtrl && !wasActiveCtrl) {
+        wasActiveCtrl = true;
+        needsFirstPointerMoveCursorRefresh = true;
+      } else if (!activeCtrl) {
+        wasActiveCtrl = false;
+      }
       var cs = state.cursorShapeState || { visible: true, hasCustomShape: false, shapeId: 0 };
       var remoteCursor = mm === 'remote';
       var hideDom = false;
@@ -143,9 +205,28 @@
       }
       if (dom.stage && dom.stage.style) {
         if (forceRefresh === true && stageCursor && dom.stage.style.cursor === stageCursor) {
-          dom.stage.style.cursor = '';
-        }
-        if (forceRefresh === true || dom.stage.style.cursor !== stageCursor) {
+          cancelCursorRefreshRaf();
+          var expectedSeq = cursorRefreshSeq;
+          var targetCursor = stageCursor;
+          if (typeof window.requestAnimationFrame === 'function') {
+            dom.stage.style.cursor = 'default';
+            cursorRefreshRaf = window.requestAnimationFrame(function () {
+              cursorRefreshRaf = 0;
+              if (cursorRefreshSeq !== expectedSeq) return;
+              cursorRefreshRaf = window.requestAnimationFrame(function () {
+                cursorRefreshRaf = 0;
+                if (cursorRefreshSeq !== expectedSeq) return;
+                if (dom.stage && dom.stage.style) {
+                  dom.stage.style.cursor = targetCursor;
+                }
+              });
+            });
+          } else {
+            dom.stage.style.cursor = '';
+            dom.stage.style.cursor = targetCursor;
+          }
+        } else if (forceRefresh === true || dom.stage.style.cursor !== stageCursor) {
+          cancelCursorRefreshRaf();
           dom.stage.style.cursor = stageCursor;
         }
       }
@@ -155,10 +236,19 @@
       dom.stage.classList.toggle('is-local-cursor', mm === 'local');
     }
 
+    function handleStageFirstHoverCursorRefresh() {
+      if (!needsFirstPointerMoveCursorRefresh) return;
+      needsFirstPointerMoveCursorRefresh = false;
+      syncCursorVisibility(true);
+    }
+
     if (dom.stage && typeof dom.stage.addEventListener === 'function') {
       dom.stage.addEventListener('pointerenter', function () {
+        needsFirstPointerMoveCursorRefresh = false;
         syncCursorVisibility(true);
       });
+      dom.stage.addEventListener('pointermove', handleStageFirstHoverCursorRefresh);
+      dom.stage.addEventListener('mouseover', handleStageFirstHoverCursorRefresh);
     }
     if (typeof window.addEventListener === 'function') {
       window.addEventListener('focus', function () {

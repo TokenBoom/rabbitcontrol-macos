@@ -26,8 +26,8 @@ pub(crate) mod system_auth;
 pub(crate) use cursor_probe::poll_host_cursor_shape;
 #[cfg(test)]
 use cursor_probe::{
-    finalize_cursor_info, fnv1a_cursor_shape_id, has_visible_alpha, scale_hotspot_to_pixels,
-    unpremultiply_bgra_in_place,
+    finalize_cursor_info, fnv1a_cursor_shape_id, has_visible_alpha, resolve_cursor_visibility,
+    scale_hotspot_to_pixels, unpremultiply_bgra_in_place,
 };
 pub(crate) use still_snapshot::SckStillSnapshotSource;
 
@@ -521,14 +521,24 @@ fn make_configuration(
         config.setHeight(target.height as usize);
         config.setScalesToFit(true);
     }
-    // minimumFrameInterval：<120fps 保留 10% vsync 抖动容差，>=120fps 按 1_000_000 / fps
-    // 严格遵守目标高刷间隔（见 minimum_frame_interval_us）；静止画面下回调仍不触发（契约 C1）。
+    // minimumFrameInterval：<120fps 保留 10% vsync 抖动容差，>=120fps 传 kCMTimeZero
+    // 放行原生高刷节拍避免 ProMotion VSync 抖动被 SCK 误丢（见 minimum_frame_interval_us）；
+    // 静止画面下回调仍不触发（契约 C1）。
     let interval_us = minimum_frame_interval_us(fps);
-    let min_interval = CMTime {
-        epoch: 0,
-        flags: CMTimeFlags::Valid,
-        value: interval_us,
-        timescale: 1_000_000,
+    let min_interval = if interval_us == 0 {
+        CMTime {
+            epoch: 0,
+            flags: CMTimeFlags::Valid,
+            value: 0,
+            timescale: 1,
+        }
+    } else {
+        CMTime {
+            epoch: 0,
+            flags: CMTimeFlags::Valid,
+            value: interval_us,
+            timescale: 1_000_000,
+        }
     };
     // SAFETY: 纯属性 setter。
     unsafe { config.setMinimumFrameInterval(min_interval) };

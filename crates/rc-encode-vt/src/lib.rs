@@ -579,22 +579,18 @@ impl fmt::Debug for VtEncoder {
     }
 }
 
-/// 真机基准实证（Apple M1 Pro 1080p@60 定频）：H.264 开启 PrioritizeEncodingSpeedOverQuality
-/// 在同码率（12.2 Mbps）下把 P95/P99 从 10.55/11.08ms 压低至 6.33/6.84ms（-40%）；
-/// HEVC 在 Balanced 默认档位表现更优，故仅在 Fastest/Fast 显式开启。
+/// 真机基准实证（Apple M1 Pro）：
+/// - `1080p@60` H.264 开启 `PrioritizeEncodingSpeedOverQuality = true` 把 P95/P99 从 `10.55/11.08ms` 降至 `6.33/6.84ms`（-40%）；
+/// - `3024×1964@120` HEVC 显式传 `PrioritizeEncodingSpeedOverQuality = false` 会导致单帧编码翻倍
+///   （直接 VT A/B 实测 `12.46ms → 20.20ms`；`rc-cli bench codec` `125.0fps → 67.6fps`）。
+///
+/// 因此对 H.264 与 HEVC 统一在 `Fastest | Fast | Balanced` 开启速度优先，仅 `HighQuality | Slowest` 传 `false`。
 #[cfg(target_os = "macos")]
 fn speed_over_quality_for(cfg: &EncoderConfig) -> bool {
-    match cfg.codec {
-        rc_encode::Codec::H264 => {
-            matches!(
-                cfg.preset,
-                Preset::Fastest | Preset::Fast | Preset::Balanced
-            )
-        }
-        rc_encode::Codec::Hevc | rc_encode::Codec::Av1 => {
-            matches!(cfg.preset, Preset::Fastest | Preset::Fast)
-        }
-    }
+    matches!(
+        cfg.preset,
+        Preset::Fastest | Preset::Fast | Preset::Balanced
+    )
 }
 
 /// 进程级 E6 自检缓存键：按 `(codec, high_profile, llrc, speed_over_quality, width, height)`

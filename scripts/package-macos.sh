@@ -104,6 +104,11 @@ print(
 ' "$TAURI_CONF"
 )
 
+# 允许本地开发运行器（macos-dev-run.sh ui）覆盖为独立 Bundle ID，避免与 /Applications 正式版冲突
+if [[ -n "${RC_BUNDLE_ID_OVERRIDE:-}" ]]; then
+    BUNDLE_ID="$RC_BUNDLE_ID_OVERRIDE"
+fi
+
 if [[ -n "$VERSION_OVERRIDE" ]]; then
     APP_VERSION="${VERSION_OVERRIDE#v}"
 fi

@@ -228,10 +228,10 @@ fn minimum_frame_interval_leaves_vsync_jitter_margin() {
     assert_eq!(minimum_frame_interval_us(60), 15_000);
     // 30fps: 30.0ms 相对 33.33ms 留 3.33ms 容差。
     assert_eq!(minimum_frame_interval_us(30), 30_000);
-    // 120fps+: 按 1_000_000 / fps 精确遵守调用方指定的目标高刷间隔（不再返回 0/kCMTimeZero）。
-    assert_eq!(minimum_frame_interval_us(120), 8_333);
-    assert_eq!(minimum_frame_interval_us(144), 6_944);
-    assert_eq!(minimum_frame_interval_us(240), 4_166);
+    // 120fps+: 返回 0（kCMTimeZero），由显示 VSync 原生驱动，绝不因零抖动容差被 SCK 误丢帧。
+    assert_eq!(minimum_frame_interval_us(120), 0);
+    assert_eq!(minimum_frame_interval_us(144), 0);
+    assert_eq!(minimum_frame_interval_us(240), 0);
     // 0fps 防御性钳位到 1fps。
     assert_eq!(minimum_frame_interval_us(0), 900_000);
     // host_time_us 返回单调非零微秒。
@@ -976,6 +976,26 @@ fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
     assert!(opaque.visible);
     assert_ne!(opaque.shape_id, 0);
     assert_eq!(opaque.bgra.len(), 4);
+
+    // 1) Even if deprecated CGCursorIsVisible() reports false (0), a non-transparent NSCursor
+    //    bitmap must stay visible=true instead of hiding the remote cursor.
+    let kept_visible = resolve_cursor_visibility(false, Some(opaque.clone()))
+        .expect("non-transparent NSCursor must override cg_visible=false");
+    assert!(kept_visible.visible);
+    assert_eq!(kept_visible.shape_id, opaque.shape_id);
+
+    // 2) Transparent NSCursor bitmap converges to visible=false regardless of cg_visible.
+    let kept_transparent = resolve_cursor_visibility(true, Some(transparent))
+        .expect("transparent bitmap resolves to hidden");
+    assert!(!kept_transparent.visible);
+    assert_eq!(kept_transparent.shape_id, 0);
+
+    // 3) Both NSCursor empty (None) and cg_visible=false -> hidden; cg_visible=true -> None.
+    let null_and_hidden = resolve_cursor_visibility(false, None)
+        .expect("cg_visible=false with empty NSCursor resolves to hidden");
+    assert!(!null_and_hidden.visible);
+    assert_eq!(null_and_hidden.shape_id, 0);
+    assert!(resolve_cursor_visibility(true, None).is_none());
 
     if let Some(info) = poll_host_cursor_shape() {
         if info.visible {

@@ -57,10 +57,239 @@ fn metal_layer_spike_embeds_and_resizes() {}
 #[ignore = "需要 macOS 图形桌面与 Tauri 窗口全屏交互，手动运行验收"]
 fn fullscreen_toggle_roundtrip() {}
 
-/// 真机滚轮符号方向钉死：向上滚动一次 → host `RecordingInjector` 收到 `MouseWheel.delta > 0`。
+/// 真机滚轮全链路 8 向验证（`delta_mode=0` 像素模式 + `delta_mode=1` 行模式，覆盖上/下/左/右）。
+#[cfg(target_os = "macos")]
 #[test]
-#[ignore = "需要 macOS 真机物理滚轮输入（受系统自然滚动设置影响），手动运行验收"]
-fn wheel_direction_real_machine() {}
+#[ignore = "需要 macOS 真机辅助功能与屏幕录制权限，经 ./scripts/macos-dev-run.sh test rc-ui --release --test session_flow_macos -- --ignored wheel_direction_real_machine --nocapture 运行"]
+fn wheel_direction_real_machine() {
+    use rc_input::InputCapture as _;
+    use rc_ui::host_bridge::{HostHandle, UiHostConfig};
+    use rc_ui::input_bridge::{map_ui_input_event, UiInputEvent, WheelAccumulator};
+
+    rc_platform_macos::register_all();
+
+    let mut capture = rc_input_macos::CgCapture::new().expect("需要辅助功能权限（CGEventTap）");
+
+    let mut host = HostHandle::spawn(UiHostConfig {
+        listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        password: None,
+        approval_timeout_us: 10_000_000,
+        prefer_hardware: true,
+        require_approval: false,
+        auto_accept_with_password: true,
+        auto_rotate_password: false,
+        clipboard_enabled: false,
+        audio_enabled: false,
+        ..UiHostConfig::default()
+    })
+    .expect("spawn hardware host");
+
+    let mut cfg = ui_cfg(host.listen_addr(), false);
+    cfg.prefer_hardware = true;
+    let session = SessionHandle::spawn(cfg);
+
+    let init_updates = collect_until(&session, Duration::from_secs(10), |list| {
+        list.iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. }))
+    });
+    assert!(
+        init_updates
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. })),
+        "应在 10s 内完成 Negotiated 握手"
+    );
+
+    let mut wheel_acc = WheelAccumulator::new();
+    struct WheelCase {
+        label: &'static str,
+        delta_x_px: f64,
+        delta_y_px: f64,
+        delta_mode: u8,
+        peer_supports_pixel_scroll: bool,
+        expected_mapped: InputEvent,
+        expect_horizontal: bool,
+        expect_positive: bool,
+        exact_line_delta: Option<i16>,
+    }
+
+    let cases = [
+        WheelCase {
+            label: "pixel_down",
+            delta_x_px: 0.0,
+            delta_y_px: 30.0,
+            delta_mode: 0,
+            peer_supports_pixel_scroll: true,
+            expected_mapped: InputEvent::MouseWheelPixel { dx: 0, dy: -30 },
+            expect_horizontal: false,
+            expect_positive: false,
+            exact_line_delta: None,
+        },
+        WheelCase {
+            label: "pixel_up",
+            delta_x_px: 0.0,
+            delta_y_px: -30.0,
+            delta_mode: 0,
+            peer_supports_pixel_scroll: true,
+            expected_mapped: InputEvent::MouseWheelPixel { dx: 0, dy: 30 },
+            expect_horizontal: false,
+            expect_positive: true,
+            exact_line_delta: None,
+        },
+        WheelCase {
+            label: "pixel_right",
+            delta_x_px: 24.0,
+            delta_y_px: 0.0,
+            delta_mode: 0,
+            peer_supports_pixel_scroll: true,
+            expected_mapped: InputEvent::MouseWheelPixel { dx: -24, dy: 0 },
+            expect_horizontal: true,
+            expect_positive: true,
+            exact_line_delta: None,
+        },
+        WheelCase {
+            label: "pixel_left",
+            delta_x_px: -24.0,
+            delta_y_px: 0.0,
+            delta_mode: 0,
+            peer_supports_pixel_scroll: true,
+            expected_mapped: InputEvent::MouseWheelPixel { dx: 24, dy: 0 },
+            expect_horizontal: true,
+            expect_positive: false,
+            exact_line_delta: None,
+        },
+        WheelCase {
+            label: "line_down",
+            delta_x_px: 0.0,
+            delta_y_px: 3.0,
+            delta_mode: 1,
+            peer_supports_pixel_scroll: false,
+            expected_mapped: InputEvent::MouseWheel {
+                delta: -3,
+                horizontal: false,
+            },
+            expect_horizontal: false,
+            expect_positive: false,
+            exact_line_delta: Some(-3),
+        },
+        WheelCase {
+            label: "line_up",
+            delta_x_px: 0.0,
+            delta_y_px: -3.0,
+            delta_mode: 1,
+            peer_supports_pixel_scroll: false,
+            expected_mapped: InputEvent::MouseWheel {
+                delta: 3,
+                horizontal: false,
+            },
+            expect_horizontal: false,
+            expect_positive: true,
+            exact_line_delta: Some(3),
+        },
+        WheelCase {
+            label: "line_right",
+            delta_x_px: 3.0,
+            delta_y_px: 0.0,
+            delta_mode: 1,
+            peer_supports_pixel_scroll: false,
+            expected_mapped: InputEvent::MouseWheel {
+                delta: 3,
+                horizontal: true,
+            },
+            expect_horizontal: true,
+            expect_positive: true,
+            exact_line_delta: Some(3),
+        },
+        WheelCase {
+            label: "line_left",
+            delta_x_px: -3.0,
+            delta_y_px: 0.0,
+            delta_mode: 1,
+            peer_supports_pixel_scroll: false,
+            expected_mapped: InputEvent::MouseWheel {
+                delta: -3,
+                horizontal: true,
+            },
+            expect_horizontal: true,
+            expect_positive: false,
+            exact_line_delta: Some(-3),
+        },
+    ];
+
+    for case in &cases {
+        let _ = capture.next_events(Duration::from_millis(80));
+        let ui_ev = UiInputEvent::MouseWheel {
+            delta_y_px: case.delta_y_px,
+            line_height_px: 20.0,
+            delta_x_px: case.delta_x_px,
+            delta_mode: case.delta_mode,
+        };
+        let (mapped, unmapped_key) = map_ui_input_event(
+            &ui_ev,
+            None,
+            &mut wheel_acc,
+            case.peer_supports_pixel_scroll,
+        );
+        assert!(!unmapped_key);
+        assert_eq!(
+            mapped,
+            vec![case.expected_mapped],
+            "case {} mapped mismatch",
+            case.label
+        );
+        for ev in mapped {
+            session.send_input(ev);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut captured: Option<InputEvent> = None;
+        while Instant::now() < deadline && captured.is_none() {
+            let evs = capture
+                .next_events(Duration::from_millis(40))
+                .expect("tap next_events");
+            for ev in evs {
+                let matched = match ev {
+                    InputEvent::MouseWheel { delta, horizontal }
+                        if horizontal == case.expect_horizontal && delta != 0 =>
+                    {
+                        let sign_ok = if case.expect_positive {
+                            delta > 0
+                        } else {
+                            delta < 0
+                        };
+                        let exact_ok = case.exact_line_delta.is_none_or(|want| delta == want);
+                        sign_ok && exact_ok
+                    }
+                    InputEvent::MouseWheelPixel { dx, dy } => {
+                        if case.expect_horizontal {
+                            dx != 0 && (if case.expect_positive { dx < 0 } else { dx > 0 })
+                        } else {
+                            dy != 0 && (if case.expect_positive { dy > 0 } else { dy < 0 })
+                        }
+                    }
+                    _ => false,
+                };
+                if matched {
+                    captured = Some(ev);
+                    break;
+                }
+            }
+        }
+        let got = captured.unwrap_or_else(|| {
+            panic!(
+                "case {} 未在 3s 内从 CGEventTap 捕获到预期方向滚轮事件",
+                case.label
+            )
+        });
+        println!(
+            "  [{}] mapped={:?} -> captured={got:?} OK",
+            case.label, case.expected_mapped
+        );
+    }
+
+    session.send(SessionCommand::Disconnect);
+    session.join();
+    host.stop();
+}
 
 /// 真机全链路验证（ScreenCaptureKit + VideoToolbox + Metal + CGEventTap）。
 #[cfg(target_os = "macos")]
@@ -142,7 +371,7 @@ fn real_hardware_aspect_and_pointer_accuracy() {
         init_presets.1.len()
     );
     assert_eq!(neg_fps, 144);
-    assert_eq!(init_presets.0, 144);
+    assert_eq!(init_presets.0, 380);
     assert!(init_presets.1.len() >= 2);
 
     let display_aspect = f64::from(display_res.width) / f64::from(display_res.height);

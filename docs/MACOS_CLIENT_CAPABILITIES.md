@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.16`（workspace `0.2.16`；修复智能鼠标 `visible=false`/全透明位图隐身与 `pointerenter`/`focus` 免点击刷新、SCK `SCK_SURFACE_POOL_DEPTH=10` 与 `Sparse120Pacer` 逆向 PTS 守卫、`rc-encode-vt` `MinAllowedFrameQP` 单次原子写入消抖；含静止画面无损文字锐化 `StillRefine`、稀疏 120Hz `40fps_clamped` 与 `>14M` 运动自适应 QP、UU 三模式鼠标、`watch_only` 硬化、W1 `#opt-autostart`/`#opt-awake`；`rc-decode-vt` 固定至 `apple-media v0.2.15`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.18`（`CORE_ABI_VERSION = 2`；新增真实 QUIC TX 丢包激活多块 XOR 子组 FEC、`Pacer`/`QuicTransport`/`RealtimeCc` 低延迟排队上限收敛、`DirectBweController` 恢复、增量 `StillRefine` 与三模式光标/重连状态修复） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.17`（workspace `0.2.17`；修复 `3K@120` HEVC `PrioritizeEncodingSpeedOverQuality` 2× 编码退化与 `SCK` `120Hz+` `kCMTimeZero` 帧间隔、智能鼠标 `Image` 预加载 + 双 rAF 翻转刷新 + 键鼠激活焦点/光标矩形、真机 8 向滚轮及 `1512x982@144`/`120` TCC 门禁校验；含 `StillRefine`、稀疏 120Hz `40fps_clamped` 与 `>14M` 运动自适应 QP、UU 三模式鼠标、`watch_only` 硬化、W1 `#opt-autostart`/`#opt-awake`；`rc-decode-vt` 固定至 `apple-media v0.2.16`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.19`（`CORE_ABI_VERSION = 2`；修复 `Pacer::enqueue` `384 KiB` 保底与跨空队列 `started_frame_seq` 防半帧尾包驱逐、5ms 局域网 `10.4%` 伪丢包、滑窗 HUD 实时丢包率 `HudLossWindow` 及切路清零、`TxLossTracker` 防提前 ACK 子窗量化归零） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.15` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.18`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.16` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.19`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -25,7 +25,7 @@
 1. `rc_pipeline::register_platform_provider(...)`（`PlatformMediaProvider`）：采集、编码、解码、硬件渲染器、主机单调时钟、线程 QoS、编解码与静帧细化能力上报；
 2. `rc_audio::register_audio_provider(...)`（`AudioBackendProvider`）：系统音频采集与静音播控；
 3. `rc_session::register_clipboard_provider(...)`：剪贴板读写与变更监听；
-4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、被控端光标可见性与形状探测（`poll_host_cursor_shape`，经 `CGCursorIsVisible` + `NSCursor.currentSystemCursor` 提取 BGRA8 与 `shape_id`）、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等。
+4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、被控端光标可见性与形状探测（`poll_host_cursor_shape`，优先读取 `NSCursor.currentSystemCursor` 提取 BGRA8 与 `shape_id`，避免已弃用 `CGCursorIsVisible()` 误报导致有效非透明光标被隐藏）、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等。
 
 ### 1.2 进程与可执行文件角色（前后台分离 + 独立被控托盘 + 诊断 CLI）
 
@@ -193,7 +193,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::
    - 按 `aspect-fit` 视口做归一化亚像素坐标映射；前端 `session.js` 缓存 `stage` 尺寸并做 `pointermove` 前沿 0ms + 4ms rAF 合批（按钮/键盘事件前强制 flush），后端 `send_input_event` 通过原子门禁镜像与独立 `ActiveInputTarget`、`SessionInputHandle` 彻底解耦 `session`/`prefs`/`server`/`auth` 与滚轮状态锁，配合 `BoundedInputQueue` 空转非空唤醒传输与 `InputBatcher` 高频（1 kHz）合批实现零卡顿直通注入；
    - **像素级连续平滑滚轮与向后兼容回退**：`session.js` 透传 `delta_mode`（`0=像素`/`1=行`/`2=页`）并在 rAF/6ms 微批中前沿 0ms 放行合并；`rc-client-core::WheelAccumulator` 跨事件累积亚像素/亚行余数，当被控端通过 `HostFlags::SUPPORTS_PIXEL_SCROLL` 协商支持时发送 `InputEvent::MouseWheelPixel`（`rc-input-macos` 通过 `ScrollEventUnit::PIXEL` + `kCGScrollWheelEventIsContinuous = 1` 注入），连接旧版被控端或收到 `delta_mode = 1/2` 时自动无损累积并回退至 `MouseWheel` 行单位；
    - **三种鼠标模式（对齐 UU 远控语义 + `SessionUpdate::CursorShapeState`）**：
-     - `智能鼠标（smart，默认）`：被控端隐藏视频流内鼠标并经 `poll_host_cursor_shape`（`CGCursorIsVisible` + `NSCursor` 图像/热点/FNV-1a `shape_id` 探测）下发 `CursorShapeState { visible, has_custom_shape, shape_id, width, height, hotspot_x, hotspot_y, rgba_b64 }`；控制端关闭 Metal 光标合成，改由 WindowServer CSS/DOM 硬件光标层按 `shape_id` 缓存渲染 PNG 异形指针（含 Retina 2x 缩放与静屏 120Hz 跟手）；`visible = false`、全透明位图（`alpha == 0`）、无自定义形状或观看模式下均安全回退系统本地默认光标（仅 `remote` 模式隐藏本地 DOM 光标），并在舞台 `pointerenter` 与窗口 `focus` 时立即刷新光标可见性与形状（无需先点击）；
+     - `智能鼠标（smart，默认）`：被控端隐藏视频流内鼠标并经 `poll_host_cursor_shape`（优先探测 `NSCursor` 图像/热点/FNV-1a `shape_id`，不因已弃用 `CGCursorIsVisible() == 0` 隐藏有效非透明光标）下发 `CursorShapeState { visible, has_custom_shape, shape_id, width, height, hotspot_x, hotspot_y, rgba_b64 }`；控制端关闭 Metal 光标合成，改由 WindowServer CSS/DOM 硬件光标层按 `shape_id` 经 `Image` 预加载（`naturalWidth > 0`）后缓存渲染 PNG 异形指针（含 Retina 2x 缩放与静屏 120Hz 跟手）；`visible = false`、全透明位图（`alpha == 0`）、无自定义形状或观看模式下均安全回退系统本地默认光标（仅 `remote` 模式隐藏本地 DOM 光标）；新建会话窗自动置前聚焦（`set_focus`），`Metal` 挂载/摘除同步调用 `invalidateCursorRectsForView:`，并在舞台 `pointerenter`、窗口 `focus` 及首次悬停/移动（`pointermove`/`mouseover`）时经 `requestAnimationFrame`（带单调 `cursorRefreshSeq` 守卫）异步翻转刷新光标，无需先点击即可即时显示；
      - `使用被控端鼠标（remote）`：被控端保留画面内鼠标，隐藏主控端本地 DOM 光标（`is-remote-cursor`），适合全屏游戏等 3D 指针锁定场景；
      - `使用主控端鼠标（local）`：被控端隐藏鼠标，主控端始终显示本地系统 DOM 指针，不受远端 `CursorShapeState` 隐藏提示影响。
 2. **键盘与快捷键映射**

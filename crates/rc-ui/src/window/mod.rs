@@ -151,7 +151,8 @@ fn show_tool_window_with_url(app: &AppHandle, kind: ToolWindow, url: &str) -> Re
             .hidden_title(true);
     }
 
-    builder.build().map_err(|e| e.to_string())?;
+    let win = builder.build().map_err(|e| e.to_string())?;
+    let _ = win.set_focus();
     Ok(())
 }
 

@@ -248,12 +248,12 @@ fn content_adaptive_rate_controller_backs_off_on_small_dirty_and_attacks_instant
 #[cfg(target_os = "macos")]
 #[test]
 fn speed_over_quality_reflects_all_five_presets_explicitly() {
-    for (preset, h264_expected, hevc_expected) in [
-        (Preset::Fastest, true, true),
-        (Preset::Fast, true, true),
-        (Preset::Balanced, true, false),
-        (Preset::HighQuality, false, false),
-        (Preset::Slowest, false, false),
+    for (preset, expected) in [
+        (Preset::Fastest, true),
+        (Preset::Fast, true),
+        (Preset::Balanced, true),
+        (Preset::HighQuality, false),
+        (Preset::Slowest, false),
     ] {
         let h264 = EncoderConfig {
             codec: Codec::H264,
@@ -265,9 +265,21 @@ fn speed_over_quality_reflects_all_five_presets_explicitly() {
             preset,
             ..EncoderConfig::default()
         };
-        assert_eq!(speed_over_quality_for(&h264), h264_expected);
-        assert_eq!(speed_over_quality_for(&hevc), hevc_expected);
+        assert_eq!(speed_over_quality_for(&h264), expected, "H264 {preset:?}");
+        assert_eq!(speed_over_quality_for(&hevc), expected, "HEVC {preset:?}");
     }
+    let hevc_balanced = EncoderConfig {
+        codec: Codec::Hevc,
+        preset: Preset::Balanced,
+        ..EncoderConfig::default()
+    };
+    let hevc_hq = EncoderConfig {
+        codec: Codec::Hevc,
+        preset: Preset::HighQuality,
+        ..EncoderConfig::default()
+    };
+    assert!(speed_over_quality_for(&hevc_balanced));
+    assert!(!speed_over_quality_for(&hevc_hq));
 }
 
 /// 与 FakeEncoder 的 trait 一致性对照：两条管线的码流形态一致
@@ -694,6 +706,10 @@ mod e6_cache_tests {
             preset: Preset::HighQuality,
             ..h264_60
         };
+        let hevc_hq = EncoderConfig {
+            preset: Preset::HighQuality,
+            ..hevc_120
+        };
         let hevc_fastest = EncoderConfig {
             preset: Preset::Fastest,
             ..hevc_120
@@ -702,7 +718,8 @@ mod e6_cache_tests {
         assert_ne!(e6_cache_key(&h264_60), e6_cache_key(&h264_120));
         assert_ne!(e6_cache_key(&h264_60), e6_cache_key(&h264_hq));
         assert_ne!(e6_cache_key(&hevc_60), e6_cache_key(&hevc_120));
-        assert_ne!(e6_cache_key(&hevc_120), e6_cache_key(&hevc_fastest));
+        assert_eq!(e6_cache_key(&hevc_120), e6_cache_key(&hevc_fastest));
+        assert_ne!(e6_cache_key(&hevc_120), e6_cache_key(&hevc_hq));
         assert_ne!(e6_cache_key(&hevc_120), e6_cache_key(&hevc_4k_120));
         assert_ne!(e6_cache_key(&h264_120), e6_cache_key(&hevc_120));
     }
