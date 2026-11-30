@@ -339,6 +339,9 @@
       state.hasHardwareVideo = false;
       setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
+      }
       showStageOverlay(
         'connecting',
         '正在按「' + modeLabel + '」模式连接…',
@@ -357,6 +360,9 @@
           state.hasHardwareVideo = false;
           setHasVideo(false);
           state.realSessionActive = false;
+          if (typeof ctx.fn.syncCursorVisibility === 'function') {
+            ctx.fn.syncCursorVisibility();
+          }
           showStageOverlay('ended', '连接失败', errMsg);
           toast(errMsg);
           if (typeof Bridge.getAppPrefs === 'function') {
@@ -407,6 +413,9 @@
       state.hasHardwareVideo = false;
       setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
+      }
       showStageOverlay(
         'connecting',
         useTakeover

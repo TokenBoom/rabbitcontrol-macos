@@ -798,6 +798,8 @@ mod e6_cache_tests {
             ctrl.commit_frame(p, true);
         }
         assert_eq!(ctrl.active_offset(), 3);
+        assert_eq!(ctrl.preview_target_qp_for_ceiling(60_000_000), 19);
+        assert_eq!(ctrl.preview_target_qp_for_ceiling(14_000_000), 24);
         let plan_idr = ctrl.plan_frame(None, true);
         assert_eq!(plan_idr.target_qp, Some(21));
         ctrl.commit_frame(plan_idr, true);

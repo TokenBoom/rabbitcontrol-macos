@@ -529,8 +529,14 @@ impl MotionAdaptiveQpController {
         ffi::min_allowed_frame_qp_for_ceiling(self.ceiling_bps).saturating_add(self.active_offset)
     }
 
-    pub(crate) fn clear_boost(&mut self) {
-        self.active_offset = 0;
+    pub(crate) fn preview_target_qp_for_ceiling(&self, ceiling_bps: u32) -> i32 {
+        let c = ceiling_bps.max(1);
+        let offset = if c <= Self::HIGH_BITRATE_THRESHOLD_BPS {
+            0
+        } else {
+            self.active_offset
+        };
+        ffi::min_allowed_frame_qp_for_ceiling(c).saturating_add(offset)
     }
 
     #[cfg(test)]
@@ -900,18 +906,16 @@ impl Encoder for VtEncoder {
             ));
         }
         let (next_active, need_vt_update) = self.rate_ctrl.plan_ceiling_change(bps);
-        if need_vt_update || bps != self.cfg.bitrate_bps {
+        let target_qp = self.motion_qp.preview_target_qp_for_ceiling(bps);
+        if need_vt_update || bps != self.cfg.bitrate_bps || target_qp != self.motion_qp.target_qp()
+        {
             self.session
-                .set_bitrate_with_ceiling(next_active, bps)
+                .set_bitrate_with_ceiling_and_qp(next_active, bps, target_qp)
                 .map_err(Error::Encoder)?;
         }
         self.cfg.bitrate_bps = bps;
         self.rate_ctrl.commit_ceiling_change(bps, next_active);
         self.motion_qp.sync_ceiling(bps);
-        let target_qp = self.motion_qp.target_qp();
-        if !self.session.set_min_allowed_frame_qp_value(target_qp) {
-            self.motion_qp.clear_boost();
-        }
         Ok(())
     }
 

@@ -404,6 +404,9 @@
         state.degradedVideoNotice = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        if (typeof ctx.fn.syncCursorVisibility === 'function') {
+          ctx.fn.syncCursorVisibility();
+        }
         if (state.endedVariant !== 'preempted') {
           toast('当前远控连接已被其他设备接管');
         }
@@ -731,6 +734,8 @@
         return;
       }
       if (upd.kind === 'hud') {
+        var enteredActiveFromHud =
+          !state.realSessionActive || state.sessionLifecycleState !== 'active';
         state.hostScreenStateReceivedWhilePending = false;
         state.sessionLifecycleState = 'active';
         ctx.fn.stopLocalTicker();
@@ -743,6 +748,9 @@
           ctx.fn.setHasVideo(true);
         }
         ctx.fn.syncStageHintForHostScreenState();
+        if (enteredActiveFromHud && typeof ctx.fn.syncCursorVisibility === 'function') {
+          ctx.fn.syncCursorVisibility();
+        }
         if (
           streamState.width === 0 &&
           data.resolution &&

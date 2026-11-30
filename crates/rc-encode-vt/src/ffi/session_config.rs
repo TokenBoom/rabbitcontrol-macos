@@ -304,7 +304,7 @@ impl CompressionSession {
             is_hevc,
             last_bitrate_bps: params.bitrate_bps,
             last_ceiling_bps: params.bitrate_bps,
-            last_min_qp: min_allowed_frame_qp_for_ceiling(params.bitrate_bps),
+            last_min_qp: -1,
             extract_scratch: Vec::new(),
         };
 
@@ -368,14 +368,7 @@ impl CompressionSession {
                 params.bitrate_bps
             );
         }
-        if let Some(status) = s.try_set_min_allowed_frame_qp(params.bitrate_bps) {
-            if status != 0 && status != K_VT_PROPERTY_NOT_SUPPORTED_ERR {
-                eprintln!(
-                    "[rc-encode-vt] MinAllowedFrameQP({}) init rejected: OSStatus {status}",
-                    min_allowed_frame_qp_for_ceiling(params.bitrate_bps)
-                );
-            }
-        }
+        s.apply_min_allowed_frame_qp_if_changed(params.bitrate_bps);
         if !low_latency_rc {
             // macOS 15+ 默认启用 SpatialAdaptiveQPLevel=Default 帧级空间 QP 预分析，
             // 在 3024×1964@120 HEVC 下会把单帧编码 P50 拖到 ~25ms；关闭后降至 ~13ms (-47%) 且画质基本持平。
@@ -556,10 +549,6 @@ impl CompressionSession {
     }
 
     /// 尽力设置 `MinAllowedFrameQP`（Optional，不支持或旧系统缺失符号时返回 `None`/非 0 状态码）。
-    fn try_set_min_allowed_frame_qp(&mut self, ceiling_bps: u32) -> Option<OSStatus> {
-        self.try_set_min_allowed_frame_qp_value(min_allowed_frame_qp_for_ceiling(ceiling_bps))
-    }
-
     fn try_set_min_allowed_frame_qp_value(&mut self, target_qp: i32) -> Option<OSStatus> {
         let key = raw::optional_min_allowed_frame_qp_key()?;
         let qp = CFNumber::new_i32(target_qp);
@@ -613,7 +602,7 @@ impl CompressionSession {
         &mut self,
         ceiling_bps: u32,
     ) -> Option<OSStatus> {
-        self.try_set_min_allowed_frame_qp(ceiling_bps)
+        self.try_set_min_allowed_frame_qp_value(min_allowed_frame_qp_for_ceiling(ceiling_bps))
     }
 
     #[cfg(test)]
@@ -645,6 +634,20 @@ impl CompressionSession {
         avg_bps: u32,
         ceiling_bps: u32,
     ) -> Result<(), String> {
+        self.set_bitrate_with_ceiling_and_qp(
+            avg_bps,
+            ceiling_bps,
+            min_allowed_frame_qp_for_ceiling(ceiling_bps),
+        )
+    }
+
+    /// 动态调整目标码率、硬峰值上限与显式 `target_qp`（避免 BWE 切档时把自适应 QP `+3` 先降后升产生震荡）。
+    pub(crate) fn set_bitrate_with_ceiling_and_qp(
+        &mut self,
+        avg_bps: u32,
+        ceiling_bps: u32,
+        target_qp: i32,
+    ) -> Result<(), String> {
         if ceiling_bps > self.last_ceiling_bps {
             if self.apply_data_rate_limits(ceiling_bps) {
                 self.last_ceiling_bps = ceiling_bps;
@@ -666,7 +669,7 @@ impl CompressionSession {
                 self.last_ceiling_bps = ceiling_bps;
             }
         }
-        self.apply_min_allowed_frame_qp_if_changed(ceiling_bps);
+        let _ = self.set_min_allowed_frame_qp_value(target_qp);
         Ok(())
     }
 }

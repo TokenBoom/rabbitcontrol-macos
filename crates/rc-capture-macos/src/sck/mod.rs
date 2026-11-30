@@ -183,7 +183,7 @@ impl Sparse120Pacer {
             return true;
         }
         match self.last_emitted_pts_us {
-            Some(prev) if pts_us.saturating_sub(prev) < Self::THROTTLED_INTERVAL_US => false,
+            Some(prev) if pts_us >= prev && pts_us - prev < Self::THROTTLED_INTERVAL_US => false,
             _ => {
                 self.last_emitted_pts_us = Some(pts_us);
                 true

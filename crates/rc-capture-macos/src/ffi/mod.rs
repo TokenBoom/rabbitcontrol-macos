@@ -25,7 +25,10 @@ pub(crate) mod system_auth;
 
 pub(crate) use cursor_probe::poll_host_cursor_shape;
 #[cfg(test)]
-use cursor_probe::{fnv1a_cursor_shape_id, scale_hotspot_to_pixels, unpremultiply_bgra_in_place};
+use cursor_probe::{
+    finalize_cursor_info, fnv1a_cursor_shape_id, has_visible_alpha, scale_hotspot_to_pixels,
+    unpremultiply_bgra_in_place,
+};
 pub(crate) use still_snapshot::SckStillSnapshotSource;
 
 #[cfg(test)]
@@ -297,14 +300,15 @@ impl PixelBufferHandle {
     }
 }
 
-/// SCK 内部 IOSurface 缓冲池深度（`SCStreamConfiguration::queueDepth`，Apple 文档上限为 8）。
+/// SCK 内部 IOSurface 缓冲池深度（`SCStreamConfiguration::queueDepth`）。
 ///
 /// 注意：它不是会增加排队延迟的发送缓冲（实际排队深度由最新帧优先单槽邮箱
-/// [`FrameMailbox`]（深度 1，丢旧保新）与 `HostPipeline` 的 `cap_tx(1)` +
-/// `max_in_flight(1)` 严格封顶），而是 SCK 分配 `CVPixelBuffer` 的底层对象池容量。
-/// 必须严格大于「调用方保活环 + 邮箱单槽」之和（当前 `3 + 1 = 4 < 8`，至少留 4 块
-/// 空闲表面供 SCK 持续产出），否则池耗尽会卡死出帧。
-pub(crate) const SCK_SURFACE_POOL_DEPTH: isize = 8;
+/// [`FrameMailbox`]（深度 1，丢旧保新）与 `HostPipeline` 的 `cap_tx(1)` 严格封顶），
+/// 而是 SCK 分配 `CVPixelBuffer` 的底层对象池容量。
+/// 当前最大并发保活总数为「`SckStillSnapshotSource` 静帧引用(1) + 邮箱单槽(1) +
+/// `cap_tx`(1) + `VtEncoder` 异步在途(`3` @120fps / `4` @240fps+) = 6..=7」，
+/// 设为 `10` 可保证高分高刷下仍留有 `3..=4` 块空闲表面供 SCK 合成器双缓冲周转，避免池耗尽掉帧。
+pub(crate) const SCK_SURFACE_POOL_DEPTH: isize = 10;
 
 /// `'420v'` 四字符码（`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`，
 /// 即 NV12 video range）。M5：SCK 配置与首帧校验共用的期望值。

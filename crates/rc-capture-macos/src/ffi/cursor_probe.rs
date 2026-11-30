@@ -88,6 +88,45 @@ pub(crate) fn unpremultiply_bgra_in_place(bgra: &mut [u8]) {
     }
 }
 
+/// 检查直通 BGRA8 像素缓冲是否包含至少一个非零 alpha 像素。
+///
+/// 若所有像素 `alpha == 0`（如宿主设置空白透明占位光标或后台图像尚未绘制），
+/// 上层绝不可将其作为 `visible = true` 的自定义光标下发，否则对端智能鼠标会变隐形。
+pub(crate) fn has_visible_alpha(bgra: &[u8]) -> bool {
+    bgra.chunks_exact(4).any(|px| px[3] > 0)
+}
+
+/// 组装 [`HostCursorInfo`]：全透明位图直接收敛为 `visible = false, shape_id = 0`。
+pub(crate) fn finalize_cursor_info(
+    width: u32,
+    height: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    bgra: Vec<u8>,
+) -> HostCursorInfo {
+    if width == 0 || height == 0 || !has_visible_alpha(&bgra) {
+        return HostCursorInfo {
+            visible: false,
+            shape_id: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bgra: Vec::new(),
+        };
+    }
+    let shape_id = fnv1a_cursor_shape_id(width, height, hotspot_x, hotspot_y, &bgra);
+    HostCursorInfo {
+        visible: true,
+        shape_id,
+        width,
+        height,
+        hotspot_x,
+        hotspot_y,
+        bgra,
+    }
+}
+
 /// 基于尺寸、热点与 BGRA 像素计算稳定的非零 64 位 FNV-1a 光标形状指纹。
 pub(crate) fn fnv1a_cursor_shape_id(
     width: u32,
@@ -240,16 +279,8 @@ pub(crate) fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
         unpremultiply_bgra_in_place(&mut bgra);
         let hotspot_x = scale_hotspot_to_pixels(hot_spot.x, img_size.width, width);
         let hotspot_y = scale_hotspot_to_pixels(hot_spot.y, img_size.height, height);
-        let shape_id = fnv1a_cursor_shape_id(width, height, hotspot_x, hotspot_y, &bgra);
-
-        Some(HostCursorInfo {
-            visible: true,
-            shape_id,
-            width,
-            height,
-            hotspot_x,
-            hotspot_y,
-            bgra,
-        })
+        Some(finalize_cursor_info(
+            width, height, hotspot_x, hotspot_y, bgra,
+        ))
     })
 }

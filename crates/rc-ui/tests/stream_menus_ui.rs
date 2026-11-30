@@ -1037,6 +1037,10 @@ class MockEl {
   removeAttribute(k) { delete this.attrs[k]; }
   appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
   addEventListener(t, cb) { (this.listeners[t] = this.listeners[t] || []).push(cb); }
+  dispatchEvent(ev) {
+    const evt = { type: ev.type, target: this, preventDefault: () => {}, stopPropagation: () => {} };
+    for (const cb of (this.listeners[ev.type] || [])) cb.call(this, evt);
+  }
   querySelectorAll(sel) {
     const out = [];
     const walk = (node) => {
@@ -1090,10 +1094,14 @@ for (const m of ["smart", "remote", "local"]) {
 const menuMouseModeVal = reg("menu-mouse-mode-val", "span");
 
 let sessionUpdateCb = null;
+const windowListeners = {};
 const sandbox = {
   window: {
     location: { search: "", hash: "" },
-    addEventListener: () => {},
+    addEventListener: (t, cb) => { (windowListeners[t] = windowListeners[t] || []).push(cb); },
+    dispatchEvent: (ev) => {
+      for (const cb of (windowListeners[ev.type] || [])) cb.call(sandbox.window, ev);
+    },
     getComputedStyle: () => ({ lineHeight: "20px" }),
     setTimeout, clearTimeout,
     setInterval: () => 1, clearInterval: () => {},
@@ -1210,11 +1218,52 @@ for (const s of sessionScripts) {
     "repeat shape_id with rgba_b64=null must hit CSS cursor cache"
   );
 
+  // 2c) All-zero-alpha (fully transparent) bitmap must be rejected and must NOT overwrite stage.style.cursor
+  const rgbaZeroAlpha = Buffer.alloc(24 * 24 * 4, 0).toString("base64");
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 103,
+      width: 24,
+      height: 24,
+      hotspot_x: 0,
+      hotspot_y: 0,
+      rgba_b64: rgbaZeroAlpha,
+    },
+  });
+  assert(!stageEl.classList.contains("is-cursor-hidden"), "transparent cursor bitmap must not hide stage cursor");
+  assert.strictEqual(stageEl.style.cursor || "", "", "transparent cursor bitmap must fall back to local default cursor");
+
+  // Restore shape 101, verify smart + visible=false keeps local OS cursor visible (NEVER cursor:none)
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: { visible: true, has_custom_shape: true, shape_id: 101, width: 64, height: 64, hotspot_x: 16, hotspot_y: 12, rgba_b64: null },
+  });
+  assert.strictEqual(stageEl.style.cursor, 'url("data:image/png;base64,MOCK_32x32") 8 6, auto');
+
+  // Verify pointerenter & window focus invoke cursor visibility sync immediately without click
+  stageEl.style.cursor = "stale-cursor";
+  stageEl.dispatchEvent({ type: "pointerenter" });
+  assert.strictEqual(
+    stageEl.style.cursor,
+    'url("data:image/png;base64,MOCK_32x32") 8 6, auto',
+    "pointerenter must immediately sync cursor visibility/shape without click"
+  );
+  stageEl.style.cursor = "stale-cursor";
+  sandbox.window.dispatchEvent({ type: "focus" });
+  assert.strictEqual(
+    stageEl.style.cursor,
+    'url("data:image/png;base64,MOCK_32x32") 8 6, auto',
+    "window focus must immediately sync cursor visibility/shape without click"
+  );
+
   sessionUpdateCb({
     kind: "cursor_shape_state",
     data: { visible: false, has_custom_shape: false, shape_id: 0, width: 0, height: 0, hotspot_x: 0, hotspot_y: 0, rgba_b64: null },
   });
-  assert(stageEl.classList.contains("is-cursor-hidden"), "smart + visible=false hides DOM cursor");
+  assert(!stageEl.classList.contains("is-cursor-hidden"), "smart + visible=false must keep local DOM cursor visible");
   assert.strictEqual(stageEl.style.cursor, "");
 
   // 3) 观看模式下 smart 不隐藏本地 DOM 光标，也不套用自定义 CSS 光标

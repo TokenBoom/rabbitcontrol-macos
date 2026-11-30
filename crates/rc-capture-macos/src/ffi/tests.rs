@@ -965,9 +965,22 @@ fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
         fnv1a_cursor_shape_id(2, 1, 0, 0, &[1, 2, 3, 255, 4, 5, 6, 255])
     );
 
+    assert!(!has_visible_alpha(&[0, 0, 0, 0, 255, 255, 255, 0]));
+    assert!(has_visible_alpha(&[0, 0, 0, 0, 10, 20, 30, 1]));
+    let transparent = finalize_cursor_info(2, 1, 0, 0, vec![0; 8]);
+    assert!(!transparent.visible);
+    assert_eq!(transparent.shape_id, 0);
+    assert!(transparent.bgra.is_empty());
+
+    let opaque = finalize_cursor_info(1, 1, 0, 0, vec![10, 20, 30, 255]);
+    assert!(opaque.visible);
+    assert_ne!(opaque.shape_id, 0);
+    assert_eq!(opaque.bgra.len(), 4);
+
     if let Some(info) = poll_host_cursor_shape() {
         if info.visible {
             assert_ne!(info.shape_id, 0);
+            assert!(has_visible_alpha(&info.bgra));
             assert!(info.width > 0 && info.height > 0);
             assert_eq!(
                 info.bgra.len(),
@@ -978,6 +991,7 @@ fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
             assert!(info.bgra.is_empty());
         }
     }
+    const _: () = assert!(SCK_SURFACE_POOL_DEPTH >= 10);
 }
 
 #[test]

@@ -624,4 +624,10 @@ fn sparse_120_pacer_throttles_sustained_sparse_and_bypasses_instantly() {
         pacer.should_emit(120, None, t, t, 0),
         "dirty == None（未知/全屏）必须立即旁路放行"
     );
+
+    // 5) 非单调 PTS 回退/重置时不误丢帧，恢复后继续正常节流
+    assert!(
+        pacer.should_emit(120, Some(0.01), 1_000, 1_000, 0),
+        "PTS 回退时绝不因 saturating_sub==0 误丢帧"
+    );
 }

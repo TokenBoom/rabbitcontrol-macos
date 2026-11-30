@@ -63,6 +63,14 @@
       if (!(w > 0 && h > 0 && w <= 512 && h <= 512)) return;
       var bytes = decodeBase64Bytes(cs.rgbaB64);
       if (!bytes || bytes.length !== w * h * 4) return;
+      var maxAlpha = 0;
+      for (var p = 3; p < bytes.length; p += 4) {
+        if (bytes[p] > maxAlpha) {
+          maxAlpha = bytes[p];
+          break;
+        }
+      }
+      if (maxAlpha === 0) return;
 
       var srcCanvas = document.createElement('canvas');
       srcCanvas.width = w;
@@ -114,7 +122,7 @@
       cursorShapeCache.clear();
     }
 
-    function syncCursorVisibility() {
+    function syncCursorVisibility(forceRefresh) {
       var mm = peripheralsState.mouseMode || 'smart';
       var activeCtrl = Boolean(
         state.realSessionActive && state.sessionLifecycleState === 'active' && !state.watchMode
@@ -126,22 +134,36 @@
       if (remoteCursor) {
         hideDom = true;
       } else if (mm === 'smart' && activeCtrl) {
-        if (cs.visible === false) {
-          hideDom = true;
-        } else if (cs.hasCustomShape && cs.shapeId) {
+        if (cs.visible !== false && cs.hasCustomShape && cs.shapeId) {
           var cachedCss = cursorShapeCache.get(String(cs.shapeId));
           if (cachedCss) {
             stageCursor = cachedCss;
           }
         }
       }
-      if (dom.stage && dom.stage.style && dom.stage.style.cursor !== stageCursor) {
-        dom.stage.style.cursor = stageCursor;
+      if (dom.stage && dom.stage.style) {
+        if (forceRefresh === true && stageCursor && dom.stage.style.cursor === stageCursor) {
+          dom.stage.style.cursor = '';
+        }
+        if (forceRefresh === true || dom.stage.style.cursor !== stageCursor) {
+          dom.stage.style.cursor = stageCursor;
+        }
       }
       dom.stage.classList.toggle('is-remote-cursor', remoteCursor);
       dom.stage.classList.toggle('is-cursor-hidden', hideDom);
       dom.stage.classList.toggle('is-smart-cursor', mm === 'smart');
       dom.stage.classList.toggle('is-local-cursor', mm === 'local');
+    }
+
+    if (dom.stage && typeof dom.stage.addEventListener === 'function') {
+      dom.stage.addEventListener('pointerenter', function () {
+        syncCursorVisibility(true);
+      });
+    }
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', function () {
+        syncCursorVisibility(true);
+      });
     }
 
     function onCursorShapeState(cs) {
