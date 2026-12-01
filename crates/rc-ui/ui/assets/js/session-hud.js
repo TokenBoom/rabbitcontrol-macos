@@ -228,7 +228,12 @@
       var on = Boolean(ls.encryptConnection);
       if (dom.mtlsSwitchEl) dom.mtlsSwitchEl.checked = on;
       if (dom.secTransportModeEl) {
-        dom.secTransportModeEl.textContent = ns.formatTransportBadge(ls.transport);
+        var badge = ns.formatTransportBadge(ls.transport);
+        dom.secTransportModeEl.textContent = badge;
+        dom.secTransportModeEl.setAttribute(
+          'data-direct',
+          ns.isDirectTransport(ls.transport) ? 'true' : 'false'
+        );
       }
       if (dom.secMtlsStatusEl) {
         dom.secMtlsStatusEl.textContent = on
@@ -292,7 +297,13 @@
         syncLinkSecurityUi();
       }
       if (dom.hudRows.length >= 8) {
-        if (snap.transport != null) dom.hudRows[1].textContent = String(snap.transport);
+        if (snap.transport != null) {
+          var rawTransport = String(snap.transport).trim();
+          dom.hudRows[1].textContent =
+            rawTransport === 'TCP Relay' || rawTransport === 'Relay'
+              ? rawTransport
+              : ns.formatTransportBadge(rawTransport);
+        }
         dom.hudRows[2].textContent = (isFinite(snap.fps) ? Math.round(snap.fps) : 0) + ' fps';
         dom.hudRows[3].textContent = ns.formatHudBitrate(snap.bitrate_kbps);
         dom.hudRows[4].textContent =

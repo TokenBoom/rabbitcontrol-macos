@@ -239,34 +239,11 @@ fn main() {
                     }
                 });
 
-            // 4) 启动网络路由切换监测器：切网时在独立模式触发信令快重连与局域网刷新，并在全模式下触发活动会话快检与唤醒自动重连。
+            // 4) 启动网络路由切换监测器：切网时按连通性与冷却窗口触发信令快重连、局域网刷新、活动会话快检/路径复探复位及自动重连唤醒。
             let app_net = app.handle().clone();
-            let net_monitor = rc_ui::network_monitor::NetworkMonitorHandle::spawn(move |_ev| {
+            let net_monitor = rc_ui::network_monitor::NetworkMonitorHandle::spawn(move |ev| {
                 let st = app_net.state::<AppState>();
-                if !st.is_service_proxy() {
-                    let sig = st
-                        .server
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .signal_client
-                        .as_ref()
-                        .cloned();
-                    if let Some(client) = sig {
-                        client.trigger_reconnect("network_route_changed");
-                    }
-                    if let Some(lan) = st.lan.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        lan.clear_and_refresh();
-                    }
-                }
-                {
-                    let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) {
-                        active
-                            .handle
-                            .send(rc_ui::session_bridge::SessionCommand::ProbeNow);
-                    }
-                }
-                st.wake_auto_reconnect();
+                commands::network_reconnect::handle_network_route_changed(&st, &ev);
             });
             *state
                 .network_monitor

@@ -4,12 +4,13 @@ use std::fmt;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_tools::PortMapRuleSnapshot;
 use rc_ui::app_prefs::{self, ConnectionMode};
 use rc_ui::config_paths;
 use rc_ui::model::{self, ConnectTarget};
+use rc_ui::network_monitor::NetworkChangeEvent;
 use rc_ui::proxy::{self, ProxyConfig, ProxyMode, ProxyProtocol};
 use rc_ui::server_config::{self, ServerConnectionState};
 use rc_ui::service_ipc::{ServiceRequest, ServiceResponse};
@@ -809,6 +810,104 @@ pub async fn reconnect_last_session(
         return Err(UiCommandError::from_session_or_signal_error(err));
     }
     Ok(())
+}
+
+/// 活动会话对底层网络路由变更的响应接口（隔离具体 `SessionHandle` 以便离线单测校验回调接线）。
+pub(crate) trait NetworkChangeSessionTarget {
+    /// 通知 `RuntimePathMonitor` 复位复探退避并启用切网快速直连复探。
+    fn notify_network_changed(&self);
+    /// 立即向当前活跃链路发送一次快检心跳探针。
+    fn send_probe_now(&self);
+}
+
+impl NetworkChangeSessionTarget for rc_ui::session_bridge::SessionHandle {
+    fn notify_network_changed(&self) {
+        rc_ui::session_bridge::SessionHandle::notify_network_changed(self);
+    }
+
+    fn send_probe_now(&self) {
+        self.send(rc_ui::session_bridge::SessionCommand::ProbeNow);
+    }
+}
+
+use rc_ui::network_monitor::should_trigger_network_reconnect;
+
+/// 响应系统网络/网卡/VPN 路由切换时，对当前未处于断开中的活动会话同步执行：
+/// 1) 仅在 `has_connectivity == true` 时调用 `notify_network_changed()`（重置 `RuntimePathMonitor`
+///    退避并触发切网快速直连复探；断网态跳过，避免对着无网路由调度无效 P2P 复探）；
+/// 2) 无论是否有网均发送 `SessionCommand::ProbeNow`（立即触发当前链路快检探针，加速断网死链感知）。
+pub(crate) fn notify_active_session_network_changed<H: NetworkChangeSessionTarget>(
+    session_slot: &std::sync::Mutex<Option<state::ActiveSession<H>>>,
+    has_connectivity: bool,
+) -> bool {
+    let slot = session_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) {
+        if has_connectivity {
+            active.handle.notify_network_changed();
+        }
+        active.handle.send_probe_now();
+        true
+    } else {
+        false
+    }
+}
+
+/// 使用显式单调时钟与可注入信令重连回调处理本机网络/网卡/VPN 路由切换事件（供生产入口与确定性单测复用）：
+/// - 独立模式始终清空并刷新局域网节点表（`lan.clear_and_refresh()`），及时丢弃旧网段地址；
+/// - 全模式通知未断开的活动会话：有网时触发 `notify_network_changed() + ProbeNow`，
+///   断网时仅触发 `ProbeNow` 加速死链检测；
+/// - 仅当 `should_trigger_network_reconnect` 放行时（有网且满足 3 秒冷却，或 `offline -> online`
+///   即时恢复）才在独立模式触发信令快重连并在全模式唤醒自动重连退避任务。
+///
+/// 返回本次事件是否触发了信令快重连 / 自动重连唤醒。
+pub(crate) fn handle_network_route_changed_with<F>(
+    st: &AppState,
+    ev: &NetworkChangeEvent,
+    now: Instant,
+    trigger_signal_reconnect: F,
+) -> bool
+where
+    F: FnOnce(&str),
+{
+    if !st.is_service_proxy() {
+        if let Some(lan) = st.lan.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            lan.clear_and_refresh();
+        }
+    }
+    let _ = notify_active_session_network_changed(&st.session, ev.has_connectivity);
+
+    let should_reconnect = {
+        let mut last = st
+            .network_reconnect_last_trigger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        should_trigger_network_reconnect(ev, &mut last, now)
+    };
+    if !should_reconnect {
+        return false;
+    }
+
+    if !st.is_service_proxy() {
+        trigger_signal_reconnect("network_route_changed");
+    }
+    st.wake_auto_reconnect();
+    true
+}
+
+/// 处理本机网络/网卡/VPN 路由切换事件（使用当前单调时钟 `Instant::now()`）。
+pub(crate) fn handle_network_route_changed(st: &AppState, ev: &NetworkChangeEvent) {
+    let _ = handle_network_route_changed_with(st, ev, Instant::now(), |reason| {
+        let sig = st
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .signal_client
+            .as_ref()
+            .cloned();
+        if let Some(client) = sig {
+            client.trigger_reconnect(reason);
+        }
+    });
 }
 
 /// IPC 命令：立即重试连接（若处于自动重连退避期则立刻唤醒；否则直接复用上次连接参数立即重连）。

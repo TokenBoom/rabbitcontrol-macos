@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.25`（workspace `0.2.25`；同步 `core v0.2.27` 无线 120fps 掉帧/假丢包/RTT 尖峰雪崩 5 项根因修复，`rc-decode-vt` 固定至 `apple-media v0.2.24`；保留 `v0.2.24` 设置内 1 秒双端帧级对账调试日志开关与全部 `v0.2.23` 输入/编码/采集/前端修复） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.27`（`CORE_ABI_VERSION = 2`；根治双端 1 秒对账日志实锤的 5 项无线 120fps 根因：`RealtimeCc` `512 KiB` 初始窗 + 无排队 `200×MTU` 底限与 `app_limited` `bytes/8` 恢复、`CwndCapTracker` 抗单拍 RTT 尖峰 + 路径迁移重置 + 按速率缩放 `48–128 KiB` `quinn` 背压水位、`Pacer` IDR 禁用微突发合批、FEC `0.20%/0.05%` 滞回 + `<1%` 轻冗余 + 按子块即时交织、`FrameAssembler` `20ms/30ms` 乱序宽限 + `>=90fps` `3/4(6)` 对齐与 `update_stream_fps`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
-| `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.24` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.27`，识别 `kVTDecodeInfo_FrameDropped`、IDR 瞬态重建、250ms 解码看门狗重建与异步超时绝不跳过恢复 IDR/末帧） |
+| `rabbitcontrol-macos` | Tag `v0.2.26`（workspace `0.2.26`；同步 `core v0.2.28` Route C P2P 全栈能力与 `apple-media v0.2.25`，新增 GUI 与 `rc-host-agent` 共用的切网 3s 去抖/断网跳过重连/离线恢复即时放行机制、`NetworkMonitorHandle -> SessionHandle::notify_network_changed()` 快速复探接线及 HUD `TCP P2P` 直连徽标） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.28`（`CORE_ABI_VERSION = 2`；Route C P2P 全栈落地：Tier 2b 私有 TCP 同时打开直连 + 强制 ECC TLS 1.3 mTLS、4 级 `net_iface` 过滤与双轨 TUN/VPN 物理出口旁路、`PunchRateBudget` 防风暴硬上限、`SwitchableTransport` 后台异步回收器 + `CapState::Pending` 排队与黑洞降级双发 `SwitchPrepare`、`RuntimePathMonitor` 5 分钟 3 次切网滑窗限流、Host 复探并发门控与 `RelayBitrateController` 恢复、20 项 `P2pFailCause` 结构化调试日志） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-server` | Tag `v0.1.13`（`1d94dbb`） | 独立服务端（复用 `:21116/tcp` TLS `TcpProbe`、双边 `tcp_punch_offer`/`tcp_punch_coord` + `nonce` 隔离 + `Error.session_id` + Dekker TOCTOU 闭环 + O(1) `PendingTcpPunchStore`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.25` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.28`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -121,18 +121,21 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
 
 ## 四、网络路由、断网自愈、代理与 Wake-on-LAN
 
-1. **三层路由、P2P v2.1 与双端 `Relay-first` 无损热切（含 #4 握手修复 & `v0.2.6` / `core v0.2.7` 单向内网与跨进程租约修复）**
-   - 路由优先级：**静默局域网发现（UDP LAN，全网卡 IPv4 扫描）→ P2P v2.1 UDP 打洞（全网卡 IPv4 + 全球单播 IPv6 Happy Eyeballs）→ 强制 TLS 1.3 mTLS TCP 中继（`:21117`）**；局域网设备仅在连接路由决策时静默使用，**默认不在设备列表暴露**；
+1. **四层路由（Route C）、P2P v2.1 / Tier 2b TCP P2P 与双端 `Relay-first` 无损热切（含 #4 握手修复 & 跨进程租约）**
+   - 路由优先级：**静默局域网发现（UDP LAN，全网卡 IPv4 扫描）→ P2P v2.1 UDP 打洞（全网卡 IPv4 + 全球单播 IPv6 Happy Eyeballs）→ Tier 2b TCP Simultaneous Open P2P（强制 ECC TLS 1.3 mTLS）→ 强制 TLS 1.3 mTLS TCP 中继（`:21117`）**；局域网设备仅在连接路由决策时静默使用，**默认不在设备列表暴露**；
+   - **Tier 2b TCP Simultaneous Open P2P（强制 ECC TLS 1.3 mTLS）**：当本端/对端 UDP 被防火墙阻断（`UdpBlocked`）或 UDP 打洞未命中时，自动经 `:21116` TLS 信令完成 `TcpProbe` 外网端口探测与 `tcp_punch_offer` / `tcp_punch_coord` 协调，执行 `SO_REUSEADDR`/`SO_REUSEPORT` TCP 同时打开与 48 字节 `RCPT` HMAC-SHA256 预握手（Client 单边胜出仲裁，唯一胜出套接字经 `E2eeRelayTransport::from_direct_tcp_stream` 升级为强制 ECC TLS 1.3 双向 mTLS 直连，证书校验失败严禁静默降级）；运行期支持 `Relay -> TCP P2P` 升迁、`TCP P2P -> UDP P2P` 慢周期升迁复探（`180s -> 360s -> 600s`）及异常时向 Relay 无损降级；
+   - **4 级 `net_iface` 网卡过滤与双轨 TUN/VPN 旁路**：对本机网卡执行 4 级分类过滤（排除虚拟/容器/回环/隧道杂项接口，优先真实物理出口），并在检测到活跃 VPN/TUN 虚拟接口劫持默认路由时自动启用双轨旁路（Track A 默认路由 + Track B 通过 macOS `ifconfig -v` 解析底层物理网卡并以 `IP_BOUND_IF` 绑定物理出口并发探测与打洞，消除 TUN 劫持造成的 P2P 假黑洞）；
+   - **防风暴硬预算（`PunchRateBudget`）与 `should_punch` 退避收敛**：严格约束打洞发包上限——标准 UDP 打洞 `<= 600 pkts` / `<= 48` 辅助 socket / `<= 180 pps`，运行期轻量复探 `<= 30 pps` / `<= 80 pkts`，TCP P2P 出向 `SYN <= 12`；配合 `should_punch` 按 NAT 组合与连续失败次数执行指数退避，防止在双对称/受限网络中反复风暴探测；
    - **100% 纯私有 STUN 4 样本 NAT 画像与自愈（零第三方公共 STUN）**：仅使用自有 `rc-server` 的 `RCSP`/`RCSA` 双端口（含可选第二公网 IP `udp_probe_alt_ip_addr`）4 样本探测（探测退避放宽至 `[250, 450, 700]ms` / `500ms` / `[250, 450]ms`），精准细分 `Public` / `ConeVerified` / `ConeUnverified` / `AdmSeq` / `AdmRandom` / `ApdmSeq` / `ApdmRandom` / `UdpBlocked`，并通过信令透传扩展 `nat_type` 与 `nat_port_range`；收到任意合法 `RCSA` 响应立即清除 `UdpBlocked` 降级 `ConeUnverified` 并触发异步全量重探自愈；
-   - **`RCP2 v2` 双向能力协商、单向内网成对更新与跨出口兜底**：`Register` 上报 `rcp2_v2: true`，服务端仅在双端均支持时下发 `PunchCoord.punch_secret`（48 字节 `RCP2 v2` HMAC-SHA256 报文，恒定时间验签 + 1.0x 等长 Ack 防放大），旧端或混连平滑回退 `RCP2 v1` 29 字节；`p2p.rs` 收到来自新源端口的合法打洞请求时**成对更新 `(confirmed_peer, peer_sender_nonce)`** 并按 `SocketAddr` 粒度限频，避免单向内网/对称出口错配；`filter_cross_site_lan_addrs` 在跨公网出口场景保留最多 `4` 条低优先级合法私网 LAN 地址兜底，并由 `format_punch_timeout_error` 输出详尽超时诊断；配合 `start_after_ms`（快侧 `0..=500ms`）与超时梯度（`P2pOnly = 8s`、`Auto = 2.4s`）按 6 类 NAT 组合执行策略矩阵（`96` 辅助 socket 硬上限 + `EMFILE`/`ENFILE` 守卫）；
+   - **`RCP2 v2` 双向能力协商、单向内网成对更新与跨出口兜底**：`Register` 上报 `rcp2_v2: true`，服务端仅在双端均支持时下发 `PunchCoord.punch_secret`（48 字节 `RCP2 v2` HMAC-SHA256 报文，恒定时间验签 + 1.0x 等长 Ack 防放大），旧端或混连平滑回退 `RCP2 v1` 29 字节；`p2p.rs` 收到来自新源端口的合法打洞请求时**成对更新 `(confirmed_peer, peer_sender_nonce)`** 并按 `SocketAddr` 粒度限频，避免单向内网/对称出口错配；`filter_cross_site_lan_addrs` 在跨公网出口场景保留最多 `4` 条低优先级合法私网 LAN 地址兜底，并由 `format_punch_timeout_error` 输出详尽超时诊断；配合 `start_after_ms`（快侧 `0..=500ms`）与超时梯度（`P2pOnly = 8s`、`Auto = 2.4s`）按 6 类 NAT 组合执行策略矩阵（受 `PunchRateBudget` 与 `EMFILE`/`ENFILE` 守卫约束）；
    - **跨进程 P2P UDP 端口租约（`rc-ui` ↔ `rc-host-agent`）**：系统后台服务代理模式下，`rc-ui` GUI 主进程通过 `ExternalUdpPortHoldHook` 经 `agent.sock` 调用 `AcquireP2pUdpPort`（`30s` TTL、`10s` `Condvar` 后台续期、`Drop` 时 `500ms` 超时 `ReleaseP2pUdpPort`）暂停并复用 `rc-host-agent` 持有的 `UdpProbeSlot` 本地 UDP 端口（`MAX_EXTERNAL_P2P_PORT_LEASES = 16`，异常失联由 `pump_events` 到期自动清理恢复）；
-   - **双端 `Relay-first 400ms` + `SwitchableTransport` 无损热切**：`Auto` 模式下首包 `relay_fallback_after_ms`（默认 `400ms`）后并行拨号 `:21117` mTLS 中继秒通保底，P2P 直连就绪或运行期 60s `Relay -> P2P` 复探成功后通过 `SwitchableTransport` 无损平滑热切至直连（`rc-host-agent` 与独立模式主进程均通过 `UiHostConfig` / `HostHandle::set_signal_client` / `UiSessionConfig` 实时同步 `signal_client` 与 `target_device_id` 支撑运行期刷新打洞与按需 `request_relay`）；
+   - **双端 `Relay-first 400ms` + `SwitchableTransport` 无损热切**：`Auto` 模式下首包 `relay_fallback_after_ms`（默认 `400ms`）后并行拨号 `:21117` mTLS 中继秒通保底，UDP P2P 或 Tier 2b TCP P2P 直连就绪及运行期复探成功后通过 `SwitchableTransport` 无损平滑热切至直连（`rc-host-agent` 与独立模式主进程均通过 `UiHostConfig` / `HostHandle::set_signal_client` / `UiSessionConfig` 实时同步 `signal_client` 与 `target_device_id` 支撑运行期刷新打洞与按需 `request_relay`）；
    - **#4 握手稳定性**：解耦 QUIC Accept 短分片与 TLS 握手超时，`Welcome` 收到前遇到底层超时/断连自动回退下一级链路；**严守红线**：一旦对方拒绝 mTLS/鉴权、处于 `AuthChallenge` 审批等待期或模式为 `P2pOnly`，绝不误降级。
 2. **三档持久化「连接模式」（热切换不断流恢复）**
    - `AppPrefs.connection_mode`（`Auto` 自动 / `P2pOnly` 仅 P2P / `TcpRelay` TCP 中继），持久化在 `prefs.json`；
    - 在 S1 会话窗口内、重连浮层与失败页面均可点击分段切换（`set_session_connection_mode`），切换后等待旧连接发完 `Bye` 即立刻按新模式重建（`TcpRelay` 走专用 `RelayAlloc → RelayReady`；`P2pOnly` 禁止回退中继）。
 3. **断网/切网快检与全路径自动重连**
-   - `network_monitor`（系统网络路由/网卡变更监听，切网 1–2s 内刷新信令、清空重探 LAN、续刷 UPnP，并立刻触发活跃会话探针与重连 500ms 快试）；
+   - `network_monitor.rs`（系统网络路由/网卡/VPN 变更监听，切网 1–2s 内刷新信令、清空重探 LAN、续刷 UPnP，并经 `handle_network_route_changed` 对未断开的活动会话同步调用 **`SessionHandle::notify_network_changed()`**（无锁原子复位 `RuntimePathMonitor` 连续失败退避并触发切网快速直连复探）与 **`SessionCommand::ProbeNow`**，同时唤醒自动重连 500ms 快试）；
    - `ClientSession` 6s / `HostSession` 8s 双向活性看门狗、QUIC `10s` 空闲超时、Relay `10s/3s` 保活、信令 `10s/25s` 心跳；
    - 被控端支持同对端/失活会话入站即时抢占（消灭占线黑屏）；
    - 控制端 `AutoReconnectTask` 支持 8 次指数退避重连 + `trigger_reconnect_now` / `reconnect_last_session` 手动秒重试；**S1 会话窗口遇到错误时常驻展示失败原因与「重新连接 / 关闭窗口」，绝不自动关闭弹窗**。
@@ -182,7 +185,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
    - **控制中心声音与安全项**：「播放远端声音」开关、「被控端静音运行」开关（`set_session_host_mute`，避免远程办公室外放泄露声音）及「远程结束后恢复被控端声音设置」；
    - **双向剪贴板同步**：支持文本实时同步及菜单栏一键启停开关。
 6. **实时网络状态 HUD 与安全盾悬浮窗**
-   - 实时展示传输通道（`UDP LAN` / `UDP P2P` / `Relay`）、实时 FPS、实时码率、RTT、帧耗时、丢包率与当前分辨率档位，可由「更多 → 显示网络状态」切换；`HudSnapshot` 携带 `display_width` / `display_height` / `display_hidpi` 及统一计算好的 `resolution_label`（`format_hud_resolution_label`），配合前端 `session.js::formatHudResolution` 在 HiDPI 逻辑与物理流不一致时准确呈现双分辨率（如 `1512×982 HiDPI (3024x1964)` / `1728×1117 HiDPI (3108x2010)`），物理与逻辑一致或关闭 HiDPI 时精简显示实际流尺寸；
+   - 实时展示传输通道（`UDP LAN` / `UDP P2P` / `TCP P2P` / `TCP Relay`，安全盾徽标将 `TCP P2P` / `UDP P2P` / `UDP LAN` 标识为直连路径，`TCP Relay` 展示为 `mTLS Relay`）、实时 FPS、实时码率、RTT、帧耗时、丢包率与当前分辨率档位，可由「更多 → 显示网络状态」切换；`HudSnapshot` 携带 `display_width` / `display_height` / `display_hidpi` 及统一计算好的 `resolution_label`（`format_hud_resolution_label`），配合前端 `session.js::formatHudResolution` 在 HiDPI 逻辑与物理流不一致时准确呈现双分辨率（如 `1512×982 HiDPI (3024x1964)` / `1728×1117 HiDPI (3108x2010)`），物理与逻辑一致或关闭 HiDPI 时精简显示实际流尺寸；
    - 安全盾按钮弹出：当前加密状态（`mTLS` 是否激活与对端证书 SHA-256 指纹）、防窥状态、静音与自动锁屏状态摘要。
 
 ---
@@ -280,7 +283,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
 | **常规** | 允许通过远程开机启动（WoL） | `AppPrefs.allow_wol`（实时开关主网卡 MAC 采集与上报） |
 | **常规** | 系统级后台被控服务（安装 / 卸载 / 状态 / FileVault 说明） | `launchd` Daemon/Agent + 整体退出 `quit_app_completely` |
 | **常规** | 移动设备传输文件存储路径（修改路径 / 打开文件夹） | `AppPrefs.file_transfer_dir`（热同步至主机引擎，含防穿越校验） |
-| **常规** | 诊断与日志：调试日志输出（`#opt-debug-log`）与打开日志目录（`#btn-open-debug-log-dir`） | `AppPrefs.debug_log_enabled`（默认关闭，零热路径开销；支持 `RC_DEBUG_LOG=1` 覆写），热同步 `rc-ui` 与后台 `rc-host-agent`（经 `ReloadPrefs`）；开启后由后台独立线程按 1 秒 UTC 墙钟对齐写入 `config_dir/logs/debug-host.log` 与 `debug-client.log`（16 MiB 自动轮转），覆盖采集→编码→Pacer/QUIC→重组/FEC→解码→Metal 呈现全链路单帧守恒对账与 BWE 码率事件；经 `open_debug_log_dir` 一键在 Finder 打开日志目录 |
+| **常规** | 诊断与日志：调试日志输出（`#opt-debug-log`）与打开日志目录（`#btn-open-debug-log-dir`） | `AppPrefs.debug_log_enabled`（默认关闭，零热路径开销；支持 `RC_DEBUG_LOG=1` 覆写），热同步 `rc-ui` 与后台 `rc-host-agent`（经 `ReloadPrefs`）；开启后由后台独立线程按 1 秒 UTC 墙钟对齐写入 `config_dir/logs/debug-host.log` 与 `debug-client.log`（16 MiB 自动轮转），覆盖采集→编码→Pacer/QUIC→重组/FEC→解码→Metal 呈现全链路单帧守恒对账、BWE 码率事件，以及统一接入的 **P2P 建连/打洞/升迁/回退结构化根因调试日志**（`P2pFailCause` 分类、候选路径与 `PunchRateBudget` 遥测）；经 `open_debug_log_dir` 一键在 Finder 打开日志目录 |
 | **安全** | 默认开启加密连接 (mTLS) | `AppPrefs.encrypt_by_default` |
 | **安全** | 被远程协助时允许文件互传 | `AppPrefs.allow_assist_file_transfer`（热同步运行中的主进程与后台 Agent） |
 | **安全** | 本机 mTLS 设备证书（状态与有效期 / 立即续签） | `CertManager` + REST CSR 签发 |
@@ -303,7 +306,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
 | **启动门禁 / 账号 / ECC PKI / `OwnerTicket`** | ✅ 已落地 | ✅ 全量对齐 | ✅ 全量对齐（Keychain） | ✅ 全量对齐（Keystore） |
 | **客户端本地锁屏** | ✅ 已落地 | ✅ 全量对齐 | 🟡 生物识别/PIN 锁（推荐） | 🟡 生物识别/PIN 锁（推荐） |
 | **P1 我的设备 / P2 协助 / P3 全部设备** | ✅ 已落地 | ✅ 全量对齐 | ✅ 全量对齐（侧栏过滤/P3 只读/默认 `allow_remote_control=false`） | ✅ 全量对齐（P1 仅受控端、`allow_remote_control=true` 可从桌面端 P1/P3 进入控制、默认 `false`） |
-| **三层路由 + P2P v2.1 + `Relay-first 400ms` 热切 + 自动重连** | ✅ 已落地（纯私有 4 样本 STUN / `RCP2 v2` / `SwitchableTransport`） | ✅ 全量对齐 | ✅ 全量对齐（前后台切网刷新 + 重连面板） | ✅ 全量对齐（ConnectivityManager 切网监听 + 重连面板） |
+| **四层路由（Route C）+ P2P v2.1 / Tier 2b TCP P2P + `Relay-first 400ms` 热切 + 自动重连** | ✅ 已落地（纯私有 4 样本 STUN / `RCP2 v2` / Tier 2b TCP 同时打开+强制 mTLS / 4 级 `net_iface` + `IP_BOUND_IF` 双轨 TUN 旁路 / `PunchRateBudget` / `network_monitor -> notify_network_changed()` / `SwitchableTransport`） | ✅ 全量对齐 | ✅ 全量对齐（前后台切网刷新 + 重连面板） | ✅ 全量对齐（ConnectivityManager 切网监听 + 重连面板） |
 | **PCP v2 / UPnP IGD / NAT-PMP + 出站代理（#5）** | ✅ 已落地 | ✅ 系统等价实现（WinHTTP 系统代理 + 手动 SOCKS5/HTTP） | ✅ `rc_proxy_set_config_json` 接入（#3 跟进中） | ✅ JNI 代理 + UPnP 开关（`android#1` 后已可接） |
 | **Wake-on-LAN 远程开机（#7）** | ✅ 已落地 | ✅ 系统等价实现（主网卡 MAC 上报 + 离线按钮） | ✅ 主控发 WOL（#3 跟进中） | ✅ 主控发 WOL + 可选本地 MAC 上报 |
 | **硬件零拷贝管线 + 非对称 AV1/HEVC/H.264** | ✅ SCK + VT + Metal（M3+ AV1 硬解） | ✅ DXGI + NVENC/QSV/AMF（可接入 AV1 硬编/硬解）+ D3D11 | ✅ Metal + VT（A17 Pro+ AV1 硬解，`apple-media v0.2.0`） | ✅ MediaCodec AV1/HEVC/H.264 硬解 + ANativeWindow |

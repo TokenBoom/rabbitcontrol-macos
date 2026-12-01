@@ -192,8 +192,21 @@
   function formatTransportBadge(raw) {
     var text = String(raw || '').trim();
     if (!text) return 'UDP LAN';
-    if (text === 'TCP Relay' || text === 'Relay') return 'mTLS Relay';
+    var lower = text.toLowerCase();
+    if (text === 'TCP Relay' || text === 'Relay' || lower === 'tcp_relay' || lower === 'mtls relay') {
+      return 'mTLS Relay';
+    }
+    if (lower === 'tcp p2p' || lower === 'tcp_p2p' || lower === 'tcp-p2p') {
+      return 'TCP P2P';
+    }
+    if (lower === 'udp p2p' || lower === 'udp_p2p' || lower === 'udp-p2p') {
+      return 'UDP P2P';
+    }
     return text;
+  }
+
+  function isDirectTransport(raw) {
+    return formatTransportBadge(raw) !== 'mTLS Relay';
   }
 
   function formatFingerprintAbbr(fp) {
@@ -610,6 +623,7 @@
   ns.normalizeConnectionMode = normalizeConnectionMode;
   ns.formatConnectionModeLabel = formatConnectionModeLabel;
   ns.formatTransportBadge = formatTransportBadge;
+  ns.isDirectTransport = isDirectTransport;
   ns.formatFingerprintAbbr = formatFingerprintAbbr;
   ns.formatHudBitrate = formatHudBitrate;
   ns.normalizeCodec = normalizeCodec;

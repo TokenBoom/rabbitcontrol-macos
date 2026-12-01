@@ -74,6 +74,33 @@ pub struct NetworkChangeEvent {
     pub fingerprint: Vec<String>,
 }
 
+/// 切网路由抖动时的信令快重连 / 自动重连唤醒合并冷却窗口（3 秒）。
+pub const NETWORK_RECONNECT_COOLDOWN: Duration = Duration::from_secs(3);
+
+/// 判断本次本机网络路由变更事件是否应触发信令快重连与自动重连退避唤醒：
+/// - `online -> offline`（`!ev.has_connectivity`）：绝不触发，避免对着无网路由空耗重试与重置退避；
+/// - `offline -> online`（`!ev.had_connectivity && ev.has_connectivity`）：视为真实恢复联网，
+///   可绕过冷却窗立即放行并刷新 `last_trigger`，保证恢复联网首轮零等待；
+/// - `online -> online`（网卡/IP/VPN 切换）：在 [`NETWORK_RECONNECT_COOLDOWN`]（3 秒）内合并去抖，
+///   超过冷却窗口或首次触发时放行并更新 `last_trigger`。
+pub fn should_trigger_network_reconnect(
+    ev: &NetworkChangeEvent,
+    last_trigger: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !ev.has_connectivity {
+        return false;
+    }
+    if ev.had_connectivity
+        && last_trigger
+            .is_some_and(|prev| now.saturating_duration_since(prev) < NETWORK_RECONNECT_COOLDOWN)
+    {
+        return false;
+    }
+    *last_trigger = Some(now);
+    true
+}
+
 /// 比较前后网络指纹，仅在指纹发生实质变化时产出 [`NetworkChangeEvent`]。
 pub fn diff_fingerprint(
     prev: &NetworkFingerprint,

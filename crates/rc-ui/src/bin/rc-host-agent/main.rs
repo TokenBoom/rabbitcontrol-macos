@@ -190,19 +190,29 @@ fn main() {
         }
     };
 
-    // 启动本机网络路由切换监测器：切网/恢复联网时触发信令快重连并清空刷新局域网节点表。
+    // 启动本机网络路由切换监测器：始终清空刷新旧网段 LAN 表；仅在恢复联网或满足 3s 防抖冷却时触发信令快重连。
     let agent_net = Arc::clone(&agent);
+    let mut last_reconnect_trigger: Option<std::time::Instant> = None;
     let mut net_monitor = NetworkMonitorHandle::spawn(move |ev| {
+        let should_reconnect = rc_ui::network_monitor::should_trigger_network_reconnect(
+            &ev,
+            &mut last_reconnect_trigger,
+            std::time::Instant::now(),
+        );
         eprintln!(
-            "[rc-host-agent] 检测到本机网络变化 (connectivity: {} -> {}, addrs: {:?})，触发信令快重连与局域网刷新",
-            ev.had_connectivity, ev.has_connectivity, ev.fingerprint
+            "[rc-host-agent] 检测到本机网络变化 (connectivity: {} -> {}, addrs: {:?}, reconnect: {})",
+            ev.had_connectivity, ev.has_connectivity, ev.fingerprint, should_reconnect
         );
         let sig_opt = {
             let guard = agent_net.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref lan) = guard.lan {
                 lan.clear_and_refresh();
             }
-            guard.signal.clone()
+            if should_reconnect {
+                guard.signal.clone()
+            } else {
+                None
+            }
         };
         if let Some(sig) = sig_opt {
             sig.trigger_reconnect("network_route_changed");

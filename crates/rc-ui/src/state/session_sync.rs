@@ -176,7 +176,7 @@ pub struct ActiveSessionMeta {
     pub peer_cert_fingerprint: Option<String>,
     /// 握手是否已成功协商。
     pub connected: bool,
-    /// 协商后的传输方式标签（`"UDP LAN"` / `"UDP P2P"` / `"Relay"`）。
+    /// 协商后的传输方式标签（`"UDP LAN"` / `"UDP P2P"` / `"TCP P2P"` / `"TCP Relay"`）。
     pub transport: Option<String>,
     /// 当前会话由被控端下发的工具通道权限状态。
     pub tool_permissions: ToolPermissionsSnapshot,

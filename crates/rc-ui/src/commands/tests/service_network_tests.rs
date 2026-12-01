@@ -18,8 +18,9 @@ use crate::state::{ActiveSessionMeta, AppState};
 use crate::commands::auth::{clear_controlled_panel_ui_with, HOST_CONTROLLERS_CHANGED_EVENT};
 use crate::commands::devices_security::{map_my_device_entry, resolve_device_wol_capable};
 use crate::commands::network_reconnect::{
-    request_device_wol_inner, save_proxy_prefs_to_path, save_upnp_enabled_to_path,
-    SaveProxyPrefsRequest,
+    handle_network_route_changed, handle_network_route_changed_with,
+    notify_active_session_network_changed, request_device_wol_inner, save_proxy_prefs_to_path,
+    save_upnp_enabled_to_path, NetworkChangeSessionTarget, SaveProxyPrefsRequest,
 };
 use crate::commands::server_prefs::sanitize_app_prefs_for_ui;
 use crate::commands::service_lifecycle::{
@@ -28,6 +29,7 @@ use crate::commands::service_lifecycle::{
     UninstallToStandaloneActions, AUXILIARY_WINDOW_LABELS, SESSION_AND_TOOL_LABELS,
 };
 use crate::commands::session::save_last_session_params;
+use rc_ui::network_monitor::{should_trigger_network_reconnect, NETWORK_RECONNECT_COOLDOWN};
 
 #[test]
 fn failed_session_preserves_last_session_params_and_persists_upnp_pref() {
@@ -771,5 +773,254 @@ fn complete_uninstall_to_standalone_clears_proxy_and_controlled_panel_ui() {
             "install_standalone_status_bar",
             "post_auth_ready",
         ]
+    );
+}
+
+#[test]
+fn network_change_wiring_notifies_active_session_and_skips_disconnecting() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::state::ActiveSession;
+    use rc_ui::network_monitor::{NetworkChangeEvent, NetworkFingerprint, NetworkMonitorHandle};
+
+    #[derive(Clone, Default)]
+    struct FakeSessionTarget {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl NetworkChangeSessionTarget for FakeSessionTarget {
+        fn notify_network_changed(&self) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("notify_network_changed");
+        }
+
+        fn send_probe_now(&self) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("probe_now");
+        }
+    }
+
+    // 1) 无活动会话时返回 false，不触发任何调用。
+    let slot: Arc<Mutex<Option<ActiveSession<FakeSessionTarget>>>> = Arc::new(Mutex::new(None));
+    assert!(!notify_active_session_network_changed(&slot, true));
+    assert!(!notify_active_session_network_changed(&slot, false));
+
+    // 2) 接入 NetworkMonitorHandle：有网路由变化时自动调用 notify_network_changed + ProbeNow。
+    let target = FakeSessionTarget::default();
+    let events = Arc::clone(&target.events);
+    *slot.lock().unwrap() = Some(ActiveSession::new(1, target, false));
+
+    let sample_step = Arc::new(AtomicUsize::new(0));
+    let sample_step_bg = Arc::clone(&sample_step);
+    let slot_cb = Arc::clone(&slot);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut monitor = NetworkMonitorHandle::spawn_with_sampler(
+        Duration::from_millis(5),
+        move || {
+            let n = sample_step_bg.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                NetworkFingerprint::from_addrs(["192.168.1.10"])
+            } else {
+                // 模拟切网 / VPN 路由切换导致本机地址指纹变更。
+                NetworkFingerprint::from_addrs(["10.88.0.2"])
+            }
+        },
+        move |ev| {
+            let hit = notify_active_session_network_changed(&slot_cb, ev.has_connectivity);
+            let _ = done_tx.send(hit);
+        },
+    );
+
+    let hit = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("NetworkMonitorHandle must fire on route fingerprint change");
+    monitor.stop();
+    assert!(hit, "active non-disconnecting session must be notified");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["notify_network_changed", "probe_now"]
+    );
+
+    // 2.5) 断网事件（has_connectivity = false）仅发送 ProbeNow 加速死链感知，跳过 notify_network_changed 避免无效 P2P 复探。
+    events.lock().unwrap().clear();
+    assert!(notify_active_session_network_changed(&slot, false));
+    assert_eq!(*events.lock().unwrap(), vec!["probe_now"]);
+
+    // 3) 正在断开的会话（disconnecting = true）不得再触发切网复探或探针。
+    events.lock().unwrap().clear();
+    slot.lock().unwrap().as_mut().unwrap().disconnecting = true;
+    assert!(!notify_active_session_network_changed(&slot, true));
+    assert!(!notify_active_session_network_changed(&slot, false));
+    assert!(events.lock().unwrap().is_empty());
+
+    // 4) handle_network_route_changed 在独立与代理模式下对 offline -> online 均安全唤醒自动重连退避序列。
+    let online_ev = NetworkChangeEvent {
+        had_connectivity: false,
+        has_connectivity: true,
+        fingerprint: vec!["10.88.0.2".to_string()],
+    };
+    let state = AppState::new_for_test();
+    let before_seq = *state.auto_reconnect_wake.0.lock().unwrap();
+    handle_network_route_changed(&state, &online_ev);
+    let after_seq = *state.auto_reconnect_wake.0.lock().unwrap();
+    assert_eq!(after_seq, before_seq.wrapping_add(1));
+
+    state.set_service_proxy(true);
+    handle_network_route_changed(&state, &online_ev);
+    let after_proxy_seq = *state.auto_reconnect_wake.0.lock().unwrap();
+    assert_eq!(after_proxy_seq, after_seq.wrapping_add(1));
+}
+
+#[test]
+fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recovery() {
+    use rc_ui::network_monitor::NetworkChangeEvent;
+
+    let online_to_offline = NetworkChangeEvent {
+        had_connectivity: true,
+        has_connectivity: false,
+        fingerprint: Vec::new(),
+    };
+    let online_to_online = NetworkChangeEvent {
+        had_connectivity: true,
+        has_connectivity: true,
+        fingerprint: vec!["10.8.0.2".to_string()],
+    };
+    let offline_to_online = NetworkChangeEvent {
+        had_connectivity: false,
+        has_connectivity: true,
+        fingerprint: vec!["192.168.1.50".to_string()],
+    };
+
+    let t0 = Instant::now();
+
+    // 1) 纯决策函数：online -> offline 不触发且不污染 last_trigger。
+    let mut last_trigger = None;
+    assert!(!should_trigger_network_reconnect(
+        &online_to_offline,
+        &mut last_trigger,
+        t0,
+    ));
+    assert!(last_trigger.is_none());
+
+    // 2) 独立模式完整路径：online -> offline 不调用 trigger_reconnect 也不唤醒 auto_reconnect。
+    let state = AppState::new_for_test();
+    let mut signal_reasons: Vec<String> = Vec::new();
+    let seq0 = *state.auto_reconnect_wake.0.lock().unwrap();
+
+    let triggered_offline =
+        handle_network_route_changed_with(&state, &online_to_offline, t0, |reason| {
+            signal_reasons.push(reason.to_string());
+        });
+    assert!(!triggered_offline);
+    assert!(signal_reasons.is_empty());
+    assert_eq!(*state.auto_reconnect_wake.0.lock().unwrap(), seq0);
+
+    // 3) 首次 online -> online 路由切换放行。
+    let t1 = t0 + Duration::from_millis(500);
+    let triggered_first =
+        handle_network_route_changed_with(&state, &online_to_online, t1, |reason| {
+            signal_reasons.push(reason.to_string());
+        });
+    assert!(triggered_first);
+    assert_eq!(signal_reasons, vec!["network_route_changed"]);
+    assert_eq!(
+        *state.auto_reconnect_wake.0.lock().unwrap(),
+        seq0.wrapping_add(1)
+    );
+
+    // 4) 3 秒冷却窗口内的连续 online -> online 抖动（1.5s / 2.999s）被合并抑制，避免重置退避与空耗尝试次数。
+    let t_flap_1 = t1 + Duration::from_millis(1_500);
+    let triggered_flap_1 =
+        handle_network_route_changed_with(&state, &online_to_online, t_flap_1, |reason| {
+            signal_reasons.push(reason.to_string());
+        });
+    assert!(!triggered_flap_1);
+
+    let t_flap_2 = t1 + NETWORK_RECONNECT_COOLDOWN - Duration::from_millis(1);
+    let triggered_flap_2 =
+        handle_network_route_changed_with(&state, &online_to_online, t_flap_2, |reason| {
+            signal_reasons.push(reason.to_string());
+        });
+    assert!(!triggered_flap_2);
+    assert_eq!(signal_reasons.len(), 1);
+    assert_eq!(
+        *state.auto_reconnect_wake.0.lock().unwrap(),
+        seq0.wrapping_add(1)
+    );
+
+    // 5) 满 3 秒冷却窗口后，新的 online -> online 路由切换正常放行。
+    let t_after_cooldown = t1 + NETWORK_RECONNECT_COOLDOWN;
+    let triggered_after =
+        handle_network_route_changed_with(&state, &online_to_online, t_after_cooldown, |reason| {
+            signal_reasons.push(reason.to_string());
+        });
+    assert!(triggered_after);
+    assert_eq!(signal_reasons.len(), 2);
+    assert_eq!(
+        *state.auto_reconnect_wake.0.lock().unwrap(),
+        seq0.wrapping_add(2)
+    );
+
+    // 6) 冷却期内先断网（跳过），再真实 offline -> online 恢复（即使距上次触发仅 500ms）应立即放行并刷新冷却起点。
+    let t_drop = t_after_cooldown + Duration::from_millis(200);
+    assert!(!handle_network_route_changed_with(
+        &state,
+        &online_to_offline,
+        t_drop,
+        |reason| signal_reasons.push(reason.to_string()),
+    ));
+    let t_recover = t_after_cooldown + Duration::from_millis(500);
+    let triggered_recover =
+        handle_network_route_changed_with(&state, &offline_to_online, t_recover, |reason| {
+            signal_reasons.push(reason.to_string());
+        });
+    assert!(triggered_recover);
+    assert_eq!(signal_reasons.len(), 3);
+    assert_eq!(
+        *state.auto_reconnect_wake.0.lock().unwrap(),
+        seq0.wrapping_add(3)
+    );
+
+    // 恢复联网后 1.5s 内的 online -> online 抖动仍受新冷却窗保护。
+    let t_post_recover_flap = t_recover + Duration::from_millis(1_500);
+    assert!(!handle_network_route_changed_with(
+        &state,
+        &online_to_online,
+        t_post_recover_flap,
+        |reason| signal_reasons.push(reason.to_string()),
+    ));
+    assert_eq!(signal_reasons.len(), 3);
+    assert_eq!(
+        *state.auto_reconnect_wake.0.lock().unwrap(),
+        seq0.wrapping_add(3)
+    );
+
+    // 7) 代理模式下遵循同样的断网跳过与冷却合并，且绝不调用独立模式信令重连回调。
+    state.set_service_proxy(true);
+    let t_proxy_ok = t_recover + NETWORK_RECONNECT_COOLDOWN;
+    assert!(handle_network_route_changed_with(
+        &state,
+        &online_to_online,
+        t_proxy_ok,
+        |reason| signal_reasons.push(reason.to_string()),
+    ));
+    assert_eq!(signal_reasons.len(), 3);
+    assert_eq!(
+        *state.auto_reconnect_wake.0.lock().unwrap(),
+        seq0.wrapping_add(4)
+    );
+    assert!(!handle_network_route_changed_with(
+        &state,
+        &online_to_online,
+        t_proxy_ok + Duration::from_secs(1),
+        |reason| signal_reasons.push(reason.to_string()),
+    ));
+    assert_eq!(
+        *state.auto_reconnect_wake.0.lock().unwrap(),
+        seq0.wrapping_add(4)
     );
 }

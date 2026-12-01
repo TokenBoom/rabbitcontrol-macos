@@ -569,6 +569,7 @@ const stageEl = reg("session-stage");
 const toastEl = reg("session-toast");
 const hudEl = reg("session-hud");
 for (let i = 0; i < 8; i++) hudEl.appendChild(new MockEl("span"));
+const secTransportModeEl = reg("sec-transport-mode", "span", "sn-sec-link__badge");
 const screenMainResList = reg("screen-main-res-list");
 const screenResList = reg("screen-res-list");
 const screenMoreEl = reg("screen-more-menu", "section", "sn-popover sn-submenu sn-submenu--res sn-submenu--nested");
@@ -630,7 +631,7 @@ for (const fpsVal of ["380", "240", "144"]) {
 }
 
 [
-  winEl, stageEl, toastEl, hudEl,
+  winEl, stageEl, toastEl, hudEl, secTransportModeEl,
   screenMainResList, screenResList, screenMoreEl,
   qualityAdvisoryHintEl, screenAdvisoryHintEl, screenResAdvisoryHintEl,
   qualityEl, fpsMoreEl
@@ -960,6 +961,43 @@ for (const s of sessionScripts) {
     },
   });
   assert.strictEqual(hudEl.children[7].textContent, "1920x1200 · HEVC");
+
+  // 7) Route C TCP P2P / UDP P2P / TCP Relay HUD 与安全盾传输标签渲染校验
+  sessionUpdateCb({
+    kind: "hud",
+    data: {
+      elapsed: "00:00:08",
+      transport: "TCP P2P",
+      fps: 60,
+      bitrate_kbps: 12000,
+      resolution: "1920x1200",
+      display_width: 0,
+      display_height: 0,
+      display_hidpi: false,
+      resolution_label: "1920x1200",
+    },
+  });
+  assert.strictEqual(hudEl.children[1].textContent, "TCP P2P");
+  assert.strictEqual(secTransportModeEl.textContent, "TCP P2P");
+  assert.strictEqual(secTransportModeEl.getAttribute("data-direct"), "true");
+
+  sessionUpdateCb({
+    kind: "hud",
+    data: {
+      elapsed: "00:00:09",
+      transport: "TCP Relay",
+      fps: 60,
+      bitrate_kbps: 8000,
+      resolution: "1920x1200",
+      display_width: 0,
+      display_height: 0,
+      display_hidpi: false,
+      resolution_label: "1920x1200",
+    },
+  });
+  assert.strictEqual(hudEl.children[1].textContent, "TCP Relay");
+  assert.strictEqual(secTransportModeEl.textContent, "mTLS Relay");
+  assert.strictEqual(secTransportModeEl.getAttribute("data-direct"), "false");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
