@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.24`（workspace `0.2.24`；新增「设置 → 常规 → 诊断与日志（调试日志输出）」开关、热同步 `rc-host-agent` 与 `open_debug_log_dir` IPC，`rc-capture-macos`/`rc-render-macos` 接入无锁帧级诊断计数；沿用 `v0.2.23` 全部输入/编码/采集/前端修复；`core` 固定至 `v0.2.26`、`rc-decode-vt` 固定至 `apple-media v0.2.23`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.26`（`CORE_ABI_VERSION = 2`；新增默认关闭零开销的 `debug_log` 1 秒 UTC 墙钟双端帧级对账日志与 `CaptureDiagCounters`/`RenderDiagCounters`/`TransportTxDiag`/`TransportRxDiag`/`HostPipelineDiagSnapshot`/`ControllerDiagSnapshot`；沿用 `v0.2.25` 全部 Pacer/FEC/非对称 QUIC/输入优化） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.25`（workspace `0.2.25`；同步 `core v0.2.27` 无线 120fps 掉帧/假丢包/RTT 尖峰雪崩 5 项根因修复，`rc-decode-vt` 固定至 `apple-media v0.2.24`；保留 `v0.2.24` 设置内 1 秒双端帧级对账调试日志开关与全部 `v0.2.23` 输入/编码/采集/前端修复） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.27`（`CORE_ABI_VERSION = 2`；根治双端 1 秒对账日志实锤的 5 项无线 120fps 根因：`RealtimeCc` `512 KiB` 初始窗 + 无排队 `200×MTU` 底限与 `app_limited` `bytes/8` 恢复、`CwndCapTracker` 抗单拍 RTT 尖峰 + 路径迁移重置 + 按速率缩放 `48–128 KiB` `quinn` 背压水位、`Pacer` IDR 禁用微突发合批、FEC `0.20%/0.05%` 滞回 + `<1%` 轻冗余 + 按子块即时交织、`FrameAssembler` `20ms/30ms` 乱序宽限 + `>=90fps` `3/4(6)` 对齐与 `update_stream_fps`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.23` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.26`，识别 `kVTDecodeInfo_FrameDropped`、IDR 瞬态重建、250ms 解码看门狗重建与异步超时绝不跳过恢复 IDR/末帧） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.24` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.27`，识别 `kVTDecodeInfo_FrameDropped`、IDR 瞬态重建、250ms 解码看门狗重建与异步超时绝不跳过恢复 IDR/末帧） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
