@@ -382,9 +382,42 @@ impl MonotonicVfrPts {
     }
 }
 
+/// Apple Silicon VideoToolbox (`LLRC=false`) 高时钟启动窗帧率提示阶梯。
+///
+/// 真机实测（M1 Pro / macOS 27.2，3K `2816×1824` HEVC & H.264）：
+/// Apple AVE 硬件编码器会在前 `3 × ExpectedFrameRate` 帧保持高时钟档位（单帧 `7.5–7.8 ms`），
+/// 跨过 `3 × ExpectedFrameRate` 后强制降频（60fps 跳变至 `21–36 ms`、120fps 跳变至 `13–14 ms`），
+/// 且码率控制由每帧真实 `PTS` 差值驱动，抬高 `ExpectedFrameRate` 不失真稳态码率（`13.2/14.0M`、
+/// `5.7/6.0M` 完全精准）且能避免首帧 488K 瞬时突发。
+///
+/// 仅在 `!low_latency_rc` 分支按阶梯择优写入（`99_999` 覆盖约 299,997 帧 = 120fps 连续 41.6 分钟），
+/// 若旧系统/芯片拒绝则逐级回退至真实 `params.fps`；`LLRC=true`（1080p60 及以下）维持 `params.fps` 不变。
+pub(crate) const VT_AVE_BOOST_EXPECTED_FPS_LADDER: &[i32] = &[99_999, 50_000, 10_000, 1_000];
+
+/// 提前触发高时钟会话无感刷新的安全帧余量（在 `3 × applied_expected_fps` 降频悬崖前预留 2,000 帧）。
+const VT_AVE_BOOST_REFRESH_MARGIN_FRAMES: u64 = 2_000;
+
+/// 根据实际生效的 `ExpectedFrameRate` 推导长会话刷新阈值帧数（`None` 表示无需刷新）。
+pub(crate) fn boost_refresh_frame_limit(
+    applied_expected_fps: i32,
+    nominal_fps: u32,
+) -> Option<u64> {
+    let nominal_i32 = nominal_fps.clamp(1, i32::MAX as u32) as i32;
+    if applied_expected_fps > nominal_i32 {
+        let cliff_frames = u64::try_from(applied_expected_fps).ok()?.saturating_mul(3);
+        Some(
+            cliff_frames
+                .saturating_sub(VT_AVE_BOOST_REFRESH_MARGIN_FRAMES)
+                .max(1),
+        )
+    } else {
+        None
+    }
+}
+
 /// 计算 1 秒硬峰值码率上限（`1.35× AverageBitRate`，即 `1.35 * bps / 8 = 27 * bps / 160` 字节/秒，最低 `32_768` B/s）。
 ///
-/// 严格低于核心层 Pacer `2.0×` 排空速率，防止编码器瞬时突刺超过 Pacer 发送能力导致队尾积压与重传风暴。
+/// 严格低于核心层 Pacer `3.0×` 排空速率，防止编码器瞬时突刺超过 Pacer 发送能力导致队尾积压与重传风暴。
 pub(crate) fn data_rate_limits_bytes_per_sec(bps: u32) -> i64 {
     ((u64::from(bps).saturating_mul(27)) / 160).max(32_768) as i64
 }
@@ -462,6 +495,8 @@ impl CompressionSession {
             last_bitrate_bps: params.bitrate_bps,
             last_ceiling_bps: params.bitrate_bps,
             last_min_qp: -1,
+            encoded_frames: 0,
+            boost_refresh_frame_limit: None,
             extract_scratch: Vec::new(),
         };
 
@@ -547,11 +582,43 @@ impl CompressionSession {
             // 全帧率/全分辨率 HEVC 一律关闭开放式 GOP（CRA/RASL 重排边界），避免切帧与丢包恢复期出现解码参考跨越。
             let _ = s.try_set_optional_bool(raw::optional_allow_open_gop_key(), false);
         }
-        s.set_number(
-            VtKey::ExpectedFrameRate,
-            CFNumber::new_i32(params.fps as i32),
-            "",
-        )?;
+        let nominal_fps_i32 = params.fps.clamp(1, i32::MAX as u32) as i32;
+        let applied_expected_fps = if !low_latency_rc {
+            let mut chosen = None;
+            for &cand in VT_AVE_BOOST_EXPECTED_FPS_LADDER {
+                if cand <= nominal_fps_i32 {
+                    break;
+                }
+                if let Ok(0) =
+                    s.set_value_status(VtKey::ExpectedFrameRate, &*CFNumber::new_i32(cand))
+                {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            if let Some(cand) = chosen {
+                cand
+            } else {
+                s.set_number(
+                    VtKey::ExpectedFrameRate,
+                    CFNumber::new_i32(nominal_fps_i32),
+                    "",
+                )?;
+                nominal_fps_i32
+            }
+        } else {
+            s.set_number(
+                VtKey::ExpectedFrameRate,
+                CFNumber::new_i32(nominal_fps_i32),
+                "",
+            )?;
+            nominal_fps_i32
+        };
+        s.boost_refresh_frame_limit = if low_latency_rc {
+            None
+        } else {
+            boost_refresh_frame_limit(applied_expected_fps, params.fps)
+        };
         // H.264 统一启用 High Profile（CABAC + 8×8 DCT），相比 Baseline 在同码率下显著提升桌面文本清晰度并降低码率；
         // HEVC 启用 Main AutoLevel。
         let profile_key = if is_hevc {

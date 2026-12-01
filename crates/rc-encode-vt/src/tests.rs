@@ -877,4 +877,31 @@ mod e6_cache_tests {
             "全屏运动（即使 in_flight>0）必须重置低变动累积，不得在下帧立刻衰减"
         );
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ave_boost_refresh_frame_limit_tracks_expected_fps_cliff_margin() {
+        // 阶梯首位 99_999 -> 3 * 99_999 - 2_000 = 297_997 帧（120fps 连续 ~41.4 分钟）
+        assert_eq!(
+            crate::ffi::boost_refresh_frame_limit(99_999, 120),
+            Some(297_997)
+        );
+        assert_eq!(
+            crate::ffi::boost_refresh_frame_limit(99_999, 60),
+            Some(297_997)
+        );
+        // 回退至 1_000 -> 3 * 1_000 - 2_000 = 1_000 帧
+        assert_eq!(
+            crate::ffi::boost_refresh_frame_limit(1_000, 60),
+            Some(1_000)
+        );
+        // 未高于标称帧率（含 LLRC=true 或 fps==0 防御夹紧至 1）-> None（无需刷新）
+        assert_eq!(crate::ffi::boost_refresh_frame_limit(60, 60), None);
+        assert_eq!(crate::ffi::boost_refresh_frame_limit(120, 120), None);
+        assert_eq!(crate::ffi::boost_refresh_frame_limit(1, 0), None);
+        // 阶梯严格降序且全部大于常见刷新率
+        assert!(crate::ffi::VT_AVE_BOOST_EXPECTED_FPS_LADDER
+            .windows(2)
+            .all(|w| w[0] > w[1]));
+    }
 }

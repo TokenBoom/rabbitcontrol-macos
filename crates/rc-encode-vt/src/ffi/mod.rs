@@ -70,9 +70,10 @@ pub(crate) use raw::{
 pub(crate) use raw::{optional_min_allowed_frame_qp_key, optional_spatial_adaptive_qp_level_key};
 #[allow(unused_imports)]
 pub(crate) use session_config::{
-    data_rate_limits_bytes_per_sec, min_allowed_frame_qp_for_ceiling, pipelined_in_flight_limit,
-    use_low_latency_rate_control, vt_keyframe_interval_params, MonotonicVfrPts, SessionParams,
-    VtKeyframeInterval, LLRC_MAX_PIXELS, MAX_PTS_DT_LLRC_US, MIN_PTS_DT_US, PTS_TIMESCALE_US,
+    boost_refresh_frame_limit, data_rate_limits_bytes_per_sec, min_allowed_frame_qp_for_ceiling,
+    pipelined_in_flight_limit, use_low_latency_rate_control, vt_keyframe_interval_params,
+    MonotonicVfrPts, SessionParams, VtKeyframeInterval, LLRC_MAX_PIXELS, MAX_PTS_DT_LLRC_US,
+    MIN_PTS_DT_US, PTS_TIMESCALE_US, VT_AVE_BOOST_EXPECTED_FPS_LADDER,
 };
 
 use raw::{lock, promote_thread_qos_once, CallbackState, Shared, CMTIME_INVALID};
@@ -173,6 +174,10 @@ pub(crate) struct CompressionSession {
     last_ceiling_bps: u32,
     /// 最近一次生效的 `MinAllowedFrameQP` 档位（与 `last_ceiling_bps` 各自独立跟踪，避免某一项被拒绝导致状态错位）。
     last_min_qp: i32,
+    /// 本会话已成功提交给 VT 的累计帧数（用于逼近 `3 × ExpectedFrameRate` 悬崖前在空闲边界无感刷新会话）。
+    encoded_frames: u64,
+    /// 触发长会话高时钟刷新的帧数阈值（`LLRC=true` 或未启用高时钟提示时为 `None`）。
+    boost_refresh_frame_limit: Option<u64>,
     /// 非连续 `CMBlockBuffer` 时的可复用提取暂存区（常规连续缓冲走零拷贝切片）。
     extract_scratch: Vec<u8>,
 }
@@ -206,6 +211,25 @@ impl CompressionSession {
     pub(crate) fn all_slots_orphaned(&mut self) -> bool {
         self.reap_orphaned_callbacks();
         self.tracker.all_slots_orphaned()
+    }
+
+    /// 是否存在尚未回调归还的超时孤儿帧。
+    pub(crate) fn has_orphaned(&self) -> bool {
+        self.tracker.has_orphaned()
+    }
+
+    /// 本会话累计帧数是否已逼近 `3 × ExpectedFrameRate` 高时钟窗口上限，应在空闲边界重建会话刷新窗口。
+    pub(crate) fn needs_boost_refresh(&self) -> bool {
+        self.boost_refresh_frame_limit
+            .is_some_and(|limit| self.encoded_frames >= limit)
+    }
+
+    /// 当长会话刷新重建失败时推迟重试阈值，避免后续每帧重复触发重量级会话创建风暴。
+    pub(crate) fn defer_boost_refresh(&mut self, delta_frames: u64) {
+        if self.boost_refresh_frame_limit.is_some() {
+            self.boost_refresh_frame_limit =
+                Some(self.encoded_frames.saturating_add(delta_frames.max(1)));
+        }
     }
 
     /// 编码一帧：CVPixelBuffer **零拷贝**直通 VT，等待输出最多 `wait`。
@@ -264,6 +288,7 @@ impl CompressionSession {
         #[cfg(test)]
         latency_diag::mark_submitted();
         self.pts_tracker = next_pts_state;
+        self.encoded_frames = self.encoded_frames.saturating_add(1);
 
         // 有界等待输出（E5）。
         let deadline = Instant::now()
@@ -375,6 +400,7 @@ impl CompressionSession {
         #[cfg(test)]
         latency_diag::mark_submitted();
         self.pts_tracker = next_pts_state;
+        self.encoded_frames = self.encoded_frames.saturating_add(1);
         // 已进入硬件编码器的帧不可取消，使用不低于看门狗下限的截止时间，
         // 避免拿短促的编码前调度预算误杀正常慢帧而斩断参考帧链。
         let frame_deadline = pipelined_in_flight_deadline(started, budget_us);

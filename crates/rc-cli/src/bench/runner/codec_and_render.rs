@@ -352,11 +352,8 @@ pub(super) fn run_single_scenario(
         }
     })));
 
-    renderer.set_pacing_fps(if suite == BenchSuite::S1StaticIdle {
-        None
-    } else {
-        Some(fps.max(120))
-    });
+    // 与生产默认保持一致：关闭同步 `AntiBurstPacer` 等待，由异步 1-slot 呈现线程解耦解码与上屏。
+    renderer.set_pacing_fps(None);
 
     // 采集统计容器。
     let mut captured_count = 0u64;
@@ -461,7 +458,7 @@ pub(super) fn run_single_scenario(
             (capture.mailbox_overwrites(), slot_overwrites)
         });
 
-        // 独立解码 + 呈现线程：使用 VtDecoder 2-deep 流水线异步解码，且每帧按 FIFO 全部上屏（不吞帧）。
+        // 独立解码线程：使用 VtDecoder 2-deep 流水线异步解码，交由 `MetalRenderer` 1-slot 异步呈现线程解耦上屏。
         let telemetry_dec = Arc::clone(&telemetry);
         let pending_presents_dec = Arc::clone(&pending_presents);
         let renderer: &mut MetalRenderer = &mut *renderer;

@@ -229,9 +229,9 @@ impl PlatformMediaProvider for MacosMediaProvider {
                 vsync: false,
                 session_start: None,
                 cursor_compositing: true,
+                async_present: true,
             };
-            let mut renderer = rc_render_macos::MetalRenderer::new(mcfg)?;
-            renderer.set_pacing_fps(Some(cfg.fps.max(120)));
+            let renderer = rc_render_macos::MetalRenderer::new(mcfg)?;
             Ok((Box::new(renderer), "metal"))
         }
         #[cfg(not(target_os = "macos"))]
@@ -572,8 +572,9 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
                 vsync: false,
                 session_start: Some(session_start),
                 cursor_compositing: true,
+                async_present: true,
             };
-            let mut metal = match preallocated {
+            let metal = match preallocated {
                 Some(surface) => {
                     let raw = surface.raw_ptr() as *mut std::ffi::c_void;
                     rc_render_macos::MetalRenderer::from_raw_layer(raw, metal_cfg)
@@ -583,7 +584,6 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
                     rc_render_macos::MetalRenderer::new(metal_cfg).map_err(|e| e.to_string())?
                 }
             };
-            metal.set_pacing_fps(Some(120));
             let layer_addr = metal.layer_ptr() as usize;
             Ok(HardwareRendererOutput {
                 renderer: Box::new(metal),

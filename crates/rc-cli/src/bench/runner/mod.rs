@@ -304,6 +304,7 @@ fn run_all_scenarios(
         layer_ptr as *mut _,
         MetalRendererConfig {
             size: presenter_size,
+            async_present: true,
             ..MetalRendererConfig::default()
         },
     )

@@ -164,8 +164,11 @@ fn cursor_overlay_composites_on_gpu_readback() {
     };
 
     // 1) 不透明光标：矩形内白、外黑。
-    let out = ffi::test_support::render_to_bgra_readback(&r.gpu, &frame_buf, r.cursor_overlay())
-        .expect("回读渲染失败");
+    let out = {
+        let overlay = r.cursor_overlay();
+        ffi::test_support::render_to_bgra_readback(&r.core_guard().gpu, &frame_buf, overlay)
+            .expect("回读渲染失败")
+    };
     assert_eq!(px(&out, 15, 15), (255, 255, 255, 255), "光标中心必须是白色");
     assert_eq!(px(&out, 14, 14), (255, 255, 255, 255), "矩形左上角");
     assert_eq!(
@@ -184,8 +187,11 @@ fn cursor_overlay_composites_on_gpu_readback() {
     // 2) 半透明光标（alpha=128）：SourceOver 混合 → ~50% 灰。
     r.set_cursor_shape(&solid_shape(2, 4, 4, (2, 2), [255, 255, 255, 128]))
         .expect("上传半透明形状");
-    let out = ffi::test_support::render_to_bgra_readback(&r.gpu, &frame_buf, r.cursor_overlay())
-        .expect("回读渲染失败");
+    let out = {
+        let overlay = r.cursor_overlay();
+        ffi::test_support::render_to_bgra_readback(&r.core_guard().gpu, &frame_buf, overlay)
+            .expect("回读渲染失败")
+    };
     let (b, g, rd, a) = px(&out, 15, 15);
     // 128/255 ≈ 0.502 → 255 * 0.502 ≈ 128。
     assert!(
@@ -199,8 +205,11 @@ fn cursor_overlay_composites_on_gpu_readback() {
     r.set_cursor_shape(&solid_shape(3, 4, 4, (2, 2), [255, 255, 255, 255]))
         .expect("上传裁剪测试形状");
     r.set_cursor((0, 0), true);
-    let out = ffi::test_support::render_to_bgra_readback(&r.gpu, &frame_buf, r.cursor_overlay())
-        .expect("回读渲染失败");
+    let out = {
+        let overlay = r.cursor_overlay();
+        ffi::test_support::render_to_bgra_readback(&r.core_guard().gpu, &frame_buf, overlay)
+            .expect("回读渲染失败")
+    };
     assert_eq!(
         px(&out, 0, 0),
         (255, 255, 255, 255),
@@ -250,7 +259,7 @@ fn offscreen_present_bgra_smoke_timestamp_after_call() {
     // D2：初始 vsync 关，layer 真值也是关。
     assert!(!r.vsync());
     assert!(
-        !r.gpu.display_sync_enabled(),
+        !r.core_guard().gpu.display_sync_enabled(),
         "layer.displaySyncEnabled 初始必须为 false"
     );
 
@@ -289,7 +298,7 @@ fn offscreen_present_nv12_and_resize_physical_pixels() {
     r.resize((1280, 720)).expect("合法 resize");
     assert_eq!(r.size(), (1280, 720));
     assert_eq!(
-        r.gpu.drawable_size(),
+        r.core_guard().gpu.drawable_size(),
         (1280, 720),
         "drawableSize 必须等于物理像素"
     );
@@ -297,9 +306,9 @@ fn offscreen_present_nv12_and_resize_physical_pixels() {
     // vsync 开关落到 layer 真值（D2 语义可翻转，仅诊断/对比测试才打开）。
     r.set_vsync(true);
     assert!(r.vsync());
-    assert!(r.gpu.display_sync_enabled());
+    assert!(r.core_guard().gpu.display_sync_enabled());
     r.set_vsync(false);
-    assert!(!r.gpu.display_sync_enabled());
+    assert!(!r.core_guard().gpu.display_sync_enabled());
 }
 
 /// D1 错误路径：CPU 帧被明确拒绝（不偷偷走 CPU 上传），状态不变。
@@ -363,7 +372,10 @@ fn present_with_vsync_off_under_2ms() {
         ..MetalRendererConfig::default()
     })
     .expect("需要可用的 Metal 设备");
-    assert!(!r.gpu.display_sync_enabled(), "vsync 必须关（D2）");
+    assert!(
+        !r.core_guard().gpu.display_sync_enabled(),
+        "vsync 必须关（D2）"
+    );
 
     // 真实路径：NV12 1080p（SCK / VideoToolbox 输出格式）零拷贝采样。
     let buf = ffi::test_support::pixel_buffer_nv12(1920, 1080);
@@ -378,18 +390,21 @@ fn present_with_vsync_off_under_2ms() {
 
     // 段 A：present 调用成本（drawable 预取，流水线模式）。
     let ptr = ffi::test_support::as_opaque_ptr(&buf);
-    let mut drawable = r.gpu.next_drawable().expect("预取 drawable");
+    let mut drawable = r.core_guard().gpu.next_drawable().expect("预取 drawable");
     let mut call_ms = Vec::with_capacity(N);
     for _ in 0..N {
         let t0 = Instant::now();
-        let (src, keep) = r.gpu.wrap_buffer(ptr, (1920, 1080)).expect("wrap 失败");
-        r.gpu
-            .draw_present_commit(&drawable, src, keep, None, false)
-            .expect("present 失败");
+        {
+            let mut core = r.core_guard();
+            let (src, keep) = core.gpu.wrap_buffer(ptr, (1920, 1080)).expect("wrap 失败");
+            core.gpu
+                .draw_present_commit(&drawable, src, keep, None, false)
+                .expect("present 失败");
+        }
         call_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         // 下一帧的 drawable 在计时窗口外预取（nextDrawable 可能等
         // CoreAnimation 回收，不属于 present 调用本身的成本）。
-        drawable = r.gpu.next_drawable().expect("预取 drawable");
+        drawable = r.core_guard().gpu.next_drawable().expect("预取 drawable");
     }
     call_ms.sort_by(|a, b| a.partial_cmp(b).expect("无 NaN"));
     let call_p50 = call_ms[N / 2];
@@ -431,14 +446,17 @@ fn still_overlay_is_lazily_allocated_until_first_tile() {
         ..MetalRendererConfig::default()
     })
     .expect("需要 Metal 设备");
-    assert!(!r.gpu.has_still_overlay_texture(), "初始应惰性未分配");
+    assert!(
+        !r.core_guard().gpu.has_still_overlay_texture(),
+        "初始应惰性未分配"
+    );
 
     let buf = ffi::test_support::pixel_buffer_bgra_filled(16, 16, [10, 20, 30, 255]);
     r.present(cv_frame(&buf, 16, 16)).expect("present");
     r.invalidate_still_tiles(&[Rect::new(0, 0, 4, 4)]);
     r.clear_still_tiles();
     assert!(
-        !r.gpu.has_still_overlay_texture(),
+        !r.core_guard().gpu.has_still_overlay_texture(),
         "常态动态帧 + clear/invalidate 不得提前分配叠加纹理"
     );
 }
@@ -469,16 +487,19 @@ fn still_overlay_composites_rgba8_and_bgra8_and_clears_without_ghosting() {
         pixels: rgba_tile,
     })
     .expect("apply Rgba8 tile");
-    assert!(r.gpu.has_still_overlay_texture());
-    assert!(r.has_still_overlay);
+    assert!(r.core_guard().gpu.has_still_overlay_texture());
+    assert!(r.core_guard().has_still_overlay);
 
-    let fb = ffi::test_support::render_to_bgra_readback_with_still(
-        &r.gpu,
-        &buf,
-        None,
-        r.has_still_overlay,
-    )
-    .expect("readback 1");
+    let fb = {
+        let core = r.core_guard();
+        ffi::test_support::render_to_bgra_readback_with_still(
+            &core.gpu,
+            &buf,
+            None,
+            core.has_still_overlay,
+        )
+        .expect("readback 1")
+    };
     assert_eq!(pixel_at(&fb, 3, 3), [50, 100, 200, 255]);
     assert_eq!(
         pixel_at(&fb, 1, 2),
@@ -498,38 +519,47 @@ fn still_overlay_composites_rgba8_and_bgra8_and_clears_without_ghosting() {
     })
     .expect("apply Bgra8 tile");
 
-    let fb2 = ffi::test_support::render_to_bgra_readback_with_still(
-        &r.gpu,
-        &buf,
-        None,
-        r.has_still_overlay,
-    )
-    .expect("readback 2");
+    let fb2 = {
+        let core = r.core_guard();
+        ffi::test_support::render_to_bgra_readback_with_still(
+            &core.gpu,
+            &buf,
+            None,
+            core.has_still_overlay,
+        )
+        .expect("readback 2")
+    };
     assert_eq!(pixel_at(&fb2, 3, 3), [50, 100, 200, 255]);
     assert_eq!(pixel_at(&fb2, 9, 9), [40, 120, 220, 255]);
 
     // 3) 局部失效 (2, 2, 4, 4)：该块回退视频底座，(8, 8) 块仍保留。
     r.invalidate_still_tiles(&[Rect::new(2, 2, 4, 4)]);
-    let fb3 = ffi::test_support::render_to_bgra_readback_with_still(
-        &r.gpu,
-        &buf,
-        None,
-        r.has_still_overlay,
-    )
-    .expect("readback 3");
+    let fb3 = {
+        let core = r.core_guard();
+        ffi::test_support::render_to_bgra_readback_with_still(
+            &core.gpu,
+            &buf,
+            None,
+            core.has_still_overlay,
+        )
+        .expect("readback 3")
+    };
     assert_eq!(pixel_at(&fb3, 3, 3), base_bgra);
     assert_eq!(pixel_at(&fb3, 9, 9), [40, 120, 220, 255]);
 
     // 4) O(1) clear_still_tiles 后立即恢复视频底座，且再次进入静止时旧块不幽灵重现。
     r.clear_still_tiles();
-    assert!(!r.has_still_overlay);
-    let fb4 = ffi::test_support::render_to_bgra_readback_with_still(
-        &r.gpu,
-        &buf,
-        None,
-        r.has_still_overlay,
-    )
-    .expect("readback 4");
+    assert!(!r.core_guard().has_still_overlay);
+    let fb4 = {
+        let core = r.core_guard();
+        ffi::test_support::render_to_bgra_readback_with_still(
+            &core.gpu,
+            &buf,
+            None,
+            core.has_still_overlay,
+        )
+        .expect("readback 4")
+    };
     assert_eq!(pixel_at(&fb4, 9, 9), base_bgra);
 
     r.apply_still_tile(&StillTilePatch {
@@ -540,13 +570,16 @@ fn still_overlay_composites_rgba8_and_bgra8_and_clears_without_ghosting() {
         pixels: [10u8, 250, 30, 255].repeat(2 * 2),
     })
     .expect("re-enter stillness");
-    let fb5 = ffi::test_support::render_to_bgra_readback_with_still(
-        &r.gpu,
-        &buf,
-        None,
-        r.has_still_overlay,
-    )
-    .expect("readback 5");
+    let fb5 = {
+        let core = r.core_guard();
+        ffi::test_support::render_to_bgra_readback_with_still(
+            &core.gpu,
+            &buf,
+            None,
+            core.has_still_overlay,
+        )
+        .expect("readback 5")
+    };
     assert_eq!(pixel_at(&fb5, 0, 0), [30, 250, 10, 255]);
     assert_eq!(pixel_at(&fb5, 9, 9), base_bgra, "旧静帧块不得幽灵残留");
 }
@@ -597,7 +630,71 @@ fn still_overlay_rejects_invalid_patches_without_allocating() {
             "unexpected err: {err:?}"
         );
     }
-    assert!(!r.gpu.has_still_overlay_texture());
+    assert!(!r.core_guard().gpu.has_still_overlay_texture());
+}
+
+#[test]
+fn async_present_validates_synchronously_and_coalesces_bursts_without_blocking() {
+    let mut r = MetalRenderer::new(MetalRendererConfig {
+        size: (64, 64),
+        async_present: true,
+        ..MetalRendererConfig::default()
+    })
+    .expect("需要可用的 Metal 设备");
+
+    // 非法 CPU 帧和尺寸不匹配帧仍须同步返回 InvalidFrame。
+    assert!(matches!(
+        r.present(cpu_frame(64, 64)),
+        Err(Error::InvalidFrame(_))
+    ));
+    let buf = ffi::test_support::pixel_buffer_nv12(64, 64);
+    assert!(matches!(
+        r.present(cv_frame(&buf, 128, 64)),
+        Err(Error::InvalidFrame(_))
+    ));
+    assert_eq!(r.present_count(), 0);
+
+    // 连续高速突发提交 20 帧：present 调用绝不被离屏 layer ~8.3ms nextDrawable 回收阻塞。
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        r.present(cv_frame(&buf, 64, 64))
+            .expect("异步 present 应成功");
+    }
+    let elapsed = t0.elapsed();
+    assert_eq!(r.present_count(), 20);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "20 帧异步 present 应非阻塞快速返回（实际 {elapsed:?}，若同步等 20 次离屏 nextDrawable 会 >120ms）"
+    );
+    assert!(
+        r.superseded_present_count() > 0,
+        "高速突发提交下 1-slot 邮箱应合并未上屏旧帧"
+    );
+
+    // 并发 resize / set_vsync / apply_still_tile 必须通过邮箱串行到 `rc-metal-present` 线程，绝不死锁或阻塞。
+    let t_ops = Instant::now();
+    r.resize((128, 128)).expect("async resize 应成功");
+    assert_eq!(r.size(), (128, 128));
+    r.set_vsync(true);
+    assert!(r.vsync());
+    r.set_vsync(false);
+    assert!(!r.vsync());
+    let patch = StillTilePatch {
+        stream_epoch: 1,
+        base_frame_seq: 1,
+        rect: Rect::new(0, 0, 8, 8),
+        format: PixelFormat::Rgba8,
+        pixels: [120u8, 130, 140, 255].repeat(8 * 8),
+    };
+    r.apply_still_tile(&patch)
+        .expect("async apply_still_tile 应非阻塞成功");
+    assert!(
+        t_ops.elapsed() < Duration::from_millis(50),
+        "async resize/set_vsync/apply_still_tile 耗时过长: {:?}",
+        t_ops.elapsed()
+    );
+    // Drop 应干净退出并回收 `rc-metal-present` 线程。
+    drop(r);
 }
 
 #[test]

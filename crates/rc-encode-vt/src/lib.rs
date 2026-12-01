@@ -674,10 +674,28 @@ impl VtEncoder {
         let ceiling_bps = self.rate_ctrl.ceiling_bps();
         let avg_bps = self.rate_ctrl.active_bps();
         let target_qp = self.motion_qp.preview_target_qp_for_ceiling(ceiling_bps);
-        let _ = fresh.set_bitrate_with_ceiling_and_qp(avg_bps, ceiling_bps, target_qp);
+        let default_qp = ffi::min_allowed_frame_qp_for_ceiling(ceiling_bps);
+        if ceiling_bps != self.cfg.bitrate_bps || avg_bps != ceiling_bps || target_qp != default_qp
+        {
+            let _ = fresh.set_bitrate_with_ceiling_and_qp(avg_bps, ceiling_bps, target_qp);
+        }
         self.session = fresh;
         self.idr_requested = true;
         Ok(())
+    }
+
+    /// 当长会话累计帧数逼近 `3 × ExpectedFrameRate` 高时钟窗口上限且当前完全空闲（零在途帧、零孤儿帧）时，
+    /// 尽力原地重建会话以刷新 Apple AVE 高时钟窗口；重建失败则推迟 600 帧后重试，绝不中断编码或每帧重试风暴。
+    fn maybe_refresh_session_for_ave_boost(&mut self) {
+        if self.session.needs_boost_refresh()
+            && self.session.in_flight_count() == 0
+            && !self.session.has_orphaned()
+        {
+            if let Err(err) = self.rebuild_session_for_wedged_orphans() {
+                eprintln!("[rc-encode-vt] AVE boost refresh rebuild skipped: {err}");
+                self.session.defer_boost_refresh(600);
+            }
+        }
     }
 
     /// 创建编码器：配置校验 → 建会话（属性逐条落死）→ E6 启动自检（同进程按配置键缓存）。
@@ -890,6 +908,8 @@ impl Encoder for VtEncoder {
             return Err(Error::Timeout(Duration::ZERO));
         }
 
+        self.session.reap_orphaned_callbacks();
+        self.maybe_refresh_session_for_ave_boost();
         let force = force_idr || self.idr_requested || self.first_frame_pending;
         self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force, 0);
         let started = Instant::now();
@@ -1019,6 +1039,7 @@ impl Encoder for VtEncoder {
                 ));
             }
         }
+        self.maybe_refresh_session_for_ave_boost();
         let force = force_idr || self.idr_requested || self.first_frame_pending;
         let in_flight = self.session.in_flight_count();
         self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force, in_flight);

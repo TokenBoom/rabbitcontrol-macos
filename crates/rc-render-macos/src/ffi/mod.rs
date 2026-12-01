@@ -66,6 +66,118 @@ type MetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 /// Metal drawable 的强引用（`nextDrawable` 的产物）。
 type MetalDrawable = Retained<ProtocolObject<dyn CAMetalDrawable>>;
 
+/// 跨线程传递的 `+1` 强引用 `CVPixelBuffer`（供异步 1-slot 最新帧呈现线程使用）。
+///
+/// 底层为不可变 GPU IOSurface / CoreFoundation 引用计数对象，跨线程移交与释放线程安全。
+pub(crate) struct RetainedPixelBuffer(CFRetained<CVPixelBuffer>);
+
+impl Clone for RetainedPixelBuffer {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+// SAFETY: `CVPixelBuffer` 由 CoreFoundation 线程安全引用计数管理，且本渲染路径只做只读 GPU 采样，
+// 不修改 CPU 像素数据；跨线程移交与任意线程 release 均安全。
+unsafe impl Send for RetainedPixelBuffer {}
+
+/// 提升专用 `rc-metal-present` 线程至 `QOS_CLASS_USER_INTERACTIVE`（P 核低唤醒抖动）。
+pub(crate) fn promote_present_thread_qos() {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    // SAFETY: 仅修改当前线程调度 QoS，无指针解引用或内存风险。
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
+/// 在独立 `autoreleasepool` 中执行闭包（避免无 RunLoop 的后台 Rust 线程累积 Objective-C 自动释放对象）。
+pub(crate) fn with_autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    autoreleasepool(|_| f())
+}
+
+/// 跨线程移交的 `CAMetalLayer` 强引用（异步模式下由专用 `rc-metal-present` 线程独占全部 `CAMetalLayer` 调用）。
+pub(crate) struct SharedMetalLayer(Retained<CAMetalLayer>);
+
+// SAFETY: `CAMetalLayer` 为线程安全引用计数的 Objective-C 对象；异步模式下所有 `nextDrawable` /
+// `setDrawableSize` / `setDisplaySyncEnabled` 调用均严格收口于单一专用 `rc-metal-present` 线程，
+// 杜绝跨线程并发操作 `CAMetalLayer`。
+unsafe impl Send for SharedMetalLayer {}
+
+impl SharedMetalLayer {
+    /// 获取下一枚 drawable（调用方需在外层或本方法内具备 `autoreleasepool`）。
+    pub(crate) fn next_drawable(&self) -> Option<MetalDrawable> {
+        autoreleasepool(|_| self.0.nextDrawable())
+    }
+
+    /// 在专用呈现线程应用待生效的物理像素 `drawableSize`（位于 `nextDrawable` 之前）。
+    pub(crate) fn set_drawable_size(&self, size: (u32, u32)) {
+        self.0.setDrawableSize(CGSize {
+            width: size.0 as f64,
+            height: size.1 as f64,
+        });
+    }
+
+    /// 在专用呈现线程应用待生效的 `displaySyncEnabled`（位于 `nextDrawable` 之前）。
+    pub(crate) fn set_display_sync(&self, on: bool) {
+        self.0.setDisplaySyncEnabled(on);
+    }
+}
+
+/// 读取已取得 drawable 底层纹理的实际物理像素尺寸，避免异步 `resize` 后光标投影与旧 drawable 尺寸错位。
+pub(crate) fn drawable_size_of(drawable: &MetalDrawable) -> (u32, u32) {
+    let tex = drawable.texture();
+    (tex.width() as u32, tex.height() as u32)
+}
+
+/// 同步校验并 `+1` retain 源 `CVPixelBuffer`（纯 CoreVideo 只读检查，无需持有 `GpuContext` 锁）。
+///
+/// 用于异步 1-slot 呈现路径在 `present()` 入口同步暴露 `InvalidFrame`（空指针、尺寸不符、
+/// 不支持的像素格式或异常平面数），同时确保 `VtDecoder` 复用 `last_output` 槽位前已完成强引用保活。
+pub(crate) fn retain_and_validate_buffer(
+    raw: *mut c_void,
+    declared: (u32, u32),
+) -> Result<RetainedPixelBuffer, String> {
+    if raw.is_null() {
+        return Err("CVPixelBuffer 指针为空".to_string());
+    }
+    let nn: NonNull<CVPixelBuffer> =
+        NonNull::new(raw.cast()).ok_or_else(|| "CVPixelBuffer 指针为空".to_string())?;
+    // SAFETY: 调用方契约保证指针指向合法存活的 CVPixelBuffer；retain 升级为 +1 强引用。
+    let buffer: CFRetained<CVPixelBuffer> = unsafe { CFRetained::retain(nn) };
+    let actual = (
+        CVPixelBufferGetWidth(&buffer) as u32,
+        CVPixelBufferGetHeight(&buffer) as u32,
+    );
+    if actual != declared {
+        return Err(format!(
+            "帧尺寸不一致: DecodedFrame 声明 {declared:?}, CVPixelBuffer 实际 {actual:?}"
+        ));
+    }
+    let fmt = CVPixelBufferGetPixelFormatType(&buffer);
+    match fmt {
+        FMT_BGRA => {}
+        FMT_420V | FMT_420F => {
+            let planes = CVPixelBufferGetPlaneCount(&buffer);
+            if planes < 2 {
+                return Err(format!(
+                    "NV12 缓冲平面数异常: {} (期望 >= 2), fourcc='{}'",
+                    planes,
+                    fourcc(fmt)
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "不支持的 CVPixelBuffer 格式 fourcc='{}' (0x{other:08x}); \
+                 支持 'BGRA' / '420v' / '420f'",
+                fourcc(other)
+            ));
+        }
+    }
+    Ok(RetainedPixelBuffer(buffer))
+}
+
 /// 命令缓冲完成回调的 block 类型（释放本帧源引用）。
 type PresentDoneBlock = RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLCommandBuffer>>)>;
 
@@ -430,6 +542,17 @@ impl GpuContext {
         self.next_frame_tag.store(tag, Ordering::Relaxed);
     }
 
+    /// 读取当前待关联帧 tag（供异步呈现路径在入队时精确快照，仅 `bench-metrics`）。
+    #[cfg(feature = "bench-metrics")]
+    pub(crate) fn current_next_frame_tag(&self) -> u64 {
+        self.next_frame_tag.load(Ordering::Relaxed)
+    }
+
+    /// 克隆一份 `CAMetalLayer` 句柄供异步呈现线程锁外调用 `nextDrawable()`。
+    pub(crate) fn clone_layer(&self) -> SharedMetalLayer {
+        SharedMetalLayer(self.layer.clone())
+    }
+
     /// 当前 drawable 尺寸（物理像素，`drawableSize` 的单位）。
     pub(crate) fn drawable_size(&self) -> (u32, u32) {
         let s = self.layer.drawableSize();
@@ -561,6 +684,31 @@ impl GpuContext {
     /// 借出当前光标形状平面（构造叠加绘制用）。
     pub(crate) fn cursor_plane(&self) -> Option<&CursorPlane> {
         self.cursor_plane.as_ref()
+    }
+
+    /// 将已 retain 的跨线程 [`RetainedPixelBuffer`] 零拷贝包装为 Metal 采样纹理。
+    pub(crate) fn wrap_retained_pixel_buffer(
+        &self,
+        buffer: RetainedPixelBuffer,
+        declared: (u32, u32),
+    ) -> Result<(FrameSource, FrameKeepAlive), String> {
+        self.wrap_retained_buffer(buffer.0, declared)
+    }
+
+    /// 记住已 retain 的跨线程最近一帧（供静帧无损补帧即时重呈现使用）。
+    pub(crate) fn remember_retained_last_frame(
+        &mut self,
+        buffer: RetainedPixelBuffer,
+        size: (u32, u32),
+    ) {
+        self.remember_last_frame(buffer.0, size);
+    }
+
+    /// 克隆最近一次呈现帧的跨线程强引用（供异步 `apply_still_tile` 经邮箱重呈现，不阻塞调用线程）。
+    pub(crate) fn clone_last_frame_retained(&self) -> Option<(RetainedPixelBuffer, (u32, u32))> {
+        self.last_frame
+            .as_ref()
+            .map(|(buf, dims)| (RetainedPixelBuffer(buf.clone()), *dims))
     }
 
     /// 把 `CVPixelBuffer`（裸指针，借用）零拷贝包装成采样纹理（D1）。
@@ -789,6 +937,35 @@ impl GpuContext {
         overlay: Option<CursorDraw>,
         has_still_overlay: bool,
     ) -> Result<(), String> {
+        #[cfg(feature = "bench-metrics")]
+        let tag = Some(self.next_frame_tag.load(Ordering::Relaxed));
+        #[cfg(not(feature = "bench-metrics"))]
+        let tag = None;
+        self.draw_present_commit_inner(drawable, source, keep, overlay, has_still_overlay, tag)
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub(crate) fn draw_present_commit_with_tag(
+        &mut self,
+        drawable: &MetalDrawable,
+        source: FrameSource,
+        keep: FrameKeepAlive,
+        overlay: Option<CursorDraw>,
+        has_still_overlay: bool,
+        emit_tag: Option<u64>,
+    ) -> Result<(), String> {
+        self.draw_present_commit_inner(drawable, source, keep, overlay, has_still_overlay, emit_tag)
+    }
+
+    fn draw_present_commit_inner(
+        &mut self,
+        drawable: &MetalDrawable,
+        source: FrameSource,
+        keep: FrameKeepAlive,
+        overlay: Option<CursorDraw>,
+        has_still_overlay: bool,
+        #[cfg_attr(not(feature = "bench-metrics"), allow(unused_variables))] emit_tag: Option<u64>,
+    ) -> Result<(), String> {
         autoreleasepool(|_| {
             let cmd = self.prepare_render_cmd(
                 &drawable.texture(),
@@ -799,30 +976,34 @@ impl GpuContext {
             )?;
             let drawable_ref: &ProtocolObject<dyn MTLDrawable> = drawable.as_ref();
             #[cfg(feature = "bench-metrics")]
-            if self.has_present_sink.load(Ordering::Acquire) {
-                let sink_opt = self
-                    .present_sink
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(sink) = sink_opt {
-                    let frame_tag = self.next_frame_tag.load(Ordering::Relaxed);
-                    let submit_us = media_time_us();
-                    let block: DrawablePresentedBlock =
-                        RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                            // SAFETY: Metal 保证回调期间 `presented` 指向有效的存活 MTLDrawable。
-                            let d = unsafe { presented.as_ref() };
-                            let presented_us = cf_time_to_us(d.presentedTime());
-                            let drawable_id = d.drawableID() as u64;
-                            sink(PresentTimingSample {
-                                frame_tag,
-                                submit_us,
-                                presented_us,
-                                drawable_id,
-                            });
-                        });
-                    // SAFETY: `block` 为刚创建的有效 RcBlock，Metal 内部按 ObjC 约定拷贝保留至上屏完成。
-                    unsafe { drawable_ref.addPresentedHandler(NonNull::from(&*block).as_ptr()) };
+            if let Some(frame_tag) = emit_tag {
+                if self.has_present_sink.load(Ordering::Acquire) {
+                    let sink_opt = self
+                        .present_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(sink) = sink_opt {
+                        let submit_us = media_time_us();
+                        let block: DrawablePresentedBlock = RcBlock::new(
+                            move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                                // SAFETY: Metal 保证回调期间 `presented` 指向有效的存活 MTLDrawable。
+                                let d = unsafe { presented.as_ref() };
+                                let presented_us = cf_time_to_us(d.presentedTime());
+                                let drawable_id = d.drawableID() as u64;
+                                sink(PresentTimingSample {
+                                    frame_tag,
+                                    submit_us,
+                                    presented_us,
+                                    drawable_id,
+                                });
+                            },
+                        );
+                        // SAFETY: `block` 为刚创建的有效 RcBlock，Metal 内部按 ObjC 约定拷贝保留至上屏完成。
+                        unsafe {
+                            drawable_ref.addPresentedHandler(NonNull::from(&*block).as_ptr())
+                        };
+                    }
                 }
             }
             cmd.presentDrawable(drawable_ref);

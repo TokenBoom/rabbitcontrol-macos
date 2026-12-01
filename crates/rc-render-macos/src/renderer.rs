@@ -4,6 +4,9 @@
 //! 调用都在 [`crate::ffi`]（那里集中了全部 `unsafe`）。
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rc_capture::FrameTexture;
@@ -12,7 +15,7 @@ use rc_render::cursor::{cursor_rect, CursorShape};
 use rc_render::{Renderer, StillTilePatch};
 use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 
-use crate::ffi::{CursorDraw, GpuContext};
+use crate::ffi::{CursorDraw, GpuContext, RetainedPixelBuffer};
 use rc_render::CursorState;
 
 /// 纯状态机：D2/D7 与 resize 的语义不依赖 GPU，可无 GPU 单测。
@@ -54,16 +57,22 @@ pub struct MetalRendererConfig {
     pub session_start: Option<Instant>,
     /// 光标合成开关初始状态（D7）。真实混合在渲染管线里做。
     pub cursor_compositing: bool,
+    /// 是否启用独立 `rc-metal-present` 1-slot 最新帧异步呈现线程：
+    /// 将 `CAMetalLayer::nextDrawable()` 移出解码线程（`rc-ctrl-decode`），彻底消除 60Hz/VSync 或
+    /// 合成器回收偶发抖动导致的解码队列积压与 0% 丢包 IDR 风暴；同时在 `nextDrawable()` 返回后自动
+    /// 切换为期间到达的最新解码帧。默认 `false` 保持单测/离屏微基准同步语义，生产端启用 `true`。
+    pub async_present: bool,
 }
 
 impl Default for MetalRendererConfig {
-    /// 1080p、vsync 关（D2）、会话起点 = 构造时刻、光标合成开。
+    /// 1080p、vsync 关（D2）、会话起点 = 构造时刻、光标合成开、默认同步呈现。
     fn default() -> Self {
         MetalRendererConfig {
             size: (1920, 1080),
             vsync: false,
             session_start: None,
             cursor_compositing: true,
+            async_present: false,
         }
     }
 }
@@ -147,12 +156,227 @@ fn pace_sleep_until(target: Instant) {
     }
 }
 
+struct RendererCore {
+    gpu: GpuContext,
+    state: RendererState,
+    /// 是否正在叠加静帧无损补帧纹理（D10；常态 false 时零采样、零显存分配）。
+    has_still_overlay: bool,
+}
+
+impl RendererCore {
+    /// 按指定物理像素视口尺寸构造光标叠加参数（D7）。
+    fn cursor_overlay_for(&self, viewport: (u32, u32)) -> Option<CursorDraw> {
+        if !self.state.cursor_compositing || !self.state.cursor.visible {
+            return None;
+        }
+        if viewport.0 == 0 || viewport.1 == 0 {
+            return None;
+        }
+        let plane = self.gpu.cursor_plane()?;
+        let rect = cursor_rect(
+            plane.size(),
+            plane.hotspot(),
+            self.state.cursor.pos,
+            viewport,
+        )?;
+        Some(CursorDraw::new(plane, &rect, viewport))
+    }
+
+    /// 构造本次 present 的光标叠加参数（D7，同步路径使用 `state.size`）。
+    fn cursor_overlay(&self) -> Option<CursorDraw> {
+        self.cursor_overlay_for(self.state.size)
+    }
+}
+
+struct QueuedPresentFrame {
+    buffer: RetainedPixelBuffer,
+    dims: (u32, u32),
+    /// `Some(tag)` 表示真实解码视频帧；`None` 表示静帧补丁重呈现（不向 `bench-metrics` 重复上报上屏样本）。
+    #[cfg(feature = "bench-metrics")]
+    frame_tag: Option<u64>,
+}
+
+#[derive(Default)]
+struct AsyncMailbox {
+    latest: Option<QueuedPresentFrame>,
+    pending_drawable_size: Option<(u32, u32)>,
+    pending_display_sync: Option<bool>,
+    last_error: Option<String>,
+    stop: bool,
+    worker_exited: bool,
+}
+
+/// RAII 退出守卫：即使 `rc-metal-present` 意外 panic 展开也能置位 `worker_exited = true`，防止 D6 静默黑屏。
+struct WorkerExitGuard(Arc<(Mutex<AsyncMailbox>, Condvar)>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, _) = &*self.0;
+        let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+        mb.worker_exited = true;
+    }
+}
+
+struct AsyncPresentWorker {
+    mailbox: Arc<(Mutex<AsyncMailbox>, Condvar)>,
+    superseded_frames: Arc<AtomicU64>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AsyncPresentWorker {
+    fn spawn(core: Arc<Mutex<RendererCore>>) -> Result<Self> {
+        let layer = core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .clone_layer();
+        let mailbox = Arc::new((Mutex::new(AsyncMailbox::default()), Condvar::new()));
+        let superseded_frames = Arc::new(AtomicU64::new(0));
+        let mb_w = Arc::clone(&mailbox);
+        let sup_w = Arc::clone(&superseded_frames);
+        let core_w = Arc::clone(&core);
+
+        let handle = std::thread::Builder::new()
+            .name("rc-metal-present".into())
+            .spawn(move || {
+                let _exit_guard = WorkerExitGuard(Arc::clone(&mb_w));
+                crate::ffi::promote_present_thread_qos();
+                loop {
+                    let (pending_size, pending_vsync, frame_opt) = {
+                        let (lock, cv) = &*mb_w;
+                        let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while mb.latest.is_none()
+                            && mb.pending_drawable_size.is_none()
+                            && mb.pending_display_sync.is_none()
+                            && !mb.stop
+                        {
+                            mb = cv.wait(mb).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if mb.stop {
+                            break;
+                        }
+                        (
+                            mb.pending_drawable_size.take(),
+                            mb.pending_display_sync.take(),
+                            mb.latest.take(),
+                        )
+                    };
+
+                    // 整拍包在独立 `autoreleasepool` 中，杜绝后台无 RunLoop 线程累积 Objective-C 自动释放对象。
+                    let stopped = crate::ffi::with_autoreleasepool(|| {
+                        // 唯一操作 `CAMetalLayer` 的线程：先在 `nextDrawable` 之前应用待生效尺寸与 VSync 属性。
+                        if let Some(size) = pending_size {
+                            layer.set_drawable_size(size);
+                        }
+                        if let Some(on) = pending_vsync {
+                            layer.set_display_sync(on);
+                        }
+                        let Some(mut frame) = frame_opt else {
+                            return false;
+                        };
+
+                        // 在锁外获取 drawable：即使遇到 60Hz/VSync 或 WindowServer 回收等待，
+                        // 也不阻塞解码线程、缩放、光标更新或最新帧投递。
+                        let Some(drawable) = layer.next_drawable() else {
+                            let (lock, _) = &*mb_w;
+                            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            mb.last_error = Some(
+                                "nextDrawable 返回空（层不可见 / drawableSize 为 0 / 设备异常）"
+                                    .to_string(),
+                            );
+                            return false;
+                        };
+
+                        // Latest-frame-wins：若等待 `nextDrawable()` 期间到达了更新的解码帧，直接切换渲染最新帧。
+                        {
+                            let (lock, _) = &*mb_w;
+                            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if mb.stop {
+                                return true;
+                            }
+                            if let Some(newer) = mb.latest.take() {
+                                frame = newer;
+                                sup_w.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+
+                        // 按当前 drawable 实际纹理尺寸投影光标，避免并发 resize 后出现投影错位。
+                        let viewport = crate::ffi::drawable_size_of(&drawable);
+                        // 仅短暂持有核心锁（~0.08ms）完成纹理包装与 Metal commit。
+                        let res = {
+                            let mut guard = core_w.lock().unwrap_or_else(|e| e.into_inner());
+                            let overlay = guard.cursor_overlay_for(viewport);
+                            let has_still = guard.has_still_overlay;
+                            match guard
+                                .gpu
+                                .wrap_retained_pixel_buffer(frame.buffer, frame.dims)
+                            {
+                                Ok((source, keep)) => {
+                                    #[cfg(feature = "bench-metrics")]
+                                    let r = guard.gpu.draw_present_commit_with_tag(
+                                        &drawable,
+                                        source,
+                                        keep,
+                                        overlay,
+                                        has_still,
+                                        frame.frame_tag,
+                                    );
+                                    #[cfg(not(feature = "bench-metrics"))]
+                                    let r = guard.gpu.draw_present_commit(
+                                        &drawable, source, keep, overlay, has_still,
+                                    );
+                                    r
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        if let Err(msg) = res {
+                            let (lock, _) = &*mb_w;
+                            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            mb.last_error = Some(msg);
+                        }
+                        false
+                    });
+                    if stopped {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| Error::InvalidConfig(format!("render async worker spawn: {e}")))?;
+
+        Ok(Self {
+            mailbox,
+            superseded_frames,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for AsyncPresentWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.mailbox;
+            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+            mb.stop = true;
+            mb.latest = None;
+            cv.notify_one();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Metal 呈现器：离屏 `CAMetalLayer` + `CVMetalTextureCache` 零拷贝采样。
 ///
 /// 延迟红线见 crate 文档（D1/D2/D6/D7/D8）。
 pub struct MetalRenderer {
-    gpu: GpuContext,
-    state: RendererState,
+    /// 必须声明在 `core` 之前：Drop 按字段声明顺序先停止并 join `rc-metal-present` 线程，
+    /// 确保最终释放 `GpuContext` 确定性发生在调用方线程而非后台线程。
+    async_worker: Option<AsyncPresentWorker>,
+    core: Arc<Mutex<RendererCore>>,
+    /// 本地镜像的 vsync 开关（免去 `present()` 热路径多余加锁，并在异步模式下作为主状态真值）。
+    vsync: bool,
     /// D7 形状缓存统计：GPU 上传次数（同 id 命中不计数；纹理本体缓存在
     /// [`GpuContext`] 里，随其 Send 声明一起存活）。
     cursor_shape_uploads: u64,
@@ -162,13 +386,41 @@ pub struct MetalRenderer {
     presents: u64,
     /// 最近一次 present 调用的耗时（微秒，诊断用）。
     last_present_cost_us: u64,
-    /// 是否正在叠加静帧无损补帧纹理（D10；常态 false 时零采样、零显存分配）。
-    has_still_overlay: bool,
-    /// 可选 `vsync=false` 轻量防突发节拍平滑器（默认 `None`，不干扰裸吞吐基准）。
+    /// 可选 `vsync=false` 轻量防突发节拍平滑器（默认 `None`，不引入同步睡眠延迟）。
     pacer: Option<AntiBurstPacer>,
 }
 
 impl MetalRenderer {
+    fn from_gpu(gpu: GpuContext, cfg: MetalRendererConfig) -> Result<Self> {
+        let session_start = cfg.session_start.unwrap_or_else(Instant::now);
+        let vsync = cfg.vsync;
+        let core = Arc::new(Mutex::new(RendererCore {
+            gpu,
+            state: RendererState {
+                size: cfg.size,
+                vsync,
+                cursor: CursorState::default(),
+                cursor_compositing: cfg.cursor_compositing,
+            },
+            has_still_overlay: false,
+        }));
+        let async_worker = if cfg.async_present {
+            Some(AsyncPresentWorker::spawn(Arc::clone(&core))?)
+        } else {
+            None
+        };
+        Ok(MetalRenderer {
+            async_worker,
+            core,
+            vsync,
+            cursor_shape_uploads: 0,
+            session_start,
+            presents: 0,
+            last_present_cost_us: 0,
+            pacer: None,
+        })
+    }
+
     /// 创建离屏渲染器（`CAMetalLayer` 不挂任何窗口，可无窗口测试）。
     ///
     /// 失败（无 Metal 设备、shader 编译失败等）返回 [`Error::InvalidConfig`]
@@ -177,22 +429,7 @@ impl MetalRenderer {
         cfg.validate()?;
         let gpu = GpuContext::new_offscreen(cfg.size, cfg.vsync)
             .map_err(|msg| Error::InvalidConfig(format!("render init: {msg}")))?;
-        let session_start = cfg.session_start.unwrap_or_else(Instant::now);
-        Ok(MetalRenderer {
-            gpu,
-            state: RendererState {
-                size: cfg.size,
-                vsync: cfg.vsync,
-                cursor: CursorState::default(),
-                cursor_compositing: cfg.cursor_compositing,
-            },
-            cursor_shape_uploads: 0,
-            session_start,
-            presents: 0,
-            last_present_cost_us: 0,
-            has_still_overlay: false,
-            pacer: None,
-        })
+        Self::from_gpu(gpu, cfg)
     }
 
     /// NSView / 窗口路径（可选构造，不进单测）：采用调用方已配置好的
@@ -209,49 +446,59 @@ impl MetalRenderer {
         cfg.validate()?;
         let gpu = GpuContext::adopt_layer(layer, cfg.size, cfg.vsync)
             .map_err(|msg| Error::InvalidConfig(format!("render adopt layer: {msg}")))?;
-        let session_start = cfg.session_start.unwrap_or_else(Instant::now);
-        Ok(MetalRenderer {
-            gpu,
-            state: RendererState {
-                size: cfg.size,
-                vsync: cfg.vsync,
-                cursor: CursorState::default(),
-                cursor_compositing: cfg.cursor_compositing,
-            },
-            cursor_shape_uploads: 0,
-            session_start,
-            presents: 0,
-            last_present_cost_us: 0,
-            has_still_overlay: false,
-            pacer: None,
-        })
+        Self::from_gpu(gpu, cfg)
     }
 
     /// 借出内部 `CAMetalLayer` 指针（NSView 路径挂视图用）。
     ///
     /// 借用语义：调用方不得释放 / 改引用计数；layer 存活期由本渲染器保证。
     pub fn layer_ptr(&self) -> *mut c_void {
-        self.gpu.layer_ptr()
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .layer_ptr()
     }
 
-    /// 当前呈现目标尺寸（物理像素；读回 layer 的 `drawableSize` 真值）。
+    /// 当前呈现目标尺寸（物理像素；同步模式读回 layer 真值，异步模式读主状态以免跨线程访问 `CAMetalLayer`）。
     pub fn size(&self) -> (u32, u32) {
-        self.gpu.drawable_size()
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        if self.async_worker.is_some() {
+            core.state.size
+        } else {
+            core.gpu.drawable_size()
+        }
     }
 
-    /// 当前 vsync 开关状态（D2：初始必须为关；读回 layer 真值）。
+    /// 当前 vsync 开关状态（D2：初始必须为关；同步模式读回 layer 真值，异步模式读主状态）。
     pub fn vsync(&self) -> bool {
-        self.gpu.display_sync_enabled()
+        if self.async_worker.is_some() {
+            self.vsync
+        } else {
+            self.core
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .gpu
+                .display_sync_enabled()
+        }
     }
 
     /// 光标状态缓存（最近一次 `set_cursor` 的快照，D7）。
     pub fn cursor(&self) -> CursorState {
-        self.state.cursor
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .cursor
     }
 
     /// 当前缓存的形状 id（D7 形状缓存）；从未设置过形状则 `None`。
     pub fn cursor_shape_id(&self) -> Option<u64> {
-        self.gpu.cursor_shape_id()
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .cursor_shape_id()
     }
 
     /// 形状缓存的 GPU 上传次数（D7）：同 id 重复设置不重传、不计数；
@@ -273,6 +520,9 @@ impl MetalRenderer {
         // 校验失败在 upload 之前抛出，当前缓存保持不变。
         shape.validate()?;
         let uploaded = self
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .gpu
             .set_cursor_shape(shape)
             .map_err(|msg| Error::Capture {
@@ -287,17 +537,32 @@ impl MetalRenderer {
 
     /// 光标合成开关（D7）：false = present 只画视频、不叠加光标。
     pub fn cursor_compositing_enabled(&self) -> bool {
-        self.state.cursor_compositing
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .cursor_compositing
     }
 
     /// 开 / 关光标合成（D7 的合成开关）。
     pub fn set_cursor_compositing(&mut self, on: bool) {
-        self.state.cursor_compositing = on;
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .cursor_compositing = on;
     }
 
     /// 成功呈现次数。
     pub fn present_count(&self) -> u64 {
         self.presents
+    }
+
+    /// 异步呈现模式下被最新帧覆盖丢弃的未上屏旧帧计数（诊断/基准用）。
+    pub fn superseded_present_count(&self) -> u64 {
+        self.async_worker
+            .as_ref()
+            .map_or(0, |w| w.superseded_frames.load(Ordering::Relaxed))
     }
 
     /// 最近一次 present 调用耗时（微秒，诊断 / 真机测试用）。
@@ -311,10 +576,6 @@ impl MetalRenderer {
     }
 
     /// 开启或关闭 `vsync = false` 下的轻量防突发节拍平滑器（传 `None` 关闭）。
-    ///
-    /// 设为 `Some(120)` 可在不开启系统 VSync（避免 +19–27ms WindowServer 排队延迟）的前提下，
-    /// 抑制紧邻 `< 8.33ms` 突发帧在合成器互踩导致的 `presentedTime == 0` 丢帧与亚周期抖动；
-    /// 对 60fps 流（间隔 ~16.7ms）零等待。
     pub fn set_pacing_fps(&mut self, fps: Option<u32>) {
         self.pacer = fps.filter(|&f| f > 0).map(AntiBurstPacer::new);
     }
@@ -322,13 +583,28 @@ impl MetalRenderer {
     /// 注册真实 GPU 扫描上屏时间戳回调（仅 `bench-metrics`，生产构建屏蔽）。
     #[cfg(feature = "bench-metrics")]
     pub fn set_present_timing_sink(&mut self, sink: Option<crate::ffi::PresentTimingSink>) {
-        self.gpu.set_present_timing_sink(sink);
+        if sink.is_none() {
+            // 解除基准接收器时清空尚未提交的异步待呈现旧帧，防止跨场景/TTFF 轮次串帧。
+            if let Some(worker) = self.async_worker.as_ref() {
+                let (lock, _) = &*worker.mailbox;
+                lock.lock().unwrap_or_else(|e| e.into_inner()).latest = None;
+            }
+        }
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .set_present_timing_sink(sink);
     }
 
     /// 设置下一次 `present` 关联的帧 tag（仅 `bench-metrics`，供 `addPresentedHandler` 回传对账）。
     #[cfg(feature = "bench-metrics")]
     pub fn set_next_frame_tag(&self, tag: u64) {
-        self.gpu.set_next_frame_tag(tag);
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .set_next_frame_tag(tag);
     }
 }
 
@@ -342,7 +618,7 @@ impl Renderer for MetalRenderer {
             )));
         };
 
-        if !self.state.vsync {
+        if !self.vsync {
             if let Some(pacer) = self.pacer.as_mut() {
                 let now = Instant::now();
                 let wait = pacer.compute_wait(now);
@@ -353,27 +629,72 @@ impl Renderer for MetalRenderer {
         }
         let call_start = Instant::now();
 
-        // 包装失败 = 帧本身的问题（格式 / 尺寸 / 非 Metal 兼容）→ InvalidFrame。
-        let (source, keep) = self
-            .gpu
-            .wrap_buffer(ptr, (frame.width, frame.height))
-            .map_err(Error::InvalidFrame)?;
-        let frame_buf = keep.buffer().clone();
+        if let Some(worker) = self.async_worker.as_ref() {
+            let dims = (frame.width, frame.height);
+            // 锁外完成 CoreVideo 尺寸/格式校验与 +1 retain，避免任何热路径多余加锁。
+            let retained =
+                crate::ffi::retain_and_validate_buffer(ptr, dims).map_err(Error::InvalidFrame)?;
+            let queued = {
+                let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.gpu
+                    .remember_retained_last_frame(retained.clone(), dims);
+                #[cfg(feature = "bench-metrics")]
+                let frame_tag = Some(core.gpu.current_next_frame_tag());
+                QueuedPresentFrame {
+                    buffer: retained,
+                    dims,
+                    #[cfg(feature = "bench-metrics")]
+                    frame_tag,
+                }
+            };
+            let prev_err = {
+                let (lock, cv) = &*worker.mailbox;
+                let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if mb.worker_exited {
+                    return Err(Error::Capture {
+                        recoverable: true,
+                        msg: "render present: async worker exited".to_string(),
+                    });
+                }
+                let err = mb.last_error.take();
+                if mb.latest.replace(queued).is_some() {
+                    worker.superseded_frames.fetch_add(1, Ordering::Relaxed);
+                }
+                cv.notify_one();
+                err
+            };
+            let done = Instant::now();
+            self.presents += 1;
+            self.last_present_cost_us =
+                u64::try_from(call_start.elapsed().as_micros()).unwrap_or(0);
+            if let Some(msg) = prev_err {
+                return Err(Error::Capture {
+                    recoverable: true,
+                    msg: format!("render present: {msg}"),
+                });
+            }
+            return Ok(Timestamp::since(self.session_start, done));
+        }
 
-        // D7：光标本地叠加——用「当下」缓存的位置算矩形（不进视频管线，
-        // 位置滞后为 0）；合成关 / 光标隐藏 / 无形状 / 完全在目标外 → None。
-        let overlay = self.cursor_overlay();
-
-        // 呈现失败 = device-lost 类（nextDrawable 空 / 命令缓冲失败）→
-        // 可恢复错误（D6）：上层重建渲染器后继续，绝不 panic。
-        self.gpu
-            .draw_and_present(source, keep, overlay, self.has_still_overlay)
-            .map_err(|msg| Error::Capture {
-                recoverable: true,
-                msg: format!("render present: {msg}"),
-            })?;
-        self.gpu
-            .remember_last_frame(frame_buf, (frame.width, frame.height));
+        // 同步路径（离屏/微基准默认）：直接在调用线程完成纹理包装与呈现。
+        {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            let (source, keep) = core
+                .gpu
+                .wrap_buffer(ptr, (frame.width, frame.height))
+                .map_err(Error::InvalidFrame)?;
+            let frame_buf = keep.buffer().clone();
+            let overlay = core.cursor_overlay();
+            let has_still = core.has_still_overlay;
+            core.gpu
+                .draw_and_present(source, keep, overlay, has_still)
+                .map_err(|msg| Error::Capture {
+                    recoverable: true,
+                    msg: format!("render present: {msg}"),
+                })?;
+            core.gpu
+                .remember_last_frame(frame_buf, (frame.width, frame.height));
+        }
 
         // D8：打点在 present 调用返回之后（commit 返回 ≠ 上屏完成，与
         // Windows Present(0) 返回时刻语义一致；在入口打点会偏小）。
@@ -384,15 +705,38 @@ impl Renderer for MetalRenderer {
     }
 
     fn resize(&mut self, size: (u32, u32)) -> Result<()> {
-        // 先校验：非法尺寸不得改变任何状态。
-        self.state.apply_resize(size)?;
-        self.gpu.set_drawable_size(size);
+        {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            // 先校验：非法尺寸不得改变任何状态。
+            core.state.apply_resize(size)?;
+            if self.async_worker.is_none() {
+                core.gpu.set_drawable_size(size);
+            }
+        }
+        if let Some(worker) = self.async_worker.as_ref() {
+            let (lock, cv) = &*worker.mailbox;
+            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+            mb.pending_drawable_size = Some(size);
+            cv.notify_one();
+        }
         Ok(())
     }
 
     fn set_vsync(&mut self, on: bool) {
-        self.state.vsync = on;
-        self.gpu.set_display_sync(on);
+        self.vsync = on;
+        {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.state.vsync = on;
+            if self.async_worker.is_none() {
+                core.gpu.set_display_sync(on);
+            }
+        }
+        if let Some(worker) = self.async_worker.as_ref() {
+            let (lock, cv) = &*worker.mailbox;
+            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+            mb.pending_display_sync = Some(on);
+            cv.notify_one();
+        }
         if let Some(pacer) = self.pacer.as_mut() {
             pacer.reset();
         }
@@ -405,7 +749,11 @@ impl Renderer for MetalRenderer {
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
         // D7：只缓存位置 / 可见性（不触碰像素数据）——present 时按当下值
         // 本地叠加，光标位置滞后为 0。
-        self.state.cursor = CursorState { pos, visible };
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .cursor = CursorState { pos, visible };
     }
 
     fn set_cursor_shape(&mut self, shape: &CursorShape) -> Result<()> {
@@ -417,31 +765,58 @@ impl Renderer for MetalRenderer {
     }
 
     fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
-        let canvas = self.gpu.last_frame_size().unwrap_or(self.state.size);
-        validate_still_tile_patch(patch, canvas)?;
-        self.gpu
-            .upload_still_tile(patch.rect, patch.format, &patch.pixels, canvas)
-            .map_err(|msg| Error::Capture {
-                recoverable: true,
-                msg: format!("render still overlay upload: {msg}"),
-            })?;
-        self.has_still_overlay = true;
-        // 静态屏下视频不会立刻推送新帧，用已保留的上一帧尽力重呈现一次。
-        let cursor = self.cursor_overlay();
-        let _ = self.gpu.re_present_last_frame(cursor, true);
+        let async_re_present = {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            let canvas = core.gpu.last_frame_size().unwrap_or(core.state.size);
+            validate_still_tile_patch(patch, canvas)?;
+            core.gpu
+                .upload_still_tile(patch.rect, patch.format, &patch.pixels, canvas)
+                .map_err(|msg| Error::Capture {
+                    recoverable: true,
+                    msg: format!("render still overlay upload: {msg}"),
+                })?;
+            core.has_still_overlay = true;
+            if self.async_worker.is_some() {
+                // 异步模式下绝不在调用线程触碰 `CAMetalLayer::nextDrawable()`（避免 ABBA 死锁与乱序提交），
+                // 克隆最近帧留待锁外经邮箱交由 `rc-metal-present` 重呈现。
+                core.gpu.clone_last_frame_retained()
+            } else {
+                // 静态屏下视频不会立刻推送新帧，用已保留的上一帧尽力重呈现一次。
+                let cursor = core.cursor_overlay();
+                let _ = core.gpu.re_present_last_frame(cursor, true);
+                None
+            }
+        };
+        if let (Some(worker), Some((buffer, dims))) = (self.async_worker.as_ref(), async_re_present)
+        {
+            let (lock, cv) = &*worker.mailbox;
+            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // 若邮箱里已有更新的视频帧待呈，不以旧底座覆盖——新帧上屏时会自动采样刚上传的 `still_overlay`。
+            if mb.latest.is_none() && !mb.stop {
+                mb.latest = Some(QueuedPresentFrame {
+                    buffer,
+                    dims,
+                    #[cfg(feature = "bench-metrics")]
+                    frame_tag: None,
+                });
+                cv.notify_one();
+            }
+        }
         Ok(())
     }
 
     fn invalidate_still_tiles(&mut self, rects: &[Rect]) {
-        if !self.has_still_overlay || rects.is_empty() {
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        if !core.has_still_overlay || rects.is_empty() {
             return;
         }
-        self.gpu.invalidate_still_tiles(rects);
+        core.gpu.invalidate_still_tiles(rects);
     }
 
     fn clear_still_tiles(&mut self) {
-        self.has_still_overlay = false;
-        self.gpu.mark_still_overlay_cleared();
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.has_still_overlay = false;
+        core.gpu.mark_still_overlay_cleared();
     }
 }
 
@@ -485,22 +860,17 @@ fn validate_still_tile_patch(patch: &StillTilePatch, canvas: (u32, u32)) -> Resu
 }
 
 impl MetalRenderer {
-    /// 构造本次 present 的光标叠加参数（D7）。
-    ///
-    /// 合成关 / 光标隐藏 / 未设置形状 / 形状完全在呈现目标外 → `None`；
-    /// 部分越界时 [`cursor_rect`] 给出裁剪后的可见矩形（边缘不拉伸）。
+    #[cfg(test)]
     fn cursor_overlay(&self) -> Option<CursorDraw> {
-        if !self.state.cursor_compositing || !self.state.cursor.visible {
-            return None;
-        }
-        let plane = self.gpu.cursor_plane()?;
-        let rect = cursor_rect(
-            plane.size(),
-            plane.hotspot(),
-            self.state.cursor.pos,
-            self.state.size,
-        )?;
-        Some(CursorDraw::new(plane, &rect, self.state.size))
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cursor_overlay()
+    }
+
+    #[cfg(test)]
+    fn core_guard(&self) -> std::sync::MutexGuard<'_, RendererCore> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
