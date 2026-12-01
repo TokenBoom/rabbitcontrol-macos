@@ -233,6 +233,8 @@ pub struct SckBackend {
     still_source: Arc<SckStillSnapshotSource>,
     /// Sparse-120 (`60fps_clamped`) 采集节流状态机。
     sparse_pacer: Sparse120Pacer,
+    /// 跨线程无锁采集诊断计数器（供 1Hz 帧级对账日志只读采样）。
+    diag_counters: Arc<rc_capture::CaptureDiagCounters>,
 }
 
 /// `display_info` 需要的显示器摘要（plain data，可跨线程）。
@@ -296,6 +298,7 @@ impl SckBackend {
             last_frame_timing: None,
             still_source: Arc::new(SckStillSnapshotSource::new()),
             sparse_pacer: Sparse120Pacer::default(),
+            diag_counters: Arc::new(rc_capture::CaptureDiagCounters::default()),
         };
         if let Err(err) = backend.establish() {
             let asleep = ffi::is_display_asleep(backend.config.display_id);
@@ -364,6 +367,7 @@ impl SckBackend {
             self.config.fps,
             exclude_self,
             self.config.shows_cursor,
+            Arc::clone(&self.diag_counters),
         )
         .map_err(unknown_capture_error)?;
 
@@ -486,6 +490,9 @@ impl CaptureBackend for SckBackend {
                 let buffer_arc = Arc::new(buffer);
                 self.still_source.update(Arc::clone(&buffer_arc));
                 self.seq = CaptureSeq(next_seq);
+                self.diag_counters
+                    .delivered_frames
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(feature = "bench-metrics")]
                 {
                     let pop_us = ffi::host_time_us();
@@ -594,6 +601,10 @@ impl CaptureBackend for SckBackend {
 
     fn is_realtime_source(&self) -> bool {
         true
+    }
+
+    fn diag_counters(&self) -> Option<Arc<rc_capture::CaptureDiagCounters>> {
+        Some(Arc::clone(&self.diag_counters))
     }
 }
 

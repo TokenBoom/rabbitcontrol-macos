@@ -114,8 +114,8 @@ impl<B> FrameMailbox<B> {
 
     /// 投递最新视频帧：合并被覆写旧帧的脏区占比（防止大场景切换帧被后续微小闪烁帧覆盖导致漏升码率）
     /// 与真实脏区坐标列表（防止首帧局部变化被覆盖丢失），随后直接覆写 `latest_frame`、
-    /// 在锁外立即 Drop 旧帧并唤醒等待者。
-    pub(crate) fn push_frame(&self, mut frame: FramePayload<B>) {
+    /// 在锁外立即 Drop 旧帧并唤醒等待者。返回 `true` 表示覆盖了尚未被消费的旧帧。
+    pub(crate) fn push_frame(&self, mut frame: FramePayload<B>) -> bool {
         let (lock, cvar) = &*self.0;
         let displaced = {
             let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -133,10 +133,12 @@ impl<B> FrameMailbox<B> {
             }
             old
         };
+        let overwritten = displaced.is_some();
         // 在锁外唤醒消费者并立即释放被覆盖的旧帧，避免唤醒后立即在互斥锁上碰撞，
         // 同时第一时间归还 SCK IOSurface 池。
         cvar.notify_one();
         drop(displaced);
+        overwritten
     }
 
     /// 已被新帧覆写丢弃的旧帧累计次数（仅 `bench-metrics` 启用）。
@@ -341,6 +343,7 @@ pub(super) struct HandlerIvars {
     mailbox: FrameMailbox,
     output_res: Resolution,
     backing_res: Resolution,
+    diag: Arc<rc_capture::CaptureDiagCounters>,
 }
 
 define_class!(
@@ -372,6 +375,11 @@ define_class!(
             if r#type != SCStreamOutputType::Screen {
                 return;
             }
+            let ivars = self.ivars();
+            ivars
+                .diag
+                .callbacks_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some((status, dirty_stats)) = with_sample_attachment_dict(sample_buffer, |dict| {
                 let status = frame_status_from_dict(dict)?;
                 let stats = match status {
@@ -388,6 +396,10 @@ define_class!(
                 Some((status, stats))
             })
             .flatten() else {
+                ivars
+                    .diag
+                    .filtered_non_complete
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             };
             match status {
@@ -395,37 +407,59 @@ define_class!(
                     if dirty_stats.is_some_and(|s| !s.has_change) {
                         // SCStreamFrameInfoDirtyRects 存在且为空 / 零面积：
                         // 静屏微扰动，不接触像素直接按 Idle 跳过（契约 C1）。
+                        ivars
+                            .diag
+                            .filtered_empty_dirty
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
                 }
                 SCFrameStatus::Suspended => {
                     // 锁屏/挂起：上报 SessionLocked 语义，入独立控制槽，由上层决定重建。
-                    self.ivars().mailbox.push_control(ControlEvent::Suspended);
+                    ivars
+                        .diag
+                        .filtered_non_complete
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ivars.mailbox.push_control(ControlEvent::Suspended);
                     return;
                 }
                 // Idle/Blank/Started/Stopped：没有新内容 —— 不产帧（契约 C1，
                 // 静止画面下采集侧 CPU 占用必须接近 0）。
-                _ => return,
+                _ => {
+                    ivars
+                        .diag
+                        .filtered_non_complete
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
             }
             let pts = pts_us(sample_buffer).unwrap_or(0);
             #[cfg(feature = "bench-metrics")]
             let callback_us = host_time_us();
             let Some(buffer) = image_buffer(sample_buffer) else {
+                ivars
+                    .diag
+                    .filtered_non_complete
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             };
-            let ivars = self.ivars();
             let (dirty_ratio, dirty_rects) =
                 compute_dirty_info(dirty_stats, ivars.output_res, ivars.backing_res);
             // 最新帧优先：直接覆写单槽，被覆盖的旧 CVPixelBuffer 立刻 Drop 归还 SCK 池，
             // 绝不阻塞回调队列。
-            ivars.mailbox.push_frame(FramePayload {
+            if ivars.mailbox.push_frame(FramePayload {
                 buffer,
                 pts_us: pts,
                 dirty_ratio,
                 dirty_rects,
                 #[cfg(feature = "bench-metrics")]
                 callback_us,
-            });
+            }) {
+                ivars
+                    .diag
+                    .mailbox_overwrites
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -449,11 +483,13 @@ impl RcSckStreamHandler {
         mailbox: FrameMailbox,
         output_res: Resolution,
         backing_res: Resolution,
+        diag: Arc<rc_capture::CaptureDiagCounters>,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(HandlerIvars {
             mailbox,
             output_res,
             backing_res,
+            diag,
         });
         // SAFETY: this 是 alloc 出来的本类实例，调用超类 init 完成 NSObject
         // 初始化并移交所有权（返回 +1 的 Retained）。

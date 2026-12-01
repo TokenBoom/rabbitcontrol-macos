@@ -281,6 +281,7 @@ fn make_test_backend(cfg: SckConfig) -> SckBackend {
         #[cfg(feature = "bench-metrics")]
         last_frame_timing: None,
         still_source: Arc::new(ffi::SckStillSnapshotSource::new()),
+        diag_counters: Arc::new(rc_capture::CaptureDiagCounters::default()),
         sparse_pacer: Sparse120Pacer::default(),
     }
 }
@@ -479,6 +480,7 @@ fn suspended_sck_backend_exposes_valid_display_info_and_recoverable_invalidation
         #[cfg(feature = "bench-metrics")]
         last_frame_timing: None,
         still_source: Arc::new(ffi::SckStillSnapshotSource::new()),
+        diag_counters: Arc::new(rc_capture::CaptureDiagCounters::default()),
         sparse_pacer: Sparse120Pacer::default(),
     };
     backend.enter_suspended_state("display asleep at cold start");

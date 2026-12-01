@@ -173,6 +173,24 @@
             </div>
           </div>
         </section>
+
+        <!-- G4 诊断与调试日志 -->
+        <section class="rc-group" aria-label="诊断与日志">
+          <div class="rc-setting-row">
+            <div class="rc-setting-row__main">
+              <div class="rc-setting-row__title" id="row-debug-log">调试日志输出（1 秒帧级对账）</div>
+              <div class="rc-setting-row__desc" id="desc-debug-log">开启后在日志目录每秒记录采集/编码/发包/丢包/重组/渲染全链路计数（debug-host.log 与 debug-client.log，单文件上限 16 MB 自动轮转），关闭时零文件写入开销。</div>
+              <div class="rc-setting-row__path" id="opt-debug-log-path">正在加载…</div>
+            </div>
+            <div class="rc-setting-row__control">
+              <button type="button" class="rc-btn rc-btn--secondary" id="btn-open-debug-log-dir">打开日志目录</button>
+              <label class="rc-switch">
+                <input type="checkbox" id="opt-debug-log" aria-labelledby="row-debug-log" />
+                <span class="rc-switch__knob"></span>
+              </label>
+            </div>
+          </div>
+        </section>
       </div>
 
       <!-- 安全 tab：mTLS 加密连接、免密自控与本机设备证书 -->
@@ -527,6 +545,9 @@
       var optDownloadPath = document.getElementById("opt-download-path");
       var btnChangeDownloadPath = document.getElementById("btn-change-download-path");
       var btnOpenDownloadPath = document.getElementById("btn-open-download-path");
+      var optDebugLog = document.getElementById("opt-debug-log");
+      var optDebugLogPath = document.getElementById("opt-debug-log-path");
+      var btnOpenDebugLogDir = document.getElementById("btn-open-debug-log-dir");
       var rowCloseWindowItem = document.getElementById("row-close-window-item");
       var descCloseWindow = document.getElementById("desc-close-window");
       var groupSystemService = document.getElementById("group-system-service");
@@ -535,7 +556,15 @@
       var loadedAutostart = false;
       var loadedKeepAwakeMode = "never";
       var loadedStillRefinementEnabled = true;
+      var loadedDebugLogEnabled = false;
       var pickingDownloadPath = false;
+
+      function applyDebugLogPathText(path) {
+        if (!optDebugLogPath) return;
+        var text = typeof path === "string" && path.trim() ? path.trim() : "未配置";
+        optDebugLogPath.textContent = text;
+        optDebugLogPath.title = text;
+      }
 
       function awakeModeLabel(mode) {
         if (mode === "10m") return "10 分钟";
@@ -607,9 +636,17 @@
             if (gp && optAllowWol && typeof gp.allowWol === "boolean") {
               optAllowWol.checked = gp.allowWol;
             }
+            if (gp && optDebugLog && typeof gp.debugLogEnabled === "boolean") {
+              loadedDebugLogEnabled = gp.debugLogEnabled;
+              optDebugLog.checked = gp.debugLogEnabled;
+            }
+            if (gp && typeof gp.debugLogDir === "string") {
+              applyDebugLogPathText(gp.debugLogDir);
+            }
           })
           .catch(function () {
             applyDownloadPathText("读取失败");
+            applyDebugLogPathText("读取失败");
           });
         if (optAutostart) {
           optAutostart.addEventListener("change", function () {
@@ -701,8 +738,37 @@
               });
           });
         }
+        if (optDebugLog) {
+          optDebugLog.addEventListener("change", function () {
+            if (typeof Bridge.saveGeneralPrefs !== "function") return;
+            var prev = loadedDebugLogEnabled;
+            var desired = Boolean(optDebugLog.checked);
+            optDebugLog.disabled = true;
+            Bridge.saveGeneralPrefs({ debugLogEnabled: desired })
+              .then(function (saved) {
+                var actual =
+                  saved && typeof saved.debugLogEnabled === "boolean"
+                    ? saved.debugLogEnabled
+                    : desired;
+                loadedDebugLogEnabled = actual;
+                optDebugLog.checked = actual;
+                if (saved && typeof saved.debugLogDir === "string") {
+                  applyDebugLogPathText(saved.debugLogDir);
+                }
+                toast(actual ? "已开启 1 秒帧级调试日志输出" : "已关闭调试日志输出");
+              })
+              .catch(function (err) {
+                optDebugLog.checked = prev;
+                toast("保存调试日志设置失败：" + String(err));
+              })
+              .then(function () {
+                optDebugLog.disabled = false;
+              });
+          });
+        }
       } else {
         applyDownloadPathText("~/Library/Application Support/RabbitControl/Download");
+        applyDebugLogPathText("~/.config/rabbitcontrol/logs");
       }
 
       if (IS_TAURI && optStillRefinement && typeof Bridge.getAppPrefs === "function") {
@@ -788,6 +854,18 @@
           }
           Bridge.openTransferStorageDir().catch(function (err) {
             toast("打开文件夹失败：" + String(err));
+          });
+        });
+      }
+
+      if (btnOpenDebugLogDir) {
+        btnOpenDebugLogDir.addEventListener("click", function () {
+          if (!IS_TAURI || typeof Bridge.openDebugLogDir !== "function") {
+            toast("浏览器预览模式，请在桌面端打开日志目录");
+            return;
+          }
+          Bridge.openDebugLogDir().catch(function (err) {
+            toast("打开日志目录失败：" + String(err));
           });
         });
       }

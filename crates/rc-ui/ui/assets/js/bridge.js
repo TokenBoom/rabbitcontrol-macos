@@ -477,6 +477,12 @@
       }
       return invoke("open_transfer_storage_dir");
     },
+    openDebugLogDir: function () {
+      if (!isTauri) {
+        return Promise.resolve();
+      }
+      return invoke("open_debug_log_dir");
+    },
     getServiceStatus: function () {
       return invoke("get_service_status");
     },

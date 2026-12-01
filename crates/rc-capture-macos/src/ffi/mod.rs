@@ -643,6 +643,7 @@ pub(crate) fn build_stream_with_options(
     fps: u32,
     exclude_self: bool,
     shows_cursor: bool,
+    diag: std::sync::Arc<rc_capture::CaptureDiagCounters>,
 ) -> Result<(StreamHandles, FrameMailbox), String> {
     #[cfg(feature = "bench-metrics")]
     let filter = if exclude_self {
@@ -658,7 +659,7 @@ pub(crate) fn build_stream_with_options(
     let config = make_configuration(target, fps, shows_cursor);
     let mailbox = FrameMailbox::new();
     let real_backing = display_backing_resolution(display.display_id).unwrap_or(display.backing);
-    let handler = RcSckStreamHandler::new(mailbox.clone(), target, real_backing);
+    let handler = RcSckStreamHandler::new(mailbox.clone(), target, real_backing, diag);
 
     // SAFETY: initWithFilter:configuration:delegate: 标准构造。delegate 参数是
     // unretained 的 —— StreamHandles 持有 handler 强引用且比 stream 活得久

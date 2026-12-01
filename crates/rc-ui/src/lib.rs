@@ -19,7 +19,7 @@ pub mod status_bar;
 pub mod updater_macos;
 
 pub use rc_client_core::{
-    app_prefs, auth_client, cert_manager, config_paths, display_ctrl, host_bridge, hud,
+    app_prefs, auth_client, cert_manager, config_paths, debug_log, display_ctrl, host_bridge, hud,
     input_bridge, lan_discovery, model, p2p, platform, proxy, relay_transport, server_config,
     session_bridge, signal_client, ui_error, updater, upnp, wol,
 };

@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.23`（workspace `0.2.23`；`rc-input-macos` 置 `CGEventSourceSetLocalEventsSuppressionInterval(0.0)`、补全整点量化 `MOUSE_EVENT_DELTA_X/Y`、贯通 `MOUSE_EVENT_NUMBER` 与拖拽 `CLICK_STATE`；`rc-platform-macos` `InputActivityInjector` 升级为 `QOS_CLASS_USER_INTERACTIVE` 非阻塞 `rc-input-inject` 线程防拖拽 `CGEventPost` 阻塞 120Hz 视频循环；`rc-encode-vt` 上浮码率与 `set_bitrate` 统一避开 `in_flight>0` 排空（12 帧/100ms 兜底）；`rc-capture-macos` 撤除 `Sparse120Pacer` 60fps 主动限帧并设 `SCK_SURFACE_POOL_DEPTH=8`；`rc-ui` 前端 Stage 增补 `user-select:none / touch-action:none`、`.sn-hud-wrap { pointer-events:none }`、`setPointerCapture` + `pointercancel`/`lostpointercapture`/`blur` 安全松键与 `2ms` 移动合批；`core` 固定至 `v0.2.25`、`rc-decode-vt` 固定至 `apple-media v0.2.22`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.25`（`CORE_ABI_VERSION = 2`；`rc-session` `MIN_PACING_RATE_BPS=36M`、12ms 编码前背压（`48–96 KiB`）、`Some(vec![])` 置 `busy=true`、`HostSession::run` 1ms 休眠、`ClientSession` `10ms` `net_stats_cache` 节流与 `InputBatcher::has_pending()` 1ms poll 上限；`rc-net` `Pacer` 40ms 稳态窗（`>=24M` 底限 `192 KiB`、`<24M` 窄带 `64 KiB`、上限 `384 KiB`）、`effective_coalesce_horizon=12M`、角色非对称 `transport_config_for_role`（Host 视频 `pkt=32 / ack=8 / 5ms` vs Controller 输入 `pkt=3 / ack=0 / 1ms / reorder=2`）与 `Transport::notify_fec_recovered` 消除 FEC 已恢复分片假 NACK；`rc-pipeline` 90Hz+ 重组/解码队列 3/3 对齐；`rc-client-core` 控制端 `input_window=1ms`、全包装透传 `notify_fec_recovered` 并移除重复 `pump_clipboard`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.24`（workspace `0.2.24`；新增「设置 → 常规 → 诊断与日志（调试日志输出）」开关、热同步 `rc-host-agent` 与 `open_debug_log_dir` IPC，`rc-capture-macos`/`rc-render-macos` 接入无锁帧级诊断计数；沿用 `v0.2.23` 全部输入/编码/采集/前端修复；`core` 固定至 `v0.2.26`、`rc-decode-vt` 固定至 `apple-media v0.2.23`） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.26`（`CORE_ABI_VERSION = 2`；新增默认关闭零开销的 `debug_log` 1 秒 UTC 墙钟双端帧级对账日志与 `CaptureDiagCounters`/`RenderDiagCounters`/`TransportTxDiag`/`TransportRxDiag`/`HostPipelineDiagSnapshot`/`ControllerDiagSnapshot`；沿用 `v0.2.25` 全部 Pacer/FEC/非对称 QUIC/输入优化） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.12`（`9059115`） | 独立服务端（`0008_device_hardware_info.sql` 硬件元数据、`active_controllers`/`control_state_report`/`force_disconnect_request`/`takeover` 信令与管理台 REST） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.22` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.25`，识别 `kVTDecodeInfo_FrameDropped`、IDR 瞬态重建、250ms 解码看门狗重建与异步超时绝不跳过恢复 IDR/末帧） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.23` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.26`，识别 `kVTDecodeInfo_FrameDropped`、IDR 瞬态重建、250ms 解码看门狗重建与异步超时绝不跳过恢复 IDR/末帧） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -39,7 +39,7 @@
 
 ### 1.3 六大 UI 窗口与前端 IPC 契约
 
-macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::command]`）与 **18 个实时推送事件**，支撑 6 个独立 HTML 视图：
+macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::command]`，含诊断日志目录打开命令 `open_debug_log_dir`）与 **18 个实时推送事件**，支撑 6 个独立 HTML 视图：
 
 | 窗口 / 视图 | 文件路径 | 核心用途 |
 |---|---|---|
@@ -280,6 +280,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **130 个 IPC 命令**（`#[tauri::
 | **常规** | 允许通过远程开机启动（WoL） | `AppPrefs.allow_wol`（实时开关主网卡 MAC 采集与上报） |
 | **常规** | 系统级后台被控服务（安装 / 卸载 / 状态 / FileVault 说明） | `launchd` Daemon/Agent + 整体退出 `quit_app_completely` |
 | **常规** | 移动设备传输文件存储路径（修改路径 / 打开文件夹） | `AppPrefs.file_transfer_dir`（热同步至主机引擎，含防穿越校验） |
+| **常规** | 诊断与日志：调试日志输出（`#opt-debug-log`）与打开日志目录（`#btn-open-debug-log-dir`） | `AppPrefs.debug_log_enabled`（默认关闭，零热路径开销；支持 `RC_DEBUG_LOG=1` 覆写），热同步 `rc-ui` 与后台 `rc-host-agent`（经 `ReloadPrefs`）；开启后由后台独立线程按 1 秒 UTC 墙钟对齐写入 `config_dir/logs/debug-host.log` 与 `debug-client.log`（16 MiB 自动轮转），覆盖采集→编码→Pacer/QUIC→重组/FEC→解码→Metal 呈现全链路单帧守恒对账与 BWE 码率事件；经 `open_debug_log_dir` 一键在 Finder 打开日志目录 |
 | **安全** | 默认开启加密连接 (mTLS) | `AppPrefs.encrypt_by_default` |
 | **安全** | 被远程协助时允许文件互传 | `AppPrefs.allow_assist_file_transfer`（热同步运行中的主进程与后台 Agent） |
 | **安全** | 本机 mTLS 设备证书（状态与有效期 / 立即续签） | `CertManager` + REST CSR 签发 |

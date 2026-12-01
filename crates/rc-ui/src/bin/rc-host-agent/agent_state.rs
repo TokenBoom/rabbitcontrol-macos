@@ -81,6 +81,7 @@ impl AgentInner {
         let cfg = server_config::load_from_path(&server_config::default_config_path());
         let prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
         rc_ui::proxy::set_global_proxy_config(prefs.proxy.clone());
+        rc_ui::debug_log::set_debug_log_enabled(prefs.debug_log_enabled);
         let keep_awake = rc_ui::power::KeepAwakeManager::new();
         if session_type != ServiceSessionType::LoginWindow {
             if let Err(err) = keep_awake.apply_mode(&prefs.keep_awake_mode) {
@@ -453,6 +454,7 @@ impl AgentInner {
         let prev_allow_wol = self.prefs.allow_wol;
         self.prefs = next_prefs;
         rc_ui::proxy::set_global_proxy_config(self.prefs.proxy.clone());
+        rc_ui::debug_log::set_debug_log_enabled(self.prefs.debug_log_enabled);
         if self.session_type == ServiceSessionType::LoginWindow {
             self.keep_awake.stop();
         } else if let Err(err) = self.keep_awake.apply_mode(&self.prefs.keep_awake_mode) {

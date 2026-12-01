@@ -352,3 +352,46 @@ fn general_prefs_autostart_and_keep_awake_mode_persist_and_reject_invalid() {
     assert_eq!(reverted.keep_awake_mode, "never");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn general_prefs_debug_log_toggle_persists_and_updates_runtime_flag() {
+    let base = std::env::temp_dir().join(format!(
+        "rc-general-prefs-debug-log-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&base);
+    let prefs_path = base.join("prefs.json");
+    let state = AppState::new();
+
+    let init = general_prefs_snapshot_from_prefs(&app_prefs::AppPrefs::default());
+    assert!(!init.debug_log_enabled);
+    assert!(!init.debug_log_dir.is_empty());
+
+    let saved = save_general_prefs_to_path(
+        &state,
+        GeneralPrefsPatch {
+            debug_log_enabled: Some(true),
+            ..Default::default()
+        },
+        &prefs_path,
+    )
+    .expect("enabling debug_log_enabled must succeed");
+    assert!(saved.debug_log_enabled);
+    assert!(app_prefs::load_from_path(&prefs_path).debug_log_enabled);
+
+    let reverted = save_general_prefs_to_path(
+        &state,
+        GeneralPrefsPatch {
+            debug_log_enabled: Some(false),
+            ..Default::default()
+        },
+        &prefs_path,
+    )
+    .expect("disabling debug_log_enabled must succeed");
+    assert!(!reverted.debug_log_enabled);
+    assert!(!app_prefs::load_from_path(&prefs_path).debug_log_enabled);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -110,6 +110,15 @@ fn main() {
                 detected_proxy = true;
             }
             app.state::<AppState>().set_service_proxy(detected_proxy);
+            {
+                let debug_log_on = app
+                    .state::<AppState>()
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .debug_log_enabled;
+                rc_ui::debug_log::set_debug_log_enabled(debug_log_on);
+            }
             if !detected_proxy {
                 let awake_mode = app
                     .state::<AppState>()
@@ -498,6 +507,7 @@ fn main() {
             commands::prefs_general::save_general_prefs,
             commands::prefs_general::pick_transfer_storage_dir,
             commands::prefs_general::open_transfer_storage_dir,
+            commands::prefs_general::open_debug_log_dir,
             commands::service_lifecycle::get_service_status,
             commands::service_lifecycle::install_system_service,
             commands::service_lifecycle::uninstall_system_service,

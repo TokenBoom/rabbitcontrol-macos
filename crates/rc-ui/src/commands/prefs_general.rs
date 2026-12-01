@@ -30,6 +30,10 @@ pub struct GeneralPrefsSnapshot {
     pub autostart: bool,
     /// 防系统休眠策略（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
     pub keep_awake_mode: String,
+    /// 是否开启 1 秒帧级对账与网络调试日志输出。
+    pub debug_log_enabled: bool,
+    /// 当前生效的调试日志目录路径。
+    pub debug_log_dir: String,
 }
 
 /// 常规偏好增量更新补丁（IPC `camelCase`）。
@@ -46,6 +50,8 @@ pub struct GeneralPrefsPatch {
     pub autostart: Option<bool>,
     /// 防系统休眠策略（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
     pub keep_awake_mode: Option<String>,
+    /// 是否开启 1 秒帧级对账与网络调试日志输出。
+    pub debug_log_enabled: Option<bool>,
 }
 
 pub(super) fn general_prefs_snapshot_from_prefs(prefs: &AppPrefs) -> GeneralPrefsSnapshot {
@@ -59,6 +65,10 @@ pub(super) fn general_prefs_snapshot_from_prefs(prefs: &AppPrefs) -> GeneralPref
         allow_wol: prefs.allow_wol,
         autostart: prefs.autostart,
         keep_awake_mode: prefs.keep_awake_mode.clone(),
+        debug_log_enabled: prefs.debug_log_enabled,
+        debug_log_dir: rc_ui::debug_log::debug_log_dir()
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 
@@ -204,6 +214,9 @@ pub(super) fn save_general_prefs_to_path(
     if let Some(ref mode) = patch.keep_awake_mode {
         next.apply_keep_awake_mode(mode)?;
     }
+    if let Some(debug_log_enabled) = patch.debug_log_enabled {
+        next.debug_log_enabled = debug_log_enabled;
+    }
 
     let mut updated_transfer_dir: Option<PathBuf> = None;
     if let Some(raw_dir) = patch.file_transfer_dir {
@@ -215,6 +228,9 @@ pub(super) fn save_general_prefs_to_path(
 
     app_prefs::save_to_path(prefs_path, &next)?;
     *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+    if let Some(debug_log_enabled) = patch.debug_log_enabled {
+        rc_ui::debug_log::set_debug_log_enabled(debug_log_enabled);
+    }
 
     if let Some(resolved) = updated_transfer_dir {
         let host = state.host.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,4 +440,14 @@ pub async fn open_transfer_storage_dir(state: State<'_, AppState>) -> Result<(),
     })
     .await
     .map_err(|e| format!("打开存储目录任务异常：{e}"))?
+}
+
+/// IPC 命令：在访达中打开调试日志目录（不存在时自动创建）。
+#[tauri::command]
+pub async fn open_debug_log_dir(state: State<'_, AppState>) -> Result<(), String> {
+    state.require_unlocked()?;
+    let dir = rc_ui::debug_log::debug_log_dir();
+    tauri::async_runtime::spawn_blocking(move || open_transfer_storage_dir_blocking(&dir, true))
+        .await
+        .map_err(|e| format!("打开日志目录任务异常：{e}"))?
 }

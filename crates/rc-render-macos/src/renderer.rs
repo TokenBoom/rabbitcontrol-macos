@@ -224,7 +224,10 @@ struct AsyncPresentWorker {
 }
 
 impl AsyncPresentWorker {
-    fn spawn(core: Arc<Mutex<RendererCore>>) -> Result<Self> {
+    fn spawn(
+        core: Arc<Mutex<RendererCore>>,
+        diag: Arc<rc_render::RenderDiagCounters>,
+    ) -> Result<Self> {
         let layer = core
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -235,6 +238,7 @@ impl AsyncPresentWorker {
         let mb_w = Arc::clone(&mailbox);
         let sup_w = Arc::clone(&superseded_frames);
         let core_w = Arc::clone(&core);
+        let diag_w = Arc::clone(&diag);
 
         let handle = std::thread::Builder::new()
             .name("rc-metal-present".into())
@@ -278,6 +282,7 @@ impl AsyncPresentWorker {
                         // 在锁外获取 drawable：即使遇到 60Hz/VSync 或 WindowServer 回收等待，
                         // 也不阻塞解码线程、缩放、光标更新或最新帧投递。
                         let Some(drawable) = layer.next_drawable() else {
+                            diag_w.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
                             let (lock, _) = &*mb_w;
                             let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
                             mb.last_error = Some(
@@ -297,6 +302,7 @@ impl AsyncPresentWorker {
                             if let Some(newer) = mb.latest.take() {
                                 frame = newer;
                                 sup_w.fetch_add(1, Ordering::Relaxed);
+                                diag_w.superseded_frames.fetch_add(1, Ordering::Relaxed);
                             }
                         }
 
@@ -330,10 +336,15 @@ impl AsyncPresentWorker {
                                 Err(e) => Err(e),
                             }
                         };
-                        if let Err(msg) = res {
-                            let (lock, _) = &*mb_w;
-                            let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            mb.last_error = Some(msg);
+                        match res {
+                            Ok(()) => {
+                                diag_w.presented_drawables.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(msg) => {
+                                let (lock, _) = &*mb_w;
+                                let mut mb = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                mb.last_error = Some(msg);
+                            }
                         }
                         false
                     });
@@ -388,12 +399,15 @@ pub struct MetalRenderer {
     last_present_cost_us: u64,
     /// 可选 `vsync=false` 轻量防突发节拍平滑器（默认 `None`，不引入同步睡眠延迟）。
     pacer: Option<AntiBurstPacer>,
+    /// 跨线程无锁渲染诊断计数器（供控制端 1Hz 帧级对账日志采样）。
+    diag_counters: Arc<rc_render::RenderDiagCounters>,
 }
 
 impl MetalRenderer {
     fn from_gpu(gpu: GpuContext, cfg: MetalRendererConfig) -> Result<Self> {
         let session_start = cfg.session_start.unwrap_or_else(Instant::now);
         let vsync = cfg.vsync;
+        let diag_counters = Arc::new(rc_render::RenderDiagCounters::default());
         let core = Arc::new(Mutex::new(RendererCore {
             gpu,
             state: RendererState {
@@ -405,7 +419,10 @@ impl MetalRenderer {
             has_still_overlay: false,
         }));
         let async_worker = if cfg.async_present {
-            Some(AsyncPresentWorker::spawn(Arc::clone(&core))?)
+            Some(AsyncPresentWorker::spawn(
+                Arc::clone(&core),
+                Arc::clone(&diag_counters),
+            )?)
         } else {
             None
         };
@@ -418,6 +435,7 @@ impl MetalRenderer {
             presents: 0,
             last_present_cost_us: 0,
             pacer: None,
+            diag_counters,
         })
     }
 
@@ -659,6 +677,9 @@ impl Renderer for MetalRenderer {
                 let err = mb.last_error.take();
                 if mb.latest.replace(queued).is_some() {
                     worker.superseded_frames.fetch_add(1, Ordering::Relaxed);
+                    self.diag_counters
+                        .superseded_frames
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 cv.notify_one();
                 err
@@ -700,6 +721,9 @@ impl Renderer for MetalRenderer {
         // Windows Present(0) 返回时刻语义一致；在入口打点会偏小）。
         let done = Instant::now();
         self.presents += 1;
+        self.diag_counters
+            .presented_drawables
+            .fetch_add(1, Ordering::Relaxed);
         self.last_present_cost_us = u64::try_from(call_start.elapsed().as_micros()).unwrap_or(0);
         Ok(Timestamp::since(self.session_start, done))
     }
@@ -817,6 +841,10 @@ impl Renderer for MetalRenderer {
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         core.has_still_overlay = false;
         core.gpu.mark_still_overlay_cleared();
+    }
+
+    fn diag_counters(&self) -> Option<Arc<rc_render::RenderDiagCounters>> {
+        Some(Arc::clone(&self.diag_counters))
     }
 }
 
