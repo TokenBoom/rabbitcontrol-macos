@@ -47,6 +47,18 @@ mod raw {
         pub(super) fn AXIsProcessTrusted() -> u8;
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        pub(super) fn CGEventSourceSetLocalEventsSuppressionInterval(
+            source: *mut std::ffi::c_void,
+            seconds: f64,
+        );
+        #[cfg(test)]
+        pub(super) fn CGEventSourceGetLocalEventsSuppressionInterval(
+            source: *const std::ffi::c_void,
+        ) -> f64;
+    }
+
     // CGEventSource.h 的 `CGEventSourceCounterForEventType` 曾在这里自行
     // 声明、供真机测试断言注入进入 HID 系统源。已删除：实测 CGEventPost
     // 合成事件只进 Session 态、不进 HID 态计数（偶尔通过纯属混入真实
@@ -175,11 +187,13 @@ fn button_bit(button: PointerButtonKind) -> u8 {
     }
 }
 
-/// 纯逻辑鼠标连击（单/双/三击）与按压拖拽追踪器。
+/// 纯逻辑鼠标连击（单/双/三击）、拖拽事件号与按压追踪器。
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ClickTracker {
     pressed_mask: u8,
     last_downs: [Option<(u64, f64, f64, i64)>; 3],
+    next_event_number: i64,
+    active_event_numbers: [i64; 3],
 }
 
 impl ClickTracker {
@@ -199,6 +213,8 @@ impl ClickTracker {
             }
             _ => 1,
         };
+        self.next_event_number = self.next_event_number.wrapping_add(1).max(1);
+        self.active_event_numbers[idx] = self.next_event_number;
         self.last_downs[idx] = Some((t_us, x, y, next_count));
         self.pressed_mask |= button_bit(button);
         next_count
@@ -209,6 +225,17 @@ impl ClickTracker {
         self.pressed_mask &= !button_bit(button);
         let idx = button_slot_index(button);
         self.last_downs[idx].map(|(_, _, _, c)| c).unwrap_or(1)
+    }
+
+    /// 返回当前拖拽会话沿用的 `MOUSE_EVENT_CLICK_STATE`（支持双击后拖拽选词/缩放）。
+    pub(crate) fn drag_click_state(&self, button: PointerButtonKind) -> i64 {
+        let idx = button_slot_index(button);
+        self.last_downs[idx].map(|(_, _, _, c)| c).unwrap_or(1)
+    }
+
+    /// 返回该按键当前/最近一次按压会话的 `MOUSE_EVENT_NUMBER`（贯通 Down → Dragged → Up）。
+    pub(crate) fn event_number(&self, button: PointerButtonKind) -> i64 {
+        self.active_event_numbers[button_slot_index(button)]
     }
 
     /// 若当前有任何鼠标键处于按下状态，按 Left > Right > Middle 优先级返回用于选取 `MouseDragged` 的按键。
@@ -400,6 +427,8 @@ pub struct CgPoster {
     clicks: ClickTracker,
     modifiers: ModifierTracker,
     origin: Instant,
+    /// 最近一次鼠标事件的整点量化坐标（用于计算 `MOUSE_EVENT_DELTA_X/Y`，避免亚像素慢速拖拽连续四舍五入归零）。
+    last_delta_pos: Option<(i64, i64)>,
 }
 
 // SAFETY: core-graphics 0.24 未给 CGEventSource 标 Send，但这里跨线程移动
@@ -418,15 +447,22 @@ impl CgPoster {
     ///   绝不污染或锁死 `HIDSystemState`（避免 `CGEventSourceFlagsState(HIDSystemState)`
     ///   残余左 Shift 粘连）；
     /// - 不继承宿主 `HIDSystemState` / `CombinedSessionState` 可能残留的修饰位；
+    /// - 将 `local_events_suppression_interval` 置为 `0.0`，消除 macOS 默认 250ms 合成事件抑制卡顿；
     /// - 投递目标仍为 `CGEventTapLocation::HID`，HID / Session `CGEventTap` 与应用窗口均可见。
     pub fn new() -> Result<Self, InputError> {
+        use foreign_types::ForeignType;
         let source = CGEventSource::new(CGEventSourceStateID::Private)
             .map_err(|_| InputError::SourceCreateFailed)?;
+        // SAFETY: `source` 为刚创建的合法 `CGEventSourceRef`，`0.0` 为合法的秒级抑制间隔。
+        unsafe {
+            raw::CGEventSourceSetLocalEventsSuppressionInterval(source.as_ptr().cast(), 0.0);
+        }
         Ok(Self {
             source,
             clicks: ClickTracker::new(),
             modifiers: ModifierTracker::new(),
             origin: Instant::now(),
+            last_delta_pos: None,
         })
     }
 
@@ -435,50 +471,100 @@ impl CgPoster {
         match planned {
             PlannedEvent::Mouse { kind, button, x, y } => {
                 let t_us = u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX);
-                let (event_type, cg_button, click_state) = match (kind, button) {
-                    (PlannedMouseKind::Moved, _) => match self.clicks.drag_button() {
-                        Some(PointerButtonKind::Left) => {
-                            (CGEventType::LeftMouseDragged, CGMouseButton::Left, 1)
-                        }
-                        Some(PointerButtonKind::Right) => {
-                            (CGEventType::RightMouseDragged, CGMouseButton::Right, 1)
-                        }
-                        Some(PointerButtonKind::Middle) => {
-                            (CGEventType::OtherMouseDragged, CGMouseButton::Center, 1)
-                        }
-                        None => (CGEventType::MouseMoved, CGMouseButton::Left, 1),
-                    },
-                    (PlannedMouseKind::Down, PointerButtonKind::Left) => (
-                        CGEventType::LeftMouseDown,
-                        CGMouseButton::Left,
-                        self.clicks.on_down(PointerButtonKind::Left, t_us, *x, *y),
-                    ),
-                    (PlannedMouseKind::Up, PointerButtonKind::Left) => (
-                        CGEventType::LeftMouseUp,
-                        CGMouseButton::Left,
-                        self.clicks.on_up(PointerButtonKind::Left),
-                    ),
-                    (PlannedMouseKind::Down, PointerButtonKind::Right) => (
-                        CGEventType::RightMouseDown,
-                        CGMouseButton::Right,
-                        self.clicks.on_down(PointerButtonKind::Right, t_us, *x, *y),
-                    ),
-                    (PlannedMouseKind::Up, PointerButtonKind::Right) => (
-                        CGEventType::RightMouseUp,
-                        CGMouseButton::Right,
-                        self.clicks.on_up(PointerButtonKind::Right),
-                    ),
-                    (PlannedMouseKind::Down, PointerButtonKind::Middle) => (
-                        CGEventType::OtherMouseDown,
-                        CGMouseButton::Center,
-                        self.clicks.on_down(PointerButtonKind::Middle, t_us, *x, *y),
-                    ),
-                    (PlannedMouseKind::Up, PointerButtonKind::Middle) => (
-                        CGEventType::OtherMouseUp,
-                        CGMouseButton::Center,
-                        self.clicks.on_up(PointerButtonKind::Middle),
-                    ),
+                let qx = x.round() as i64;
+                let qy = y.round() as i64;
+                let (delta_x, delta_y) = match self.last_delta_pos {
+                    Some((px, py)) => (qx.saturating_sub(px), qy.saturating_sub(py)),
+                    None => (0, 0),
                 };
+                self.last_delta_pos = Some((qx, qy));
+                let (event_type, cg_button, click_state, event_number, is_move_or_drag) =
+                    match (kind, button) {
+                        (PlannedMouseKind::Moved, _) => match self.clicks.drag_button() {
+                            Some(PointerButtonKind::Left) => (
+                                CGEventType::LeftMouseDragged,
+                                CGMouseButton::Left,
+                                self.clicks.drag_click_state(PointerButtonKind::Left),
+                                Some(self.clicks.event_number(PointerButtonKind::Left)),
+                                true,
+                            ),
+                            Some(PointerButtonKind::Right) => (
+                                CGEventType::RightMouseDragged,
+                                CGMouseButton::Right,
+                                self.clicks.drag_click_state(PointerButtonKind::Right),
+                                Some(self.clicks.event_number(PointerButtonKind::Right)),
+                                true,
+                            ),
+                            Some(PointerButtonKind::Middle) => (
+                                CGEventType::OtherMouseDragged,
+                                CGMouseButton::Center,
+                                self.clicks.drag_click_state(PointerButtonKind::Middle),
+                                Some(self.clicks.event_number(PointerButtonKind::Middle)),
+                                true,
+                            ),
+                            None => (CGEventType::MouseMoved, CGMouseButton::Left, 1, None, true),
+                        },
+                        (PlannedMouseKind::Down, PointerButtonKind::Left) => {
+                            let c = self.clicks.on_down(PointerButtonKind::Left, t_us, *x, *y);
+                            (
+                                CGEventType::LeftMouseDown,
+                                CGMouseButton::Left,
+                                c,
+                                Some(self.clicks.event_number(PointerButtonKind::Left)),
+                                false,
+                            )
+                        }
+                        (PlannedMouseKind::Up, PointerButtonKind::Left) => {
+                            let c = self.clicks.on_up(PointerButtonKind::Left);
+                            (
+                                CGEventType::LeftMouseUp,
+                                CGMouseButton::Left,
+                                c,
+                                Some(self.clicks.event_number(PointerButtonKind::Left)),
+                                false,
+                            )
+                        }
+                        (PlannedMouseKind::Down, PointerButtonKind::Right) => {
+                            let c = self.clicks.on_down(PointerButtonKind::Right, t_us, *x, *y);
+                            (
+                                CGEventType::RightMouseDown,
+                                CGMouseButton::Right,
+                                c,
+                                Some(self.clicks.event_number(PointerButtonKind::Right)),
+                                false,
+                            )
+                        }
+                        (PlannedMouseKind::Up, PointerButtonKind::Right) => {
+                            let c = self.clicks.on_up(PointerButtonKind::Right);
+                            (
+                                CGEventType::RightMouseUp,
+                                CGMouseButton::Right,
+                                c,
+                                Some(self.clicks.event_number(PointerButtonKind::Right)),
+                                false,
+                            )
+                        }
+                        (PlannedMouseKind::Down, PointerButtonKind::Middle) => {
+                            let c = self.clicks.on_down(PointerButtonKind::Middle, t_us, *x, *y);
+                            (
+                                CGEventType::OtherMouseDown,
+                                CGMouseButton::Center,
+                                c,
+                                Some(self.clicks.event_number(PointerButtonKind::Middle)),
+                                false,
+                            )
+                        }
+                        (PlannedMouseKind::Up, PointerButtonKind::Middle) => {
+                            let c = self.clicks.on_up(PointerButtonKind::Middle);
+                            (
+                                CGEventType::OtherMouseUp,
+                                CGMouseButton::Center,
+                                c,
+                                Some(self.clicks.event_number(PointerButtonKind::Middle)),
+                                false,
+                            )
+                        }
+                    };
                 let event = CGEvent::new_mouse_event(
                     self.source.clone(),
                     event_type,
@@ -487,6 +573,13 @@ impl CgPoster {
                 )
                 .map_err(|_| InputError::EventCreateFailed("mouse"))?;
                 event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+                if let Some(ev_num) = event_number {
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_NUMBER, ev_num);
+                }
+                if is_move_or_drag {
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, delta_x);
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, delta_y);
+                }
                 apply_modifier_flags(&event, self.modifiers.cg_flags());
                 Ok(event)
             }
@@ -1007,5 +1100,135 @@ mod tests {
         );
         assert!(poster.modifiers.is_empty());
         assert!(poster.drain_drop_release_events().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cg_poster_drag_sets_delta_event_number_and_click_state() {
+        use foreign_types::ForeignType;
+        let mut poster = CgPoster::new().expect("Private CGEventSource 无需辅助功能权限");
+        // SAFETY: `poster.source` 存活且有效，只读查询抑制间隔。
+        let suppression = unsafe {
+            raw::CGEventSourceGetLocalEventsSuppressionInterval(poster.source.as_ptr().cast())
+        };
+        assert_eq!(
+            suppression, 0.0,
+            "local events suppression interval must be 0.0s"
+        );
+        // 先移动至起点，再执行双击后拖拽（验证 event_number 贯通、delta_x/y 准确、click_state 保留为 2）
+        let mv0 = poster
+            .build_cg_event(&PlannedEvent::Mouse {
+                kind: PlannedMouseKind::Moved,
+                button: PointerButtonKind::Left,
+                x: 100.0,
+                y: 200.0,
+            })
+            .unwrap();
+        assert_eq!(
+            mv0.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X),
+            0
+        );
+        assert_eq!(
+            mv0.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            0
+        );
+
+        let down1 = poster
+            .build_cg_event(&PlannedEvent::Mouse {
+                kind: PlannedMouseKind::Down,
+                button: PointerButtonKind::Left,
+                x: 100.0,
+                y: 200.0,
+            })
+            .unwrap();
+        let num1 = down1.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER);
+        assert!(num1 > 0);
+        let up1 = poster
+            .build_cg_event(&PlannedEvent::Mouse {
+                kind: PlannedMouseKind::Up,
+                button: PointerButtonKind::Left,
+                x: 100.0,
+                y: 200.0,
+            })
+            .unwrap();
+        assert_eq!(
+            up1.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER),
+            num1
+        );
+
+        let down2 = poster
+            .build_cg_event(&PlannedEvent::Mouse {
+                kind: PlannedMouseKind::Down,
+                button: PointerButtonKind::Left,
+                x: 101.0,
+                y: 201.0,
+            })
+            .unwrap();
+        let num2 = down2.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER);
+        assert_eq!(num2, num1 + 1);
+        assert_eq!(
+            down2.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE),
+            2
+        );
+
+        let drag = poster
+            .build_cg_event(&PlannedEvent::Mouse {
+                kind: PlannedMouseKind::Moved,
+                button: PointerButtonKind::Left,
+                x: 126.0,
+                y: 215.0,
+            })
+            .unwrap();
+        assert_eq!(drag.get_type() as u32, CGEventType::LeftMouseDragged as u32);
+        assert_eq!(
+            drag.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER),
+            num2
+        );
+        assert_eq!(
+            drag.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE),
+            2
+        );
+        assert_eq!(
+            drag.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X),
+            25
+        );
+        assert_eq!(
+            drag.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            14
+        );
+
+        let up2 = poster
+            .build_cg_event(&PlannedEvent::Mouse {
+                kind: PlannedMouseKind::Up,
+                button: PointerButtonKind::Left,
+                x: 126.0,
+                y: 215.0,
+            })
+            .unwrap();
+        assert_eq!(
+            up2.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER),
+            num2
+        );
+        assert_eq!(
+            up2.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE),
+            2
+        );
+
+        // 亚像素慢速移动（每步 0.35pt，累计 10 步 = +3.5pt）：量化累计 delta 之和必须等于总位移（4pt），不得每步四舍五入归零。
+        let mut sum_dx = 0i64;
+        for step in 1..=10 {
+            let ev = poster
+                .build_cg_event(&PlannedEvent::Mouse {
+                    kind: PlannedMouseKind::Moved,
+                    button: PointerButtonKind::Left,
+                    x: 126.0 + (step as f64) * 0.35,
+                    y: 215.0,
+                })
+                .unwrap();
+            sum_dx += ev.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X);
+        }
+        assert_eq!(
+            sum_dx, 4,
+            "sub-pixel slow drag deltas must accumulate without drift"
+        );
     }
 }

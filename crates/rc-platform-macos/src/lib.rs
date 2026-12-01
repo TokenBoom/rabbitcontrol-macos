@@ -550,7 +550,7 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         {
             rc_input_macos::InputBridge::for_main_display()
                 .ok()
-                .map(|b| Box::new(InputActivityInjector(b)) as Box<dyn InputInjector>)
+                .map(|b| Box::new(InputActivityInjector::new(b)) as Box<dyn InputInjector>)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1027,26 +1027,248 @@ pub fn parse_ifconfig_all_primary_mac(output: &str, preferred_if: Option<&str>) 
     en_candidates.first().map(|&(_, _, mac)| mac.to_string())
 }
 
-/// 输入注入活动包装：每次向受控端注入真机键鼠事件时同步通知采集层重置 `Sparse120Pacer` 稀疏退避，
-/// 确保用户开始移动鼠标或按键的当帧即 0ms 回切 120Hz 全速采集。
 #[cfg(target_os = "macos")]
-struct InputActivityInjector(rc_input_macos::InputBridge);
+enum AsyncInjectOp {
+    Event(rc_input::InputEvent),
+    SetScreenSize(u32, u32),
+    SetScreenBounds(f64, f64, u32, u32),
+}
 
 #[cfg(target_os = "macos")]
-impl InputInjector for InputActivityInjector {
-    fn inject(&mut self, events: &[rc_input::InputEvent]) -> Result<()> {
-        if !events.is_empty() {
-            rc_capture_macos::notify_input_activity();
+struct AsyncInjectState {
+    queue: std::collections::VecDeque<AsyncInjectOp>,
+    closed: bool,
+}
+
+#[cfg(target_os = "macos")]
+const MAX_ASYNC_INPUT_QUEUE: usize = 4096;
+
+/// 非阻塞输入注入包装：将真机 `CGEventPost` WindowServer Mach IPC 卸载到专用
+/// `QOS_CLASS_USER_INTERACTIVE` 后台线程，防止窗口拖拽期间 `CGEventPost` 同步阻塞
+/// `HostSession::tick()` 120Hz 视频采集/编码/发包循环；队尾连续 `MouseMove` 原地合并，
+/// 按钮/按键/滚轮与屏幕尺寸更新严格保序，Drop 时优雅排空收尾事件（不丢松键/松鼠）。
+#[cfg(target_os = "macos")]
+enum InputActivityInjector<I: InputInjector + Send + 'static = rc_input_macos::InputBridge> {
+    Async {
+        state: Arc<(std::sync::Mutex<AsyncInjectState>, std::sync::Condvar)>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    },
+    Sync(I),
+}
+
+#[cfg(target_os = "macos")]
+impl<I: InputInjector + Send + 'static> InputActivityInjector<I> {
+    fn new(bridge: I) -> Self {
+        let state = Arc::new((
+            std::sync::Mutex::new(AsyncInjectState {
+                queue: std::collections::VecDeque::with_capacity(64),
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let bridge_handoff = Arc::new(std::sync::Mutex::new(Some(bridge)));
+        let worker_state = Arc::clone(&state);
+        let worker_handoff = Arc::clone(&bridge_handoff);
+        match std::thread::Builder::new()
+            .name("rc-input-inject".to_string())
+            .spawn(move || {
+                rc_capture_macos::promote_current_thread_qos();
+                let Some(mut bridge) = worker_handoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                let mut local_ops = Vec::with_capacity(64);
+                let mut event_batch = Vec::with_capacity(32);
+                loop {
+                    {
+                        let (lock, cv) = &*worker_state;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.queue.is_empty() && !guard.closed {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.queue.is_empty() && guard.closed {
+                            break;
+                        }
+                        local_ops.extend(guard.queue.drain(..));
+                    }
+                    for op in local_ops.drain(..) {
+                        match op {
+                            AsyncInjectOp::Event(ev) => {
+                                if matches!(ev, rc_input::InputEvent::MouseMove { .. })
+                                    && matches!(
+                                        event_batch.last(),
+                                        Some(rc_input::InputEvent::MouseMove { .. })
+                                    )
+                                {
+                                    *event_batch.last_mut().expect("non-empty") = ev;
+                                } else {
+                                    event_batch.push(ev);
+                                }
+                            }
+                            AsyncInjectOp::SetScreenSize(w, h) => {
+                                if !event_batch.is_empty() {
+                                    let _ = bridge.inject(&event_batch);
+                                    event_batch.clear();
+                                }
+                                bridge.set_screen_size(w, h);
+                            }
+                            AsyncInjectOp::SetScreenBounds(ox, oy, w, h) => {
+                                if !event_batch.is_empty() {
+                                    let _ = bridge.inject(&event_batch);
+                                    event_batch.clear();
+                                }
+                                bridge.set_screen_bounds(ox, oy, w, h);
+                            }
+                        }
+                    }
+                    if !event_batch.is_empty() {
+                        let _ = bridge.inject(&event_batch);
+                        event_batch.clear();
+                    }
+                }
+            }) {
+            Ok(worker) => Self::Async {
+                state,
+                worker: Some(worker),
+            },
+            Err(_) => {
+                let bridge = bridge_handoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("spawn failed before worker could take bridge");
+                Self::Sync(bridge)
+            }
         }
-        self.0.inject(events)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<I: InputInjector + Send + 'static> Drop for InputActivityInjector<I> {
+    fn drop(&mut self) {
+        if let Self::Async { state, worker } = self {
+            let (lock, cv) = &**state;
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+            }
+            cv.notify_one();
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<I: InputInjector + Send + 'static> InputInjector for InputActivityInjector<I> {
+    fn inject(&mut self, events: &[rc_input::InputEvent]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        rc_capture_macos::notify_input_activity();
+        match self {
+            Self::Async { state, .. } => {
+                let (lock, cv) = &**state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                for ev in events {
+                    let is_move = matches!(ev, rc_input::InputEvent::MouseMove { .. });
+                    let is_release = matches!(
+                        ev,
+                        rc_input::InputEvent::Key { pressed: false, .. }
+                            | rc_input::InputEvent::MouseButton { pressed: false, .. }
+                    );
+                    if is_move
+                        && matches!(
+                            guard.queue.back(),
+                            Some(AsyncInjectOp::Event(rc_input::InputEvent::MouseMove { .. }))
+                        )
+                    {
+                        *guard.queue.back_mut().expect("non-empty") = AsyncInjectOp::Event(*ev);
+                        continue;
+                    }
+                    if guard.queue.len() >= MAX_ASYNC_INPUT_QUEUE {
+                        if is_move {
+                            continue;
+                        }
+                        // 仅允许淘汰滚轮或「紧邻下一项仍为 MouseMove」的冗余移动，绝不删按钮前定位移动，
+                        // 且松键/松鼠释放事件永不丢弃（防止卡键/卡拖拽）。
+                        let evict_idx =
+                            guard.queue.iter().enumerate().find_map(|(i, op)| match op {
+                                AsyncInjectOp::Event(
+                                    rc_input::InputEvent::MouseWheel { .. }
+                                    | rc_input::InputEvent::MouseWheelPixel { .. },
+                                ) => Some(i),
+                                AsyncInjectOp::Event(rc_input::InputEvent::MouseMove {
+                                    ..
+                                }) if matches!(
+                                    guard.queue.get(i + 1),
+                                    Some(AsyncInjectOp::Event(
+                                        rc_input::InputEvent::MouseMove { .. }
+                                    ))
+                                ) =>
+                                {
+                                    Some(i)
+                                }
+                                _ => None,
+                            });
+                        if let Some(pos) = evict_idx {
+                            guard.queue.remove(pos);
+                        } else if !is_release {
+                            continue;
+                        }
+                    }
+                    guard.queue.push_back(AsyncInjectOp::Event(*ev));
+                }
+                drop(guard);
+                cv.notify_one();
+                Ok(())
+            }
+            Self::Sync(bridge) => bridge.inject(events),
+        }
     }
 
     fn set_screen_size(&mut self, w: u32, h: u32) {
-        self.0.set_screen_size(w, h);
+        match self {
+            Self::Async { state, .. } => {
+                let (lock, cv) = &**state;
+                {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(guard.queue.back(), Some(AsyncInjectOp::SetScreenSize(..))) {
+                        *guard.queue.back_mut().expect("non-empty") =
+                            AsyncInjectOp::SetScreenSize(w, h);
+                    } else {
+                        guard.queue.push_back(AsyncInjectOp::SetScreenSize(w, h));
+                    }
+                }
+                cv.notify_one();
+            }
+            Self::Sync(bridge) => bridge.set_screen_size(w, h),
+        }
     }
 
     fn set_screen_bounds(&mut self, origin_x: f64, origin_y: f64, w: u32, h: u32) {
-        self.0.set_screen_bounds(origin_x, origin_y, w, h);
+        match self {
+            Self::Async { state, .. } => {
+                let (lock, cv) = &**state;
+                {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(guard.queue.back(), Some(AsyncInjectOp::SetScreenBounds(..))) {
+                        *guard.queue.back_mut().expect("non-empty") =
+                            AsyncInjectOp::SetScreenBounds(origin_x, origin_y, w, h);
+                    } else {
+                        guard
+                            .queue
+                            .push_back(AsyncInjectOp::SetScreenBounds(origin_x, origin_y, w, h));
+                    }
+                }
+                cv.notify_one();
+            }
+            Self::Sync(bridge) => bridge.set_screen_bounds(origin_x, origin_y, w, h),
+        }
     }
 }
 

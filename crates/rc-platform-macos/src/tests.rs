@@ -405,3 +405,83 @@ fn device_hardware_info_parsers_and_gpu_fallback_work() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn async_input_activity_injector_is_nonblocking_coalesces_moves_and_preserves_order() {
+    use rc_input::{InputEvent, MouseButton};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct SlowFakeInjector {
+        log: Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+    }
+
+    impl InputInjector for SlowFakeInjector {
+        fn inject(&mut self, events: &[InputEvent]) -> Result<()> {
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            let mut g = self.log.lock().unwrap();
+            for ev in events {
+                g.push(format!("{ev:?}"));
+            }
+            Ok(())
+        }
+
+        fn set_screen_size(&mut self, w: u32, h: u32) {
+            self.log.lock().unwrap().push(format!("size:{w}x{h}"));
+        }
+
+        fn set_screen_bounds(&mut self, ox: f64, oy: f64, w: u32, h: u32) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("bounds:{ox},{oy},{w}x{h}"));
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut inj = InputActivityInjector::new(SlowFakeInjector {
+        log: Arc::clone(&log),
+        delay: Duration::from_millis(25),
+    });
+
+    let t0 = Instant::now();
+    // 连续投递 Down -> 5 次 Move -> Up -> SetScreenSize，调用方必须亚毫秒返回，且 Drop 后全部按序冲刷完毕。
+    inj.inject(&[
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+        InputEvent::MouseMove { x: 10, y: 10 },
+        InputEvent::MouseMove { x: 20, y: 20 },
+        InputEvent::MouseMove { x: 30, y: 30 },
+        InputEvent::MouseMove { x: 40, y: 40 },
+        InputEvent::MouseMove { x: 50, y: 50 },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        },
+    ])
+    .expect("inject ok");
+    inj.set_screen_size(1920, 1080);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(15),
+        "async injector must not block caller on slow CGEventPost, elapsed={elapsed:?}"
+    );
+    drop(inj);
+
+    let entries = log.lock().unwrap().clone();
+    assert_eq!(
+        entries.len(),
+        4,
+        "5 consecutive moves must coalesce into 1: {entries:?}"
+    );
+    assert!(entries[0].contains("pressed: true"));
+    assert!(entries[1].contains("x: 50, y: 50"));
+    assert!(entries[2].contains("pressed: false"));
+    assert_eq!(entries[3], "size:1920x1080");
+}

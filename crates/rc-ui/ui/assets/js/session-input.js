@@ -782,7 +782,9 @@
         return true;
       }
 
-      var MOVE_COALESCE_WINDOW_MS = 4;
+      var MOVE_COALESCE_WINDOW_MS = 2;
+      var capturedPointerId = null;
+      var capturedButtonsMask = 0;
       var moveBatch = {
         pending: false,
         x: 0,
@@ -923,8 +925,36 @@
 
       ctx.fn.flushStageWheel = flushWheelBatch;
 
+      function releaseCapturedButtons(pointerIdOpt) {
+        if (pointerIdOpt !== null && pointerIdOpt !== undefined && capturedPointerId !== null) {
+          if (typeof dom.stage.releasePointerCapture === 'function') {
+            try {
+              dom.stage.releasePointerCapture(pointerIdOpt);
+            } catch (_) {}
+          }
+        }
+        var mask = capturedButtonsMask;
+        capturedPointerId = null;
+        capturedButtonsMask = 0;
+        if (!mask || !state.realSessionActive) return;
+        flushWheelBatch();
+        flushPointerMoveBatch();
+        for (var btn = 0; btn <= 4; btn++) {
+          if (mask & (1 << btn)) {
+            Bridge.sendInputEvent({
+              kind: 'mouse_button',
+              button: btn,
+              pressed: false
+            }).catch(function () {});
+          }
+        }
+      }
+
       dom.stage.addEventListener('pointermove', function (e) {
-        if (!state.realSessionActive || state.watchMode || !isStageInputTarget(e.target)) return;
+        var isCaptured = capturedPointerId !== null && e.pointerId === capturedPointerId;
+        if (!state.realSessionActive || state.watchMode || (!isCaptured && !isStageInputTarget(e.target))) {
+          return;
+        }
         enqueueStagePointerMove(e);
       });
 
@@ -933,6 +963,20 @@
           e.preventDefault();
         }
         if (!state.realSessionActive || state.watchMode || !isStageInputTarget(e.target)) return;
+        if (e.button === 0 || e.button === 1) {
+          e.preventDefault();
+        }
+        if (e.button >= 0 && e.button <= 4) {
+          capturedButtonsMask |= 1 << e.button;
+        }
+        if (typeof dom.stage.setPointerCapture === 'function') {
+          try {
+            dom.stage.setPointerCapture(e.pointerId);
+            capturedPointerId = e.pointerId;
+          } catch (_) {
+            capturedPointerId = null;
+          }
+        }
         flushWheelBatch();
         sendStagePointerMoveNow(e);
         Bridge.sendInputEvent({
@@ -943,14 +987,41 @@
       });
 
       dom.stage.addEventListener('pointerup', function (e) {
-        if (!state.realSessionActive || state.watchMode || !isStageInputTarget(e.target)) return;
+        var isCaptured = capturedPointerId !== null && e.pointerId === capturedPointerId;
+        var btn = e.button;
+        var hadTrackedBtn = btn >= 0 && btn <= 4 && (capturedButtonsMask & (1 << btn)) !== 0;
+        if (btn >= 0 && btn <= 4) {
+          capturedButtonsMask &= ~(1 << btn);
+        }
+        if (isCaptured && capturedButtonsMask === 0) {
+          capturedPointerId = null;
+          if (typeof dom.stage.releasePointerCapture === 'function') {
+            try {
+              dom.stage.releasePointerCapture(e.pointerId);
+            } catch (_) {}
+          }
+        }
+        if (!state.realSessionActive) return;
+        if (!isCaptured && !hadTrackedBtn && (state.watchMode || !isStageInputTarget(e.target))) {
+          return;
+        }
         flushWheelBatch();
         sendStagePointerMoveNow(e);
-        Bridge.sendInputEvent({
-          kind: 'mouse_button',
-          button: e.button,
-          pressed: false
-        }).catch(function () {});
+        if (btn >= 0 && btn <= 4) {
+          Bridge.sendInputEvent({
+            kind: 'mouse_button',
+            button: btn,
+            pressed: false
+          }).catch(function () {});
+        }
+      });
+
+      dom.stage.addEventListener('pointercancel', function (e) {
+        releaseCapturedButtons(e.pointerId);
+      });
+
+      dom.stage.addEventListener('lostpointercapture', function () {
+        releaseCapturedButtons(null);
       });
 
       function flushAllStageInputBatches() {
@@ -958,7 +1029,10 @@
         flushWheelBatch();
       }
       dom.stage.addEventListener('pointerleave', flushAllStageInputBatches);
-      window.addEventListener('blur', flushAllStageInputBatches);
+      window.addEventListener('blur', function () {
+        releaseCapturedButtons(capturedPointerId);
+        flushAllStageInputBatches();
+      });
 
       dom.stage.addEventListener(
         'wheel',

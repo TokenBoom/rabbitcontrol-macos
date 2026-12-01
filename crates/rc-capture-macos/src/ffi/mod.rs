@@ -306,9 +306,9 @@ impl PixelBufferHandle {
 /// [`FrameMailbox`]（深度 1，丢旧保新）与 `HostPipeline` 的 `cap_tx(1)` 严格封顶），
 /// 而是 SCK 分配 `CVPixelBuffer` 的底层对象池容量。
 /// 当前最大并发保活总数为「`SckStillSnapshotSource` 静帧引用(1) + 邮箱单槽(1) +
-/// `cap_tx`(1) + `VtEncoder` 异步在途(`3` @120fps / `4` @240fps+) = 6..=7」，
-/// 设为 `10` 可保证高分高刷下仍留有 `3..=4` 块空闲表面供 SCK 合成器双缓冲周转，避免池耗尽掉帧。
-pub(crate) const SCK_SURFACE_POOL_DEPTH: isize = 10;
+/// `cap_tx`(1) + `VtEncoder` 异步在途(`3` @120fps) = 6」，
+/// 设为 Apple `SCStreamConfiguration::queueDepth` 文档推荐上限 `8`，留出 `2` 块空闲表面供 SCK 合成器双缓冲周转。
+pub(crate) const SCK_SURFACE_POOL_DEPTH: isize = 8;
 
 /// `'420v'` 四字符码（`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`，
 /// 即 NV12 video range）。M5：SCK 配置与首帧校验共用的期望值。

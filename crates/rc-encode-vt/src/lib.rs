@@ -547,11 +547,11 @@ impl MotionAdaptiveQpController {
 
 /// `set_bitrate` 在途延迟写属性上限：当硬件编码器正在流水线在途（`in_flight > 0`）时，
 /// 推迟 `VTSessionSetProperty` 直到 `in_flight == 0` 间隙再下发，消除高达 17.8ms 的 AVE 管线同步排空卡顿；
-/// 连续满载流下最多推迟 4 帧或 35ms 即强制落盘，避免码率下调饥饿。
+/// 连续满载流下最多推迟 12 帧或 100ms 即强制落盘，避免码率下调饥饿。
 #[cfg(target_os = "macos")]
-const MAX_DEFERRED_BITRATE_FRAMES: u8 = 4;
+const MAX_DEFERRED_BITRATE_FRAMES: u8 = 12;
 #[cfg(target_os = "macos")]
-const MAX_DEFERRED_BITRATE_AGE: Duration = Duration::from_millis(35);
+const MAX_DEFERRED_BITRATE_AGE: Duration = Duration::from_millis(100);
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,7 +568,6 @@ pub(crate) fn should_flush_pending_bitrate(
     in_flight: usize,
     now: Instant,
     allow_deadline_force: bool,
-    force_idr_lower_cap: bool,
 ) -> bool {
     if in_flight == 0 {
         return true;
@@ -577,12 +576,17 @@ pub(crate) fn should_flush_pending_bitrate(
         // 失败后的单次兜底重试仅在 `in_flight == 0` 间隙执行，避免错误风暴叠加管线阻塞。
         return false;
     }
-    if force_idr_lower_cap {
-        return true;
-    }
     allow_deadline_force
         && (pending.deferred_frames >= MAX_DEFERRED_BITRATE_FRAMES
             || now.saturating_duration_since(pending.queued_at) >= MAX_DEFERRED_BITRATE_AGE)
+}
+
+/// 判定内容自适应上浮码率（从静载衰减态回拉至高码率）在 `in_flight > 0` 期间是否应立即落盘：
+/// 优先等待 `in_flight == 0` 间隙；若连续高刷运动导致在途帧持续非空超过 `MAX_DEFERRED_BITRATE_FRAMES`
+/// （12 帧 ≈ 100ms @120fps），则允许单次强制落盘，防止整段拖拽/播放永久卡死在静载低码率下限。
+#[cfg(target_os = "macos")]
+pub(crate) fn should_apply_adaptive_attack(in_flight: usize, deferred_attack_frames: u8) -> bool {
+    in_flight == 0 || deferred_attack_frames >= MAX_DEFERRED_BITRATE_FRAMES
 }
 
 /// VideoToolbox 硬件视频编码器（H.264 High / HEVC Main，实现 [`Encoder`](rc_encode::Encoder)）。
@@ -602,6 +606,8 @@ pub struct VtEncoder {
     motion_qp: MotionAdaptiveQpController,
     /// `set_bitrate` 在 `in_flight > 0` 期间暂存的延迟写属性请求。
     pending_bitrate_update: Option<PendingBitrateUpdate>,
+    /// 内容自适应上浮码率因 `in_flight > 0` 连续推迟的帧数（超过上限时强制落盘一次防饥饿）。
+    deferred_attack_frames: u8,
     /// `request_idr` 置位，下一次成功编码消费。
     idr_requested: bool,
     /// 首个正式帧强制 IDR：E6 自检帧的输出不进管线（被丢弃），解码端
@@ -722,28 +728,21 @@ impl VtEncoder {
         self.cfg.bitrate_bps = bps;
         self.rate_ctrl.commit_ceiling_change(bps, next_active);
         self.motion_qp.sync_ceiling(bps);
+        self.deferred_attack_frames = 0;
         Ok(())
     }
 
-    /// 在 `in_flight == 0` 间隙、下调后的强制 IDR 或超过有界推迟上限时应用暂存的 `set_bitrate` 更新。
+    /// 在 `in_flight == 0` 间隙或超过有界推迟上限（12 帧 / 100ms）时应用暂存的 `set_bitrate` 更新。
     fn maybe_apply_pending_bitrate(
         &mut self,
         count_deferred_frame: bool,
         allow_deadline_force: bool,
-        force_idr: bool,
     ) {
         let Some(mut pending) = self.pending_bitrate_update else {
             return;
         };
         let in_flight = self.session.in_flight_count();
-        let force_idr_lower_cap = force_idr && pending.bps < self.rate_ctrl.active_bps();
-        if should_flush_pending_bitrate(
-            pending,
-            in_flight,
-            Instant::now(),
-            allow_deadline_force,
-            force_idr_lower_cap,
-        ) {
+        if should_flush_pending_bitrate(pending, in_flight, Instant::now(), allow_deadline_force) {
             self.pending_bitrate_update = None;
             if let Err(err) = self.apply_bitrate_update_now(pending.bps) {
                 eprintln!(
@@ -827,6 +826,7 @@ impl VtEncoder {
             rate_ctrl,
             motion_qp,
             pending_bitrate_update: None,
+            deferred_attack_frames: 0,
             idr_requested: false,
             first_frame_pending: true,
         };
@@ -970,14 +970,25 @@ impl VtEncoder {
             .rate_ctrl
             .plan_frame_change(dirty, frame_ts_us, force_idr, allow_decay);
         let applied = if let Some(next_bps) = plan.next_bps {
-            match self.session.set_average_bitrate_only(next_bps) {
-                Ok(()) => true,
-                Err(err) => {
-                    eprintln!("[rc-encode-vt] dynamic AverageBitRate({next_bps}) failed: {err}");
-                    false
+            if !should_apply_adaptive_attack(in_flight, self.deferred_attack_frames) {
+                // 异步流水线在途（in_flight > 0）优先推迟同步 VTSessionSetProperty 避开 3–5.5ms AVE 阻塞；
+                // 仅当连续高刷运动超过有界上限（12 帧 ≈ 100ms）才强制落盘一次，杜绝永久卡死在静载低码率下限。
+                self.deferred_attack_frames = self.deferred_attack_frames.saturating_add(1);
+                false
+            } else {
+                self.deferred_attack_frames = 0;
+                match self.session.set_average_bitrate_only(next_bps) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!(
+                            "[rc-encode-vt] dynamic AverageBitRate({next_bps}) failed: {err}"
+                        );
+                        false
+                    }
                 }
             }
         } else {
+            self.deferred_attack_frames = 0;
             true
         };
         self.rate_ctrl.commit_frame_change(plan, applied);
@@ -1032,7 +1043,7 @@ impl Encoder for VtEncoder {
         self.session.reap_orphaned_callbacks();
         self.maybe_refresh_session_for_ave_boost();
         let force = force_idr || self.idr_requested || self.first_frame_pending;
-        self.maybe_apply_pending_bitrate(true, true, force);
+        self.maybe_apply_pending_bitrate(true, true);
         self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force, 0);
         let started = Instant::now();
         let output = match self.session.encode(
@@ -1179,7 +1190,7 @@ impl Encoder for VtEncoder {
         }
         self.maybe_refresh_session_for_ave_boost();
         let force = force_idr || self.idr_requested || self.first_frame_pending;
-        self.maybe_apply_pending_bitrate(true, true, force);
+        self.maybe_apply_pending_bitrate(true, true);
         let in_flight = self.session.in_flight_count();
         self.apply_content_adaptive_bitrate(frame.dirty, frame.timestamp.0, force, in_flight);
         self.session
@@ -1209,11 +1220,11 @@ impl Encoder for VtEncoder {
 
     fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
         let Some(out) = self.session.recv_encoded(timeout) else {
-            self.maybe_apply_pending_bitrate(false, false, false);
+            self.maybe_apply_pending_bitrate(false, false);
             return Ok(None);
         };
         // 仅当刚收完一帧后在途彻底归零时落盘延迟的 `set_bitrate`（禁止在 `in_flight > 0` 时强刷拖慢已完成帧交付）。
-        self.maybe_apply_pending_bitrate(false, false, false);
+        self.maybe_apply_pending_bitrate(false, false);
         let token = out.token;
         let frame_res = match out.result {
             Ok(encoded) => {

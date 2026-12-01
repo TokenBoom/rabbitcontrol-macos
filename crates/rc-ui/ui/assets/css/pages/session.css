@@ -309,6 +309,9 @@ body.is-tauri.has-video .sn-window.is-fullscreen .sn-stage {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
   background: radial-gradient(
     ellipse at 50% 45%,
     var(--stage-bg-center) 0%,
@@ -513,6 +516,7 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   display: flex;
   align-items: flex-end;
   gap: 8px;
+  pointer-events: none;
 }
 
 .sn-hud {

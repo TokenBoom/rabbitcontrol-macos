@@ -472,15 +472,8 @@ impl CaptureBackend for SckBackend {
                         ffi::host_time_us(),
                         last_input_activity_us(),
                     );
-                } else if !self.sparse_pacer.should_emit(
-                    self.config.fps,
-                    dirty_ratio,
-                    pts_us,
-                    ffi::host_time_us(),
-                    last_input_activity_us(),
-                ) {
-                    return Ok(None);
                 }
+                // 保持 120Hz 原生采集节拍，不再在小脏区时主动 60fps 节流丢帧（静止画面仍由 SCK 零回调保障零编码）。
 
                 // 将 PixelBufferHandle 装入 CapturedFrame::resource_guard：
                 // 帧在跨线程编码期间始终保活，Drop 时立即 CFRelease 归还 SCK 池。

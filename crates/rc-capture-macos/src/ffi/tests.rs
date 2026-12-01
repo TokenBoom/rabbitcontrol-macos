@@ -1065,7 +1065,7 @@ fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
             assert!(info.bgra.is_empty());
         }
     }
-    const _: () = assert!(SCK_SURFACE_POOL_DEPTH >= 10);
+    const _: () = assert!(SCK_SURFACE_POOL_DEPTH >= 8);
 }
 
 #[test]

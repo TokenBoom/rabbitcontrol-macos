@@ -907,7 +907,7 @@ mod e6_cache_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn deferred_bitrate_update_policy_respects_idle_deadline_idr_and_single_retry() {
+    fn deferred_bitrate_update_policy_respects_idle_deadline_and_single_retry() {
         let t0 = Instant::now();
         let pending = PendingBitrateUpdate {
             bps: 24_000_000,
@@ -916,27 +916,24 @@ mod e6_cache_tests {
             retried_after_err: false,
         };
         // 1) in_flight == 0 始终立刻落盘（含 recv_encoded 路径 allow_deadline_force=false）
-        assert!(should_flush_pending_bitrate(pending, 0, t0, false, false));
+        assert!(should_flush_pending_bitrate(pending, 0, t0, false));
         // 2) in_flight > 0 且未到上限：延迟推迟，不阻塞 AVE
-        assert!(!should_flush_pending_bitrate(pending, 1, t0, true, false));
+        assert!(!should_flush_pending_bitrate(pending, 1, t0, true));
         // 3) recv_encoded 路径即使到达帧数/时长上限也不得在 in_flight > 0 时强刷
         let overdue = PendingBitrateUpdate {
             deferred_frames: MAX_DEFERRED_BITRATE_FRAMES,
             ..pending
         };
-        assert!(!should_flush_pending_bitrate(overdue, 1, t0, false, false));
-        // 4) submit_encode 路径到达帧数上限或 35ms 上限时强制落盘，防饥饿
-        assert!(should_flush_pending_bitrate(overdue, 1, t0, true, false));
+        assert!(!should_flush_pending_bitrate(overdue, 1, t0, false));
+        // 4) submit_encode 路径到达帧数上限（12 帧）或 100ms 上限时强制落盘，防饥饿
+        assert!(should_flush_pending_bitrate(overdue, 1, t0, true));
         assert!(should_flush_pending_bitrate(
             pending,
             1,
             t0 + MAX_DEFERRED_BITRATE_AGE,
-            true,
-            false
+            true
         ));
-        // 5) 强制 IDR 遇到更低 BWE 上限时立即协同落盘
-        assert!(should_flush_pending_bitrate(pending, 1, t0, true, true));
-        // 6) FFI 失败后的单次兜底重试仅在 in_flight == 0 间隙执行
+        // 5) FFI 失败后的单次兜底重试仅在 in_flight == 0 间隙执行
         let retry_pending = PendingBitrateUpdate {
             deferred_frames: MAX_DEFERRED_BITRATE_FRAMES,
             retried_after_err: true,
@@ -946,15 +943,17 @@ mod e6_cache_tests {
             retry_pending,
             1,
             t0 + MAX_DEFERRED_BITRATE_AGE,
-            true,
             true
         ));
-        assert!(should_flush_pending_bitrate(
-            retry_pending,
-            0,
-            t0,
-            false,
-            false
+        assert!(should_flush_pending_bitrate(retry_pending, 0, t0, false));
+
+        // 6) 内容自适应上浮码率在连续 120fps 满载（in_flight > 0）下最多推迟 12 帧即强制回拉，杜绝永久卡死低码率
+        assert!(should_apply_adaptive_attack(0, 0));
+        assert!(!should_apply_adaptive_attack(1, 0));
+        assert!(!should_apply_adaptive_attack(
+            2,
+            MAX_DEFERRED_BITRATE_FRAMES - 1
         ));
+        assert!(should_apply_adaptive_attack(2, MAX_DEFERRED_BITRATE_FRAMES));
     }
 }
