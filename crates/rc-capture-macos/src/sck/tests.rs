@@ -583,41 +583,38 @@ fn sparse_120_pacer_throttles_sustained_sparse_and_bypasses_instantly() {
 
     // 1) target_fps < 90（60fps）绝不节流
     for i in 0..40u64 {
-        assert!(pacer.should_emit(60, Some(0.01), i * 16_667, i * 16_667, 0));
+        assert!(pacer.should_emit(60, Some(0.005), i * 16_667, i * 16_667, 0));
     }
 
-    // 2) target_fps = 120 且持续 <5% 脏区、无输入：进入稳定稀疏期（>=24 帧且 >=250ms）后
-    //    节流至 40fps（每 3 拍放行 1 帧，间隔 >= 24_000µs）
+    // 2) target_fps = 120 且持续 <1.5% 极小脏区、无输入：进入稳定稀疏期（>=90 帧且 >=1.5s，即第 181 帧起）后
+    //    节流至平滑 60fps（每 2 拍放行 1 帧，间隔 >= 14_500µs）
     let mut t = 1_000_000u64;
     let mut emitted_after_engage = 0u32;
-    for i in 0..60u64 {
+    for i in 0..241u64 {
         t += frame_dt;
-        let emit = pacer.should_emit(120, Some(0.01), t, t, 0);
-        if i < 30 {
-            assert!(
-                emit,
-                "尚未满足 24 帧且 250ms 持续窗口前不得提前节流 (i={i})"
-            );
+        let emit = pacer.should_emit(120, Some(0.005), t, t, 0);
+        if i <= 180 {
+            assert!(emit, "尚未满足 90 帧且 1.5s 持续窗口前不得提前节流 (i={i})");
         } else if emit {
             emitted_after_engage += 1;
         }
     }
-    // 30 帧 @120Hz (250ms) 在 40fps 下应精确放行 10 帧
-    assert_eq!(emitted_after_engage, 10);
+    // 60 帧 @120Hz (500ms) 在 60fps 下应精确放行 30 帧
+    assert_eq!(emitted_after_engage, 30);
 
-    // 3) 突然出现 >=5% 脏区（如滚动/拖拽）：0ms 瞬时旁路放行（即便距上次放行仅 8.33ms）
+    // 3) 出现 >=1.5% 脏区（例如小窗口滚动/终端日志输出）：0ms 瞬时旁路放行（即便距上次放行仅 8.33ms）
     t += frame_dt;
-    assert!(pacer.should_emit(120, Some(0.06), t, t, 0));
+    assert!(pacer.should_emit(120, Some(0.02), t, t, 0));
 
-    // 4) 重新进入稀疏节流态后，远端输入活动立刻 0ms 旁路
-    for _ in 0..40 {
+    // 4) 重新进入稀疏节流态后，远端输入活动立刻 0ms 旁路（2.0s 窗口内保持满帧）
+    for _ in 0..200 {
         t += frame_dt;
-        let _ = pacer.should_emit(120, Some(0.01), t, t, 0);
+        let _ = pacer.should_emit(120, Some(0.005), t, t, 0);
     }
     t += frame_dt;
     assert!(
-        pacer.should_emit(120, Some(0.01), t, t, t - 10_000),
-        "有近期输入活动时必须立即旁路放行"
+        pacer.should_emit(120, Some(0.005), t, t, t - 1_500_000),
+        "2.0s 内有近期输入活动时必须立即旁路放行"
     );
     t += frame_dt;
     assert!(
@@ -627,7 +624,7 @@ fn sparse_120_pacer_throttles_sustained_sparse_and_bypasses_instantly() {
 
     // 5) 非单调 PTS 回退/重置时不误丢帧，恢复后继续正常节流
     assert!(
-        pacer.should_emit(120, Some(0.01), 1_000, 1_000, 0),
+        pacer.should_emit(120, Some(0.005), 1_000, 1_000, 0),
         "PTS 回退时绝不因 saturating_sub==0 误丢帧"
     );
 }

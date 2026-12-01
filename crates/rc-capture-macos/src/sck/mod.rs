@@ -118,10 +118,11 @@ fn last_input_activity_us() -> u64 {
     LAST_INPUT_ACTIVITY_US.load(Ordering::Acquire)
 }
 
-/// Sparse-120 (`40fps_clamped`) 采集节流状态机（Opt B2）：
-/// - 仅当 `target_fps >= 90`、连续 `>= 24` 帧且持续 `>= 250ms` 为 `<5%` 小面积变化、
-///   且 `>= 500ms` 无远端输入活动时，将稀疏背景动画采集节流至 `40fps`（`24_000µs` 步长，对应 120Hz 每 3 拍 1 帧）；
-/// - 任意输入活动、脏区 `>= 5%`（含 `None` 全屏/未知）均 **0ms 瞬时旁路** 并立即清空稀疏计数。
+/// Sparse-120 (`60fps_clamped`) 采集节流状态机（Opt B2）：
+/// - 仅当 `target_fps >= 90`、连续 `>= 90` 帧且持续 `>= 1.5s` 为 `<1.5%` 极小面积变化（如光标闪烁/状态指示灯）、
+///   且 `>= 2.0s` 无远端输入活动时，将极稀疏背景指示器采集节流至平滑 `60fps`（`14_500µs` 步长，对应 120Hz 每 2 拍 1 帧，
+///   保留 2.17ms 负抖动余量，避免 40fps 阶跃掉帧感，也不误伤终端滚动、代码输出或小窗口视频）；
+/// - 任意输入活动、脏区 `>= 1.5%`（含 `None` 全屏/未知）均 **0ms 瞬时旁路** 并立即清空稀疏计数。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Sparse120Pacer {
     sparse_streak: u32,
@@ -131,12 +132,12 @@ pub(crate) struct Sparse120Pacer {
 
 impl Sparse120Pacer {
     const MIN_FPS: u32 = 90;
-    const MAX_SPARSE_DIRTY_RATIO: f32 = 0.05;
-    const ENGAGE_MIN_STREAK: u32 = 24;
-    const ENGAGE_HOLD_US: u64 = 250_000;
-    const INPUT_BYPASS_WINDOW_US: u64 = 500_000;
-    /// 24ms 阈值严格落在 120Hz 2 拍（16.67ms）与 3 拍（25.0ms）之间，稳定锁定 `40fps`。
-    const THROTTLED_INTERVAL_US: u64 = 24_000;
+    const MAX_SPARSE_DIRTY_RATIO: f32 = 0.015;
+    const ENGAGE_MIN_STREAK: u32 = 90;
+    const ENGAGE_HOLD_US: u64 = 1_500_000;
+    const INPUT_BYPASS_WINDOW_US: u64 = 2_000_000;
+    /// 14.5ms 阈值严格落在 120Hz 1 拍（8.33ms）与 2 拍（16.67ms）之间并留足 2.17ms 负抖动余量，稳定锁定平滑 `60fps`。
+    const THROTTLED_INTERVAL_US: u64 = 14_500;
 
     pub(crate) fn reset(&mut self) {
         self.sparse_streak = 0;
@@ -230,7 +231,7 @@ pub struct SckBackend {
     last_frame_timing: Option<CaptureFrameTiming>,
     /// 按需静帧快照源（仅持有最新 `Arc<PixelBufferHandle>`，热路径零拷贝/零转色）。
     still_source: Arc<SckStillSnapshotSource>,
-    /// Sparse-120 (`40fps_clamped`) 采集节流状态机。
+    /// Sparse-120 (`60fps_clamped`) 采集节流状态机。
     sparse_pacer: Sparse120Pacer,
 }
 

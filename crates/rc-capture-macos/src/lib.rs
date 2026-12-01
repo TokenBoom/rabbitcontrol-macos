@@ -85,7 +85,7 @@ pub fn host_time_us() -> u64 {
     ffi::host_time_us()
 }
 
-/// 通知采集层发生了远端用户输入事件（用于 Sparse-120 `40fps_clamped` 节流的 0ms 瞬时旁路）。
+/// 通知采集层发生了远端用户输入事件（用于 Sparse-120 `60fps_clamped` 节流的 0ms 瞬时旁路）。
 ///
 /// 非 macOS 平台为零开销空操作。
 pub fn notify_input_activity() {

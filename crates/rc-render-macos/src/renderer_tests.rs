@@ -582,6 +582,45 @@ fn still_overlay_composites_rgba8_and_bgra8_and_clears_without_ghosting() {
     };
     assert_eq!(pixel_at(&fb5, 0, 0), [30, 250, 10, 255]);
     assert_eq!(pixel_at(&fb5, 9, 9), base_bgra, "旧静帧块不得幽灵残留");
+
+    // 5) 超过 MAX_TRACKED_DIRTY_RECTS (64) 后退回带状全图清零，同样零幽灵残留。
+    for idx in 0..70u32 {
+        let x = idx % 16;
+        let y = (idx / 16) % 16;
+        r.apply_still_tile(&StillTilePatch {
+            stream_epoch: 1,
+            base_frame_seq: 3,
+            rect: Rect::new(x, y, 1, 1),
+            format: PixelFormat::Rgba8,
+            pixels: vec![240, 20, 20, 255],
+        })
+        .expect("upload >64 dirty rects");
+    }
+    r.clear_still_tiles();
+    r.apply_still_tile(&StillTilePatch {
+        stream_epoch: 1,
+        base_frame_seq: 4,
+        rect: Rect::new(15, 15, 1, 1),
+        format: PixelFormat::Rgba8,
+        pixels: vec![10, 20, 250, 255],
+    })
+    .expect("re-enter after overflow clear");
+    let fb6 = {
+        let core = r.core_guard();
+        ffi::test_support::render_to_bgra_readback_with_still(
+            &core.gpu,
+            &buf,
+            None,
+            core.has_still_overlay,
+        )
+        .expect("readback 6")
+    };
+    assert_eq!(pixel_at(&fb6, 15, 15), [250, 20, 10, 255]);
+    assert_eq!(
+        pixel_at(&fb6, 2, 2),
+        base_bgra,
+        "超过 64 脏矩形退回带状清零后不得幽灵残留"
+    );
 }
 
 #[test]
