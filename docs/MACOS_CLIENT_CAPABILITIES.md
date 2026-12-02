@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.28`（workspace `0.2.28`；无补丁同步 `core v0.2.30` 与 `apple-media v0.2.27`：接入 Fake-IP TUN 物理网卡 RFC 1035 DNS 旁路与双轨公平配额、手机热点 `ApdmRandom` 非对称生日打洞强化及 TCP P2P 两阶段探活与并发安全全闭环） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.30`（`CORE_ABI_VERSION = 2`；Fake-IP TUN `198.18.0.0/15` 物理网卡直出 RFC 1035 DNS 旁路与 `clear_epoch` 缓存、两阶段物理选口 TCP P2P + 强制 mTLS 选主串行化、UDP `Cone <-> ApdmRandom` 非对称生日预算 `1,600 pkts / 128 aux / 220 pps` + L3 不可达剪枝 + 二维辅口游标与状态变更门控） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.29`（workspace `0.2.29`；无补丁同步 `core v0.2.31` 与 `apple-media v0.2.28`：接入无盲区 Van der Corput 2,048 口非对称生日扫描、Fake-IP TUN 双轨 Track B `>90%` 包预算优先与 Host 陈旧打洞即时抢占） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.31`（`CORE_ABI_VERSION = 2`；位反转 Van der Corput 均匀分层扫描网格 + 会话相位轮换、非对称生日预算 `2,400 pkts / 320 pps / 64→128 aux` + Phase 1 门控与 Wave 2 尾段续扫、Fake-IP TUN Track A `1/8` 辅口与 `1/4` 节拍对称限流、Host `race_incoming_hello` 新会话抢占与统一端口租约排空） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.13`（`1d94dbb`） | 独立服务端（复用 `:21116/tcp` TLS `TcpProbe`、双边 `tcp_punch_offer`/`tcp_punch_coord` + `nonce` 隔离 + `Error.session_id` + Dekker TOCTOU 闭环 + O(1) `PendingTcpPunchStore`） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.27` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.30`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.28` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.31`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
