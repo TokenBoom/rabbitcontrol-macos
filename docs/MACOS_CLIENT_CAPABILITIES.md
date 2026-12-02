@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.30`（workspace `0.2.30`；无补丁同步 `core v0.2.32` 与 `apple-media v0.2.29`：接入无谐波共振黄金比例 `Kronecker-Phi` 2,048 口扫描与窄端口提示配额上限、匿名辅助/多网卡探测、打洞零空窗预绑、`SlotPortHold` 非阻塞重绑保活自愈与零 `try_clone()` FD 竞态防护） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.32`（`CORE_ABI_VERSION = 2`；64 位黄金比例 `Kronecker-Phi` 低差异扫描消除移动 5G CGNAT PBA 步长 `378` 等任意整数共振 + 窄 `PortRangeHint` `<= 1/4` 配额保护、匿名 `000000000` 辅助/Track B 探测、`start_after_ms` 前预绑端口消除 `ICMP Port Unreachable`、全路径先关 FD 再还租约、`SlotPortHold` 重绑立即非阻塞 `RCSP` 刷新 + `send_lightweight_refresh` 异步释放自愈与有界排空、零 `try_clone()` 并发安全探针与增强 `UDP_START` 诊断字段） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.31`（workspace `0.2.31`；无补丁同步 `core v0.2.33` 与 `apple-media v0.2.30`：接入抗 `nf_conntrack` 先入站投毒的错峰多波次 + Wave 4 零 TOCTOU 原位换新与 Cone 150ms 预开洞；并在 `rc-platform-macos` 率先适配原生 POSIX `getifaddrs` + `if_nametoindex` 网卡发现钩子，彻底替代 `ifconfig -v` 子进程） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.33`（`CORE_ABI_VERSION = 2`；抗 `nf_conntrack` 投毒错峰多波次 + Wave 4 原位换新 + Cone 150ms 预开洞 + 扫描期 1/16 基线保活；新增跨端 `register_interface_discoverer` + `RawNetworkInterface` + `normalize_raw_interfaces` 网卡发现注册口，Windows 兜底 `ipconfig` 切 UTF-8 `chcp 65001` 与 `CREATE_NO_WINDOW`、`upnp` `netsh` 补 `CREATE_NO_WINDOW`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.13`（`1d94dbb`） | 独立服务端（复用 `:21116/tcp` TLS `TcpProbe`、双边 `tcp_punch_offer`/`tcp_punch_coord` + `nonce` 隔离 + `Error.session_id` + Dekker TOCTOU 闭环 + O(1) `PendingTcpPunchStore`） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.29` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.32`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.30` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json` / `rc_net_iface_clear_snapshot`（对齐 `core v0.2.33`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -25,7 +25,8 @@
 1. `rc_pipeline::register_platform_provider(...)`（`PlatformMediaProvider`）：采集、编码、解码、硬件渲染器、主机单调时钟、线程 QoS、编解码与静帧细化能力上报；
 2. `rc_audio::register_audio_provider(...)`（`AudioBackendProvider`）：系统音频采集与静音播控；
 3. `rc_session::register_clipboard_provider(...)`：剪贴板读写与变更监听；
-4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、被控端光标可见性与形状探测（`poll_host_cursor_shape`，优先读取 `NSCursor.currentSystemCursor` 提取 BGRA8 与 `shape_id`，避免已弃用 `CGCursorIsVisible()` 误报导致有效非透明光标被隐藏）、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等。
+4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、被控端光标可见性与形状探测（`poll_host_cursor_shape`，优先读取 `NSCursor.currentSystemCursor` 提取 BGRA8 与 `shape_id`，避免已弃用 `CGCursorIsVisible()` 误报导致有效非透明光标被隐藏）、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等；
+   另支持两个独立可选网络钩子：`rc_client_core::platform::register_interface_discoverer(...)`（macOS 已在 `rc-platform-macos/src/net_iface_macos.rs` 通过原生 POSIX `getifaddrs` + `if_nametoindex` 零子进程适配）与 `rc_client_core::platform::register_outbound_interface_binder(...)`。
 
 ### 1.2 进程与可执行文件角色（前后台分离 + 独立被控托盘 + 诊断 CLI）
 

@@ -28,6 +28,8 @@ use rc_pipeline::{
 use rc_render::Renderer;
 use rc_types::{Resolution, Result};
 
+mod net_iface_macos;
+
 struct MacosMediaProvider;
 
 impl PlatformMediaProvider for MacosMediaProvider {
@@ -1279,6 +1281,7 @@ pub fn register_all() {
     let _ = rc_audio_macos::register();
     let _ = rc_clipboard_macos::register();
     let _ = rc_client_core::platform::register_platform_hooks(Arc::new(MacosClientPlatformHooks));
+    net_iface_macos::register();
 }
 
 #[cfg(test)]

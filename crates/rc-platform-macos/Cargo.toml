@@ -22,6 +22,7 @@ rc-audio-macos = { path = "../rc-audio-macos" }
 rc-clipboard-macos = { path = "../rc-clipboard-macos" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 rc-capture-macos = { path = "../rc-capture-macos" }
 rc-decode-vt = { workspace = true }
 rc-encode-vt = { path = "../rc-encode-vt" }
