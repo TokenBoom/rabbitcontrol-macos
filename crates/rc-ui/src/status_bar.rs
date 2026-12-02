@@ -588,7 +588,7 @@ mod status_bar_macos {
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                 objc2::rc::autoreleasepool(|_| {
                     let until: *mut AnyObject =
-                        msg_send![date_cls, dateWithTimeIntervalSinceNow: 0.2_f64];
+                        msg_send![date_cls, dateWithTimeIntervalSinceNow: 0.05_f64];
                     loop {
                         let event: *mut AnyObject = msg_send![
                             app,
@@ -717,7 +717,7 @@ pub fn run_agent_app_loop(
 ) -> Result<(), String> {
     while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
         on_tick();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Ok(())
 }

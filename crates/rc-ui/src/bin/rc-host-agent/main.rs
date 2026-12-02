@@ -295,7 +295,7 @@ fn main() {
                     .name("rc-agent-retire".to_string())
                     .spawn(move || retired.stop_all(ByeReason::Normal));
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
