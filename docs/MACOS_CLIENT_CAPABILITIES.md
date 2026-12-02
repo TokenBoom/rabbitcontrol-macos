@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.27`（workspace `0.2.27`；同步 `core v0.2.29` Wi-Fi 巨型 IDR 抗连续尾丢闭环与 `apple-media v0.2.26`；新增方案 B 显式 `scale_pct` 光标逻辑缩放元数据，被控端按 `NSImage.size` 将 Retina/多倍 Rep 归一化为精确 `2×`（`scale_pct=200`）或 `1×`（`scale_pct=100`），控制端按 `-webkit-image-set(1x, 2x)` 无损渲染 Retina 光标并彻底消除 Terminal.app `18×36` 等小尺寸 2× 光标放大 2 倍问题） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.29`（`CORE_ABI_VERSION = 2`；Wi-Fi 巨型 IDR 突发尾丢四件套闭环：跨步交织 XOR FEC `stride=8` 零额外带宽抗连续 8 包尾丢 + 精简 IDR 冗余梯度、重组器已死 IDR 停滞前缀 `120ms` 保护上限消除 `ev_cap`/`late_ev` 雪崩、丢包自适应 Pacing 回撤防灌爆 AP FIFO、Pacer 在途 IDR 字节感知门控 P 帧与抑制重复 IDR 碰撞；协议新增向后兼容 `scale_pct: u16` 光标逻辑缩放元数据） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.28`（workspace `0.2.28`；无补丁同步 `core v0.2.30` 与 `apple-media v0.2.27`：接入 Fake-IP TUN 物理网卡 RFC 1035 DNS 旁路与双轨公平配额、手机热点 `ApdmRandom` 非对称生日打洞强化及 TCP P2P 两阶段探活与并发安全全闭环） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.30`（`CORE_ABI_VERSION = 2`；Fake-IP TUN `198.18.0.0/15` 物理网卡直出 RFC 1035 DNS 旁路与 `clear_epoch` 缓存、两阶段物理选口 TCP P2P + 强制 mTLS 选主串行化、UDP `Cone <-> ApdmRandom` 非对称生日预算 `1,600 pkts / 128 aux / 220 pps` + L3 不可达剪枝 + 二维辅口游标与状态变更门控） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.13`（`1d94dbb`） | 独立服务端（复用 `:21116/tcp` TLS `TcpProbe`、双边 `tcp_punch_offer`/`tcp_punch_coord` + `nonce` 隔离 + `Error.session_id` + Dekker TOCTOU 闭环 + O(1) `PendingTcpPunchStore`） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.26` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.29`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.27` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码及移动端 C FFI 适配（对齐 `core v0.2.30`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
