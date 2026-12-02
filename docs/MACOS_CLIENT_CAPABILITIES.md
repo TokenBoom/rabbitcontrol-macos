@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.31`（workspace `0.2.31`；无补丁同步 `core v0.2.33` 与 `apple-media v0.2.30`：接入抗 `nf_conntrack` 先入站投毒的错峰多波次 + Wave 4 零 TOCTOU 原位换新与 Cone 150ms 预开洞；并在 `rc-platform-macos` 率先适配原生 POSIX `getifaddrs` + `if_nametoindex` 网卡发现钩子，彻底替代 `ifconfig -v` 子进程） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.33`（`CORE_ABI_VERSION = 2`；抗 `nf_conntrack` 投毒错峰多波次 + Wave 4 原位换新 + Cone 150ms 预开洞 + 扫描期 1/16 基线保活；新增跨端 `register_interface_discoverer` + `RawNetworkInterface` + `normalize_raw_interfaces` 网卡发现注册口，Windows 兜底 `ipconfig` 切 UTF-8 `chcp 65001` 与 `CREATE_NO_WINDOW`、`upnp` `netsh` 补 `CREATE_NO_WINDOW`） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.32`（workspace `0.2.32`；无补丁同步 `core v0.2.34` 与 `apple-media v0.2.31`：`net_iface_macos.rs` 加固 `getifaddrs` 未对齐安全拷贝与 `sa_len` 边界校验，并补齐 `IFF_RUNNING`、`SIOCGIFMEDIA` 过滤无载波物理口及 `SIOCGIFAFLAG_IN6` 过滤过期/临时 IPv6） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.34`（`CORE_ABI_VERSION = 2`；在 `v0.2.33` 基础上完成对抗评审全量加固：新增统一跨语言 JSON 解析 `parse_raw_interfaces_json` 兼容 `null` 与前导 `/`、`normalize_raw_interfaces` 防混合 IPv4 Fake-IP 绕过与 `Physical` 覆盖网桥/VPN、Windows 兜底补 `/D` 与空解析回落、`TwoWaveConeScan` `phase1_only` 守卫及 Wave 4 轮换前收包排空） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.13`（`1d94dbb`） | 独立服务端（复用 `:21116/tcp` TLS `TcpProbe`、双边 `tcp_punch_offer`/`tcp_punch_coord` + `nonce` 隔离 + `Error.session_id` + Dekker TOCTOU 闭环 + O(1) `PendingTcpPunchStore`） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.30` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json` / `rc_net_iface_clear_snapshot`（对齐 `core v0.2.33`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.31` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` + `SIOCGIFMEDIA`/`SIOCGIFAFLAG_IN6` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json`（无 IP 条目自动用 `getifaddrs` 补全）/ `rc_net_iface_clear_snapshot`（对齐 `core v0.2.34`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
