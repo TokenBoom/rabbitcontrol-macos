@@ -156,6 +156,7 @@
         height: 0,
         hotspotX: 0,
         hotspotY: 0,
+        scalePct: 0,
         rgbaB64: null
       };
       if (typeof ctx.fn.clearCursorShapeCache === 'function') {
@@ -681,6 +682,7 @@
           height: Number(data.height || 0),
           hotspotX: Number(data.hotspot_x != null ? data.hotspot_x : data.hotspotX || 0),
           hotspotY: Number(data.hotspot_y != null ? data.hotspot_y : data.hotspotY || 0),
+          scalePct: Number(data.scale_pct != null ? data.scale_pct : data.scalePct || 0),
           rgbaB64:
             typeof data.rgba_b64 === 'string'
               ? data.rgba_b64

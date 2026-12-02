@@ -42,9 +42,29 @@
     var cursorCacheEpoch = 0;
     var cursorRefreshRaf = 0;
     var cursorRefreshSeq = 0;
+    var lastAppliedStageCursorRaw = '';
+    var lastAppliedStageCursorReadback = '';
     var needsFirstPointerMoveCursorRefresh = false;
     var seenFirstCursorBitmap = false;
     var wasActiveCtrl = false;
+
+    function applyStageCursor(val) {
+      if (!dom.stage || !dom.stage.style) return;
+      dom.stage.style.cursor = val;
+      lastAppliedStageCursorRaw = val;
+      lastAppliedStageCursorReadback = dom.stage.style.cursor || '';
+    }
+
+    function isStageCursorApplied(target) {
+      if (!dom.stage || !dom.stage.style) return false;
+      var cur = dom.stage.style.cursor || '';
+      if (cur === target) return true;
+      return (
+        target !== '' &&
+        lastAppliedStageCursorRaw === target &&
+        cur === lastAppliedStageCursorReadback
+      );
+    }
 
     function cancelCursorRefreshRaf() {
       cursorRefreshSeq += 1;
@@ -80,9 +100,14 @@
       }
     }
 
+    function cursorCacheKey(cs) {
+      var scalePct = Math.round(Number(cs && cs.scalePct) || 0);
+      return String(cs.shapeId) + ':' + String(scalePct);
+    }
+
     function cacheCursorShapeIfReady(cs) {
       if (!cs || !cs.hasCustomShape || !cs.shapeId) return;
-      var key = String(cs.shapeId);
+      var key = cursorCacheKey(cs);
       if (cursorShapeCache.has(key)) {
         storeCachedCursorShape(key, cursorShapeCache.get(key));
         return;
@@ -119,12 +144,24 @@
       }
       srcCtx.putImageData(imgData, 0, 0);
 
+      var scalePct = Math.round(Number(cs.scalePct) || 0);
       var outW = w;
       var outH = h;
-      var outCanvas = srcCanvas;
-      if (w > 36 || h > 36) {
+      var useRetina2x = false;
+      if (scalePct >= 50 && scalePct <= 800) {
+        var scale = scalePct / 100;
+        outW = Math.max(1, Math.round(w / scale));
+        outH = Math.max(1, Math.round(h / scale));
+        // WebKit `-webkit-image-set` 要求 2x 位图严格为 1x 的精确 2 倍且 <= 128px 上限
+        useRetina2x = scalePct === 200 && w % 2 === 0 && h % 2 === 0 && w <= 128 && h <= 128;
+      } else if (w > 36 || h > 36) {
+        // 兼容未升级的旧被控端（未携带 scale_pct / scale_pct == 0）：沿用原 >36px 启发式
         outW = Math.max(1, Math.round(w / 2));
         outH = Math.max(1, Math.round(h / 2));
+      }
+
+      var outCanvas = srcCanvas;
+      if (outW !== w || outH !== h) {
         outCanvas = document.createElement('canvas');
         outCanvas.width = outW;
         outCanvas.height = outH;
@@ -135,30 +172,68 @@
 
       var chx = Math.max(0, Math.min(outW - 1, Math.round((Number(cs.hotspotX) || 0) * (outW / w))));
       var chy = Math.max(0, Math.min(outH - 1, Math.round((Number(cs.hotspotY) || 0) * (outH / h))));
-      var dataUrl = typeof outCanvas.toDataURL === 'function' ? outCanvas.toDataURL('image/png') : '';
-      if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/') !== 0) return;
+      var dataUrl1x = typeof outCanvas.toDataURL === 'function' ? outCanvas.toDataURL('image/png') : '';
+      if (typeof dataUrl1x !== 'string' || dataUrl1x.indexOf('data:image/') !== 0) return;
 
-      var cssVal = 'url("' + dataUrl + '") ' + chx + ' ' + chy + ', auto';
+      var dataUrl2x = '';
+      if (useRetina2x) {
+        dataUrl2x = typeof srcCanvas.toDataURL === 'function' ? srcCanvas.toDataURL('image/png') : '';
+        if (typeof dataUrl2x !== 'string' || dataUrl2x.indexOf('data:image/') !== 0) {
+          useRetina2x = false;
+        }
+      }
+
+      var cssVal = useRetina2x
+        ? '-webkit-image-set(url("' +
+          dataUrl1x +
+          '") 1x, url("' +
+          dataUrl2x +
+          '") 2x) ' +
+          chx +
+          ' ' +
+          chy +
+          ', url("' +
+          dataUrl1x +
+          '") ' +
+          chx +
+          ' ' +
+          chy +
+          ', auto'
+        : 'url("' + dataUrl1x + '") ' + chx + ' ' + chy + ', auto';
+
       if (typeof Image === 'function') {
         var epoch = cursorCacheEpoch;
         preloadingCursorKeys.add(key);
-        var img = new Image();
-        img.onload = function () {
-          preloadingCursorKeys.delete(key);
-          if (epoch !== cursorCacheEpoch) return;
-          if (img.naturalWidth > 0) {
-            storeCachedCursorShape(key, cssVal);
-            if (!seenFirstCursorBitmap) {
-              seenFirstCursorBitmap = true;
-              needsFirstPointerMoveCursorRefresh = true;
+        var urlsToLoad = useRetina2x ? [dataUrl1x, dataUrl2x] : [dataUrl1x];
+        var remaining = urlsToLoad.length;
+        var failed = false;
+        urlsToLoad.forEach(function (srcUrl) {
+          var img = new Image();
+          img.onload = function () {
+            if (failed || epoch !== cursorCacheEpoch) return;
+            if (!(img.naturalWidth > 0)) {
+              failed = true;
+              preloadingCursorKeys.delete(key);
+              return;
             }
-            syncCursorVisibility(true);
-          }
-        };
-        img.onerror = function () {
-          preloadingCursorKeys.delete(key);
-        };
-        img.src = dataUrl;
+            remaining -= 1;
+            if (remaining === 0) {
+              preloadingCursorKeys.delete(key);
+              storeCachedCursorShape(key, cssVal);
+              if (!seenFirstCursorBitmap) {
+                seenFirstCursorBitmap = true;
+                needsFirstPointerMoveCursorRefresh = true;
+              }
+              syncCursorVisibility(true);
+            }
+          };
+          img.onerror = function () {
+            if (failed || epoch !== cursorCacheEpoch) return;
+            failed = true;
+            preloadingCursorKeys.delete(key);
+          };
+          img.src = srcUrl;
+        });
       } else {
         storeCachedCursorShape(key, cssVal);
         if (!seenFirstCursorBitmap) {
@@ -172,6 +247,8 @@
       cursorCacheEpoch += 1;
       cursorShapeCache.clear();
       preloadingCursorKeys.clear();
+      lastAppliedStageCursorRaw = '';
+      lastAppliedStageCursorReadback = '';
       seenFirstCursorBitmap = false;
       needsFirstPointerMoveCursorRefresh = false;
       wasActiveCtrl = false;
@@ -197,37 +274,36 @@
         hideDom = true;
       } else if (mm === 'smart' && activeCtrl) {
         if (cs.visible !== false && cs.hasCustomShape && cs.shapeId) {
-          var cachedCss = cursorShapeCache.get(String(cs.shapeId));
+          var cachedCss = cursorShapeCache.get(cursorCacheKey(cs));
           if (cachedCss) {
             stageCursor = cachedCss;
           }
         }
       }
       if (dom.stage && dom.stage.style) {
-        if (forceRefresh === true && stageCursor && dom.stage.style.cursor === stageCursor) {
+        var alreadyApplied = isStageCursorApplied(stageCursor);
+        if (forceRefresh === true && stageCursor && alreadyApplied) {
           cancelCursorRefreshRaf();
           var expectedSeq = cursorRefreshSeq;
           var targetCursor = stageCursor;
           if (typeof window.requestAnimationFrame === 'function') {
-            dom.stage.style.cursor = 'default';
+            applyStageCursor('default');
             cursorRefreshRaf = window.requestAnimationFrame(function () {
               cursorRefreshRaf = 0;
               if (cursorRefreshSeq !== expectedSeq) return;
               cursorRefreshRaf = window.requestAnimationFrame(function () {
                 cursorRefreshRaf = 0;
                 if (cursorRefreshSeq !== expectedSeq) return;
-                if (dom.stage && dom.stage.style) {
-                  dom.stage.style.cursor = targetCursor;
-                }
+                applyStageCursor(targetCursor);
               });
             });
           } else {
-            dom.stage.style.cursor = '';
-            dom.stage.style.cursor = targetCursor;
+            applyStageCursor('');
+            applyStageCursor(targetCursor);
           }
-        } else if (forceRefresh === true || dom.stage.style.cursor !== stageCursor) {
+        } else if (forceRefresh === true || !alreadyApplied) {
           cancelCursorRefreshRaf();
-          dom.stage.style.cursor = stageCursor;
+          applyStageCursor(stageCursor);
         }
       }
       dom.stage.classList.toggle('is-remote-cursor', remoteCursor);

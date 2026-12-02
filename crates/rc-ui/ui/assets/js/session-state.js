@@ -573,6 +573,7 @@
         height: 0,
         hotspotX: 0,
         hotspotY: 0,
+        scalePct: 0,
         rgbaB64: null
       },
       stillRefinementEnabled: true,

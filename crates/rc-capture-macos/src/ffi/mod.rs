@@ -26,8 +26,9 @@ pub(crate) mod system_auth;
 pub(crate) use cursor_probe::poll_host_cursor_shape;
 #[cfg(test)]
 use cursor_probe::{
-    finalize_cursor_info, fnv1a_cursor_shape_id, has_visible_alpha, resolve_cursor_visibility,
-    scale_hotspot_to_pixels, unpremultiply_bgra_in_place,
+    compute_cursor_target_dims_and_scale, finalize_cursor_info, fnv1a_cursor_shape_id,
+    has_visible_alpha, resolve_cursor_visibility, scale_hotspot_to_pixels,
+    unpremultiply_bgra_in_place,
 };
 pub(crate) use still_snapshot::SckStillSnapshotSource;
 

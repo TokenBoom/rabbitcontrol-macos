@@ -31,6 +31,9 @@ const BITMAP_INFO_BGRA8_PREMUL: u32 = 2 | (2 << 12);
 /// 光标位图宽高防御上限（与核心层 `MAX_CURSOR_DIM = 512` 对齐）。
 const MAX_CURSOR_DIM: usize = 512;
 
+/// `kCGInterpolationHigh = 3`，用于多倍 Representation 下采样到精确 2× 位图时保持边缘锐度。
+const INTERPOLATION_QUALITY_HIGH: i32 = 3;
+
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGCursorIsVisible() -> u8;
@@ -47,6 +50,7 @@ extern "C" {
         space: *const c_void,
         bitmap_info: u32,
     ) -> *mut c_void;
+    fn CGContextSetInterpolationQuality(ctx: *mut c_void, quality: i32);
     fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *const CGImageOpaque);
     fn CGContextRelease(ctx: *mut c_void);
 }
@@ -105,6 +109,7 @@ fn hidden_cursor_info() -> HostCursorInfo {
         height: 0,
         hotspot_x: 0,
         hotspot_y: 0,
+        scale_pct: 0,
         bgra: Vec::new(),
     }
 }
@@ -115,12 +120,13 @@ pub(crate) fn finalize_cursor_info(
     height: u32,
     hotspot_x: i32,
     hotspot_y: i32,
+    scale_pct: u16,
     bgra: Vec<u8>,
 ) -> HostCursorInfo {
     if width == 0 || height == 0 || !has_visible_alpha(&bgra) {
         return hidden_cursor_info();
     }
-    let shape_id = fnv1a_cursor_shape_id(width, height, hotspot_x, hotspot_y, &bgra);
+    let shape_id = fnv1a_cursor_shape_id(width, height, hotspot_x, hotspot_y, scale_pct, &bgra);
     HostCursorInfo {
         visible: true,
         shape_id,
@@ -128,6 +134,7 @@ pub(crate) fn finalize_cursor_info(
         height,
         hotspot_x,
         hotspot_y,
+        scale_pct,
         bgra,
     }
 }
@@ -148,12 +155,13 @@ pub(crate) fn resolve_cursor_visibility(
     }
 }
 
-/// 基于尺寸、热点与 BGRA 像素计算稳定的非零 64 位 FNV-1a 光标形状指纹。
+/// 基于尺寸、热点、逻辑缩放百分比与 BGRA 像素计算稳定的非零 64 位 FNV-1a 光标形状指纹。
 pub(crate) fn fnv1a_cursor_shape_id(
     width: u32,
     height: u32,
     hotspot_x: i32,
     hotspot_y: i32,
+    scale_pct: u16,
     bgra: &[u8],
 ) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -166,6 +174,7 @@ pub(crate) fn fnv1a_cursor_shape_id(
         .chain(height.to_le_bytes())
         .chain(hotspot_x.to_le_bytes())
         .chain(hotspot_y.to_le_bytes())
+        .chain(scale_pct.to_le_bytes())
         .chain(bgra.iter().copied())
     {
         hash ^= u64::from(byte);
@@ -176,6 +185,52 @@ pub(crate) fn fnv1a_cursor_shape_id(
     } else {
         hash
     }
+}
+
+/// 基于 `NSImage.size`（逻辑点）与 `CGImage` 物理像素尺寸推导归一化光标位图尺寸与 `scale_pct`：
+/// - 若任一轴物理/逻辑像素比 `>= 1.5`（如 Retina 2×，或系统光标 5×/10× Representation），
+///   统一归一化为精确 `2×`（`scale_pct = 200`），避免小逻辑尺寸 Retina 光标（如 Terminal.app
+///   `9×18 pt / 18×36 px` I-Beam）被前端误判为 1× 而放大一倍，同时也阻止 5×/10× Rep 膨胀；
+/// - 若原图即 `1×`（`< 1.5`），按精确 `1×`（`scale_pct = 100`）输出；
+/// - 若目标尺寸超 `MAX_CURSOR_DIM`，按比例压回安全上限并重算实际 `scale_pct`。
+pub(crate) fn compute_cursor_target_dims_and_scale(
+    img_w_pt: f64,
+    img_h_pt: f64,
+    cg_w_px: usize,
+    cg_h_px: usize,
+) -> Option<(u32, u32, u16)> {
+    if !img_w_pt.is_finite()
+        || !img_h_pt.is_finite()
+        || img_w_pt < 1.0
+        || img_h_pt < 1.0
+        || img_w_pt > 4096.0
+        || img_h_pt > 4096.0
+        || cg_w_px == 0
+        || cg_h_px == 0
+        || cg_w_px > 4096
+        || cg_h_px > 4096
+    {
+        return None;
+    }
+    let ratio_x = (cg_w_px as f64) / img_w_pt;
+    let ratio_y = (cg_h_px as f64) / img_h_pt;
+    let desired_scale = if ratio_x >= 1.5 || ratio_y >= 1.5 {
+        2.0
+    } else {
+        1.0
+    };
+    let mut target_w = (img_w_pt * desired_scale).round().max(1.0);
+    let mut target_h = (img_h_pt * desired_scale).round().max(1.0);
+    let max_dim = MAX_CURSOR_DIM as f64;
+    let mut effective_scale = desired_scale;
+    if target_w > max_dim || target_h > max_dim {
+        let fit = (max_dim / target_w).min(max_dim / target_h);
+        target_w = (target_w * fit).round().clamp(1.0, max_dim);
+        target_h = (target_h * fit).round().clamp(1.0, max_dim);
+        effective_scale = (target_w / img_w_pt).min(target_h / img_h_pt);
+    }
+    let scale_pct = (effective_scale * 100.0).round().clamp(50.0, 800.0) as u16;
+    Some((target_w as u32, target_h as u32, scale_pct))
 }
 
 /// 将点坐标热点按 `NSImage` 点尺寸与实际 `CGImage` 像素尺寸比例换算并钳制到 `[0, dim - 1]`。
@@ -249,12 +304,11 @@ pub(crate) fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
         }
 
         // SAFETY: `cg_image` 非空且指向有效的 `CGImageRef`。
-        let (w_usize, h_usize) = unsafe { (CGImageGetWidth(cg_image), CGImageGetHeight(cg_image)) };
-        if w_usize == 0 || h_usize == 0 || w_usize > MAX_CURSOR_DIM || h_usize > MAX_CURSOR_DIM {
-            return None;
-        }
-        let width = w_usize as u32;
-        let height = h_usize as u32;
+        let (cg_w, cg_h) = unsafe { (CGImageGetWidth(cg_image), CGImageGetHeight(cg_image)) };
+        let (width, height, scale_pct) =
+            compute_cursor_target_dims_and_scale(img_size.width, img_size.height, cg_w, cg_h)?;
+        let w_usize = width as usize;
+        let h_usize = height as usize;
         let bytes_per_row = w_usize.checked_mul(4)?;
         let total_bytes = bytes_per_row.checked_mul(h_usize)?;
         let mut bgra = vec![0u8; total_bytes];
@@ -279,8 +333,11 @@ pub(crate) fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
             CGPoint::new(0.0, 0.0),
             CGSize::new(width as f64, height as f64),
         );
-        // SAFETY: `ctx` 与 `cg_image` 均有效，`draw_rect` 为有限宽高矩形。
-        unsafe { CGContextDrawImage(ctx.0.as_ptr(), draw_rect, cg_image) };
+        // SAFETY: `ctx` 与 `cg_image` 均有效，`INTERPOLATION_QUALITY_HIGH` 为合法插值枚举，`draw_rect` 为有限宽高矩形。
+        unsafe {
+            CGContextSetInterpolationQuality(ctx.0.as_ptr(), INTERPOLATION_QUALITY_HIGH);
+            CGContextDrawImage(ctx.0.as_ptr(), draw_rect, cg_image);
+        }
         drop(ctx);
         drop(color_space);
 
@@ -288,7 +345,7 @@ pub(crate) fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
         let hotspot_x = scale_hotspot_to_pixels(hot_spot.x, img_size.width, width);
         let hotspot_y = scale_hotspot_to_pixels(hot_spot.y, img_size.height, height);
         Some(finalize_cursor_info(
-            width, height, hotspot_x, hotspot_y, bgra,
+            width, height, hotspot_x, hotspot_y, scale_pct, bgra,
         ))
     });
 

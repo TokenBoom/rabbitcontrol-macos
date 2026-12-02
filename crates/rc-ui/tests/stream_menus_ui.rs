@@ -1274,6 +1274,51 @@ for (const s of sessionScripts) {
   assert(!stageEl.classList.contains("is-cursor-hidden"), "transparent cursor bitmap must not hide stage cursor");
   assert.strictEqual(stageEl.style.cursor || "", "", "transparent cursor bitmap must fall back to local default cursor");
 
+  // 2d) 方案 B 显式 scale_pct=200 的小尺寸 Retina 光标（如 macOS Terminal.app 18x36 I-Beam，逻辑 9x18 pt）：
+  //     不再被旧 <=36px 启发式误判成 1x 放大一倍，而是输出无损 Retina -webkit-image-set（1x=9x18, 2x=18x36）+ 逻辑热点 (4, 9)
+  const rgbaTermIbeam = Buffer.alloc(18 * 36 * 4, 255).toString("base64");
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 104,
+      width: 18,
+      height: 36,
+      hotspot_x: 8,
+      hotspot_y: 18,
+      scale_pct: 200,
+      rgba_b64: rgbaTermIbeam,
+    },
+  });
+  assert.strictEqual(
+    stageEl.style.cursor,
+    '-webkit-image-set(url("data:image/png;base64,MOCK_9x18") 1x, url("data:image/png;base64,MOCK_18x36") 2x) 4 9, url("data:image/png;base64,MOCK_9x18") 4 9, auto',
+    "Terminal 18x36 @ scale_pct=200 must render crisp Retina 2x cursor at 9x18 logical pt with hotspot (4, 9)"
+  );
+
+  // 2e) 显式 scale_pct=100 的 1x 大尺寸光标（如 48x48 @ 1x）不得再被旧 >36px 启发式错误缩半
+  const rgba48OneX = Buffer.alloc(48 * 48 * 4, 255).toString("base64");
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 105,
+      width: 48,
+      height: 48,
+      hotspot_x: 10,
+      hotspot_y: 12,
+      scale_pct: 100,
+      rgba_b64: rgba48OneX,
+    },
+  });
+  assert.strictEqual(
+    stageEl.style.cursor,
+    'url("data:image/png;base64,MOCK_48x48") 10 12, auto',
+    "explicit scale_pct=100 cursor must keep exact 1x dimensions even above 36px"
+  );
+
   // Restore shape 101, verify smart + visible=false keeps local OS cursor visible (NEVER cursor:none)
   sessionUpdateCb({
     kind: "cursor_shape_state",
@@ -1828,6 +1873,93 @@ function flushOneRafFrame() {
   assert.strictEqual(rafQueue.size, 0, "stale outer rAF must not schedule inner rAF");
   staleInnerEntry[1](32);
   assert.strictEqual(stageEl.style.cursor, "", "cursorRefreshSeq guard must prevent stale inner rAF overwrite");
+
+  // 4) 2-image Retina preload (scale_pct=200, Terminal 18x36) + 1-of-2 failure retry safety +
+  //    WKWebView CSSOM canonicalization ('-webkit-image-set(' -> 'image-set(') double-rAF refresh
+  let canonicalCursor = "";
+  Object.defineProperty(stageEl.style, "cursor", {
+    configurable: true,
+    get() {
+      return canonicalCursor;
+    },
+    set(v) {
+      const s = String(v || "");
+      canonicalCursor = s.replace(/^-webkit-image-set\(/, "image-set(");
+    },
+  });
+  const rgbaTerm = Buffer.alloc(18 * 36 * 4, 255).toString("base64");
+  const imgStartA = preloadedImages.length;
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 702,
+      width: 18,
+      height: 36,
+      hotspot_x: 8,
+      hotspot_y: 18,
+      scale_pct: 200,
+      rgba_b64: rgbaTerm,
+    },
+  });
+  assert.strictEqual(preloadedImages.length - imgStartA, 2, "Retina 2x cursor must preload both 1x and 2x images");
+  // Simulate image #1 failing -> retry starts immediately; stale image #2 error must NOT clobber retry guard
+  preloadedImages[imgStartA].onerror();
+  const imgStartB = preloadedImages.length;
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 702,
+      width: 18,
+      height: 36,
+      hotspot_x: 8,
+      hotspot_y: 18,
+      scale_pct: 200,
+      rgba_b64: rgbaTerm,
+    },
+  });
+  assert.strictEqual(preloadedImages.length - imgStartB, 2, "retry after failure must spawn 2 new Image loads");
+  preloadedImages[imgStartA + 1].onerror(); // stale image #2 from attempt A
+  // Duplicate update while attempt B is still in-flight must still be deduped (retry guard intact!)
+  sessionUpdateCb({
+    kind: "cursor_shape_state",
+    data: {
+      visible: true,
+      has_custom_shape: true,
+      shape_id: 702,
+      width: 18,
+      height: 36,
+      hotspot_x: 8,
+      hotspot_y: 18,
+      scale_pct: 200,
+      rgba_b64: rgbaTerm,
+    },
+  });
+  assert.strictEqual(preloadedImages.length - imgStartB, 2, "stale onerror must not clear active retry guard");
+  // Only 1 of 2 images loaded -> must NOT apply yet
+  preloadedImages[imgStartB].naturalWidth = 9;
+  preloadedImages[imgStartB].onload();
+  assert.strictEqual(stageEl.style.cursor, "", "must wait for both 1x and 2x onload");
+  // 2nd image loads -> applies canonicalized image-set cursor
+  preloadedImages[imgStartB + 1].naturalWidth = 18;
+  preloadedImages[imgStartB + 1].onload();
+  const expectedCanonical =
+    'image-set(url("data:image/png;base64,MOCK_9x18") 1x, url("data:image/png;base64,MOCK_18x36") 2x) 4 9, url("data:image/png;base64,MOCK_9x18") 4 9, auto';
+  assert.strictEqual(stageEl.style.cursor, expectedCanonical);
+  // pointerenter must STILL execute double-rAF flip despite CSSOM '-webkit-image-set' -> 'image-set' canonicalization
+  rafQueue.clear();
+  stageEl.dispatchEvent({ type: "pointerenter" });
+  assert.strictEqual(stageEl.style.cursor, "default", "canonicalized image-set cursor must still trigger double-rAF flip");
+  assert.strictEqual(rafQueue.size, 1);
+  flushOneRafFrame();
+  assert.strictEqual(stageEl.style.cursor, "default");
+  assert.strictEqual(rafQueue.size, 1);
+  flushOneRafFrame();
+  assert.strictEqual(stageEl.style.cursor, expectedCanonical);
+  assert.strictEqual(rafQueue.size, 0);
 })().catch((err) => {
   console.error(err);
   process.exit(1);

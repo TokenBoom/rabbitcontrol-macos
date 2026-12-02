@@ -881,10 +881,11 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         visible: true,
         has_custom_shape: true,
         shape_id: 42,
-        width: 24,
-        height: 24,
-        hotspot_x: 4,
-        hotspot_y: 4,
+        width: 18,
+        height: 36,
+        hotspot_x: 8,
+        hotspot_y: 18,
+        scale_pct: 200,
         rgba_b64: Some("AAAA".to_string()),
     });
     // Repeat shape_id with rgba_b64=None must preserve cached RGBA bytes for S1 snapshot replay.
@@ -892,10 +893,11 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         visible: true,
         has_custom_shape: true,
         shape_id: 42,
-        width: 24,
-        height: 24,
-        hotspot_x: 4,
-        hotspot_y: 4,
+        width: 18,
+        height: 36,
+        hotspot_x: 8,
+        hotspot_y: 18,
+        scale_pct: 200,
         rgba_b64: None,
     });
     *state.session.lock().unwrap() = Some(active);
@@ -909,6 +911,7 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
     match aux.cursor_shape_state {
         Some(SessionUpdate::CursorShapeState {
             shape_id: 42,
+            scale_pct: 200,
             rgba_b64: Some(ref b64),
             ..
         }) => assert_eq!(b64, "AAAA"),

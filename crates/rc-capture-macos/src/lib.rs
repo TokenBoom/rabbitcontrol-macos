@@ -521,6 +521,8 @@ pub struct HostCursorInfo {
     pub hotspot_x: i32,
     /// 热点 Y 偏移（像素，相对左上角）。
     pub hotspot_y: i32,
+    /// 光标逻辑缩放百分比（`100` = 1×，`200` = 2× Retina，`0` = 隐藏/未知）。
+    pub scale_pct: u16,
     /// 紧密排列的 BGRA8 直通 alpha 像素数据（`width * height * 4` 字节）。
     pub bgra: Vec<u8>,
 }

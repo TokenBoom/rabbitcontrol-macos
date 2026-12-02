@@ -653,6 +653,7 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
                     height: c.height,
                     hotspot_x: c.hotspot_x,
                     hotspot_y: c.hotspot_y,
+                    scale_pct: c.scale_pct,
                     bgra: c.bgra,
                 }
             })

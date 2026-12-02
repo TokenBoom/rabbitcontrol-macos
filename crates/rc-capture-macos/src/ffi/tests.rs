@@ -1010,25 +1010,63 @@ fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
     assert_eq!(scale_hotspot_to_pixels(-5.0, 24.0, 48), 0);
     assert_eq!(scale_hotspot_to_pixels(99.0, 24.0, 48), 47);
 
-    let id1 = fnv1a_cursor_shape_id(2, 1, 0, 0, &[1, 2, 3, 255, 4, 5, 6, 255]);
-    let id2 = fnv1a_cursor_shape_id(2, 1, 1, 0, &[1, 2, 3, 255, 4, 5, 6, 255]);
+    let id1 = fnv1a_cursor_shape_id(2, 1, 0, 0, 200, &[1, 2, 3, 255, 4, 5, 6, 255]);
+    let id2 = fnv1a_cursor_shape_id(2, 1, 1, 0, 200, &[1, 2, 3, 255, 4, 5, 6, 255]);
+    let id3 = fnv1a_cursor_shape_id(2, 1, 0, 0, 100, &[1, 2, 3, 255, 4, 5, 6, 255]);
     assert_ne!(id1, 0);
     assert_ne!(id1, id2);
+    assert_ne!(
+        id1, id3,
+        "different scale_pct must produce distinct cursor shape_id"
+    );
     assert_eq!(
         id1,
-        fnv1a_cursor_shape_id(2, 1, 0, 0, &[1, 2, 3, 255, 4, 5, 6, 255])
+        fnv1a_cursor_shape_id(2, 1, 0, 0, 200, &[1, 2, 3, 255, 4, 5, 6, 255])
+    );
+
+    // Terminal.app Retina I-Beam (9x18 pt, 18x36 px) -> exact 18x36 @ scale_pct=200.
+    assert_eq!(
+        compute_cursor_target_dims_and_scale(9.0, 18.0, 18, 36),
+        Some((18, 36, 200))
+    );
+    // System Arrow with 5x rep (28x40 pt, 140x200 px) -> normalized 2x (56x80 @ scale_pct=200).
+    assert_eq!(
+        compute_cursor_target_dims_and_scale(28.0, 40.0, 140, 200),
+        Some((56, 80, 200))
+    );
+    // Standard 1x cursor (24x24 pt, 24x24 px) -> 24x24 @ scale_pct=100.
+    assert_eq!(
+        compute_cursor_target_dims_and_scale(24.0, 24.0, 24, 24),
+        Some((24, 24, 100))
+    );
+    // Oversized cursor exceeding MAX_CURSOR_DIM clamps proportionally and recalculates scale_pct.
+    assert_eq!(
+        compute_cursor_target_dims_and_scale(300.0, 300.0, 600, 600),
+        Some((512, 512, 171))
+    );
+    assert_eq!(
+        compute_cursor_target_dims_and_scale(0.0, 18.0, 18, 36),
+        None
+    );
+    assert_eq!(compute_cursor_target_dims_and_scale(9.0, 18.0, 0, 36), None);
+    assert_eq!(compute_cursor_target_dims_and_scale(1e308, 1.0, 2, 2), None);
+    assert_eq!(
+        compute_cursor_target_dims_and_scale(5000.0, 18.0, 18, 36),
+        None
     );
 
     assert!(!has_visible_alpha(&[0, 0, 0, 0, 255, 255, 255, 0]));
     assert!(has_visible_alpha(&[0, 0, 0, 0, 10, 20, 30, 1]));
-    let transparent = finalize_cursor_info(2, 1, 0, 0, vec![0; 8]);
+    let transparent = finalize_cursor_info(2, 1, 0, 0, 200, vec![0; 8]);
     assert!(!transparent.visible);
     assert_eq!(transparent.shape_id, 0);
+    assert_eq!(transparent.scale_pct, 0);
     assert!(transparent.bgra.is_empty());
 
-    let opaque = finalize_cursor_info(1, 1, 0, 0, vec![10, 20, 30, 255]);
+    let opaque = finalize_cursor_info(1, 1, 0, 0, 200, vec![10, 20, 30, 255]);
     assert!(opaque.visible);
     assert_ne!(opaque.shape_id, 0);
+    assert_eq!(opaque.scale_pct, 200);
     assert_eq!(opaque.bgra.len(), 4);
 
     // 1) Even if deprecated CGCursorIsVisible() reports false (0), a non-transparent NSCursor
