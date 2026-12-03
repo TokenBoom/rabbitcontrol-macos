@@ -28,7 +28,8 @@ pub(crate) use cursor_probe::poll_host_cursor_shape;
 use cursor_probe::{
     compute_cursor_target_dims_and_scale, finalize_cursor_info, fnv1a_cursor_shape_id,
     has_visible_alpha, resolve_cursor_visibility, scale_hotspot_to_pixels,
-    unpremultiply_bgra_in_place,
+    unpremultiply_bgra_in_place, CursorProbeGate, CursorProbeSkipReason,
+    CURSOR_PROBE_TIMEOUT_BACKOFF_MS, CURSOR_PROBE_WAIT_TIMEOUT,
 };
 pub(crate) use still_snapshot::SckStillSnapshotSource;
 

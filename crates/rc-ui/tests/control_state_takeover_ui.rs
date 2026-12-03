@@ -349,7 +349,9 @@ byId.get("page-p1").appendChild(transferToolBtn);
 const docListeners = {};
 const eventListeners = {};
 const invoked = [];
+const toastCalls = [];
 let openSessionShouldFailBusyOnce = false;
+let forceDisconnectRejectOnce = null;
 
 const myDevices = [
   {
@@ -440,6 +442,11 @@ const windowObj = {
   getComputedStyle: () => ({ lineHeight: "20px" }),
   addEventListener: () => {},
   removeEventListener: () => {},
+  RCOverlay: {
+    toast: (msg) => {
+      toastCalls.push(String(msg));
+    },
+  },
   __TAURI_INTERNALS__: {
     invoke: (cmd, args) => {
       invoked.push({ cmd, args });
@@ -469,7 +476,15 @@ const windowObj = {
         }
         return Promise.resolve();
       }
-      if (cmd === "force_disconnect_remote_device") return Promise.resolve();
+      if (cmd === "force_disconnect_remote_device") {
+        if (forceDisconnectRejectOnce) {
+          const err = forceDisconnectRejectOnce;
+          forceDisconnectRejectOnce = null;
+          return Promise.reject(err);
+        }
+        return Promise.resolve();
+      }
+      if (cmd === "session_command") return Promise.resolve();
       if (cmd === "open_tool_window") return Promise.resolve();
       return Promise.resolve(null);
     },
@@ -726,6 +741,91 @@ for (const s of appScripts) {
     .querySelectorAll(".sidebar__row")
     .find((r) => r.dataset.key === "device:999888777");
   assert(!backOfflineRow.querySelector(".sidebar__ctrl-badge"), "设备再次离线后侧栏被控徽标应清空");
+
+  // 7) force_disconnect_remote_device 返回 UiCommandError 对象时，toast 不得出现 [object Object]，应展示可读文案
+  const studioRowAgain = byId
+    .get("sidebarDevices")
+    .querySelectorAll(".sidebar__row")
+    .find((r) => r.dataset.key === "device:604928235");
+  studioRowAgain.click();
+  ctrlHandlers[0]({
+    payload: {
+      deviceId: "604928235",
+      activeControllers: [
+        {
+          sessionId: "s-err-obj",
+          controllerDeviceId: "888777666",
+          controllerDeviceName: "Office Mac",
+          controllerOs: "macos",
+          isOwner: true,
+          mode: "remote_control",
+          connectedAtMs: 1700000004000,
+        },
+      ],
+    },
+  });
+  const toastsBeforeForceErr = toastCalls.length;
+  forceDisconnectRejectOnce = {
+    message: "target_offline",
+    uiError: {
+      code: "signal.target_offline",
+      title: "设备不在线",
+      message: "目标设备当前不在线，无法断开远控",
+      detail: "peer not connected",
+    },
+  };
+  byId.get("p1BannerDisconnect").click();
+  await new Promise((r) => setTimeout(r, 0));
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert(toastCalls.length > toastsBeforeForceErr, "force_disconnect_remote_device 失败时应弹 toast");
+  const lastForceErrToast = toastCalls[toastCalls.length - 1];
+  assert(
+    !lastForceErrToast.includes("[object Object]"),
+    "UiCommandError 失败提示不得拼接为 [object Object]: " + lastForceErrToast
+  );
+  assert(
+    lastForceErrToast.includes("目标设备当前不在线，无法断开远控"),
+    "UiCommandError 失败提示应展示可读中文文案: " + lastForceErrToast
+  );
+  assert.strictEqual(byId.get("p1BannerDisconnect").disabled, false, "失败后断开按钮应恢复可点");
+
+  // 8) 本机正控制该设备且 controllers.length > 0 时，点击 #p1BannerDisconnect 应同时触发远端断开与本地断开
+  const activeSessionHandlers = eventListeners["session://active-state"] || [];
+  assert(activeSessionHandlers.length > 0, "必须注册 session://active-state 监听");
+  activeSessionHandlers[0]({
+    payload: {
+      active: true,
+      target: "604928235",
+      deviceKey: "device:604928235",
+      deviceName: "Studio-Mac",
+      connected: true,
+      mediaActive: true,
+    },
+  });
+  const invokedCountBeforeBoth = invoked.length;
+  const toastsBeforeBoth = toastCalls.length;
+  byId.get("p1BannerDisconnect").click();
+  await new Promise((r) => setTimeout(r, 0));
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  const callsAfterBoth = invoked.slice(invokedCountBeforeBoth);
+  const bothRemoteDisc = callsAfterBoth.find(
+    (x) =>
+      x.cmd === "force_disconnect_remote_device" &&
+      x.args.deviceId === "604928235" &&
+      x.args.controllerDeviceId === null &&
+      x.args.sessionId === null
+  );
+  const bothLocalDisc = callsAfterBoth.find(
+    (x) => x.cmd === "session_command" && x.args && x.args.cmd && x.args.cmd.type === "disconnect"
+  );
+  assert(bothRemoteDisc, "同时存在本机活跃会话与控制端列表时必须触发 force_disconnect_remote_device");
+  assert(bothLocalDisc, "同时存在本机活跃会话与控制端列表时必须同步触发 session_command({ type: 'disconnect' })");
+  assert.strictEqual(
+    toastCalls.length,
+    toastsBeforeBoth + 1,
+    "双路径同时成功时仅应触发 1 条 toast，避免双重弹窗"
+  );
+  assert.strictEqual(toastCalls[toastCalls.length - 1], "已发送断开所有远控指令");
 
   console.log("APP_DOM_HARNESS_OK");
 })().catch((e) => {

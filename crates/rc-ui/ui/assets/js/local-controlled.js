@@ -333,7 +333,30 @@
       render();
     }
 
-    function refresh() {
+    function formatErrorMessage(err, fallback) {
+      if (root.RCErrorDisplay && typeof root.RCErrorDisplay.formatToastText === "function") {
+        var formatted = root.RCErrorDisplay.formatToastText(err, "");
+        if (formatted) return formatted;
+      }
+      if (err && typeof err === "object") {
+        if (typeof err.message === "string" && err.message.trim()) {
+          return err.message.trim();
+        }
+        if (typeof err.title === "string" && err.title.trim()) {
+          return err.title.trim();
+        }
+      }
+      if (typeof err === "string" && err.trim()) {
+        return err.trim();
+      }
+      return fallback;
+    }
+
+    function refresh(options) {
+      var opts = options && typeof options === "object" ? options : {};
+      var notifyOnError = Boolean(opts.notifyOnError);
+      var expectedSeq =
+        typeof opts.expectedSeq === "number" ? opts.expectedSeq : state.disconnectSeq;
       state.authenticated = true;
       var Bridge = getBridge();
       if (!isTauri() || typeof Bridge.getActiveControllers !== "function") {
@@ -342,12 +365,17 @@
       }
       return Bridge.getActiveControllers()
         .then(function (list) {
-          if (state.authenticated) {
-            applyControllers(list);
-          }
+          if (!state.authenticated) return;
+          if (expectedSeq !== state.disconnectSeq) return;
+          applyControllers(list);
         })
-        .catch(function () {
+        .catch(function (err) {
+          if (expectedSeq !== state.disconnectSeq) return;
+          state.busyDisconnect = false;
           render();
+          if (notifyOnError && state.authenticated) {
+            showToast(formatErrorMessage(err, "断开状态同步超时，后台服务可能无响应"));
+          }
         });
     }
 
@@ -386,7 +414,7 @@
           if (seq !== state.disconnectSeq || !state.authenticated) return;
           if (disconnected === false) {
             state.busyDisconnect = false;
-            return refresh();
+            return refresh({ expectedSeq: seq });
           }
           if (typeof root.setTimeout === "function") {
             state.disconnectFallbackTimer = root.setTimeout(function () {
@@ -394,7 +422,7 @@
               if (seq !== state.disconnectSeq) return;
               state.busyDisconnect = false;
               if (state.authenticated) {
-                refresh();
+                refresh({ notifyOnError: true, expectedSeq: seq });
               } else {
                 render();
               }
@@ -406,13 +434,7 @@
           clearDisconnectFallback();
           state.busyDisconnect = false;
           render();
-          var message =
-            err && typeof err === "object" && err.message
-              ? err.message
-              : typeof err === "string" && err.trim()
-                ? err.trim()
-                : "断开远控失败，请重试";
-          showToast(message);
+          showToast(formatErrorMessage(err, "断开远控失败，请重试"));
         });
     }
 

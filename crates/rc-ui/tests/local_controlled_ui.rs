@@ -202,6 +202,7 @@ const disconnectCalls = [];
 const toastCalls = [];
 let nextFetchQueue = [];
 let fetchCount = 0;
+let customGetActiveControllers = null;
 let disconnectResultMode = "resolve_true";
 let timeoutSeq = 1;
 const pendingTimeouts = new Map();
@@ -243,6 +244,9 @@ const sandbox = {
     isTauri: true,
     getActiveControllers: () => {
       fetchCount += 1;
+      if (typeof customGetActiveControllers === "function") {
+        return customGetActiveControllers();
+      }
       return Promise.resolve(nextFetchQueue.length ? nextFetchQueue.shift() : []);
     },
     disconnectActiveControllers: (sid) => {
@@ -396,6 +400,142 @@ assert.ok(api, "RCLocalControlled 应挂载至 window");
   assert.strictEqual(pendingTimeouts.size, 0);
   assert.ok(toastCalls.some((m) => m.includes("被控端服务未启动")));
   disconnectResultMode = "resolve_true";
+
+  // 普通后台 refresh() 失败时应维持静默，不弹 toast
+  const toastsBeforeSilentRefresh = toastCalls.length;
+  customGetActiveControllers = () => Promise.reject(new Error("后台暂时不可达"));
+  await api.refresh();
+  assert.strictEqual(toastCalls.length, toastsBeforeSilentRefresh, "普通刷新失败应维持静默");
+  customGetActiveControllers = null;
+
+  // 断开兜底刷新失败时：必弹 toast（带错误信息或默认超时文案）且不卡死 busyDisconnect
+  controllersChangedCb([
+    {
+      session_id: "s-fallback-err",
+      controller_device_id: "333444555",
+      controller_device_name: "Fallback Err Mac",
+      controller_os: "macos",
+      is_owner: true,
+      mode: "remote_control",
+      connected_at_ms: nowMs,
+    },
+  ]);
+  const toastsBeforeFallbackErr = toastCalls.length;
+  byId.localControlledDisconnectAll.click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, true);
+  assert.strictEqual(pendingTimeouts.size, 1);
+  customGetActiveControllers = () => Promise.reject(null);
+  const fallbackErrEntry = Array.from(pendingTimeouts.values())[0];
+  pendingTimeouts.clear();
+  fallbackErrEntry.fn();
+  await new Promise((r) => setTimeout(r, 0));
+  customGetActiveControllers = null;
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, false, "兜底刷新失败后不得卡死 busyDisconnect");
+  assert.strictEqual(byId.localControlledDisconnectAll.textContent, "断开所有远控");
+  assert.strictEqual(toastCalls.length, toastsBeforeFallbackErr + 1, "兜底刷新失败必须弹 toast");
+  assert.strictEqual(
+    toastCalls[toastCalls.length - 1],
+    "断开状态同步超时，后台服务可能无响应",
+    "无错误详情时应回退默认超时提示"
+  );
+
+  // 乱序防护：断开兜底发起 getActiveControllers 后，若新事件 applyControllers 先到达，旧兜底失败不得误弹窗
+  controllersChangedCb([
+    {
+      session_id: "s-race-1",
+      controller_device_id: "444555666",
+      controller_device_name: "Race Mac",
+      controller_os: "macos",
+      is_owner: true,
+      mode: "remote_control",
+      connected_at_ms: nowMs,
+    },
+  ]);
+  const toastsBeforeRace = toastCalls.length;
+  byId.localControlledDisconnectAll.click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(pendingTimeouts.size, 1);
+  let rejectStaleFallback = null;
+  customGetActiveControllers = () =>
+    new Promise((_resolve, reject) => {
+      rejectStaleFallback = reject;
+    });
+  const raceFallbackEntry = Array.from(pendingTimeouts.values())[0];
+  pendingTimeouts.clear();
+  raceFallbackEntry.fn();
+  assert.strictEqual(typeof rejectStaleFallback, "function");
+  customGetActiveControllers = null;
+
+  // 新状态先到（disconnectSeq 递增）
+  controllersChangedCb([
+    {
+      session_id: "s-race-new",
+      controller_device_id: "777888999",
+      controller_device_name: "New Controller",
+      controller_os: "windows",
+      is_owner: false,
+      mode: "watch_only",
+      connected_at_ms: nowMs,
+    },
+  ]);
+  // 旧兜底请求晚到并失败
+  rejectStaleFallback(new Error("旧兜底超时"));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(toastCalls.length, toastsBeforeRace, "乱序 applyControllers 后旧兜底失败不得误弹窗");
+  assert.strictEqual(byId.localControlledBanner.hidden, false);
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, false);
+  assert.ok(byId.localControlledGroups.textContent.includes("New Controller"));
+
+  // 普通 refresh() 在途期间触发 triggerDisconnect，旧 refresh() 晚到 resolve / reject 均不得解锁 busyDisconnect 或覆写状态
+  const toastsBeforePlainRace = toastCalls.length;
+  let resolveStalePlain = null;
+  customGetActiveControllers = () =>
+    new Promise((resolve) => {
+      resolveStalePlain = resolve;
+    });
+  const plainRefreshResolveP = api.refresh();
+  assert.strictEqual(typeof resolveStalePlain, "function");
+  let rejectStalePlain = null;
+  customGetActiveControllers = () =>
+    new Promise((_resolve, reject) => {
+      rejectStalePlain = reject;
+    });
+  const plainRefreshRejectP = api.refresh();
+  assert.strictEqual(typeof rejectStalePlain, "function");
+  customGetActiveControllers = null;
+
+  byId.localControlledDisconnectAll.click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, true);
+  assert.strictEqual(byId.localControlledDisconnectAll.textContent, "断开中…");
+
+  resolveStalePlain([
+    {
+      session_id: "s-stale-overwrite",
+      controller_device_id: "111000111",
+      controller_device_name: "Stale Overwrite Device",
+      controller_os: "macos",
+      is_owner: true,
+      mode: "remote_control",
+      connected_at_ms: nowMs,
+    },
+  ]);
+  rejectStalePlain(new Error("stale plain refresh failed"));
+  await plainRefreshResolveP;
+  await plainRefreshRejectP;
+  assert.strictEqual(
+    byId.localControlledDisconnectAll.disabled,
+    true,
+    "普通 refresh() 晚到 resolve/reject 不得提前解锁 busyDisconnect"
+  );
+  assert.strictEqual(byId.localControlledDisconnectAll.textContent, "断开中…");
+  assert.ok(
+    !byId.localControlledGroups.textContent.includes("Stale Overwrite Device"),
+    "普通 refresh() 晚到 resolve 不得覆写当前控制端列表"
+  );
+  assert.strictEqual(toastCalls.length, toastsBeforePlainRace);
+  pendingTimeouts.clear();
 
   // 登录后再推送连接 -> 登出/锁屏 clear() 立即隐藏并折叠抽屉
   controllersChangedCb([

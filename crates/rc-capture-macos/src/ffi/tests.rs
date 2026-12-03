@@ -1107,6 +1107,137 @@ fn cursor_probe_helpers_unpremultiply_scale_hotspot_and_hash() {
 }
 
 #[test]
+fn cursor_probe_gate_prevents_queue_pileup_enforces_backoff_and_releases_on_drop_or_panic() {
+    // 1) 超时预算与退避冷却常量满足安全约束（短超时防停机卡死、至少 1s 无主循环退避）。
+    const _: () = {
+        assert!(CURSOR_PROBE_WAIT_TIMEOUT.as_millis() >= 100);
+        assert!(CURSOR_PROBE_WAIT_TIMEOUT.as_millis() <= 150);
+        assert!(CURSOR_PROBE_TIMEOUT_BACKOFF_MS >= 1_000);
+    };
+
+    let gate = CursorProbeGate::new(1_000);
+    assert!(!gate.is_in_flight());
+
+    // 2) 正常获取与 RAII Drop 释放；持有期间严禁二次派发。
+    {
+        let _permit = gate.try_acquire(10).expect("首次获取许可应成功");
+        assert!(gate.is_in_flight());
+        assert_eq!(
+            gate.try_acquire(20).unwrap_err(),
+            CursorProbeSkipReason::InFlight
+        );
+    }
+    assert!(!gate.is_in_flight());
+    let permit_after_drop = gate.try_acquire(30).expect("Drop 后应立刻恢复可获取");
+    drop(permit_after_drop);
+
+    // 3) 即使持锁/回调路径发生 panic，Drop 守卫也必须释放 in_flight，避免永久卡死。
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _permit = gate.try_acquire(40).expect("panic 前获取许可应成功");
+        assert!(gate.is_in_flight());
+        panic!("simulated cursor probe panic");
+    }));
+    assert!(panic_res.is_err());
+    assert!(
+        !gate.is_in_flight(),
+        "panic unwind 后 CursorProbePermit::drop 必须释放 in_flight"
+    );
+
+    // 4) 模拟无主循环/主线程卡顿：派发后等待超时 -> 冷却期拒绝 -> 冷却到期但旧任务仍在途仍拒绝 -> 主线程消费后恢复。
+    let stuck_permit = gate.try_acquire(100).expect("T=100 派发首任务");
+    // T=220 等待超时，记录退避至 T=1220；此时 stuck_permit 仍在主队列未执行。
+    gate.record_timeout(220);
+    assert!(gate.is_in_flight());
+
+    // 冷却期内每 40ms 轮询均返回 Backoff，绝不堆积主队列。
+    assert_eq!(
+        gate.try_acquire(260).unwrap_err(),
+        CursorProbeSkipReason::Backoff
+    );
+    assert_eq!(
+        gate.try_acquire(1_219).unwrap_err(),
+        CursorProbeSkipReason::Backoff
+    );
+
+    // T=1220 冷却到期，但主队列仍未执行完 stuck_permit -> 仍被 InFlight 拦住，零重复派发。
+    assert_eq!(
+        gate.try_acquire(1_220).unwrap_err(),
+        CursorProbeSkipReason::InFlight
+    );
+
+    // 主线程终于恢复并执行完旧任务：record_success() + Drop(stuck_permit)。
+    gate.record_success();
+    drop(stuck_permit);
+    assert!(!gate.is_in_flight());
+
+    // 恢复后立即允许新一轮探测。
+    let recovered = gate.try_acquire(1_221).expect("主线程恢复后应立刻放行");
+    drop(recovered);
+
+    // 5) 冷却期内（且无在途任务）不会抢占 in_flight，record_timeout 单调推进不倒退。
+    gate.record_timeout(2_000); // backoff_until = 3000
+    gate.record_timeout(1_500); // 更早时间戳不得拉回 backoff_until
+    assert_eq!(
+        gate.try_acquire(2_999).unwrap_err(),
+        CursorProbeSkipReason::Backoff
+    );
+    assert!(!gate.is_in_flight(), "Backoff 跳过不得误置 in_flight");
+    let after_backoff = gate.try_acquire(3_000).expect("到达退避截止时间后应放行");
+    drop(after_backoff);
+
+    // 6) record_success 在冷却期内可提前解除退避。
+    gate.record_timeout(4_000);
+    assert_eq!(
+        gate.try_acquire(4_100).unwrap_err(),
+        CursorProbeSkipReason::Backoff
+    );
+    gate.record_success();
+    let early_ok = gate
+        .try_acquire(4_100)
+        .expect("record_success 后应立即清除退避");
+    drop(early_ok);
+}
+
+#[test]
+fn cursor_probe_gate_enforces_single_in_flight_under_concurrent_threads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let gate = Arc::new(CursorProbeGate::new(1_000));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let acquired = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let gate = Arc::clone(&gate);
+        let active = Arc::clone(&active);
+        let max_active = Arc::clone(&max_active);
+        let acquired = Arc::clone(&acquired);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..500u64 {
+                if let Ok(_permit) = gate.try_acquire(i) {
+                    let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_active.fetch_max(cur, Ordering::AcqRel);
+                    acquired.fetch_add(1, Ordering::Relaxed);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread must not panic");
+    }
+    assert!(acquired.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        max_active.load(Ordering::Acquire),
+        1,
+        "任意时刻最多只允许 1 个在途探测许可"
+    );
+    assert!(!gate.is_in_flight());
+}
+
+#[test]
 fn still_snapshot_source_converts_bgra_and_nv12_bt709_to_rgba8() {
     use objc2_core_video::{
         kCVPixelFormatType_32BGRA, kCVReturnSuccess, CVPixelBuffer, CVPixelBufferCreate,

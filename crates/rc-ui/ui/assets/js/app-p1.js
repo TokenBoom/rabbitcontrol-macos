@@ -201,19 +201,33 @@
     ns.toast(ctx, "已切换至远控窗口");
   }
 
-  function disconnectActiveSession(ctx) {
+  function disconnectActiveSession(ctx, options) {
+    var silentSuccess = Boolean(options && options.silentSuccess);
     if (ctx.IS_TAURI && typeof ctx.Bridge.sessionCommand === "function") {
       ctx.Bridge.sessionCommand({ type: "disconnect" })
         .then(function () {
-          ns.toast(ctx, "已断开远程控制");
+          if (!silentSuccess) {
+            ns.toast(ctx, "已断开远程控制");
+          }
         })
         .catch(function (err) {
-          ns.toast(ctx, "断开失败：" + err);
+          var rootObj = typeof window !== "undefined" ? window : globalThis;
+          if (rootObj && rootObj.RCErrorDisplay && rootObj.RCErrorDisplay.extractUiError(err)) {
+            rootObj.RCErrorDisplay.showToast(err, {
+              toastFn: function (msg) {
+                ns.toast(ctx, msg);
+              }
+            });
+          } else {
+            ns.toast(ctx, "断开失败：" + formatRemoteDisconnectError(err));
+          }
         });
       return;
     }
     applyActiveSessionState(ctx, { active: false });
-    ns.toast(ctx, "已断开远程控制");
+    if (!silentSuccess) {
+      ns.toast(ctx, "已断开远程控制");
+    }
   }
 
   /* ── P1 控制端横幅与远程断开（#8）─────────────────────────────── */
@@ -302,6 +316,35 @@
     );
   }
 
+  function formatRemoteDisconnectError(err) {
+    var rootObj = typeof window !== "undefined" ? window : globalThis;
+    if (
+      rootObj &&
+      rootObj.RCErrorDisplay &&
+      typeof rootObj.RCErrorDisplay.formatToastText === "function"
+    ) {
+      var formatted = rootObj.RCErrorDisplay.formatToastText(err, "");
+      if (formatted) return formatted;
+    }
+    if (err && typeof err === "object") {
+      var ui = err.uiError || err.ui_error || err;
+      var title = typeof ui.title === "string" ? ui.title.trim() : "";
+      var message = typeof ui.message === "string" ? ui.message.trim() : "";
+      var detail = typeof ui.detail === "string" ? ui.detail.trim() : "";
+      if (title && message && message.indexOf(title) === -1 && title.length <= 16) {
+        return title + "：" + message;
+      }
+      if (message) return message;
+      if (title) return title;
+      if (detail) return detail;
+      if (typeof err.message === "string" && err.message.trim()) return err.message.trim();
+      return "操作失败，请稍后重试";
+    }
+    if (typeof err === "string" && err.trim()) return err.trim();
+    var str = err != null ? String(err) : "";
+    return str && str !== "[object Object]" ? str : "未知错误";
+  }
+
   function forceDisconnectRemoteController(ctx, device, controllerDeviceId, sessionId, triggerBtn) {
     if (!device) return;
     if (!device.deviceId || typeof ctx.Bridge.forceDisconnectRemoteDevice !== "function") {
@@ -324,7 +367,16 @@
         ns.refreshMyDevices(ctx, true);
       })
       .catch(function (err) {
-        ns.toast(ctx, "断开远控失败：" + err);
+        var rootObj = typeof window !== "undefined" ? window : globalThis;
+        if (rootObj && rootObj.RCErrorDisplay && rootObj.RCErrorDisplay.extractUiError(err)) {
+          rootObj.RCErrorDisplay.showToast(err, {
+            toastFn: function (msg) {
+              ns.toast(ctx, msg);
+            }
+          });
+        } else {
+          ns.toast(ctx, "断开远控失败：" + formatRemoteDisconnectError(err));
+        }
       })
       .then(function () {
         if (triggerBtn) triggerBtn.disabled = false;
@@ -548,6 +600,12 @@
         var controllers = getDeviceActiveControllers(device);
         if (controllers.length > 0 && device && device.deviceId) {
           forceDisconnectRemoteController(ctx, device, null, null, dom.p1BannerDisconnect);
+          if (
+            typeof ctx.Bridge.forceDisconnectRemoteDevice === "function" &&
+            ns.hasActiveSessionForDevice(ctx, device)
+          ) {
+            disconnectActiveSession(ctx, { silentSuccess: true });
+          }
         } else {
           disconnectActiveSession(ctx);
         }
