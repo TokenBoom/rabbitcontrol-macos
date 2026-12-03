@@ -288,6 +288,7 @@
 
     function applyHudSnapshot(snap) {
       if (!snap) return;
+      state.hasHudSnapshot = true;
       if (snap.elapsed) {
         if (dom.timerEl) dom.timerEl.textContent = snap.elapsed;
         if (dom.hudElapsedEl) dom.hudElapsedEl.textContent = snap.elapsed;

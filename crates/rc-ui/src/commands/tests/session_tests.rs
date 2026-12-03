@@ -860,6 +860,10 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         client_supports_hevc: true,
         presets: Vec::new(),
         advisory: rc_ui::display_ctrl::HighRefreshAdvisory::default(),
+        adaptive_reason: None,
+        requested_width: None,
+        requested_height: None,
+        requested_fps: None,
     });
     active.last_privacy_state = Some(SessionUpdate::PrivacyState {
         mode: "black".to_string(),

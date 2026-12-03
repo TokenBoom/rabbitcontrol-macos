@@ -18,6 +18,10 @@ fn serialize_session_update_injects_client_supports_av1_on_display_config_withou
         display_width: 1920,
         display_height: 1080,
         display_hidpi: false,
+        adaptive_reason: None,
+        requested_width: None,
+        requested_height: None,
+        requested_fps: None,
     };
 
     let val_false = serialize_session_update_for_ui(&upd, false).expect("应成功序列化");
@@ -25,9 +29,44 @@ fn serialize_session_update_injects_client_supports_av1_on_display_config_withou
     assert_eq!(val_false["data"]["codec"], "hevc");
     assert_eq!(val_false["data"]["client_supports_hevc"], true);
     assert_eq!(val_false["data"]["client_supports_av1"], false);
+    assert!(val_false["data"].get("adaptive_reason").is_none());
+    assert!(val_false["data"].get("requested_width").is_none());
+    assert!(val_false["data"].get("requested_height").is_none());
+    assert!(val_false["data"].get("requested_fps").is_none());
 
     let val_true = serialize_session_update_for_ui(&upd, true).expect("应成功序列化");
     assert_eq!(val_true["data"]["client_supports_av1"], true);
+
+    // 携带 Compute-BWE 自适应降档字段时，原样透传给前端。
+    let adaptive_upd = SessionUpdate::DisplayConfig {
+        width: 2560,
+        height: 1664,
+        fps: 60,
+        native_width: 1512,
+        native_height: 982,
+        max_fps: 120,
+        presets: Vec::new(),
+        codec: Some("hevc".to_string()),
+        supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
+        client_supports_hevc: true,
+        advisory: rc_ui::display_ctrl::HighRefreshAdvisory::default(),
+        display_width: 1512,
+        display_height: 982,
+        display_hidpi: true,
+        adaptive_reason: Some("encode_overload_res".to_string()),
+        requested_width: Some(3024),
+        requested_height: Some(1964),
+        requested_fps: Some(120),
+    };
+    let adaptive_val =
+        serialize_session_update_for_ui(&adaptive_upd, false).expect("应成功序列化自适应更新");
+    assert_eq!(
+        adaptive_val["data"]["adaptive_reason"],
+        "encode_overload_res"
+    );
+    assert_eq!(adaptive_val["data"]["requested_width"], 3024);
+    assert_eq!(adaptive_val["data"]["requested_height"], 1964);
+    assert_eq!(adaptive_val["data"]["requested_fps"], 120);
 
     // 若上游未来已显式提供 `client_supports_av1`，不得覆盖原值。
     let mut upstream = serde_json::json!({

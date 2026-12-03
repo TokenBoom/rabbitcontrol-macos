@@ -114,24 +114,60 @@
       return list;
     }
 
+    function syncFpsMenuLimits() {
+      if (!dom.qualityEl && !dom.fpsMoreEl) return;
+      var maxFps = Number(streamState.maxFps);
+      var hasCap = isFinite(maxFps) && maxFps > 0;
+      var capLabel = hasCap ? Math.round(maxFps) : 0;
+      var fpsOpts = getAllFpsOptions();
+      fpsOpts.forEach(function (opt) {
+        var v = Number(opt.getAttribute('data-value'));
+        var exceeded = hasCap && isFinite(v) && v > maxFps;
+        opt.setAttribute('aria-disabled', exceeded ? 'true' : 'false');
+        opt.classList.toggle('is-disabled', exceeded);
+        opt.title = exceeded ? '超过显示器上限 ' + capLabel + 'Hz' : '';
+      });
+      if (dom.fpsMoreMenuItem && dom.fpsMoreEl) {
+        var moreOpts = Array.prototype.slice.call(
+          dom.fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')
+        );
+        var allMoreExceeded =
+          hasCap &&
+          moreOpts.length > 0 &&
+          moreOpts.every(function (opt) {
+            return opt.getAttribute('aria-disabled') === 'true';
+          });
+        dom.fpsMoreMenuItem.title = allMoreExceeded
+          ? '更多高刷档位均超过显示器上限 ' + capLabel + 'Hz'
+          : '';
+      }
+    }
+
     function syncFpsMenuUi(fps) {
       if (!dom.qualityEl && !dom.fpsMoreEl) return;
+      syncFpsMenuLimits();
       var target = Number(fps);
       if (!isFinite(target) || target <= 0) return;
       var fpsOpts = getAllFpsOptions();
       if (!fpsOpts.length) return;
+      var enabledOpts = fpsOpts.filter(function (opt) {
+        return opt.getAttribute('aria-disabled') !== 'true';
+      });
+      var candidates = enabledOpts.length ? enabledOpts : fpsOpts;
       var matchedOpt = null;
       var closestOpt = null;
       var closestDiff = Infinity;
-      fpsOpts.forEach(function (opt) {
+      var closestVal = Infinity;
+      candidates.forEach(function (opt) {
         var v = Number(opt.getAttribute('data-value'));
         if (!isFinite(v)) return;
         if (Math.round(target) === v) {
           matchedOpt = opt;
         }
         var diff = Math.abs(target - v);
-        if (diff < closestDiff) {
+        if (diff < closestDiff || (diff === closestDiff && v < closestVal)) {
           closestDiff = diff;
+          closestVal = v;
           closestOpt = opt;
         }
       });
@@ -189,19 +225,14 @@
       return hostSupportsAv1() && Boolean(streamState.clientSupportsAv1);
     }
 
-    function codecMaxPixelRate(codec) {
-      var c = ns.normalizeCodec(codec);
-      if (c === 'hevc') return ns.HEVC_HIGH_REFRESH_MAX_PIXEL_RATE;
-      if (c === 'av1') return ns.AV1_HIGH_REFRESH_MAX_PIXEL_RATE;
-      return ns.H264_HIGH_REFRESH_MAX_PIXEL_RATE;
-    }
-
     function isWithinHighRefreshSweetSpot(w, h, fps, codec) {
       var wn = Number(w) || 0;
       var hn = Number(h) || 0;
       var fn = Number(fps) || 0;
       if (fn < ns.HIGH_REFRESH_FPS_THRESHOLD || wn <= 0 || hn <= 0) return true;
-      return wn * hn * fn <= codecMaxPixelRate(codec);
+      var c = ns.normalizeCodec(codec) || 'h264';
+      if (c === 'hevc' || c === 'av1') return true;
+      return wn * hn * fn <= ns.H264_HIGH_REFRESH_MAX_PIXEL_RATE;
     }
 
     function selectRecommendedPreset(presets, fps, codec) {
@@ -254,46 +285,21 @@
       if (fn < ns.HIGH_REFRESH_FPS_THRESHOLD || wn <= 0 || hn <= 0) {
         return { level: 'optimal', reason: 'optimal', can_enable_hevc: false };
       }
+      if (c === 'hevc' || c === 'av1') {
+        return { level: 'optimal', reason: 'optimal', can_enable_hevc: false };
+      }
       var rate = wn * hn * fn;
       var presets = Array.isArray(streamState.presets) ? streamState.presets : [];
-      if (c === 'hevc') {
-        if (rate <= ns.HEVC_HIGH_REFRESH_MAX_PIXEL_RATE) {
-          return { level: 'optimal', reason: 'optimal', can_enable_hevc: false };
-        }
-        var recHevc = selectRecommendedPreset(presets, fn, 'hevc');
-        return {
-          level: 'above_sweet_spot',
-          reason: 'hevc_over_budget',
-          can_enable_hevc: false,
-          recommended_width: recHevc ? recHevc.width : null,
-          recommended_height: recHevc ? recHevc.height : null
-        };
-      }
-      if (c === 'av1') {
-        if (rate <= ns.AV1_HIGH_REFRESH_MAX_PIXEL_RATE) {
-          return { level: 'optimal', reason: 'optimal', can_enable_hevc: false };
-        }
-        var recAv1 = selectRecommendedPreset(presets, fn, 'av1');
-        return {
-          level: 'above_sweet_spot',
-          reason: 'hevc_over_budget',
-          can_enable_hevc: false,
-          recommended_width: recAv1 ? recAv1.width : null,
-          recommended_height: recAv1 ? recAv1.height : null
-        };
-      }
       if (rate <= ns.H264_HIGH_REFRESH_MAX_PIXEL_RATE) {
         return { level: 'optimal', reason: 'optimal', can_enable_hevc: false };
       }
       if (canUseHevc()) {
-        var recUp = selectRecommendedPreset(presets, fn, 'hevc');
         return {
-          level:
-            rate <= ns.HEVC_HIGH_REFRESH_MAX_PIXEL_RATE ? 'suggest_hevc' : 'above_sweet_spot',
+          level: 'suggest_hevc',
           reason: 'h264_suggest_hevc',
           can_enable_hevc: true,
-          recommended_width: recUp ? recUp.width : null,
-          recommended_height: recUp ? recUp.height : null
+          recommended_width: wn,
+          recommended_height: hn
         };
       }
       var recH264 = selectRecommendedPreset(presets, fn, 'h264');
@@ -472,9 +478,47 @@
       }
     }
 
+    function formatAdaptiveNoticeText() {
+      var reason = streamState.adaptiveReason;
+      if (!reason) return '';
+      if (reason === 'encode_overload_fps') {
+        if (streamState.requestedFps && streamState.requestedFps > streamState.fps) {
+          return (
+            '被控端编码算力吃紧，帧率已自适应调整：' +
+            streamState.requestedFps +
+            ' fps → ' +
+            streamState.fps +
+            ' fps'
+          );
+        }
+        return '被控端编码算力吃紧，帧率已自适应调整至 ' + streamState.fps + ' fps';
+      }
+      if (reason === 'encode_overload_res') {
+        if (streamState.requestedWidth && streamState.requestedHeight) {
+          return (
+            '被控端编码算力吃紧，流分辨率已自适应调整：' +
+            streamState.requestedWidth +
+            '×' +
+            streamState.requestedHeight +
+            ' → ' +
+            streamState.width +
+            '×' +
+            streamState.height
+          );
+        }
+        return (
+          '被控端编码算力吃紧，流分辨率已自适应调整至 ' +
+          streamState.width +
+          '×' +
+          streamState.height
+        );
+      }
+      return '';
+    }
+
     function syncAdvisoryHints() {
-      var msg = '';
-      if (!IS_TAURI || state.hasDisplayConfig) {
+      var msg = formatAdaptiveNoticeText();
+      if (!msg && (!IS_TAURI || state.hasDisplayConfig)) {
         var adv = evaluateHighRefreshAdvisoryLocal(
           streamState.width,
           streamState.height,
@@ -484,20 +528,10 @@
         if (adv && adv.level !== 'optimal') {
           var recText = formatRecommendedTarget(adv);
           if (adv.reason === 'h264_suggest_hevc') {
-            if (adv.level === 'suggest_hevc') {
-              msg = '当前 H.264 超出高刷甜点，开启 HEVC 即可跑满高刷帧率。';
-            } else {
-              msg =
-                '当前 H.264 在此分辨率高刷下受硬编限制（约 60fps），建议开启 HEVC，满帧推荐 ' +
-                recText +
-                '。';
-            }
+            msg = '当前 H.264 超出高刷甜点，开启 HEVC 即可跑满高刷帧率。';
           } else if (adv.reason === 'h264_no_hevc') {
             msg =
               '当前 H.264 在此分辨率高刷下受硬编限制，追求满帧建议切至 ' + recText + '。';
-          } else if (adv.reason === 'hevc_over_budget') {
-            msg =
-              '当前分辨率超过高刷满帧甜点，动态画面可能低于目标帧率；满帧推荐 ' + recText + '。';
           }
         }
       }
@@ -525,35 +559,17 @@
       var adv = evaluateHighRefreshAdvisoryLocal(targetW, targetH, targetFps, nextCodec);
       var recText = formatRecommendedTarget(adv);
       if (autoUpgradedHevc) {
-        if (adv.level === 'above_sweet_spot') {
-          return {
-            autoHevc: true,
-            text:
-              actionLabel +
-              '并已自动开启 HEVC；超过高刷满帧甜点，满帧推荐 ' +
-              recText
-          };
-        }
         return {
           autoHevc: true,
           text: actionLabel + '，已自动开启 HEVC 以保障高刷流畅度'
         };
       }
-      if (adv.level === 'above_sweet_spot') {
-        if (adv.reason === 'h264_no_hevc') {
-          return {
-            autoHevc: false,
-            text:
-              actionLabel +
-              '；当前 H.264 受硬编限制（约 60fps），满帧建议选 ' +
-              recText
-          };
-        }
+      if (adv.level === 'above_sweet_spot' && adv.reason === 'h264_no_hevc') {
         return {
           autoHevc: false,
           text:
             actionLabel +
-            '；超过高刷满帧甜点（实测约 80fps），满帧建议选 ' +
+            '；当前 H.264 受硬编限制（约 60fps），满帧建议选 ' +
             recText
         };
       }
@@ -681,7 +697,19 @@
             var fpsNum = Number(val);
             var prevFpsVal = streamState.fps;
             var prevFpsRawCodec = streamState.codec;
+            var prevAdaptiveReason = streamState.adaptiveReason;
+            var prevRequestedWidth = streamState.requestedWidth;
+            var prevRequestedHeight = streamState.requestedHeight;
+            var prevRequestedFps = streamState.requestedFps;
+            var prevLastAdaptiveNoticeKey = state.lastAdaptiveNoticeKey;
             var prevCodec = effectiveCodec();
+            state.streamConfigVersion += 1;
+            var reqVersion = state.streamConfigVersion;
+            streamState.adaptiveReason = null;
+            streamState.requestedWidth = null;
+            streamState.requestedHeight = null;
+            streamState.requestedFps = null;
+            state.lastAdaptiveNoticeKey = '';
             if (isFinite(fpsNum) && fpsNum > 0) {
               streamState.fps = fpsNum;
               syncFpsMenuUi(fpsNum);
@@ -713,8 +741,17 @@
                 height: 0,
                 fps: Number(val)
               }).catch(function (err) {
+                if (state.streamConfigVersion !== reqVersion) {
+                  toast('切换帧率失败：' + String(err || '未知错误'));
+                  return;
+                }
                 streamState.fps = prevFpsVal;
                 streamState.codec = prevFpsRawCodec;
+                streamState.adaptiveReason = prevAdaptiveReason;
+                streamState.requestedWidth = prevRequestedWidth;
+                streamState.requestedHeight = prevRequestedHeight;
+                streamState.requestedFps = prevRequestedFps;
+                state.lastAdaptiveNoticeKey = prevLastAdaptiveNoticeKey;
                 syncFpsMenuUi(prevFpsVal);
                 syncCodecMenuUi();
                 ctx.fn.renderAllResolutionLists();
@@ -821,17 +858,18 @@
     ctx.fn.maybeSyncAutoBitrate = maybeSyncAutoBitrate;
     ctx.fn.syncBitrateMenuUi = syncBitrateMenuUi;
     ctx.fn.getAllFpsOptions = getAllFpsOptions;
+    ctx.fn.syncFpsMenuLimits = syncFpsMenuLimits;
     ctx.fn.syncFpsMenuUi = syncFpsMenuUi;
     ctx.fn.effectiveCodec = effectiveCodec;
     ctx.fn.hostSupportsHevc = hostSupportsHevc;
     ctx.fn.canUseHevc = canUseHevc;
     ctx.fn.hostSupportsAv1 = hostSupportsAv1;
     ctx.fn.canUseAv1 = canUseAv1;
-    ctx.fn.codecMaxPixelRate = codecMaxPixelRate;
     ctx.fn.isWithinHighRefreshSweetSpot = isWithinHighRefreshSweetSpot;
     ctx.fn.selectRecommendedPreset = selectRecommendedPreset;
     ctx.fn.evaluateHighRefreshAdvisoryLocal = evaluateHighRefreshAdvisoryLocal;
     ctx.fn.formatRecommendedTarget = formatRecommendedTarget;
+    ctx.fn.formatAdaptiveNoticeText = formatAdaptiveNoticeText;
     ctx.fn.formatHudResolution = formatHudResolution;
     ctx.fn.syncCodecMenuUi = syncCodecMenuUi;
     ctx.fn.syncStillRefinementUi = syncStillRefinementUi;

@@ -83,6 +83,29 @@
         }
         return true;
       }
+      if (
+        streamState.adaptiveReason === 'encode_overload_res' &&
+        streamState.requestedWidth > 0 &&
+        streamState.requestedHeight > 0 &&
+        streamState.hasServerPresets
+      ) {
+        var presetsForReq = Array.isArray(streamState.presets) ? streamState.presets : [];
+        var hasRequestedPreset = presetsForReq.some(function (other) {
+          if (!other) return false;
+          var ow = Number(other.width) || 0;
+          var oh = Number(other.height) || 0;
+          return (
+            Math.abs(ow - streamState.requestedWidth) <= 2 &&
+            Math.abs(oh - streamState.requestedHeight) <= 2
+          );
+        });
+        if (hasRequestedPreset) {
+          return (
+            Math.abs(streamState.requestedWidth - w) <= 2 &&
+            Math.abs(streamState.requestedHeight - h) <= 2
+          );
+        }
+      }
       if (!(streamState.width > 0 && streamState.height > 0)) return false;
       return Math.abs(streamState.width - w) <= 2 && Math.abs(streamState.height - h) <= 2;
     }
@@ -306,7 +329,14 @@
       var prevDisplayHidpi = streamState.displayHidpi;
       var prevRawCodec = streamState.codec;
       var prevPreferred = state.preferredResolution;
+      var prevAdaptiveReason = streamState.adaptiveReason;
+      var prevRequestedWidth = streamState.requestedWidth;
+      var prevRequestedHeight = streamState.requestedHeight;
+      var prevRequestedFps = streamState.requestedFps;
+      var prevLastAdaptiveNoticeKey = state.lastAdaptiveNoticeKey;
       var prevCodec = ctx.fn.effectiveCodec();
+      state.streamConfigVersion += 1;
+      var reqVersion = state.streamConfigVersion;
       var feedback = ctx.fn.buildHighRefreshSwitchToast(
         targetW,
         targetH,
@@ -319,6 +349,11 @@
       streamState.displayWidth = 0;
       streamState.displayHeight = 0;
       streamState.displayHidpi = false;
+      streamState.adaptiveReason = null;
+      streamState.requestedWidth = null;
+      streamState.requestedHeight = null;
+      streamState.requestedFps = null;
+      state.lastAdaptiveNoticeKey = '';
       if (feedback.autoHevc) {
         streamState.codec = 'hevc';
         ctx.fn.syncCodecMenuUi();
@@ -348,6 +383,10 @@
           height: targetH,
           fps: targetFps
         }).catch(function (err) {
+          if (state.streamConfigVersion !== reqVersion) {
+            toast('切换分辨率失败：' + String(err || '未知错误'));
+            return;
+          }
           state.pendingUserResTarget = null;
           streamState.width = prevWidth;
           streamState.height = prevHeight;
@@ -355,6 +394,11 @@
           streamState.displayHeight = prevDisplayHeight;
           streamState.displayHidpi = prevDisplayHidpi;
           streamState.codec = prevRawCodec;
+          streamState.adaptiveReason = prevAdaptiveReason;
+          streamState.requestedWidth = prevRequestedWidth;
+          streamState.requestedHeight = prevRequestedHeight;
+          streamState.requestedFps = prevRequestedFps;
+          state.lastAdaptiveNoticeKey = prevLastAdaptiveNoticeKey;
           state.preferredResolution = prevPreferred;
           ctx.fn.syncCodecMenuUi();
           renderAllResolutionLists();
@@ -423,6 +467,22 @@
         badge.className = badgeClass;
         badge.textContent = badgeText;
         btn.appendChild(badge);
+      }
+
+      if (
+        isActive &&
+        streamState.adaptiveReason === 'encode_overload_res' &&
+        streamState.width > 0 &&
+        streamState.height > 0
+      ) {
+        var streamBadge = document.createElement('span');
+        streamBadge.className = 'sn-res-badge sn-res-badge--warn sn-res-badge--adaptive';
+        streamBadge.setAttribute('data-adaptive-stream-badge', 'true');
+        if (badgeText) {
+          streamBadge.style.marginLeft = '4px';
+        }
+        streamBadge.textContent = '流 ' + streamState.width + '×' + streamState.height;
+        btn.appendChild(streamBadge);
       }
 
       if (!isNestedItem) {
@@ -503,7 +563,11 @@
         var activeHint = document.createElement('span');
         activeHint.className = 'sn-menu__shortcut';
         activeHint.textContent =
-          Number(activeRestPreset.width) + '×' + Number(activeRestPreset.height);
+          streamState.adaptiveReason === 'encode_overload_res' &&
+          streamState.width > 0 &&
+          streamState.height > 0
+            ? '流 ' + streamState.width + '×' + streamState.height
+            : Number(activeRestPreset.width) + '×' + Number(activeRestPreset.height);
         moreBtn.appendChild(activeHint);
       }
 

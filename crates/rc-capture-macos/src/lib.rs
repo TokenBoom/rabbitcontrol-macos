@@ -39,11 +39,16 @@
 pub mod ffi;
 #[cfg(target_os = "macos")]
 pub mod permission;
+pub mod refresh_rate;
 #[cfg(target_os = "macos")]
 pub mod sck;
 
 #[cfg(target_os = "macos")]
 pub use permission::{PermissionKind, PermissionStatus};
+pub use refresh_rate::{
+    resolve_refresh_hz_fallback, CvTime, K_CV_TIME_IS_INDEFINITE, MAX_REFRESH_HZ, MIN_REFRESH_HZ,
+    SAFE_FALLBACK_REFRESH_HZ,
+};
 #[cfg(all(target_os = "macos", feature = "bench-metrics"))]
 pub use sck::CaptureFrameTiming;
 #[cfg(target_os = "macos")]
@@ -112,6 +117,23 @@ pub fn main_display_logical_resolution() -> Option<rc_types::Resolution> {
 #[cfg(target_os = "macos")]
 pub fn main_display_backing_resolution() -> Option<rc_types::Resolution> {
     ffi::main_display_backing_resolution()
+}
+
+/// 同步查询指定显示器（`None` 表示主显示器）的最高刷新率（Hz，5 级降级链）。
+///
+/// 全程纯 CoreGraphics / CoreVideo 同步调用，零 AppKit 主线程依赖、零 TCC 权限弹窗，
+/// 可安全运行于 `LoginWindow`、`rc-host-agent`、`rc-cli` 与任意后台线程；
+/// macOS 上始终返回 `24..=380` 区间内的有效值（兜底 `Some(60)`），非 macOS 返回 `None`。
+pub fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::display_max_refresh_hz(display_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display_id;
+        None
+    }
 }
 
 /// 主显示器可用桌面显示模式预设（已去重、优先 HiDPI 与高刷）。

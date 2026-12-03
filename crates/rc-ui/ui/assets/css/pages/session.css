@@ -836,8 +836,13 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
 
 .sn-menu__item[aria-disabled="true"] .sn-ico,
 .sn-menu__item[aria-disabled="true"]:hover .sn-ico,
+.sn-menu__item[aria-disabled="true"]:focus-visible .sn-ico,
+.sn-menu__item[aria-disabled="true"] .sn-menu__chevron,
+.sn-menu__item[aria-disabled="true"]:hover .sn-menu__chevron,
+.sn-menu__item[aria-disabled="true"]:focus-visible .sn-menu__chevron,
 .sn-menu__item[aria-disabled="true"] .sn-menu__shortcut,
-.sn-menu__item[aria-disabled="true"]:hover .sn-menu__shortcut {
+.sn-menu__item[aria-disabled="true"]:hover .sn-menu__shortcut,
+.sn-menu__item[aria-disabled="true"]:focus-visible .sn-menu__shortcut {
   color: var(--text-secondary);
 }
 
@@ -915,6 +920,24 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
 .sn-submenu__item:active {
   background: var(--accent-pressed);
   color: var(--on-accent);
+}
+
+.sn-submenu__item[aria-disabled="true"] .sn-ico,
+.sn-submenu__item[aria-disabled="true"]:hover .sn-ico,
+.sn-submenu__item[aria-disabled="true"]:focus-visible .sn-ico,
+.sn-submenu__item[aria-disabled="true"]:active .sn-ico,
+.sn-submenu__item[aria-disabled="true"].is-open .sn-ico,
+.sn-submenu__item[aria-disabled="true"] .sn-menu__chevron,
+.sn-submenu__item[aria-disabled="true"]:hover .sn-menu__chevron,
+.sn-submenu__item[aria-disabled="true"]:focus-visible .sn-menu__chevron,
+.sn-submenu__item[aria-disabled="true"]:active .sn-menu__chevron,
+.sn-submenu__item[aria-disabled="true"].is-open .sn-menu__chevron,
+.sn-submenu__item[aria-disabled="true"] .sn-menu__shortcut,
+.sn-submenu__item[aria-disabled="true"]:hover .sn-menu__shortcut,
+.sn-submenu__item[aria-disabled="true"]:focus-visible .sn-menu__shortcut,
+.sn-submenu__item[aria-disabled="true"]:active .sn-menu__shortcut,
+.sn-submenu__item[aria-disabled="true"].is-open .sn-menu__shortcut {
+  color: var(--text-secondary);
 }
 
 .sn-check {

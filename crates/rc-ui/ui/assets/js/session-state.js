@@ -74,8 +74,6 @@
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var HIGH_REFRESH_FPS_THRESHOLD = 90;
-  var HEVC_HIGH_REFRESH_MAX_PIXEL_RATE = 750000000;
-  var AV1_HIGH_REFRESH_MAX_PIXEL_RATE = 500000000;
   var H264_HIGH_REFRESH_MAX_PIXEL_RATE = 280000000;
 
   var BITRATE_BPS = {
@@ -482,6 +480,9 @@
       preferredResolution: null,
       autoAppliedSavedRes: false,
       hasDisplayConfig: false,
+      hasHudSnapshot: false,
+      streamConfigVersion: 0,
+      lastAdaptiveNoticeKey: '',
       pendingUserResTarget: null,
       prevDisplayWidth: 0,
       prevDisplayHeight: 0,
@@ -540,12 +541,16 @@
         fps: 60,
         nativeWidth: IS_TAURI ? 0 : 1512,
         nativeHeight: IS_TAURI ? 0 : 982,
-        maxFps: 144,
+        maxFps: IS_TAURI ? 0 : 144,
         codec: IS_TAURI ? '' : 'hevc',
         supportedCodecs: IS_TAURI ? [] : ['hevc', 'h264'],
         clientSupportsHevc: !IS_TAURI,
         clientSupportsAv1: !IS_TAURI,
         advisory: null,
+        adaptiveReason: null,
+        requestedWidth: null,
+        requestedHeight: null,
+        requestedFps: null,
         hasServerPresets: false,
         presets: DEFAULT_MOCK_PRESETS.slice()
       },
@@ -608,8 +613,6 @@
   ns.MOCK = MOCK;
   ns.SVG_NS = SVG_NS;
   ns.HIGH_REFRESH_FPS_THRESHOLD = HIGH_REFRESH_FPS_THRESHOLD;
-  ns.HEVC_HIGH_REFRESH_MAX_PIXEL_RATE = HEVC_HIGH_REFRESH_MAX_PIXEL_RATE;
-  ns.AV1_HIGH_REFRESH_MAX_PIXEL_RATE = AV1_HIGH_REFRESH_MAX_PIXEL_RATE;
   ns.H264_HIGH_REFRESH_MAX_PIXEL_RATE = H264_HIGH_REFRESH_MAX_PIXEL_RATE;
   ns.BITRATE_BPS = BITRATE_BPS;
   ns.DEFAULT_MOCK_PRESETS = DEFAULT_MOCK_PRESETS;

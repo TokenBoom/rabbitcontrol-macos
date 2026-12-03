@@ -48,10 +48,10 @@ use display_power::{
     MAX_WAKE_REASON_UTF16_LEN,
 };
 pub(crate) use display_power::{
-    is_display_asleep, is_screen_locked, list_main_display_modes, lock_screen_now,
-    main_display_backing_resolution, main_display_id, main_display_logical_resolution,
-    main_display_wallpaper_jpeg, promote_current_thread_qos, wake_display_if_asleep,
-    DisplayModeGuard, DisplayWakeAssertion, LatencyCriticalActivity,
+    display_max_refresh_hz, is_display_asleep, is_screen_locked, list_main_display_modes,
+    lock_screen_now, main_display_backing_resolution, main_display_id,
+    main_display_logical_resolution, main_display_wallpaper_jpeg, promote_current_thread_qos,
+    wake_display_if_asleep, DisplayModeGuard, DisplayWakeAssertion, LatencyCriticalActivity,
 };
 
 #[cfg(test)]
@@ -165,6 +165,19 @@ mod raw {
         pub fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> *mut c_void;
         pub fn CFDataGetLength(the_data: *const c_void) -> isize;
         pub fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+    }
+
+    // CoreVideo/CVDisplayLink.h：同步读取内置 ProMotion/Retina 屏名义刷新周期，零 AppKit 依赖、零 TCC 弹窗。
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        pub fn CVDisplayLinkCreateWithCGDisplay(
+            display_id: u32,
+            display_link_out: *mut *mut c_void,
+        ) -> i32;
+        pub fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(
+            display_link: *mut c_void,
+        ) -> crate::refresh_rate::CvTime;
+        pub fn CVDisplayLinkRelease(display_link: *mut c_void);
     }
 
     extern "C" {

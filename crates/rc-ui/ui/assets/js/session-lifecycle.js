@@ -141,6 +141,9 @@
       ctx.fn.syncLinkSecurityUi();
       state.autoAppliedSavedRes = false;
       state.hasDisplayConfig = false;
+      state.hasHudSnapshot = false;
+      state.streamConfigVersion += 1;
+      state.lastAdaptiveNoticeKey = '';
       state.peerSupportsStillRefinement = null;
       if (typeof ctx.fn.syncStillRefinementUi === 'function') {
         ctx.fn.syncStillRefinementUi();
@@ -176,13 +179,21 @@
       streamState.displayHidpi = false;
       streamState.nativeWidth = 0;
       streamState.nativeHeight = 0;
+      streamState.maxFps = 0;
       streamState.codec = '';
       streamState.supportedCodecs = [];
       streamState.clientSupportsHevc = false;
       streamState.clientSupportsAv1 = false;
       streamState.advisory = null;
+      streamState.adaptiveReason = null;
+      streamState.requestedWidth = null;
+      streamState.requestedHeight = null;
+      streamState.requestedFps = null;
       streamState.hasServerPresets = false;
       streamState.presets = ns.DEFAULT_MOCK_PRESETS.slice();
+      if (typeof ctx.fn.syncFpsMenuLimits === 'function') {
+        ctx.fn.syncFpsMenuLimits();
+      }
       ctx.fn.syncCodecMenuUi();
       ctx.fn.renderAllResolutionLists();
       ctx.fn.resetRemoteUpdateState(state.sessionSwitchingPending);
@@ -228,6 +239,7 @@
     }
 
     function handleDisplayConfigUpdate(data) {
+      state.streamConfigVersion += 1;
       state.hostScreenStateReceivedWhilePending = false;
       state.sessionLifecycleState = 'active';
       ctx.fn.stopLocalTicker();
@@ -266,13 +278,37 @@
         streamState.displayHeight = 0;
         streamState.displayHidpi = false;
       }
+      if (isFinite(natW) && natW > 0) streamState.nativeWidth = natW;
+      if (isFinite(natH) && natH > 0) streamState.nativeHeight = natH;
+      streamState.maxFps = isFinite(maxFps) && maxFps > 0 ? maxFps : 0;
       if (isFinite(cfgFps) && cfgFps > 0) {
         streamState.fps = cfgFps;
         ctx.fn.syncFpsMenuUi(cfgFps);
+      } else if (typeof ctx.fn.syncFpsMenuLimits === 'function') {
+        ctx.fn.syncFpsMenuLimits();
       }
-      if (isFinite(natW) && natW > 0) streamState.nativeWidth = natW;
-      if (isFinite(natH) && natH > 0) streamState.nativeHeight = natH;
-      if (isFinite(maxFps) && maxFps > 0) streamState.maxFps = maxFps;
+      var rawAdaptiveReason =
+        typeof data.adaptive_reason === 'string'
+          ? data.adaptive_reason.trim()
+          : typeof data.adaptiveReason === 'string'
+            ? data.adaptiveReason.trim()
+            : '';
+      streamState.adaptiveReason = rawAdaptiveReason || null;
+      var reqW = Number(
+        data.requested_width != null ? data.requested_width : data.requestedWidth
+      );
+      var reqH = Number(
+        data.requested_height != null ? data.requested_height : data.requestedHeight
+      );
+      var reqFps = Number(
+        data.requested_fps != null ? data.requested_fps : data.requestedFps
+      );
+      streamState.requestedWidth = isFinite(reqW) && reqW > 0 ? reqW : null;
+      streamState.requestedHeight = isFinite(reqH) && reqH > 0 ? reqH : null;
+      streamState.requestedFps = isFinite(reqFps) && reqFps > 0 ? reqFps : null;
+      if (!streamState.adaptiveReason) {
+        state.lastAdaptiveNoticeKey = '';
+      }
       var cfgCodec = ns.normalizeCodec(data.codec);
       streamState.codec = cfgCodec;
       streamState.supportedCodecs = Array.isArray(data.supported_codecs)
@@ -306,6 +342,9 @@
           streamState.presets = ctx.fn.buildFallbackPresets(fbW, fbH);
         }
       }
+      if (dom.hudRows.length >= 3 && isFinite(cfgFps) && cfgFps > 0 && !state.hasHudSnapshot) {
+        dom.hudRows[2].textContent = Math.round(cfgFps) + ' fps';
+      }
       if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
         dom.hudRows[7].textContent = ctx.fn.formatHudResolution(
           streamState.width + 'x' + streamState.height
@@ -315,6 +354,26 @@
       ctx.fn.syncCodecMenuUi();
       ctx.fn.renderAllResolutionLists();
       ctx.fn.maybeAutoApplySavedResolution();
+      if (streamState.adaptiveReason) {
+        var adaptiveKey =
+          streamState.adaptiveReason +
+          '|' +
+          streamState.fps +
+          '|' +
+          streamState.width +
+          '|' +
+          streamState.height;
+        if (adaptiveKey !== state.lastAdaptiveNoticeKey) {
+          state.lastAdaptiveNoticeKey = adaptiveKey;
+          var adaptiveNotice =
+            typeof ctx.fn.formatAdaptiveNoticeText === 'function'
+              ? ctx.fn.formatAdaptiveNoticeText()
+              : '';
+          if (adaptiveNotice) {
+            toast(adaptiveNotice);
+          }
+        }
+      }
       if (state.pendingUserCodecTarget) {
         var wantedCodec = state.pendingUserCodecTarget;
         var authoritativeCodec = cfgCodec || 'h264';
@@ -342,7 +401,11 @@
             streamState.fps,
             ctx.fn.effectiveCodec()
           );
-          if (confirmedAdv.level === 'optimal' && !(matchedTarget && suppressConfirm)) {
+          if (
+            !streamState.adaptiveReason &&
+            confirmedAdv.level === 'optimal' &&
+            !(matchedTarget && suppressConfirm)
+          ) {
             var isHidpiOversampled =
               streamState.displayWidth > 0 &&
               streamState.displayHeight > 0 &&
@@ -373,7 +436,22 @@
       ctx.fn.requestSessionDisplaysOnce();
     }
 
+    function clearAdaptiveAndLimitsOnDisconnect() {
+      state.streamConfigVersion += 1;
+      state.lastAdaptiveNoticeKey = '';
+      streamState.maxFps = 0;
+      streamState.adaptiveReason = null;
+      streamState.requestedWidth = null;
+      streamState.requestedHeight = null;
+      streamState.requestedFps = null;
+      if (typeof ctx.fn.syncFpsMenuLimits === 'function') {
+        ctx.fn.syncFpsMenuLimits();
+      }
+      ctx.fn.renderAllResolutionLists();
+    }
+
     function handleDisconnectedUpdate(data) {
+      clearAdaptiveAndLimitsOnDisconnect();
       var discUi = ErrorDisplay ? ErrorDisplay.extractUiError(data) : null;
       var discReason = data && data.reason ? String(data.reason) : '';
       var discPreempted = Boolean(
@@ -444,6 +522,7 @@
     }
 
     function handleEndedUpdate(data) {
+      clearAdaptiveAndLimitsOnDisconnect();
       var endedUi = ErrorDisplay ? ErrorDisplay.extractUiError(data) : null;
       var reason =
         (endedUi && endedUi.message) ||
@@ -850,7 +929,12 @@
             ctx.fn.syncBitrateMenuUi('auto');
           }
           var savedFps = Number(prefs.fps);
-          if (isFinite(savedFps) && savedFps > 0 && !state.seenNegotiated) {
+          if (
+            isFinite(savedFps) &&
+            savedFps > 0 &&
+            !state.seenNegotiated &&
+            !state.hasDisplayConfig
+          ) {
             streamState.fps = savedFps;
             ctx.fn.syncFpsMenuUi(savedFps);
           }

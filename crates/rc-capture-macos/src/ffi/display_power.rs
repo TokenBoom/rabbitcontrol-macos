@@ -121,6 +121,130 @@ impl Drop for CfOwned {
     }
 }
 
+/// CoreVideo `CVDisplayLinkRef` RAII 守卫，确保任何路径退出均执行 `CVDisplayLinkRelease`。
+struct CvDisplayLinkOwned(NonNull<c_void>);
+
+impl CvDisplayLinkOwned {
+    fn create_for_display(display_id: u32) -> Option<Self> {
+        let mut link: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `link` 为合法出参指针；返回 0（`kCVReturnSuccess`）且非空时调用方拥有 +1 引用，
+        // 交由 `CvDisplayLinkOwned::drop` 配对 `CVDisplayLinkRelease`。
+        let status = unsafe { raw::CVDisplayLinkCreateWithCGDisplay(display_id, &mut link) };
+        if status != 0 {
+            return None;
+        }
+        NonNull::new(link).map(Self)
+    }
+
+    fn nominal_output_video_refresh_period(&self) -> crate::refresh_rate::CvTime {
+        // SAFETY: `self.0` 为存活中的有效 `CVDisplayLinkRef`，纯只读名义刷新周期查询。
+        unsafe { raw::CVDisplayLinkGetNominalOutputVideoRefreshPeriod(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for CvDisplayLinkOwned {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` 由 `CVDisplayLinkCreateWithCGDisplay` 拥有 +1 引用，此处配对释放。
+        unsafe { raw::CVDisplayLinkRelease(self.0.as_ptr()) };
+    }
+}
+
+/// 同步查询指定显示器（`None` 为主屏）的真实最高刷新率（Hz，5 级降级链，零 AppKit 依赖、零 TCC 弹窗）。
+///
+/// 依次尝试：
+/// 1. `CGDisplayCopyDisplayMode` → `CGDisplayModeGetRefreshRate`；
+/// 2. 进程持有的虚拟显示器 `HeldVirtualDisplay` 实际激活刷新率；
+/// 3. `CVDisplayLinkCreateWithCGDisplay` → `CVDisplayLinkGetNominalOutputVideoRefreshPeriod`；
+/// 4. `CGDisplayCopyAllDisplayModes(target_id, null)` 中匹配当前逻辑宽高的最大刷新率；
+/// 5. 安全兜底 `Some(60)`（绝不返回 `None` 导致上层回退 380fps）。
+pub(crate) fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
+    use crate::refresh_rate::{
+        normalize_refresh_hz_f64, normalize_refresh_hz_u32, refresh_hz_from_cv_time,
+        resolve_refresh_hz_fallback,
+    };
+
+    let target_id = display_id.unwrap_or_else(main_display_id);
+    // `kCGNullDirectDisplay == 0` 绝不是有效显示器 ID，避免 CoreVideo 静默回落到主屏。
+    if target_id == 0 {
+        return Some(crate::refresh_rate::SAFE_FALLBACK_REFRESH_HZ);
+    }
+
+    // Tier 1：CGDisplayCopyDisplayMode → CGDisplayModeGetRefreshRate（同时抓取当前逻辑宽高留给 Tier 4）。
+    // SAFETY: 纯只读查询当前显示模式，遵循 Copy Rule（+1 或 null），交由 CfOwned 自动释放。
+    let cur_mode = CfOwned::from_raw(unsafe { raw::CGDisplayCopyDisplayMode(target_id) });
+    let (tier1_rate, cur_dims) = match cur_mode.as_ref() {
+        Some(mode) => {
+            // SAFETY: `mode.as_ptr()` 为有效 `CGDisplayModeRef`，以下均为纯只读属性查询。
+            let (rate, w, h) = unsafe {
+                (
+                    raw::CGDisplayModeGetRefreshRate(mode.as_ptr()),
+                    raw::CGDisplayModeGetWidth(mode.as_ptr()),
+                    raw::CGDisplayModeGetHeight(mode.as_ptr()),
+                )
+            };
+            (Some(rate), (w > 0 && h > 0).then_some((w, h)))
+        }
+        None => (None, None),
+    };
+    if let Some(hz) = tier1_rate.and_then(normalize_refresh_hz_f64) {
+        return Some(hz);
+    }
+
+    // Tier 2：本进程持有的虚拟显示器记录的实际激活刷新率。
+    if let Some(hz) = super::privacy_and_virtual::virtual_display_refresh_hz(target_id)
+        .and_then(normalize_refresh_hz_u32)
+    {
+        return Some(hz);
+    }
+
+    // 若既非本进程虚拟屏、`CGDisplayCopyDisplayMode` 也返回 null，说明目标显示器离线或 ID 无效；
+    // 跳过 CVDisplayLink（防止其对无效 ID 静默回落到主屏刷新率），直接走 Tier 5 安全兜底 60Hz。
+    if cur_mode.is_none() {
+        return Some(crate::refresh_rate::SAFE_FALLBACK_REFRESH_HZ);
+    }
+
+    // Tier 3：CoreVideo CVDisplayLink 名义刷新周期（覆盖 ProMotion / Retina 返回 0.0 的情况）。
+    let cv_period = CvDisplayLinkOwned::create_for_display(target_id)
+        .map(|link| link.nominal_output_video_refresh_period());
+    if let Some(hz) = cv_period.and_then(refresh_hz_from_cv_time) {
+        return Some(hz);
+    }
+
+    // Tier 4：扫描 CGDisplayCopyAllDisplayModes(target_id, null) 中匹配当前逻辑尺寸的最大刷新率。
+    let mut matching_rates = Vec::new();
+    if let Some((cur_w, cur_h)) = cur_dims {
+        if let Some(modes) = copy_all_display_modes(target_id, None) {
+            let count = modes.count();
+            for i in 0..count {
+                // SAFETY: `i < count` 在合法范围内，`modes` 在循环期间保活。
+                let raw_mode = unsafe { modes.value_at_index(i) };
+                if raw_mode.is_null() {
+                    continue;
+                }
+                // SAFETY: `raw_mode` 为 `modes` 数组持有的有效 `CGDisplayModeRef`。
+                let (w, h, rate) = unsafe {
+                    (
+                        raw::CGDisplayModeGetWidth(raw_mode),
+                        raw::CGDisplayModeGetHeight(raw_mode),
+                        raw::CGDisplayModeGetRefreshRate(raw_mode),
+                    )
+                };
+                if w == cur_w && h == cur_h {
+                    matching_rates.push(rate);
+                }
+            }
+        }
+    }
+
+    // Tier 4 汇总 + Tier 5 安全兜底 60Hz。
+    Some(resolve_refresh_hz_fallback(
+        tier1_rate,
+        None,
+        cv_period,
+        &matching_rates,
+    ))
+}
+
 /// 构造 `{ kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue }` 选项字典。
 fn duplicate_low_res_modes_options() -> Option<CFRetained<CFDictionary>> {
     // SAFETY: 读取框架导出的只读 extern static CFString 常量指针。

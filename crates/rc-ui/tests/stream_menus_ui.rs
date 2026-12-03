@@ -800,7 +800,8 @@ for (const s of sessionScripts) {
   assert.strictEqual(bitratesAfter120.length, bitrateCountBefore120 + 1, "120Hz 回传必须全新下发 36M 上限");
   assert.strictEqual(bitratesAfter120[bitratesAfter120.length - 1].bps, 36000000);
 
-  // 5b) 3840x2160@120 HEVC (995.3M px/s > 750M px/s 预算) 应展示高刷超预算告警
+  // 5b) 3840x2160@120 HEVC 不再误报静态 750M 高载提示（真实过载由 Compute-BWE 经 adaptive_reason 上报），
+  //     而同分辨率 H.264 仍保留升 HEVC 引导
   sessionUpdateCb({
     kind: "display_config",
     data: {
@@ -824,8 +825,8 @@ for (const s of sessionScripts) {
   });
   assert.strictEqual(
     qualityAdvisoryHintEl.hidden,
-    false,
-    "3840x2160@120 HEVC exceeds 750M px/s budget and must show over-budget advisory"
+    true,
+    "3840x2160@120 HEVC must NOT show static 750M false advisory"
   );
 
   // 回到 14" MBP 3024x1964@120 后再测 HUD 与 Toast 展示

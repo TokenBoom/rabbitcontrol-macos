@@ -424,6 +424,7 @@ struct HeldVirtualDisplay {
     name: String,
     width: u32,
     height: u32,
+    refresh_hz: u32,
     obj: *mut AnyObject,
     _queue: dispatch2::DispatchRetained<dispatch2::DispatchQueue>,
 }
@@ -447,6 +448,16 @@ static VIRTUAL_DISPLAYS: OnceLock<Mutex<Vec<HeldVirtualDisplay>>> = OnceLock::ne
 
 fn virtual_displays_lock() -> &'static Mutex<Vec<HeldVirtualDisplay>> {
     VIRTUAL_DISPLAYS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 查询本进程持有的虚拟显示器实际激活刷新率（Hz，短锁读取，不跨 FFI 持锁）。
+pub(crate) fn virtual_display_refresh_hz(display_id: u32) -> Option<u32> {
+    virtual_displays_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|v| v.display_id == display_id)
+        .map(|v| v.refresh_hz)
 }
 
 /// 枚举当前全部在线显示器（含物理屏与本进程创建的虚拟屏）。
@@ -566,82 +577,90 @@ pub(crate) fn create_virtual_display_with_refresh(
 
     // SAFETY: 以下 ObjC 消息调用均针对 Apple CoreGraphics `CGVirtualDisplay*` 运行时类；
     // 整体包裹在 `autoreleasepool` 中，且所有 alloc/init 返回的 +1 对象均配对 release，绝不泄漏。
-    let vdisp_obj: *mut AnyObject = objc2::rc::autoreleasepool(|_| unsafe {
-        let ns_name = NSString::from_str(&vname);
-        let desc_alloc: *mut AnyObject = msg_send![desc_cls, alloc];
-        let desc: *mut AnyObject = msg_send![desc_alloc, init];
-        if desc.is_null() {
-            return Err("构造 CGVirtualDisplayDescriptor 失败".to_string());
-        }
-        let _: () = msg_send![desc, setName: &*ns_name];
-        let _: () = msg_send![desc, setMaxPixelsWide: max_w];
-        let _: () = msg_send![desc, setMaxPixelsHigh: max_h];
-        let _: () = msg_send![desc, setSizeInMillimeters: CGSize::new(597.0, 336.0)];
-        let _: () = msg_send![desc, setProductID: 0x0100u32.wrapping_add(serial_num)];
-        let _: () = msg_send![desc, setVendorID: 0x1E6Du32];
-        let _: () = msg_send![desc, setSerialNum: serial_num];
-        let _: () = msg_send![desc, setQueue: queue_ptr];
-
-        let vd_alloc: *mut AnyObject = msg_send![vdisp_cls, alloc];
-        let vd: *mut AnyObject = msg_send![vd_alloc, initWithDescriptor: desc];
-        let _: () = msg_send![desc, release];
-        if vd.is_null() {
-            return Err("系统拒绝创建 CGVirtualDisplay（可能受当前会话/权限限制）".to_string());
-        }
-
-        let modes_arr: *mut AnyObject =
-            msg_send![ns_mut_array_cls, arrayWithCapacity: refresh_modes.len()];
-        for hz in &refresh_modes {
-            let mode_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
-            let mode: *mut AnyObject = msg_send![
-                mode_alloc,
-                initWithWidth: w,
-                height: h,
-                refreshRate: *hz
-            ];
-            if !mode.is_null() {
-                let _: () = msg_send![modes_arr, addObject: mode];
-                let _: () = msg_send![mode, release];
+    let (vdisp_obj, activated_refresh_hz): (*mut AnyObject, f64) =
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let ns_name = NSString::from_str(&vname);
+            let desc_alloc: *mut AnyObject = msg_send![desc_cls, alloc];
+            let desc: *mut AnyObject = msg_send![desc_alloc, init];
+            if desc.is_null() {
+                return Err("构造 CGVirtualDisplayDescriptor 失败".to_string());
             }
-        }
-        let mode_count: usize = msg_send![modes_arr, count];
-        if mode_count == 0 {
-            let _: () = msg_send![vd, release];
-            return Err("构造 CGVirtualDisplayMode 失败".to_string());
-        }
+            let _: () = msg_send![desc, setName: &*ns_name];
+            let _: () = msg_send![desc, setMaxPixelsWide: max_w];
+            let _: () = msg_send![desc, setMaxPixelsHigh: max_h];
+            let _: () = msg_send![desc, setSizeInMillimeters: CGSize::new(597.0, 336.0)];
+            let _: () = msg_send![desc, setProductID: 0x0100u32.wrapping_add(serial_num)];
+            let _: () = msg_send![desc, setVendorID: 0x1E6Du32];
+            let _: () = msg_send![desc, setSerialNum: serial_num];
+            let _: () = msg_send![desc, setQueue: queue_ptr];
 
-        let settings_alloc: *mut AnyObject = msg_send![settings_cls, alloc];
-        let settings: *mut AnyObject = msg_send![settings_alloc, init];
-        if settings.is_null() {
-            let _: () = msg_send![vd, release];
-            return Err("构造 CGVirtualDisplaySettings 失败".to_string());
-        }
-        let _: () = msg_send![settings, setHiDPI: if hidpi { 1u32 } else { 0u32 }];
-        let _: () = msg_send![settings, setModes: modes_arr];
-        let mut applied: Bool = msg_send![vd, applySettings: settings];
-        if !applied.as_bool() && refresh_modes.len() > 1 {
-            // 若系统或 GPU 拒绝自定义/高刷模式，回退单一 60.0Hz 模式重试。
-            let fb_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
-            let fb_mode: *mut AnyObject = msg_send![
-                fb_alloc,
-                initWithWidth: w,
-                height: h,
-                refreshRate: 60.0f64
-            ];
-            if !fb_mode.is_null() {
-                let fb_arr: *mut AnyObject = msg_send![ns_array_cls, arrayWithObject: fb_mode];
-                let _: () = msg_send![settings, setModes: fb_arr];
-                applied = msg_send![vd, applySettings: settings];
-                let _: () = msg_send![fb_mode, release];
+            let vd_alloc: *mut AnyObject = msg_send![vdisp_cls, alloc];
+            let vd: *mut AnyObject = msg_send![vd_alloc, initWithDescriptor: desc];
+            let _: () = msg_send![desc, release];
+            if vd.is_null() {
+                return Err("系统拒绝创建 CGVirtualDisplay（可能受当前会话/权限限制）".to_string());
             }
-        }
-        let _: () = msg_send![settings, release];
-        if !applied.as_bool() {
-            let _: () = msg_send![vd, release];
-            return Err("应用虚拟显示器分辨率配置失败".to_string());
-        }
-        Ok(vd)
-    })?;
+
+            let modes_arr: *mut AnyObject =
+                msg_send![ns_mut_array_cls, arrayWithCapacity: refresh_modes.len()];
+            for hz in &refresh_modes {
+                let mode_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+                let mode: *mut AnyObject = msg_send![
+                    mode_alloc,
+                    initWithWidth: w,
+                    height: h,
+                    refreshRate: *hz
+                ];
+                if !mode.is_null() {
+                    let _: () = msg_send![modes_arr, addObject: mode];
+                    let _: () = msg_send![mode, release];
+                }
+            }
+            let mode_count: usize = msg_send![modes_arr, count];
+            if mode_count == 0 {
+                let _: () = msg_send![vd, release];
+                return Err("构造 CGVirtualDisplayMode 失败".to_string());
+            }
+
+            let settings_alloc: *mut AnyObject = msg_send![settings_cls, alloc];
+            let settings: *mut AnyObject = msg_send![settings_alloc, init];
+            if settings.is_null() {
+                let _: () = msg_send![vd, release];
+                return Err("构造 CGVirtualDisplaySettings 失败".to_string());
+            }
+            let _: () = msg_send![settings, setHiDPI: if hidpi { 1u32 } else { 0u32 }];
+            let _: () = msg_send![settings, setModes: modes_arr];
+            let mut applied: Bool = msg_send![vd, applySettings: settings];
+            let mut applied_hz: f64 = refresh_modes.first().copied().unwrap_or(60.0);
+            if !applied.as_bool() && refresh_modes.len() > 1 {
+                // 若系统或 GPU 拒绝自定义/高刷模式，回退单一 60.0Hz 模式重试。
+                let fb_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+                let fb_mode: *mut AnyObject = msg_send![
+                    fb_alloc,
+                    initWithWidth: w,
+                    height: h,
+                    refreshRate: 60.0f64
+                ];
+                if !fb_mode.is_null() {
+                    let fb_arr: *mut AnyObject = msg_send![ns_array_cls, arrayWithObject: fb_mode];
+                    let _: () = msg_send![settings, setModes: fb_arr];
+                    applied = msg_send![vd, applySettings: settings];
+                    if applied.as_bool() {
+                        applied_hz = 60.0;
+                    }
+                    let _: () = msg_send![fb_mode, release];
+                }
+            }
+            let _: () = msg_send![settings, release];
+            if !applied.as_bool() {
+                let _: () = msg_send![vd, release];
+                return Err("应用虚拟显示器分辨率配置失败".to_string());
+            }
+            Ok((vd, applied_hz))
+        })?;
+
+    let recorded_refresh_hz = crate::refresh_rate::normalize_refresh_hz_f64(activated_refresh_hz)
+        .unwrap_or(crate::refresh_rate::SAFE_FALLBACK_REFRESH_HZ);
 
     // SAFETY: `vdisp_obj` 非空且为有效 `CGVirtualDisplay*`。
     let display_id: u32 = unsafe { msg_send![vdisp_obj, displayID] };
@@ -673,6 +692,7 @@ pub(crate) fn create_virtual_display_with_refresh(
             name: vname,
             width: w,
             height: h,
+            refresh_hz: recorded_refresh_hz,
             obj: vdisp_obj,
             _queue: queue,
         });
