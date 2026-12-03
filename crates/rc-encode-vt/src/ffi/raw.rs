@@ -422,6 +422,8 @@ pub(super) enum CallbackState {
 pub(super) struct SharedState {
     pub(super) sync: CallbackState,
     pub(super) pipelined: std::collections::VecDeque<(usize, CallbackState)>,
+    /// 会话已进入销毁流程：迟到回调持锁看到 `true` 后直接放弃写入并返回，不唤醒等待方。
+    pub(super) closed: bool,
 }
 
 /// 回调与等待线程共享的邮箱。
@@ -457,8 +459,11 @@ pub(super) unsafe extern "C" fn vt_output_callback(
     latency_diag::mark_callback();
     // SAFETY: refcon 是会话创建时传入的 `Arc::as_ptr(&shared)`，指向
     // CompressionSession.shared 的堆内层分配。存活期由 CompressionSession
-    // 持有的 Arc 克隆保证：Drop 先 Invalidate（不再有新回调）再做锁屏障
-    //（等在途回调离开临界区），最后才释放 Arc，因此这里的解引用不可能悬垂。
+    // 或其异步销毁线程持有的 Arc 克隆保证：
+    // - 正常路径：先 Invalidate（不再有新回调）→ 锁屏障（等在途回调离开临界区）→ CFRelease → 释放 Arc；
+    // - 超时分离：分离的销毁线程持续持有 Arc 直到 OS 解锁并完成 Invalidate/CFRelease；
+    // - 并发上限 / spawn 失败：刻意 `mem::forget` Arc 守住零 UAF 底线。
+    // 因此这里的解引用不可能悬垂。
     let shared = unsafe { &*(output_callback_refcon as *const Shared) };
     let state = if status == 0 {
         match NonNull::new(sample_buffer) {
@@ -474,6 +479,11 @@ pub(super) unsafe extern "C" fn vt_output_callback(
         CallbackState::Failed(status)
     };
     let mut guard = lock(&shared.state);
+    if guard.closed {
+        drop(guard);
+        drop(state);
+        return;
+    }
     if source_frame_refcon.is_null() {
         guard.sync = state;
     } else {

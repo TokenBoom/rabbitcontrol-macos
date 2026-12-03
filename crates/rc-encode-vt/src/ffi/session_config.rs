@@ -186,6 +186,7 @@ impl PipelinedTracker {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.in_flight.clear();
         self.orphaned.clear();
@@ -432,6 +433,7 @@ impl CompressionSession {
             state: Mutex::new(SharedState {
                 sync: CallbackState::Empty,
                 pipelined: VecDeque::with_capacity(max_in_flight),
+                closed: false,
             }),
             cond: Condvar::new(),
         });

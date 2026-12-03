@@ -485,6 +485,7 @@ fn vt_output_callback_routes_sync_and_pipelined_separately() {
         state: Mutex::new(SharedState {
             sync: CallbackState::Empty,
             pipelined: VecDeque::with_capacity(4),
+            closed: false,
         }),
         cond: Condvar::new(),
     });
@@ -524,6 +525,31 @@ fn vt_output_callback_routes_sync_and_pipelined_separately() {
     let second = guard.pipelined.pop_front().unwrap();
     assert_eq!(second.0, 2);
     assert!(matches!(second.1, CallbackState::Failed(-12900)));
+
+    // 置 closed = true 后，迟到回调不得再写入 sync 或 pipelined。
+    guard.sync = CallbackState::Empty;
+    guard.closed = true;
+    drop(guard);
+    // SAFETY: refcon 仍指向存活的 Arc<Shared>。
+    unsafe {
+        vt_output_callback(
+            refcon,
+            3usize as *mut c_void,
+            0,
+            K_VTENCODE_INFO_FRAME_DROPPED,
+            std::ptr::null_mut(),
+        );
+        vt_output_callback(
+            refcon,
+            std::ptr::null_mut(),
+            -12900,
+            0,
+            std::ptr::null_mut(),
+        );
+    }
+    let guard = lock(&shared.state);
+    assert!(matches!(guard.sync, CallbackState::Empty));
+    assert!(guard.pipelined.is_empty());
 }
 
 #[test]
@@ -590,4 +616,152 @@ fn optional_open_gop_hevc_session_initializes() {
         "3024x1964@120 HEVC session init: {:?}",
         hevc_sess.err()
     );
+}
+
+#[test]
+fn vt_teardown_gate_completes_synchronously_on_fast_teardown() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let gate = Arc::new(VtTeardownGate::new(2));
+    let executed = Arc::new(AtomicBool::new(false));
+    let executed_clone = Arc::clone(&executed);
+
+    let outcome = run_bounded_teardown(&gate, Duration::from_millis(150), executed_clone, |flag| {
+        flag.store(true, Ordering::SeqCst);
+    });
+
+    assert_eq!(outcome, TeardownOutcome::Completed);
+    assert!(executed.load(Ordering::SeqCst));
+    assert_eq!(gate.in_flight(), 0);
+}
+
+#[test]
+fn vt_teardown_gate_detaches_on_timeout_and_releases_permit_when_unblocked() {
+    struct UnblockOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for UnblockOnDrop {
+        fn drop(&mut self) {
+            let mut released = lock(&self.0 .0);
+            *released = true;
+            drop(released);
+            self.0 .1.notify_all();
+        }
+    }
+
+    let gate = Arc::new(VtTeardownGate::new(2));
+    let barrier = Arc::new((Mutex::new(false), Condvar::new()));
+    let unblock_guard = UnblockOnDrop(Arc::clone(&barrier));
+    let barrier_thread = Arc::clone(&barrier);
+
+    let started = Instant::now();
+    let outcome = run_bounded_teardown(&gate, Duration::from_millis(50), (), move |()| {
+        let mut released = lock(&barrier_thread.0);
+        while !*released {
+            released = barrier_thread
+                .1
+                .wait(released)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(outcome, TeardownOutcome::DetachedTimeout);
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "expected bounded timeout < 300ms, got {elapsed:?}"
+    );
+    assert_eq!(gate.in_flight(), 1);
+
+    // 释放屏障（RAII 守卫确保即使上方断言 panic 也绝不遗留孤儿线程）。
+    drop(unblock_guard);
+
+    let wait_deadline = Instant::now() + Duration::from_millis(500);
+    while gate.in_flight() != 0 && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        gate.in_flight(),
+        0,
+        "detached teardown thread must release permit after unblocking"
+    );
+}
+
+#[test]
+fn vt_teardown_gate_enforces_concurrency_cap_without_spawning() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct UnblockOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for UnblockOnDrop {
+        fn drop(&mut self) {
+            let mut released = lock(&self.0 .0);
+            *released = true;
+            drop(released);
+            self.0 .1.notify_all();
+        }
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let gate = Arc::new(VtTeardownGate::new(2));
+    let barrier = Arc::new((Mutex::new(false), Condvar::new()));
+    let unblock_guard = UnblockOnDrop(Arc::clone(&barrier));
+
+    for _ in 0..2 {
+        let barrier_thread = Arc::clone(&barrier);
+        let outcome = run_bounded_teardown(&gate, Duration::from_millis(20), (), move |()| {
+            let mut released = lock(&barrier_thread.0);
+            while !*released {
+                released = barrier_thread
+                    .1
+                    .wait(released)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        });
+        assert_eq!(outcome, TeardownOutcome::DetachedTimeout);
+    }
+    assert_eq!(gate.in_flight(), 2);
+
+    // 第 3 个并发销毁必须立即返回 SkippedAtCap、不派生新线程且不 drop 载荷（mem::forget 保活）。
+    let spawned = Arc::new(AtomicBool::new(false));
+    let spawned_clone = Arc::clone(&spawned);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let started = Instant::now();
+    let outcome = run_bounded_teardown(
+        &gate,
+        Duration::from_millis(150),
+        DropCounter(Arc::clone(&dropped)),
+        move |_payload| {
+            spawned_clone.store(true, Ordering::SeqCst);
+        },
+    );
+    assert_eq!(outcome, TeardownOutcome::SkippedAtCap);
+    assert!(started.elapsed() < Duration::from_millis(50));
+    assert!(!spawned.load(Ordering::SeqCst));
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        0,
+        "payload at concurrency cap must be leaked via mem::forget to prevent UAF"
+    );
+    assert_eq!(gate.in_flight(), 2);
+
+    // 释放前序卡死线程后，闸门归零并恢复正常同步销毁。
+    drop(unblock_guard);
+    let wait_deadline = Instant::now() + Duration::from_millis(500);
+    while gate.in_flight() != 0 && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(gate.in_flight(), 0);
+
+    let recovered = Arc::new(AtomicBool::new(false));
+    let recovered_clone = Arc::clone(&recovered);
+    let outcome = run_bounded_teardown(&gate, Duration::from_millis(150), (), move |()| {
+        recovered_clone.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(outcome, TeardownOutcome::Completed);
+    assert!(recovered.load(Ordering::SeqCst));
+    assert_eq!(gate.in_flight(), 0);
 }
