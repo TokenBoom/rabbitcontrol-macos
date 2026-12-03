@@ -698,29 +698,30 @@ fn resolve_primary_mac_address() -> Option<String> {
         .and_then(|o| parse_default_route_interface(&String::from_utf8_lossy(&o.stdout)));
 
     if let Some(ref iface) = default_if {
-        if let Ok(out) = std::process::Command::new("/sbin/ifconfig")
-            .arg(iface)
-            .output()
+        if let Some(out) = run_stdout_trimmed("/usr/sbin/networksetup", &["-getmacaddress", iface])
         {
-            if out.status.success() {
-                if let Some(mac) = parse_ifconfig_mac(&String::from_utf8_lossy(&out.stdout)) {
-                    return Some(mac);
-                }
+            if let Some(mac) = parse_networksetup_mac_output(&out) {
+                return Some(mac);
+            }
+        }
+        if let Some(out) = run_stdout_trimmed("/sbin/ifconfig", &[iface]) {
+            if let Some(mac) = parse_ifconfig_mac(&out) {
+                return Some(mac);
             }
         }
     }
 
-    let all_out = std::process::Command::new("/sbin/ifconfig")
-        .arg("-a")
-        .output()
-        .ok()?;
-    if !all_out.status.success() {
-        return None;
+    if let Some(ports_out) =
+        run_stdout_trimmed("/usr/sbin/networksetup", &["-listallhardwareports"])
+    {
+        if let Some(mac) = parse_networksetup_hardware_ports_mac(&ports_out, default_if.as_deref())
+        {
+            return Some(mac);
+        }
     }
-    parse_ifconfig_all_primary_mac(
-        &String::from_utf8_lossy(&all_out.stdout),
-        default_if.as_deref(),
-    )
+
+    let all_out = run_stdout_trimmed("/sbin/ifconfig", &["-a"])?;
+    parse_ifconfig_all_primary_mac(&all_out, default_if.as_deref())
 }
 
 #[cfg(target_os = "macos")]
@@ -935,7 +936,134 @@ pub fn parse_default_route_interface(output: &str) -> Option<String> {
     None
 }
 
+/// 判断 MAC 地址是否为 macOS 26/27 非特权 `ifconfig` 返回的 Wi-Fi 隐私保护占位假 MAC（`02:00:00:00:00:00`）。
+///
+/// 仅精确拦截 `02:00:00:00:00:00` / `02-00-00-00-00-00`（不依赖 `normalize_mac_addr`，避免新版 `core` 拦截后出现逻辑互斥），
+/// 放行其他合法单播 MAC（如 `02:11:22:33:44:55`）。
+pub fn is_placeholder_mac(mac: &str) -> bool {
+    let trimmed = mac.trim();
+    let sep = if trimmed.contains(':') {
+        ':'
+    } else if trimmed.contains('-') {
+        '-'
+    } else {
+        return false;
+    };
+    let mut parts = trimmed.split(sep);
+    let mut bytes = [0u8; 6];
+    for slot in &mut bytes {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(val) = u8::from_str_radix(part, 16) else {
+            return false;
+        };
+        *slot = val;
+    }
+    parts.next().is_none() && bytes == [0x02, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// 解析 `/usr/sbin/networksetup -getmacaddress <iface>` 输出中的合法非占位单播 MAC 地址
+/// （如 `Ethernet Address: f8:4d:89:81:29:c0 (Device: en0)`），归一化为小写 `aa:bb:cc:dd:ee:ff`。
+pub fn parse_networksetup_mac_output(output: &str) -> Option<String> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("Ethernet Address") {
+            continue;
+        }
+        let Some(raw_mac) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if let Some(norm) = rc_client_core::wol::normalize_mac_addr(raw_mac) {
+            if !is_placeholder_mac(&norm) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+/// 解析 `/usr/sbin/networksetup -listallhardwareports` 输出中的合法非占位单播 MAC 地址：
+/// 1. 优先匹配 `preferred_if`（默认路由接口，如 `en0`）；
+/// 2. 否则按最小序号 `en<N>` 顺序返回首个合法非占位单播 MAC。
+pub fn parse_networksetup_hardware_ports_mac(
+    output: &str,
+    preferred_if: Option<&str>,
+) -> Option<String> {
+    struct PortEntry {
+        name: String,
+        mac: String,
+    }
+
+    let mut entries: Vec<PortEntry> = Vec::new();
+    let mut cur_device: Option<String> = None;
+    let mut cur_mac: Option<String> = None;
+
+    let flush =
+        |entries: &mut Vec<PortEntry>, device: &mut Option<String>, mac: &mut Option<String>| {
+            if let (Some(name), Some(addr)) = (device.take(), mac.take()) {
+                entries.push(PortEntry { name, mac: addr });
+            } else {
+                *device = None;
+                *mac = None;
+            }
+        };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("VLAN Configurations") {
+            flush(&mut entries, &mut cur_device, &mut cur_mac);
+            continue;
+        }
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let key_trimmed = key.trim();
+        if key_trimmed.eq_ignore_ascii_case("Hardware Port") {
+            flush(&mut entries, &mut cur_device, &mut cur_mac);
+        } else if key_trimmed.eq_ignore_ascii_case("Device") {
+            let iface = rest.trim();
+            if is_valid_interface_name(iface) {
+                cur_device = Some(iface.to_string());
+            }
+        } else if key_trimmed.eq_ignore_ascii_case("Ethernet Address") {
+            if let Some(raw_mac) = rest.split_whitespace().next() {
+                if let Some(norm) = rc_client_core::wol::normalize_mac_addr(raw_mac) {
+                    if !is_placeholder_mac(&norm) {
+                        cur_mac = Some(norm);
+                    }
+                }
+            }
+        }
+    }
+    flush(&mut entries, &mut cur_device, &mut cur_mac);
+
+    if let Some(pref) = preferred_if {
+        if let Some(hit) = entries.iter().find(|e| e.name == pref) {
+            return Some(hit.mac.clone());
+        }
+    }
+
+    let mut en_candidates: Vec<(u32, &str)> = entries
+        .iter()
+        .filter_map(|e| {
+            let idx = parse_en_interface_index(&e.name)?;
+            Some((idx, e.mac.as_str()))
+        })
+        .collect();
+    en_candidates.sort_by_key(|&(idx, _)| idx);
+    en_candidates.first().map(|&(_, mac)| mac.to_string())
+}
+
 /// 解析单个接口 `ifconfig <iface>` 输出中的合法单播 MAC 地址并经核心层归一化为小写 `aa:bb:cc:dd:ee:ff`。
+///
+/// 自动过滤 macOS 26/27 非特权 `ifconfig` 返回的隐私打码占位 MAC（`02:00:00:00:00:00`）。
 pub fn parse_ifconfig_mac(output: &str) -> Option<String> {
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -946,7 +1074,9 @@ pub fn parse_ifconfig_mac(output: &str) -> Option<String> {
         if key == "ether" || key == "lladdr" {
             if let Some(raw_mac) = parts.next() {
                 if let Some(norm) = rc_client_core::wol::normalize_mac_addr(raw_mac) {
-                    return Some(norm);
+                    if !is_placeholder_mac(&norm) {
+                        return Some(norm);
+                    }
                 }
             }
         }

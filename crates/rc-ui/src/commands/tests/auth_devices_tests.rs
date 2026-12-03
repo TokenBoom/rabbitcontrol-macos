@@ -576,6 +576,53 @@ fn my_device_entry_serializes_hardware_fields_and_falls_back_for_local_device() 
     assert_eq!(remote_json["totalMemoryMb"], 0);
     assert_eq!(remote_json["osVersion"], "");
     assert_eq!(remote_json["gpuModel"], "");
+
+    // 3) 服务端历史库里存有 macOS 隐私打码占位假 MAC（02:00:00:00:00:00）时：
+    //    本机自动清洗后回落真实硬件 MAC，远端清洗为空串（前端显示 —），合法单播 MAC 正常保留。
+    let local_placeholder_mac = MyDeviceInfo {
+        device_id: "111222333".to_string(),
+        hostname: "Local-Mac".to_string(),
+        os: "macos".to_string(),
+        mac_address: "02:00:00:00:00:00".to_string(),
+        ..MyDeviceInfo::default()
+    };
+    let local_cleaned = map_my_device_entry_with_hw(
+        local_placeholder_mac,
+        Some("111222333"),
+        false,
+        Some(&local_hw),
+    );
+    assert_eq!(local_cleaned.mac_address, "aa:bb:cc:dd:ee:ff");
+
+    let remote_placeholder_mac = MyDeviceInfo {
+        device_id: "444555666".to_string(),
+        hostname: "Remote-Mac".to_string(),
+        os: "macos".to_string(),
+        mac_address: "02-00-00-00-00-00".to_string(),
+        ..MyDeviceInfo::default()
+    };
+    let remote_cleaned = map_my_device_entry_with_hw(
+        remote_placeholder_mac,
+        Some("111222333"),
+        false,
+        Some(&local_hw),
+    );
+    assert_eq!(remote_cleaned.mac_address, "");
+
+    let remote_valid_local_admin_mac = MyDeviceInfo {
+        device_id: "777888999".to_string(),
+        hostname: "Remote-Valid".to_string(),
+        os: "macos".to_string(),
+        mac_address: "02:11:22:33:44:55".to_string(),
+        ..MyDeviceInfo::default()
+    };
+    let remote_kept = map_my_device_entry_with_hw(
+        remote_valid_local_admin_mac,
+        Some("111222333"),
+        false,
+        Some(&local_hw),
+    );
+    assert_eq!(remote_kept.mac_address, "02:11:22:33:44:55");
 }
 
 #[test]

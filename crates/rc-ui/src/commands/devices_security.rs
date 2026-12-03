@@ -187,6 +187,40 @@ fn map_my_device_entry_with_wol(
     map_my_device_entry_with_hw(info, local_device_id, wol_capable, local_hw.as_ref())
 }
 
+fn is_placeholder_mac(mac: &str) -> bool {
+    let trimmed = mac.trim();
+    let sep = if trimmed.contains(':') {
+        ':'
+    } else if trimmed.contains('-') {
+        '-'
+    } else {
+        return false;
+    };
+    let mut parts = trimmed.split(sep);
+    let mut bytes = [0u8; 6];
+    for slot in &mut bytes {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(val) = u8::from_str_radix(part, 16) else {
+            return false;
+        };
+        *slot = val;
+    }
+    parts.next().is_none() && bytes == [0x02, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+fn sanitize_mac_text(raw: String) -> String {
+    if is_placeholder_mac(&raw) {
+        String::new()
+    } else {
+        raw
+    }
+}
+
 fn pick_hw_text(primary: String, is_local: bool, fallback: Option<&str>) -> String {
     if !primary.trim().is_empty() {
         return primary.trim().to_string();
@@ -232,9 +266,11 @@ pub(super) fn map_my_device_entry_with_hw(
         local_hw_fallback.map(|hw| hw.cpu_model.as_str()),
     );
     let mac_address = pick_hw_text(
-        info.mac_address,
+        sanitize_mac_text(info.mac_address),
         is_local,
-        local_hw_fallback.map(|hw| hw.mac_address.as_str()),
+        local_hw_fallback
+            .map(|hw| hw.mac_address.as_str())
+            .filter(|m| !is_placeholder_mac(m)),
     );
     let total_memory_mb = if info.total_memory_mb > 0 {
         info.total_memory_mb

@@ -241,7 +241,6 @@ body.is-tauri.has-video .sn-window.is-fullscreen .sn-stage {
 .sn-timer {
   display: flex;
   align-items: center;
-  gap: 6px;
   flex: none;
   color: var(--text-primary);
   font-family: var(--font-mono);
@@ -251,9 +250,8 @@ body.is-tauri.has-video .sn-window.is-fullscreen .sn-stage {
   white-space: nowrap;
 }
 
-.sn-timer .sn-ico {
-  color: var(--text-secondary);
-  pointer-events: none;
+.sn-net-btn + .sn-timer {
+  margin-left: -4px;
 }
 
 .sn-bar__ctrl {

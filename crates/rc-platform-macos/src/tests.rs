@@ -257,10 +257,18 @@ destination: default
         Some("aa:bb:cc:dd:ee:ff")
     );
 
-    // 多播 / 全零 / 全 F 广播 MAC 必须拒绝。
+    // 多播 / 全零 / 全 F 广播 MAC 以及 macOS 26/27 隐私打码占位 MAC 必须拒绝。
     assert_eq!(parse_ifconfig_mac("\tether 01:00:5e:00:00:01\n"), None);
     assert_eq!(parse_ifconfig_mac("\tether ff:ff:ff:ff:ff:ff\n"), None);
     assert_eq!(parse_ifconfig_mac("\tether 00:00:00:00:00:00\n"), None);
+    assert_eq!(parse_ifconfig_mac("\tether 02:00:00:00:00:00\n"), None);
+    assert!(is_placeholder_mac("02:00:00:00:00:00"));
+    assert!(is_placeholder_mac("02-00-00-00-00-00"));
+    assert!(!is_placeholder_mac("02:11:22:33:44:55"));
+    assert_eq!(
+        parse_ifconfig_mac("\tether 02:11:22:33:44:55\n").as_deref(),
+        Some("02:11:22:33:44:55")
+    );
 
     // 默认路由走 VPN utun3（无 ether）时，应回退至 status: active 的 en* 网卡。
     let ifcfg_all = r#"lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
@@ -283,6 +291,82 @@ awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
     // 默认路由指向 en0 时优先返回 en0。
     assert_eq!(
         parse_ifconfig_all_primary_mac(ifcfg_all, Some("en0")).as_deref(),
+        Some("02:11:22:33:44:55")
+    );
+}
+
+#[test]
+fn parse_networksetup_mac_and_hardware_ports_filter_placeholder_and_prefer_en() {
+    assert_eq!(
+        parse_networksetup_mac_output("Ethernet Address: F8:4D:89:81:29:C0 (Device: en0)\n")
+            .as_deref(),
+        Some("f8:4d:89:81:29:c0")
+    );
+    assert_eq!(
+        parse_networksetup_mac_output("Ethernet Address: 02:11:22:33:44:55 (Device: en0)\n")
+            .as_deref(),
+        Some("02:11:22:33:44:55")
+    );
+    assert_eq!(
+        parse_networksetup_mac_output("Ethernet Address: 02:00:00:00:00:00 (Device: en0)\n"),
+        None
+    );
+    assert_eq!(
+        parse_networksetup_mac_output("Ethernet Address: (null) (Device: en0)\n"),
+        None
+    );
+
+    let ports = r#"
+Hardware Port: Ethernet Adapter (en4)
+Device: en4
+Ethernet Address: EE:29:25:84:8E:6E
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+Ethernet Address: 36:f6:53:76:2f:c0
+
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: F8:4D:89:81:29:C0
+
+Hardware Port: Thunderbolt 1
+Device: en1
+Ethernet Address: 02:11:22:33:44:55
+
+VLAN Configurations
+===================
+"#;
+    // 指定 preferred_if 时优先命中对应接口（即使非最小 en 序号）。
+    assert_eq!(
+        parse_networksetup_hardware_ports_mac(ports, Some("en4")).as_deref(),
+        Some("ee:29:25:84:8e:6e")
+    );
+    assert_eq!(
+        parse_networksetup_hardware_ports_mac(ports, Some("en1")).as_deref(),
+        Some("02:11:22:33:44:55")
+    );
+    // 默认路由为 utun 或 None 时，按最小 en<N> 序号返回 en0（忽略 bridge0 与顺序靠前的 en4）。
+    assert_eq!(
+        parse_networksetup_hardware_ports_mac(ports, Some("utun3")).as_deref(),
+        Some("f8:4d:89:81:29:c0")
+    );
+    assert_eq!(
+        parse_networksetup_hardware_ports_mac(ports, None).as_deref(),
+        Some("f8:4d:89:81:29:c0")
+    );
+
+    // 若 en0 是占位假 MAC，则跳过 en0 回退至最小合法 en<N>（en1）。
+    let masked_en0 = r#"
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: 02:00:00:00:00:00
+
+Hardware Port: Thunderbolt 1
+Device: en1
+Ethernet Address: 02:11:22:33:44:55
+"#;
+    assert_eq!(
+        parse_networksetup_hardware_ports_mac(masked_en0, Some("en0")).as_deref(),
         Some("02:11:22:33:44:55")
     );
 }
@@ -387,6 +471,11 @@ fn device_hardware_info_parsers_and_gpu_fallback_work() {
                 rc_client_core::wol::normalize_mac_addr(&first.mac_address).as_deref()
                     == Some(first.mac_address.as_str()),
                 "mac_address 应为规范小写冒号格式: {}",
+                first.mac_address
+            );
+            assert!(
+                !is_placeholder_mac(&first.mac_address),
+                "mac_address 不应为 macOS 隐私打码占位 MAC: {}",
                 first.mac_address
             );
         }
