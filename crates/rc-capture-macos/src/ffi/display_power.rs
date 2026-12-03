@@ -278,7 +278,9 @@ fn copy_all_display_modes(
     NonNull::new(ptr).map(|nn| unsafe { CFRetained::from_raw(nn) })
 }
 
-fn mode_metrics(mode: *const c_void) -> Option<(u32, u32, u32, u32, u32, bool)> {
+type DisplayModeMetrics = (u32, u32, u32, u32, u32, bool);
+
+fn mode_metrics(mode: *const c_void) -> Option<DisplayModeMetrics> {
     // SAFETY: mode 为有效 CGDisplayModeRef，以下均为纯只读属性查询。
     let usable = unsafe { raw::CGDisplayModeIsUsableForDesktopGUI(mode) };
     if !usable {
@@ -448,7 +450,7 @@ impl DisplayModeGuard {
         let modes = copy_all_display_modes(self.display_id, opts.as_deref())
             .ok_or_else(|| "CGDisplayCopyAllDisplayModes 返回空".to_string())?;
 
-        let mut best: Option<(*const c_void, bool, u32)> = None;
+        let mut best: Option<(*const c_void, DisplayModeMetrics)> = None;
         let count = modes.count();
         for i in 0..count {
             // SAFETY: i < count，modes 在整个函数期间保活。
@@ -456,20 +458,31 @@ impl DisplayModeGuard {
             if raw_mode.is_null() {
                 continue;
             }
-            let Some((w, h, _pw, _ph, refresh_hz, is_hidpi)) = mode_metrics(raw_mode) else {
+            let Some(metrics) = mode_metrics(raw_mode) else {
                 continue;
             };
+            let (w, h, _pw, _ph, refresh_hz, is_hidpi) = metrics;
             if w != target_w || h != target_h {
                 continue;
             }
             match best {
-                Some((_, best_hidpi, best_hz))
+                Some((_, (_, _, _, _, best_hz, best_hidpi)))
                     if (best_hidpi, best_hz) >= (is_hidpi, refresh_hz) => {}
-                _ => best = Some((raw_mode, is_hidpi, refresh_hz)),
+                _ => best = Some((raw_mode, metrics)),
             }
         }
-        let (target_mode, _, _) =
+        let (target_mode, best_metrics) =
             best.ok_or_else(|| format!("未找到可用的显示模式 {target_w}x{target_h}"))?;
+
+        // 幂等短路：当前显示模式已与最佳目标模式完全一致（逻辑/物理分辨率、刷新率、HiDPI 状态全同）时，
+        // 直接返回逻辑分辨率，避免无意义的 CGDisplaySetDisplayMode 闪屏与 120ms 阻塞。
+        // SAFETY: 纯只读查询当前显示模式，返回 +1 引用或 null，由 CfOwned 配对 CFRelease。
+        let cur_mode = CfOwned::from_raw(unsafe { raw::CGDisplayCopyDisplayMode(self.display_id) });
+        if let Some(cur) = cur_mode.as_ref() {
+            if mode_metrics(cur.as_ptr()) == Some(best_metrics) {
+                return Ok(Resolution::new(best_metrics.0, best_metrics.1).to_even());
+            }
+        }
 
         let mut config: *mut c_void = std::ptr::null_mut();
         // SAFETY: config 是合法出参。
