@@ -469,3 +469,61 @@ fn ping_service_pong_reads_legacy_and_versioned_sockets_without_false_version() 
     srv_agent.stop();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn reentry_guard_prevents_concurrent_wake_storm_and_resets_after_completion() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let executed = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+
+    let f1 = Arc::clone(&in_flight);
+    let e1 = Arc::clone(&executed);
+    let b_enter = Arc::clone(&entered);
+    let b_rel = Arc::clone(&release);
+    let worker = std::thread::spawn(move || {
+        run_with_reentry_guard(&f1, || {
+            e1.fetch_add(1, Ordering::AcqRel);
+            b_enter.wait();
+            b_rel.wait();
+        })
+    });
+
+    // 等第一个唤醒进入临界区后，并发发起 8 次重复唤醒，必须全部立即被拦截。
+    entered.wait();
+    let mut skipped = 0usize;
+    for _ in 0..8 {
+        let ran = run_with_reentry_guard(&in_flight, || {
+            executed.fetch_add(1, Ordering::AcqRel);
+        });
+        assert!(!ran, "并发重入唤醒必须被防重入守卫跳过");
+        skipped += 1;
+    }
+    assert_eq!(skipped, 8);
+    assert_eq!(executed.load(Ordering::Acquire), 1);
+
+    release.wait();
+    assert!(worker.join().unwrap(), "首个唤醒应成功执行并返回 true");
+    assert!(!in_flight.load(Ordering::Acquire), "完成后守卫必须自动复位");
+
+    // 复位后下一次唤醒应可正常执行；即使闭包 panic 也必须复位，不永久卡死。
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = run_with_reentry_guard(&in_flight, || {
+            panic!("simulated wake panic");
+        });
+    }));
+    assert!(panic_res.is_err());
+    assert!(
+        !in_flight.load(Ordering::Acquire),
+        "panic unwind 后防重入守卫也必须复位"
+    );
+
+    let ran_after = run_with_reentry_guard(&in_flight, || {
+        executed.fetch_add(1, Ordering::AcqRel);
+    });
+    assert!(ran_after);
+    assert_eq!(executed.load(Ordering::Acquire), 2);
+}

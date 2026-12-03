@@ -199,6 +199,7 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                 SessionUpdate::Reconnecting { .. } => {
                                     active.meta.phase = "reconnecting".to_string();
                                     active.meta.connected = false;
+                                    active.last_negotiated = None;
                                     active.terminal_auto_unlock_in_flight = false;
                                     active.terminal_unlock_seq =
                                         active.terminal_unlock_seq.wrapping_add(1);
@@ -423,6 +424,9 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                     emit_active_state = true;
                                 }
                                 _ => {}
+                            }
+                            if matches!(upd, SessionUpdate::Negotiated { .. }) {
+                                active.last_negotiated = Some(upd.clone());
                             }
                             updates.push(upd);
                         }

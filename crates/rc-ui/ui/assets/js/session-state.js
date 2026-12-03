@@ -148,6 +148,18 @@
     local: '使用主控端鼠标'
   };
 
+  var CODEC_PREF_LABELS = {
+    auto: '自动均衡',
+    office_clear: '办公清晰',
+    ultra_low_latency: '游戏模式'
+  };
+
+  var CODEC_PREF_HINTS = {
+    auto: '按网络与刷新率自动平衡画质与延迟',
+    office_clear: '优先文字清晰度，推荐开启静止画面无损锐化',
+    ultra_low_latency: '优先最低硬件延迟与满帧跟手，已自动暂停静止画面无损锐化'
+  };
+
   var SESSION_SWITCH_DELAYS = [1500, 2000, 2500, 3000, 3000, 3000];
 
   var CONNECT_PHASE_TEXT = {
@@ -177,6 +189,13 @@
     var s = String(raw || '').trim().toLowerCase();
     if (s === 'p2p_only' || s === 'p2p-only' || s === 'p2p') return 'p2p_only';
     if (s === 'tcp_relay' || s === 'tcp-relay' || s === 'relay') return 'tcp_relay';
+    return 'auto';
+  }
+
+  function normalizeCodecPref(raw) {
+    var s = String(raw || '').trim().toLowerCase();
+    if (s === 'office_clear' || s === 'office-clear') return 'office_clear';
+    if (s === 'ultra_low_latency' || s === 'ultra-low-latency') return 'ultra_low_latency';
     return 'auto';
   }
 
@@ -315,6 +334,22 @@
       hudWrap: document.getElementById('hud-wrap'),
       hudRows: hudEl ? Array.prototype.slice.call(hudEl.querySelectorAll('span')) : [],
       shieldBtn: document.getElementById('btn-shield'),
+      netSignalBtn: document.getElementById('btn-net-signal'),
+      netDetailPopoverEl: document.getElementById('net-detail-popover'),
+      netDetailSignalEl: document.getElementById('net-detail-signal'),
+      netDetailRttEl: document.getElementById('net-detail-rtt'),
+      netDetailFrameMsEl: document.getElementById('net-detail-frame-ms'),
+      netDetailFpsEl: document.getElementById('net-detail-fps'),
+      netDetailBitrateEl: document.getElementById('net-detail-bitrate'),
+      netDetailLossEl: document.getElementById('net-detail-loss'),
+      netDetailChannelEl: document.getElementById('net-detail-channel'),
+      netDetailRemoteIpEl: document.getElementById('net-detail-remote-ip'),
+      netDetailLocalIpEl: document.getElementById('net-detail-local-ip'),
+      netDetailClientVerEl: document.getElementById('net-detail-client-ver'),
+      netDetailClientOsEl: document.getElementById('net-detail-client-os'),
+      netDetailHwCodecEl: document.getElementById('net-detail-hw-codec'),
+      netDetailCodecEl: document.getElementById('net-detail-codec'),
+      netDetailCaptureEl: document.getElementById('net-detail-capture'),
       ctrlBtn: document.getElementById('btn-control-center'),
       screenTabEl: document.getElementById('screen-tab'),
       screenTabsEl: document.getElementById('screen-tabs'),
@@ -333,10 +368,9 @@
       screenMoreResListEl: document.getElementById('screen-more-res-list'),
       qualityEl: document.getElementById('quality-menu'),
       qualityItem: document.getElementById('menu-quality'),
-      fpsMoreMenuItem: document.getElementById('menu-fps-more'),
-      fpsMoreCheckEl: document.getElementById('menu-fps-more-check'),
-      fpsMoreValEl: document.getElementById('menu-fps-more-val'),
-      fpsMoreEl: document.getElementById('fps-more-menu'),
+      fpsOptionsListEl: document.getElementById('fps-options-list'),
+      codecPrefSegEl: document.getElementById('codec-pref-seg'),
+      codecPrefHintEl: document.getElementById('codec-pref-hint'),
       codecAv1Btn: document.getElementById('opt-codec-av1'),
       codecHevcBtn: document.getElementById('opt-codec-hevc'),
       codecH264Btn: document.getElementById('opt-codec-h264'),
@@ -515,6 +549,27 @@
         transport: 'UDP LAN',
         peerFingerprint: ''
       },
+      clientAppInfo: {
+        loaded: false,
+        version: '',
+        os: '',
+        arch: ''
+      },
+      netDetailState: {
+        connected: false,
+        rttMs: null,
+        frameMs: null,
+        fps: null,
+        bitrateKbps: null,
+        lossPct: null,
+        transport: '',
+        mtlsActive: null,
+        localIp: '',
+        remoteIp: '',
+        backend: '',
+        captureBackend: '',
+        encoderHardware: null
+      },
       remoteUpdateState: {
         hostVersion: null,
         latestRelease: null,
@@ -583,6 +638,8 @@
       },
       stillRefinementEnabled: true,
       peerSupportsStillRefinement: null,
+      codecSelectionPref: 'auto',
+      codecPrefBusy: false,
       startupAutoApplyRollbacks: null,
       displaysState: {
         displays: [],
@@ -621,10 +678,13 @@
   ns.SHORTCUT_CATALOG = SHORTCUT_CATALOG;
   ns.PRESET_LABELS = PRESET_LABELS;
   ns.MOUSE_MODE_LABELS = MOUSE_MODE_LABELS;
+  ns.CODEC_PREF_LABELS = CODEC_PREF_LABELS;
+  ns.CODEC_PREF_HINTS = CODEC_PREF_HINTS;
   ns.SESSION_SWITCH_DELAYS = SESSION_SWITCH_DELAYS;
   ns.CONNECT_PHASE_TEXT = CONNECT_PHASE_TEXT;
   ns.createSvgIcon = createSvgIcon;
   ns.normalizeConnectionMode = normalizeConnectionMode;
+  ns.normalizeCodecPref = normalizeCodecPref;
   ns.formatConnectionModeLabel = formatConnectionModeLabel;
   ns.formatTransportBadge = formatTransportBadge;
   ns.isDirectTransport = isDirectTransport;

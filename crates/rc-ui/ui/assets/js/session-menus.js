@@ -16,7 +16,7 @@
      * 浮层管理（§7.4：点锚点开合、点外部关闭、同时只允许一个）
      * ════════════════════════════════════════════════════════════ */
     function setArrow(el, anchor) {
-      if (!el.classList.contains('sn-security')) return;
+      if (!el.classList.contains('sn-security') && !el.classList.contains('sn-net-popover')) return;
       var pr = el.getBoundingClientRect();
       var ar = anchor.getBoundingClientRect();
       var x = Math.round(ar.left + ar.width / 2 - pr.left);
@@ -78,7 +78,6 @@
         state.activeNestedEl = null;
       }
       if (dom.screenMoreEl) dom.screenMoreEl.hidden = true;
-      if (dom.fpsMoreEl) dom.fpsMoreEl.hidden = true;
       if (dom.privacyModeMenuEl) dom.privacyModeMenuEl.hidden = true;
       if (dom.mouseModeMenuEl) dom.mouseModeMenuEl.hidden = true;
       if (state.nestedAnchorItem) {
@@ -342,21 +341,6 @@
 
     if (dom.screenMoreEl) {
       dom.screenMoreEl.addEventListener('pointerenter', cancelNestedClose);
-    }
-    if (dom.fpsMoreEl) {
-      dom.fpsMoreEl.addEventListener('pointerenter', cancelNestedClose);
-    }
-    if (dom.fpsMoreMenuItem && dom.fpsMoreEl) {
-      var openFpsMore = function () {
-        cancelNestedClose();
-        openNestedMenu(dom.fpsMoreMenuItem, dom.fpsMoreEl);
-      };
-      dom.fpsMoreMenuItem.addEventListener('pointerenter', openFpsMore);
-      dom.fpsMoreMenuItem.addEventListener('focus', openFpsMore);
-      dom.fpsMoreMenuItem.addEventListener('click', function (e) {
-        e.preventDefault();
-        openFpsMore();
-      });
     }
 
     if (dom.ctrlBtn) {

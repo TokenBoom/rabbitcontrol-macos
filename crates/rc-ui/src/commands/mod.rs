@@ -39,8 +39,10 @@ pub(crate) use network_reconnect::{spawn_auto_reconnect_task, AUTO_RECONNECT_MAX
 pub(crate) use service_lifecycle::{
     call_agent_ipc, has_any_auxiliary_window, has_any_session_or_tool_window,
     has_other_auxiliary_windows, has_other_session_or_tool_windows, install_standalone_status_bar,
-    mark_tray_perm_check_pending, notify_background_services_reload, rebind_gui_ipc,
+    mark_tray_perm_check_pending, notify_background_services_reload,
+    quit_frontend_for_background_quit_all, rebind_gui_ipc,
     register_cross_process_udp_port_hold_hook, show_and_focus_main_window, stop_gui_ipc,
+    trigger_background_service_wake_if_needed,
 };
 pub(crate) use session::{
     cancel_auto_reconnect, detach_active_terminals, disconnect_active_session,

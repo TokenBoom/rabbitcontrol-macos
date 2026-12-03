@@ -332,6 +332,11 @@ pub enum ServiceResponse {
         /// 后台 `rc-host-agent` 分配的租约唯一 ID。
         lease_id: u64,
     },
+    /// 断开活跃控制端连接应答。
+    ControllersDisconnected {
+        /// 是否命中并触发了至少一个活跃控制端连接断开。
+        disconnected: bool,
+    },
     /// 请求被拒绝或执行失败。
     Error {
         /// 人类可读错误原因。

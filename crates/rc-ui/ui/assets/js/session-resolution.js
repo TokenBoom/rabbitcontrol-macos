@@ -357,11 +357,14 @@
       if (feedback.autoHevc) {
         streamState.codec = 'hevc';
         ctx.fn.syncCodecMenuUi();
+        if (typeof ctx.fn.renderNetDetailPopover === 'function') {
+          ctx.fn.renderNetDetailPopover();
+        }
       }
       renderAllResolutionLists();
       ctx.fn.syncAdvisoryHints();
       if (dom.hudRows.length >= 8) {
-        dom.hudRows[7].textContent = ctx.fn.formatHudResolution(targetW + 'x' + targetH);
+        ctx.fn.applyHudResolutionRows(targetW + 'x' + targetH);
       }
       state.preferredResolution = { width: targetW, height: targetH };
       ctx.fn.closePopover();
@@ -403,7 +406,10 @@
           ctx.fn.syncCodecMenuUi();
           renderAllResolutionLists();
           if (dom.hudRows.length >= 8 && prevWidth > 0 && prevHeight > 0) {
-            dom.hudRows[7].textContent = ctx.fn.formatHudResolution(prevWidth + 'x' + prevHeight);
+            ctx.fn.applyHudResolutionRows(prevWidth + 'x' + prevHeight);
+          }
+          if (typeof ctx.fn.renderNetDetailPopover === 'function') {
+            ctx.fn.renderNetDetailPopover();
           }
           toast('切换分辨率失败：' + String(err || '未知错误'));
         });

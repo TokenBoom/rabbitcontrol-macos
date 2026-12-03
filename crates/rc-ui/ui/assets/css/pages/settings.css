@@ -379,6 +379,62 @@ body[data-page="settings"] {
   color: var(--success-fg);
 }
 
+/* 三段式分段选择器（默认画质模式 / 默认连接模式） */
+.rc-seg {
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  min-width: 236px;
+  border: 1px solid var(--stroke-soft);
+  border-radius: var(--r-row);
+  background: var(--bg-card);
+}
+
+.rc-seg__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--size-caption);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.rc-seg__btn:hover:not(.is-active):not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rc-seg__btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.rc-seg__btn.is-active {
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: var(--accent-shadow);
+}
+
+.rc-seg__btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .rc-empty {
   display: flex;
   align-items: center;
@@ -421,7 +477,8 @@ body.is-tauri .rc-window {
 @media (prefers-reduced-motion: reduce) {
   .rc-tab,
   .rc-tab .rc-icon,
-  .rc-input {
+  .rc-input,
+  .rc-seg__btn {
     transition: none;
   }
 }

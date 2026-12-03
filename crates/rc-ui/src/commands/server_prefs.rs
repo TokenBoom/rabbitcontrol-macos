@@ -135,6 +135,11 @@ pub(crate) fn shutdown_signal_client(state: &AppState) {
 pub(super) fn stop_signal_client_for_logout(state: &AppState) -> ServerStatusSnapshot {
     state.input_gate_ok.store(false, Ordering::Release);
     state.clear_active_input();
+    stop_signal_client_for_mode_switch(state)
+}
+
+/// 独立模式切入后台代理模式时停机并回收本地信令客户端（不触碰 `input_gate_ok` 与 `active_input`，确保进行中的出站远控会话键鼠输入不受影响）。
+pub(crate) fn stop_signal_client_for_mode_switch(state: &AppState) -> ServerStatusSnapshot {
     let (old, snap) = {
         let mut rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
         let old = rt.signal_client.take();

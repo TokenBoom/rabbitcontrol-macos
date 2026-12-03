@@ -389,13 +389,14 @@ pub(super) fn get_active_controllers_inner(
 pub(super) fn disconnect_active_controllers_inner(
     state: &AppState,
     session_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if state.is_service_proxy() {
         return match call_agent_ipc(
             ServiceRequest::DisconnectControllers { session_id },
             Duration::from_secs(2),
         )? {
-            ServiceResponse::Ok => Ok(()),
+            ServiceResponse::ControllersDisconnected { disconnected } => Ok(disconnected),
+            ServiceResponse::Ok => Ok(true),
             ServiceResponse::Error { message } => Err(message),
             other => Err(format!("后台断开控制端返回异常: {other:?}")),
         };
@@ -404,8 +405,7 @@ pub(super) fn disconnect_active_controllers_inner(
     let Some(handle) = host.handle.as_ref() else {
         return Err("被控端服务未启动".to_string());
     };
-    let _ = handle.disconnect_controller(session_id);
-    Ok(())
+    Ok(handle.disconnect_controller(session_id))
 }
 
 /// IPC 命令：获取当前本机被控端状态快照。
@@ -773,7 +773,7 @@ pub fn get_active_controllers(
 pub fn disconnect_active_controllers(
     session_id: Option<String>,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     disconnect_active_controllers_inner(&state, session_id)
 }
 

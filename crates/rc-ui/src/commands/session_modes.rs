@@ -1,10 +1,11 @@
 //! 会话连接模式切换、快照查询、命令派发与键鼠输入映射 IPC 命令。
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use rc_input::InputEvent;
 use rc_tools::PortMapRuleSnapshot;
-use rc_ui::app_prefs::{self, ConnectionMode};
+use rc_ui::app_prefs::{self, ConnectionMode, StreamPrefsPatch};
 use rc_ui::input_bridge;
 use rc_ui::metal_attach::{self, Frame};
 use rc_ui::model::{self, ConnectTarget};
@@ -19,6 +20,7 @@ use super::error::{
 };
 use super::host::{local_controller_identity, persist_prefs_mutation};
 use super::network_reconnect::AUTO_RECONNECT_MAX_ATTEMPTS;
+use super::server_prefs::save_stream_prefs_to_path;
 use super::service_lifecycle::notify_background_services_reload;
 use super::session::{
     activate_session_with_cfg, cancel_auto_reconnect, resolve_session_initial_bitrate_bps,
@@ -312,11 +314,13 @@ pub async fn set_session_connection_mode(
         .unwrap_or_else(|e| e.into_inner())
         .signal_client
         .clone();
-    let still_refinement_enabled = state
-        .prefs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .still_refinement_enabled;
+    let (still_refinement_enabled, codec_selection_pref) = {
+        let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            prefs.still_refinement_enabled,
+            prefs.codec_selection_pref.sanitize_user_pref(),
+        )
+    };
     let (self_device_id, self_device_name, self_os) = local_controller_identity(&state);
     let ui_cfg = UiSessionConfig {
         connect_addr,
@@ -335,6 +339,7 @@ pub async fn set_session_connection_mode(
             meta.audio_enabled
         },
         still_refinement_enabled,
+        codec_selection_pref,
         relay_grant,
         force_relay,
         connection_mode: parsed_mode,
@@ -353,6 +358,90 @@ pub async fn set_session_connection_mode(
 
     activate_session_with_cfg(&app, &state, my_epoch, ui_cfg, watch_only, meta, None)?;
     Ok(connection_mode_label(parsed_mode).to_string())
+}
+
+/// 校验、持久化编解码画质偏好并在存在活跃会话时同步下发 `SetCodecPref`（纯状态实现，便于离线单测）。
+pub(super) fn save_and_apply_codec_pref_to_path(
+    state: &AppState,
+    pref: &str,
+    path: &Path,
+) -> Result<String, String> {
+    let parsed_pref = app_prefs::parse_user_codec_pref(pref).ok_or_else(|| {
+        format!("无效的编解码画质偏好：{pref}（仅支持 auto / office_clear / ultra_low_latency）")
+    })?;
+    persist_prefs_mutation(state, path, |prefs| {
+        prefs.codec_selection_pref = parsed_pref;
+    })?;
+    notify_background_services_reload(state, false);
+    {
+        let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) {
+            active.handle.set_codec_pref(parsed_pref);
+        }
+    }
+    Ok(parsed_pref.as_user_mode_str().to_string())
+}
+
+/// IPC 命令：切换并持久化编解码画质偏好（`"auto"` / `"office_clear"` / `"ultra_low_latency"`），
+/// 若当前存在活跃远控会话则同步下发 `SessionCommand::SetCodecPref`；无活跃会话时仅落盘偏好并返回 `Ok`。
+#[tauri::command]
+pub async fn set_session_codec_pref(
+    pref: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    state.require_unlocked()?;
+    state.require_authenticated()?;
+    app_prefs::parse_user_codec_pref(&pref).ok_or_else(|| {
+        format!("无效的编解码画质偏好：{pref}（仅支持 auto / office_clear / ultra_low_latency）")
+    })?;
+    let app_for_blocking = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_blocking.state::<AppState>();
+        save_and_apply_codec_pref_to_path(&st, &pref, &app_prefs::default_prefs_path())
+    })
+    .await
+    .map_err(|e| format!("保存编解码画质偏好任务异常：{e}"))?
+}
+
+/// IPC 命令：无会话设置页保存默认编解码画质偏好（`"auto"` / `"office_clear"` / `"ultra_low_latency"`）；
+/// 若恰好存在活跃远控会话则同步下发，避免设置与当前会话漂移。
+#[tauri::command]
+pub async fn save_codec_selection_pref(
+    pref: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    set_session_codec_pref(pref, app, state).await
+}
+
+/// IPC 命令：无会话持久化默认连接路由模式（`"auto"` / `"p2p_only"` / `"tcp_relay"`），
+/// 不要求当前存在活动会话，且若存在活动会话不强制断连（下次连接生效）。
+#[tauri::command]
+pub async fn save_connection_mode(
+    mode: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    state.require_unlocked()?;
+    state.require_authenticated()?;
+    ConnectionMode::parse_lossy(&mode)
+        .ok_or_else(|| format!("无效的连接模式：{mode}（仅支持 auto / p2p_only / tcp_relay）"))?;
+    let app_for_blocking = app.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_blocking.state::<AppState>();
+        save_stream_prefs_to_path(
+            &st,
+            StreamPrefsPatch {
+                connection_mode: Some(mode),
+                ..Default::default()
+            },
+            &app_prefs::default_prefs_path(),
+        )
+    })
+    .await
+    .map_err(|e| format!("保存连接模式偏好任务异常：{e}"))??;
+    Ok(saved.connection_mode.as_str().to_string())
 }
 
 /// IPC 命令：兼容旧版「使用安全中转连接」布尔开关，内部转发至 [`set_session_connection_mode`]。
@@ -576,11 +665,13 @@ pub async fn set_session_mtls_mode(
         .unwrap_or_else(|e| e.into_inner())
         .signal_client
         .clone();
-    let still_refinement_enabled = state
-        .prefs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .still_refinement_enabled;
+    let (still_refinement_enabled, codec_selection_pref) = {
+        let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            prefs.still_refinement_enabled,
+            prefs.codec_selection_pref.sanitize_user_pref(),
+        )
+    };
     let (self_device_id, self_device_name, self_os) = local_controller_identity(&state);
     let ui_cfg = UiSessionConfig {
         connect_addr,
@@ -599,6 +690,7 @@ pub async fn set_session_mtls_mode(
             meta.audio_enabled
         },
         still_refinement_enabled,
+        codec_selection_pref,
         relay_grant,
         force_relay: meta.force_relay,
         connection_mode: meta.connection_mode,
@@ -705,6 +797,11 @@ pub(crate) fn resolve_session_snapshot(
 #[tauri::command]
 pub fn session_snapshot(app: AppHandle, state: State<'_, AppState>) -> Option<SessionUpdate> {
     let (snap, aux) = resolve_session_snapshot_with_aux(&state);
+    if let Some(ref neg) = aux.negotiated {
+        if !matches!(snap, Some(SessionUpdate::Negotiated { .. })) {
+            let _ = app.emit_to("session", "session://update", neg);
+        }
+    }
     if let Some(ref dc) = aux.display_config {
         let payload = crate::main_app::serialize_session_update_for_ui(
             dc,

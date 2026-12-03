@@ -218,6 +218,8 @@ fn persist_allow_remote_assist_and_stream_prefs_roundtrip_in_temp_dir() {
             show_hud: Some(false),
             lock_on_exit: Some(true),
             still_refinement_enabled: Some(false),
+            codec_selection_pref: Some("office_clear".to_string()),
+            connection_mode: Some("p2p_only".to_string()),
         },
         &prefs_path,
     )
@@ -230,6 +232,11 @@ fn persist_allow_remote_assist_and_stream_prefs_roundtrip_in_temp_dir() {
     assert!(!updated.show_hud);
     assert!(updated.lock_on_exit);
     assert!(!updated.still_refinement_enabled);
+    assert_eq!(
+        updated.codec_selection_pref,
+        app_prefs::CodecSelectionPref::OfficeClear
+    );
+    assert_eq!(updated.connection_mode, app_prefs::ConnectionMode::P2pOnly);
 
     let reloaded = app_prefs::load_from_path(&prefs_path);
     assert_eq!(reloaded, updated);
@@ -620,4 +627,68 @@ fn force_disconnect_remote_device_validates_auth_and_device_id() {
     ))
     .expect_err("empty device_id must fail validation");
     assert_eq!(empty_err.ui_error.code, codes::VALIDATION_INVALID_INPUT);
+}
+
+#[test]
+fn save_and_apply_codec_pref_validates_and_persists_without_active_session() {
+    let dir = std::env::temp_dir().join(format!(
+        "rc-ui-codec-pref-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let prefs_path = dir.join("prefs.json");
+    let state = AppState::new_for_test();
+
+    // 合法模式：office_clear / ultra_low_latency / auto 均应成功落盘且无需活跃会话
+    let out = super::super::session_modes::save_and_apply_codec_pref_to_path(
+        &state,
+        "office_clear",
+        &prefs_path,
+    )
+    .expect("office_clear 应保存成功");
+    assert_eq!(out, "office_clear");
+    assert_eq!(
+        app_prefs::load_from_path(&prefs_path).codec_selection_pref,
+        app_prefs::CodecSelectionPref::OfficeClear
+    );
+
+    let out2 = super::super::session_modes::save_and_apply_codec_pref_to_path(
+        &state,
+        "ultra_low_latency",
+        &prefs_path,
+    )
+    .expect("ultra_low_latency 应保存成功");
+    assert_eq!(out2, "ultra_low_latency");
+    assert_eq!(
+        app_prefs::load_from_path(&prefs_path).codec_selection_pref,
+        app_prefs::CodecSelectionPref::UltraLowLatency
+    );
+
+    // 非法模式（含 manual）必须拒绝且不破坏已落盘偏好
+    assert!(
+        super::super::session_modes::save_and_apply_codec_pref_to_path(
+            &state,
+            "manual",
+            &prefs_path
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::session_modes::save_and_apply_codec_pref_to_path(
+            &state,
+            "unknown_mode",
+            &prefs_path
+        )
+        .is_err()
+    );
+    assert_eq!(
+        app_prefs::load_from_path(&prefs_path).codec_selection_pref,
+        app_prefs::CodecSelectionPref::UltraLowLatency
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

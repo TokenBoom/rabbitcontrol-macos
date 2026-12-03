@@ -22,6 +22,8 @@ fn serialize_session_update_injects_client_supports_av1_on_display_config_withou
         requested_width: None,
         requested_height: None,
         requested_fps: None,
+        capture_backend: Some("SCK".to_string()),
+        encoder_hardware: Some(true),
     };
 
     let val_false = serialize_session_update_for_ui(&upd, false).expect("应成功序列化");
@@ -57,6 +59,8 @@ fn serialize_session_update_injects_client_supports_av1_on_display_config_withou
         requested_width: Some(3024),
         requested_height: Some(1964),
         requested_fps: Some(120),
+        capture_backend: None,
+        encoder_hardware: None,
     };
     let adaptive_val =
         serialize_session_update_for_ui(&adaptive_upd, false).expect("应成功序列化自适应更新");
@@ -753,4 +757,30 @@ fn preempted_and_busy_controlled_forbid_auto_reconnect_and_map_control_state_eve
     let ev_json = serde_json::to_value(&ev).unwrap();
     assert_eq!(ev_json["deviceId"], "604928235");
     assert_eq!(ev_json["activeControllers"][0]["sessionId"], "s-1");
+}
+
+#[test]
+fn proxy_quit_watchdog_prevents_startup_false_positive_and_catches_missed_quit_all() {
+    let mut wd = ProxyQuitWatchdog::default();
+
+    // 1) 刚重开应用、尚未观测到稳定在线态（仍在删 manual-stop 唤醒服务）时，绝不能误杀前台。
+    assert!(!wd.observe(false, true));
+    assert!(!wd.observe(false, true));
+    assert!(!wd.observe(false, true));
+
+    // 2) 观测到一次 agent 在线且无 manual-stop 后进入武装态。
+    assert!(!wd.observe(true, false));
+
+    // 3) 后台热重启升级（无 manual-stop）时短暂断连，绝不触发退出。
+    assert!(!wd.observe(false, false));
+    assert!(!wd.observe(false, false));
+
+    // 4) 后台整体退出：出现 manual-stop 且 agent.sock 断开 -> 第 1 次 tick 缓冲，连续 2 次触发兜底退出。
+    assert!(!wd.observe(false, true));
+    assert!(wd.observe(false, true));
+
+    // 5) 切回独立模式 reset() 后解除武装，重新进入不会沿用旧计数。
+    wd.reset();
+    assert!(!wd.observe(false, true));
+    assert!(!wd.observe(false, true));
 }

@@ -11,7 +11,7 @@ pub(crate) use poller::start_background_poller;
 #[cfg(test)]
 pub(crate) use proxy_sync::{
     inject_client_supports_av1_if_missing, map_control_state_event,
-    reconcile_standalone_controllers_on_tick, resolve_ended_terminal_outcome,
+    reconcile_standalone_controllers_on_tick, resolve_ended_terminal_outcome, ProxyQuitWatchdog,
     CODE_SESSION_PREEMPTED, CODE_SIGNAL_TARGET_IN_SESSION,
 };
 pub(crate) use proxy_sync::{

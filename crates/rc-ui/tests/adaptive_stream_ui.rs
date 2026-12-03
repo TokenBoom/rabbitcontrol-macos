@@ -25,6 +25,12 @@ fn touched_session_and_terminal_scripts_contain_zero_innerhtml() {
             "{name} 严禁使用 .innerHTML / .insertAdjacentHTML"
         );
     }
+    let settings_html =
+        std::fs::read_to_string(ui_dir().join("settings.html")).expect("读取 settings.html 失败");
+    assert!(
+        !settings_html.contains(".innerHTML") && !settings_html.contains(".insertAdjacentHTML"),
+        "settings.html 严禁使用 .innerHTML / .insertAdjacentHTML"
+    );
     let css = std::fs::read_to_string(ui_dir().join("assets/css/pages/session.css"))
         .expect("读取 session.css 失败");
     for rule in [
@@ -118,7 +124,11 @@ class MockEl {
     ev.target = ev.target || this;
     ev.preventDefault = ev.preventDefault || (() => {});
     ev.stopPropagation = ev.stopPropagation || (() => {});
-    for (const fn of this.listeners[ev.type] || []) fn(ev);
+    let cur = this;
+    while (cur) {
+      for (const fn of cur.listeners[ev.type] || []) fn(ev);
+      cur = cur.parentNode;
+    }
   }
   contains(node) {
     let cur = node;
@@ -135,8 +145,10 @@ class MockEl {
       if (sel === '.sn-submenu__item[data-group="fps"]') return el.classList.contains("sn-submenu__item") && el.getAttribute("data-group") === "fps";
       if (sel === '.sn-submenu__item[data-group="bitrate"]') return el.classList.contains("sn-submenu__item") && el.getAttribute("data-group") === "bitrate";
       if (sel === ".sn-submenu__item[data-group]") return el.classList.contains("sn-submenu__item") && el.hasAttribute("data-group");
+      if (sel === ".sn-submenu__item, .sn-submenu__block") return el.classList.contains("sn-submenu__item") || el.classList.contains("sn-submenu__block");
       if (sel === ".sn-submenu__item") return el.classList.contains("sn-submenu__item");
       if (sel === ".sn-check") return el.classList.contains("sn-check");
+      if (sel === ".sn-res-badge") return el.classList.contains("sn-res-badge");
       if (sel === "[data-adaptive-stream-badge]") return el.hasAttribute("data-adaptive-stream-badge");
       if (/^[a-zA-Z0-9-]+$/.test(sel)) return el.tagName === sel.toUpperCase();
       return false;
@@ -163,7 +175,11 @@ function createHarness(opts = {}) {
   const stageEl = reg("session-stage");
   const toastEl = reg("session-toast");
   const hudEl = reg("session-hud");
-  for (let i = 0; i < 8; i++) hudEl.appendChild(new MockEl("span"));
+  for (let i = 0; i < 9; i++) {
+    const s = new MockEl("span");
+    if (i === 8) s.hidden = true;
+    hudEl.appendChild(s);
+  }
   const screenMainResList = reg("screen-main-res-list");
   const screenResList = reg("screen-res-list");
   const screenMoreEl = reg("screen-more-menu", "section", "sn-popover sn-submenu sn-submenu--res sn-submenu--nested");
@@ -179,45 +195,14 @@ function createHarness(opts = {}) {
 
   const qualityEl = reg("quality-menu", "section", "sn-popover sn-submenu");
   qualityEl.hidden = true;
-  for (const fpsVal of ["120", "90", "60", "30"]) {
-    const b = reg(null, "button", "sn-submenu__item", {
-      "data-group": "fps",
-      "data-value": fpsVal,
-      "aria-checked": fpsVal === "60" ? "true" : "false",
-    });
-    const ck = reg(null, "span", "sn-check");
-    ck.hidden = fpsVal !== "60";
-    b.appendChild(ck);
-    qualityEl.appendChild(b);
-  }
-  const menuFpsMore = reg("menu-fps-more", "button", "sn-submenu__item", { "aria-expanded": "false" });
-  const menuFpsMoreCheck = reg("menu-fps-more-check", "span", "sn-check");
-  menuFpsMoreCheck.hidden = true;
-  const menuFpsMoreVal = reg("menu-fps-more-val", "span", "sn-menu__shortcut");
-  menuFpsMoreVal.hidden = true;
-  menuFpsMore.appendChild(menuFpsMoreCheck);
-  menuFpsMore.appendChild(menuFpsMoreVal);
-  qualityEl.appendChild(menuFpsMore);
-
-  const fpsMoreEl = reg("fps-more-menu", "section", "sn-popover sn-submenu sn-submenu--nested sn-submenu--fps-more");
-  fpsMoreEl.hidden = true;
-  for (const fpsVal of ["380", "240", "144"]) {
-    const b = reg(null, "button", "sn-submenu__item", {
-      "data-group": "fps",
-      "data-value": fpsVal,
-      "aria-checked": "false",
-    });
-    const ck = reg(null, "span", "sn-check");
-    ck.hidden = true;
-    b.appendChild(ck);
-    fpsMoreEl.appendChild(b);
-  }
+  const fpsOptionsListEl = reg("fps-options-list", "div", "sn-fps-list");
+  qualityEl.appendChild(fpsOptionsListEl);
 
   [
     winEl, stageEl, toastEl, hudEl,
     screenMainResList, screenResList, screenMoreEl,
     qualityAdvisoryHintEl, screenAdvisoryHintEl, screenResAdvisoryHintEl,
-    qualityEl, fpsMoreEl
+    qualityEl
   ].forEach((e) => root.appendChild(e));
 
   let sessionUpdateCb = null;
@@ -268,11 +253,15 @@ function createHarness(opts = {}) {
   }
 
   function findFpsBtn(val) {
-    const all = [
-      ...qualityEl.querySelectorAll('.sn-submenu__item[data-group="fps"]'),
-      ...fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group="fps"]'),
-    ];
-    return all.find((el) => el.getAttribute("data-value") === String(val));
+    return fpsOptionsListEl
+      .querySelectorAll('.sn-submenu__item[data-group="fps"]')
+      .find((el) => el.getAttribute("data-value") === String(val));
+  }
+
+  function listFpsValues() {
+    return fpsOptionsListEl
+      .querySelectorAll('.sn-submenu__item[data-group="fps"]')
+      .map((el) => el.getAttribute("data-value"));
   }
 
   return {
@@ -284,7 +273,9 @@ function createHarness(opts = {}) {
     hudEl,
     screenMainResList,
     qualityAdvisoryHintEl,
+    fpsOptionsListEl,
     findFpsBtn,
+    listFpsValues,
   };
 }
 
@@ -298,7 +289,7 @@ function createHarness(opts = {}) {
   const h = createHarness();
   await flushMicrotasks();
 
-  // 1) max_fps=120 禁用 144/240/380，点击严格 no-op
+  // 1) max_fps=120 动态裁剪为 [120, 90, 60, 30] 且 120 贴「屏幕原生」徽章，不出现 144/240/380
   h.sessionUpdateCb({
     kind: "display_config",
     data: {
@@ -317,28 +308,24 @@ function createHarness(opts = {}) {
       presets,
     },
   });
-  for (const enabledVal of [120, 90, 60, 30]) {
-    assert.strictEqual(h.findFpsBtn(enabledVal).getAttribute("aria-disabled"), "false");
-  }
-  const cmdsBefore = h.sentCommands.length;
-  const prefsBefore = h.savedPrefs.length;
-  for (const disabledVal of [144, 240, 380]) {
-    const btn = h.findFpsBtn(disabledVal);
-    assert.strictEqual(btn.getAttribute("aria-disabled"), "true");
-    assert(btn.title.includes("120Hz"));
-    btn.dispatchEvent({ type: "click" });
-    assert.strictEqual(btn.getAttribute("aria-checked"), "false");
-  }
-  assert.strictEqual(h.sentCommands.length, cmdsBefore, "disabled FPS clicks must send zero IPC");
-  assert.strictEqual(h.savedPrefs.length, prefsBefore, "disabled FPS clicks must save zero prefs");
+  assert.deepStrictEqual(h.listFpsValues(), ["120", "90", "60", "30"]);
+  assert.strictEqual(h.findFpsBtn(120).querySelector(".sn-res-badge").textContent, "屏幕原生");
+  assert.strictEqual(h.findFpsBtn(60).querySelector(".sn-res-badge"), null);
+  assert.strictEqual(h.findFpsBtn(144), undefined);
+  assert.strictEqual(h.findFpsBtn(240), undefined);
+  assert.strictEqual(h.findFpsBtn(380), undefined);
   const autoBitrates = h.sentCommands.filter((c) => c.type === "set_bitrate");
   assert.strictEqual(autoBitrates[autoBitrates.length - 1].bps, 36000000);
 
-  // 1b) 非标准刷新率 75Hz / 110Hz / 200Hz 绝不可勾选被禁用档位；同距离平局优先低帧率
-  for (const [cap, expectedChecked, mustBeDisabled] of [
-    [75, 60, 90],
-    [110, 90, 120],
-    [200, 144, 240],
+  // 1b) 非标准刷新率 75Hz / 110Hz / 165Hz / 200Hz / 240Hz 追加原生档位并贴「屏幕原生」徽章
+  for (const [cap, expectedValues] of [
+    [60, ["60", "30"]],
+    [75, ["75", "60", "30"]],
+    [110, ["110", "90", "60", "30"]],
+    [144, ["144", "120", "90", "60", "30"]],
+    [165, ["165", "144", "120", "90", "60", "30"]],
+    [200, ["200", "144", "120", "90", "60", "30"]],
+    [240, ["240", "144", "120", "90", "60", "30"]],
   ]) {
     h.sessionUpdateCb({
       kind: "display_config",
@@ -355,20 +342,16 @@ function createHarness(opts = {}) {
         presets,
       },
     });
+    assert.deepStrictEqual(h.listFpsValues(), expectedValues, `max_fps=${cap} options mismatch`);
     assert.strictEqual(
-      h.findFpsBtn(expectedChecked).getAttribute("aria-checked"),
+      h.findFpsBtn(cap).getAttribute("aria-checked"),
       "true",
-      `max_fps=${cap} must check enabled ${expectedChecked}fps`
+      `max_fps=${cap} must check native ${cap}fps`
     );
     assert.strictEqual(
-      h.findFpsBtn(mustBeDisabled).getAttribute("aria-disabled"),
-      "true",
-      `max_fps=${cap} must disable ${mustBeDisabled}fps`
-    );
-    assert.strictEqual(
-      h.findFpsBtn(mustBeDisabled).getAttribute("aria-checked"),
-      "false",
-      `max_fps=${cap} must NEVER check disabled ${mustBeDisabled}fps`
+      h.findFpsBtn(cap).querySelector(".sn-res-badge").textContent,
+      "屏幕原生",
+      `max_fps=${cap} must show 屏幕原生 badge`
     );
   }
   // 等距平局：max_fps=120 且 fps=75（距 60 与 90 均为 15）优先较低档 60
@@ -499,7 +482,9 @@ function createHarness(opts = {}) {
   };
   h.sessionUpdateCb(overloadResPayload);
   assert.strictEqual(h.screenMainResList.querySelector("[data-adaptive-stream-badge]").textContent, "流 2560×1664");
-  assert.strictEqual(h.hudEl.children[7].textContent, "1512×982 HiDPI (2560x1664) · HEVC");
+  assert.strictEqual(h.hudEl.children[7].textContent, "1512×982 HiDPI");
+  assert.strictEqual(h.hudEl.children[8].hidden, false);
+  assert.strictEqual(h.hudEl.children[8].textContent, "2560×1664 · HEVC");
 
   // 4a) 手动点击 1920x1200：立即乐观清除自适应徽标与提示；若命令直接 reject，按版本一致完整回滚恢复徽标
   let rejectResCmd = null;
@@ -560,7 +545,7 @@ function createHarness(opts = {}) {
   assert.strictEqual(h.qualityAdvisoryHintEl.hidden, true, "stale reject must NOT resurrect old adaptive hint");
   h.setCommandHandler(() => Promise.resolve());
 
-  // 5) max_fps 省略/为 0 时清除旧上限；disconnected / ended 彻底清空 adaptiveReason 与 maxFps
+  // 5) max_fps 省略/为 0 时复位兜底 5 档（无原生徽章）；disconnected / ended 彻底清空 adaptiveReason 与 maxFps
   h.sessionUpdateCb({
     kind: "display_config",
     data: {
@@ -576,20 +561,23 @@ function createHarness(opts = {}) {
       presets,
     },
   });
-  assert.strictEqual(h.findFpsBtn(380).getAttribute("aria-disabled"), "false", "max_fps=0 must clear stale FPS cap");
+  assert.deepStrictEqual(h.listFpsValues(), ["144", "120", "90", "60", "30"], "max_fps=0 must restore 5 fallback presets");
+  assert.strictEqual(h.fpsOptionsListEl.querySelectorAll(".sn-res-badge").length, 0, "fallback presets must have no native badge");
 
-  h.sessionUpdateCb(overloadResPayload);
-  assert.strictEqual(h.findFpsBtn(380).getAttribute("aria-disabled"), "true");
+  h.sessionUpdateCb({ ...overloadResPayload, data: { ...overloadResPayload.data, max_fps: 165 } });
+  assert.deepStrictEqual(h.listFpsValues(), ["165", "144", "120", "90", "60", "30"]);
   assert.strictEqual(h.screenMainResList.querySelectorAll("[data-adaptive-stream-badge]").length, 1);
   h.sessionUpdateCb({ kind: "disconnected", data: { reason: "network dropped" } });
-  assert.strictEqual(h.findFpsBtn(380).getAttribute("aria-disabled"), "false", "disconnected must clear maxFps");
+  assert.deepStrictEqual(h.listFpsValues(), ["144", "120", "90", "60", "30"], "disconnected must reset to 5 fallback presets");
+  assert.strictEqual(h.fpsOptionsListEl.querySelectorAll(".sn-res-badge").length, 0, "disconnected must clear native badge");
   assert.strictEqual(h.screenMainResList.querySelectorAll("[data-adaptive-stream-badge]").length, 0, "disconnected must clear adaptive badge");
   assert.strictEqual(h.qualityAdvisoryHintEl.hidden, true, "disconnected must clear adaptive hint");
 
-  h.sessionUpdateCb(overloadResPayload);
-  assert.strictEqual(h.findFpsBtn(240).getAttribute("aria-disabled"), "true");
+  h.sessionUpdateCb({ ...overloadResPayload, data: { ...overloadResPayload.data, max_fps: 240 } });
+  assert.deepStrictEqual(h.listFpsValues(), ["240", "144", "120", "90", "60", "30"]);
   h.sessionUpdateCb({ kind: "ended", data: { reason: "peer closed" } });
-  assert.strictEqual(h.findFpsBtn(240).getAttribute("aria-disabled"), "false", "ended must clear maxFps");
+  assert.deepStrictEqual(h.listFpsValues(), ["144", "120", "90", "60", "30"], "ended must reset to 5 fallback presets");
+  assert.strictEqual(h.fpsOptionsListEl.querySelectorAll(".sn-res-badge").length, 0, "ended must clear native badge");
   assert.strictEqual(h.screenMainResList.querySelectorAll("[data-adaptive-stream-badge]").length, 0, "ended must clear adaptive badge");
   assert.strictEqual(h.qualityAdvisoryHintEl.hidden, true, "ended must clear adaptive hint");
 

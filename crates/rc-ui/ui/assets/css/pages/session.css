@@ -861,10 +861,6 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   width: 276px;
 }
 
-.sn-submenu--fps-more {
-  width: 176px;
-}
-
 .sn-submenu--nested {
   z-index: 8120;
 }
@@ -1675,4 +1671,108 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   font-size: var(--size-caption);
   line-height: 1.45;
   word-break: break-word;
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * 网络信号图标按钮 & 4 段式网络/媒体详情浮层
+ * ──────────────────────────────────────────────────────────────── */
+.sn-net-btn {
+  width: 28px;
+  height: 28px;
+}
+
+.sn-signal-ico {
+  display: block;
+}
+
+.sn-signal-bar {
+  fill: var(--text-disabled);
+  transition: fill var(--dur-fast) var(--ease-out);
+}
+
+.is-good .sn-signal-bar--1,
+.is-good .sn-signal-bar--2,
+.is-good .sn-signal-bar--3 {
+  fill: var(--online);
+}
+
+.is-warn .sn-signal-bar--1,
+.is-warn .sn-signal-bar--2 {
+  fill: var(--warning);
+}
+
+.is-poor .sn-signal-bar--1 {
+  fill: var(--danger);
+}
+
+.is-offline .sn-signal-bar {
+  fill: var(--text-disabled);
+}
+
+.sn-net-popover {
+  width: 272px;
+  padding: 14px 16px;
+}
+
+.sn-net-pop__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sn-net-pop__signal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.sn-net-pop__title {
+  color: var(--text-primary);
+  font-size: var(--size-body);
+  font-weight: var(--font-weight-semibold);
+  line-height: 20px;
+}
+
+.sn-net-pop__rtt {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sn-net-pop__divider {
+  margin: 10px 0;
+}
+
+.sn-net-pop__group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sn-net-pop__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 20px;
+}
+
+.sn-net-pop__label {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--size-caption);
+  line-height: 18px;
+}
+
+.sn-net-pop__val {
+  color: var(--text-primary);
+  font-size: var(--size-caption);
+  line-height: 18px;
+  text-align: right;
+  word-break: break-all;
+}
+
+.sn-net-pop__val--mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }

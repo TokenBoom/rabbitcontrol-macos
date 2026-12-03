@@ -90,8 +90,7 @@ pub(super) const K_VT_PROPERTY_NOT_SUPPORTED_ERR: OSStatus = -12900;
 /// `'420v'`（NV12 video range）—— 与 SCK 采集侧约定一致的输入格式（M5）。
 pub(crate) const PIXEL_FORMAT_420V: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
-/// `kCMTimeInvalid`：flags 为空（不含 Valid）即非数值时间。
-/// `VTCompressionSessionCompleteFrames` 对非数值时间会冲刷**全部**在途帧。
+/// `kCMTimeInvalid`：flags 为空（不含 Valid）即非数值时间（用于 `duration` / `decodeTimeStamp`）。
 pub(super) const CMTIME_INVALID: CMTime = CMTime {
     epoch: 0,
     value: 0,
@@ -191,10 +190,6 @@ extern "C" {
         frame_properties: *const c_void,
         source_frame_refcon: *mut c_void,
         info_flags_out: *mut u32,
-    ) -> OSStatus;
-    pub(super) fn VTCompressionSessionCompleteFrames(
-        session: *mut c_void,
-        complete_until_presentation_time_stamp: CMTime,
     ) -> OSStatus;
     pub(super) fn VTCompressionSessionPrepareToEncodeFrames(session: *mut c_void) -> OSStatus;
     pub(super) fn VTCompressionSessionInvalidate(session: *mut c_void);

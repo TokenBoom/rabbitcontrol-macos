@@ -311,10 +311,25 @@ fn main() {
                 }
             }
             ServiceRequest::QuitAll => {
-                let _ = config_paths::write_private_file(
-                    &config_paths::manual_stop_path(),
-                    b"manual-stop\n",
-                );
+                let stop_path = config_paths::manual_stop_path();
+                if !stop_path.exists() {
+                    if let Err(err) = config_paths::write_private_file(&stop_path, b"manual-stop\n")
+                    {
+                        eprintln!("[rc-daemon] 写入 manual-stop 失败: {err}");
+                    } else {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = config_paths::file_mode_for(&stop_path);
+                            if let Err(err) = std::fs::set_permissions(
+                                &stop_path,
+                                std::fs::Permissions::from_mode(mode),
+                            ) {
+                                eprintln!("[rc-daemon] 设置 manual-stop 权限失败: {err}");
+                            }
+                        }
+                    }
+                }
                 rt_ipc.stop_flag.store(true, Ordering::Release);
                 ServiceResponse::Ok
             }

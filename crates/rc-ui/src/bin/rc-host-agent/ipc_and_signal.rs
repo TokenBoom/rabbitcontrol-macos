@@ -481,13 +481,28 @@ pub(crate) fn perform_quit_all(
     stop_flag: &Arc<AtomicBool>,
     secret: &str,
 ) {
-    let _ = config_paths::write_private_file(&config_paths::manual_stop_path(), b"manual-stop\n");
+    if let Err(err) =
+        config_paths::write_private_file(&config_paths::manual_stop_path(), b"manual-stop\n")
+    {
+        eprintln!("[rc-host-agent] 写入 manual-stop 失败: {err}");
+    }
     let _ = IpcClient::call_with_secret(
         &config_paths::daemon_socket_path(),
         secret,
         ServiceRequest::QuitAll,
         Duration::from_millis(800),
     );
+    let gui_sock = config_paths::gui_socket_path();
+    if gui_sock.exists() {
+        if let Err(err) = IpcClient::call_with_secret(
+            &gui_sock,
+            secret,
+            ServiceRequest::QuitAll,
+            Duration::from_millis(800),
+        ) {
+            eprintln!("[rc-host-agent] 通知前台 GUI 退出失败（忽略）: {err}");
+        }
+    }
     stop_flag.store(true, Ordering::Release);
     let retired = agent
         .lock()
@@ -590,9 +605,13 @@ pub(crate) fn handle_ipc_request(
         ServiceRequest::DisconnectControllers { session_id } => {
             let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref host) = guard.host {
-                let _ = host.disconnect_controller(session_id);
+                let disconnected = host.disconnect_controller(session_id);
+                ServiceResponse::ControllersDisconnected { disconnected }
+            } else {
+                ServiceResponse::Error {
+                    message: "被控端服务未启动".to_string(),
+                }
             }
-            ServiceResponse::Ok
         }
         ServiceRequest::RefreshAuthAndCerts => {
             // 磁盘与认证恢复在无锁上下文完成，避免阻塞 AppKit 主循环或 GetSnapshot IPC。

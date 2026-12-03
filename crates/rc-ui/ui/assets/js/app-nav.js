@@ -71,8 +71,29 @@
     titlebarContext.appendChild(title);
   }
 
-  /* ── 标题栏图标（§5.1：copy 多窗占位 / bell / account / menu）──── */
+  /* ── 标题栏图标（§5.1：本机更新图标 / copy 多窗占位 / bell / account / menu）──── */
   function wireTitlebar(ctx) {
+    var btnLocalAppUpdate = ns.$("#btnLocalAppUpdate");
+    if (btnLocalAppUpdate) {
+      btnLocalAppUpdate.addEventListener("click", function () {
+        ns.closeHistory(ctx);
+        if (ctx.Overlay && typeof ctx.Overlay.openUpdateDialog === "function") {
+          ctx.Overlay.openUpdateDialog();
+        }
+      });
+    }
+    if (ctx.IS_TAURI && typeof ctx.Bridge.getAppInfo === "function" && !ctx.runtime.localAppVersion) {
+      ctx.Bridge.getAppInfo()
+        .then(function (info) {
+          if (info && info.version) {
+            ctx.runtime.localAppVersion = String(info.version);
+            if (typeof ns.updateLocalAppUpdateButton === "function") {
+              ns.updateLocalAppUpdateButton(ctx);
+            }
+          }
+        })
+        .catch(function () {});
+    }
     var btnCopyWindow = ns.$("#btnCopyWindow");
     if (btnCopyWindow) {
       btnCopyWindow.addEventListener("click", function () {
@@ -129,6 +150,18 @@
           .catch(function (err) {
             ns.toast(ctx, "退出登录失败：" + err);
           });
+      };
+      ctx.Overlay.onUpdateCheckResult = function (res) {
+        if (!res) return;
+        if (res.currentVersion) {
+          ctx.runtime.localAppVersion = String(res.currentVersion);
+        }
+        if (res.release && res.release.version) {
+          ctx.runtime.latestRelease = res.release;
+        }
+        if (typeof ns.updateLocalAppUpdateButton === "function") {
+          ns.updateLocalAppUpdateButton(ctx);
+        }
       };
       ctx.Overlay.toastHost = document.body;
     }

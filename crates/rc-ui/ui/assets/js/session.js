@@ -4,13 +4,14 @@
  *   1. session-state.js          —— 共享状态、DOM 缓存、常量、时钟注入、Toast 与格式化工具
  *   2. session-hud.js            —— HUD 性能渲染、舞台覆盖层、连接模式切换与重连/接管面板
  *   3. session-menus.js          —— 浮层定位与开合、S3 控制中心/子菜单、工具窗口、全屏与退窗
- *   4. session-quality.js        —— 码率/帧率/视频编码器菜单与高刷甜点评估
- *   5. session-resolution.js     —— 分辨率预设/二级「更多」收起、多屏与虚拟屏管理
- *   6. session-security.js       —— S2 安全状态气泡、防窥隐私幕布、声音、锁屏与 mTLS
- *   7. session-remote-update.js  —— 远程升级被控端确认弹窗、进度条与 Markdown 说明
- *   8. session-input.js          —— 外设、系统快捷键弹窗、键鼠/滚轮热路径合并转发与 Stage Rect
- *   9. session-lifecycle.js      —— 会话生命周期状态机、Prefs 恢复与 session://update 分发
- *  10. session.js                —— 本入口编排器与 window.RCSession 时钟注入点
+ *   4. session-net-popover.js    —— 顶部网络信号图标与 4 段式网络/媒体详情浮层
+ *   5. session-quality.js        —— 码率/帧率/视频编码器菜单与高刷甜点评估
+ *   6. session-resolution.js     —— 分辨率预设/二级「更多」收起、多屏与虚拟屏管理
+ *   7. session-security.js       —— S2 安全状态气泡、防窥隐私幕布、声音、锁屏与 mTLS
+ *   8. session-remote-update.js  —— 远程升级被控端确认弹窗、进度条与 Markdown 说明
+ *   9. session-input.js          —— 外设、系统快捷键弹窗、键鼠/滚轮热路径合并转发与 Stage Rect
+ *  10. session-lifecycle.js      —— 会话生命周期状态机、Prefs 恢复与 session://update 分发
+ *  11. session.js                —— 本入口编排器与 window.RCSession 时钟注入点
  */
 (() => {
   'use strict';
@@ -38,6 +39,9 @@
 
     ns.initHud(ctx);
     ns.initMenus(ctx);
+    if (typeof ns.initNetPopover === 'function') {
+      ns.initNetPopover(ctx);
+    }
     ns.initQuality(ctx);
     ns.initResolution(ctx);
     ns.initSecurity(ctx);

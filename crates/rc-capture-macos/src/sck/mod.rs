@@ -606,6 +606,10 @@ impl CaptureBackend for SckBackend {
     fn diag_counters(&self) -> Option<Arc<rc_capture::CaptureDiagCounters>> {
         Some(Arc::clone(&self.diag_counters))
     }
+
+    fn backend_name(&self) -> &'static str {
+        "SCK"
+    }
 }
 
 impl SckBackend {

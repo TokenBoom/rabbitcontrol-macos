@@ -18,7 +18,7 @@ use crate::state::AppState;
 
 use super::auth::{clear_controlled_panel_ui, post_auth_ready, stop_auth_maintainer};
 use super::host::{shutdown_host_and_lan, stop_host_service};
-use super::server_prefs::stop_signal_client_for_logout;
+use super::server_prefs::stop_signal_client_for_mode_switch;
 
 /// 向后台 `rc-host-agent` 发送单次 IPC 请求。
 pub(crate) fn call_agent_ipc(
@@ -335,6 +335,124 @@ pub(crate) fn quit_app_completely_inner(app: &AppHandle) {
         });
 }
 
+/// 收到后台菜单栏「整体退出」通知（经 `gui.sock` 或代理看门狗兜底）后干净退出前台 `rc-ui`：
+/// - 绝不在持有任何锁期间调用 `exit(0)`；
+/// - 异步在独立线程先留出极短窗口确保 IPC `Ok` 响应写回对端，再停 `gui.sock`、清理本地资源并在主线程退出。
+pub(crate) fn quit_frontend_for_background_quit_all(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.quitting.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    st.mark_quitting();
+    let app_worker = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("rc-gui-quit-all".to_string())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let st_worker = app_worker.state::<AppState>();
+            stop_gui_ipc(&st_worker);
+            shutdown_host_and_lan(&app_worker);
+            let app_ui = app_worker.clone();
+            let _ = app_worker.run_on_main_thread(move || {
+                metal_attach::remove_status_bar();
+                app_ui.exit(0);
+            });
+        });
+}
+
+/// 在后台服务唤醒后，按最新运行态平滑切换前台至代理模式（持 `service_transition_lock` 串行化）。
+fn sync_proxy_mode_after_wake(app: &AppHandle) -> ServiceStatusReport {
+    let st = app.state::<AppState>();
+    let _transition_guard = st
+        .service_transition_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if st.is_quitting() {
+        return service_manager::query_service_status();
+    }
+    let mut report = service_manager::query_service_status();
+    if report.installed && !report.manual_stopped && !report.proxy_active {
+        for _ in 0..10 {
+            if st.is_quitting() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            report = service_manager::query_service_status();
+            if report.proxy_active {
+                break;
+            }
+        }
+    }
+    if report.proxy_active && !st.is_service_proxy() && !st.is_quitting() {
+        stop_auth_maintainer(&st);
+        let _ = stop_host_service(&st, true);
+        clear_controlled_panel_ui(app);
+        let _ = stop_signal_client_for_mode_switch(&st);
+        st.keep_awake.stop();
+
+        st.set_service_proxy(true);
+        st.rebind_storage_to_active_paths();
+        rebind_gui_ipc(app);
+        let _ = app.run_on_main_thread(move || {
+            metal_attach::remove_status_bar();
+        });
+        notify_background_services_reload_sync(&st, true);
+        let _ = app.emit("gate://status", &st.gate_status_snapshot());
+    }
+    report
+}
+
+/// 在 `RunEvent::Reopen` 或 `OpenMainGui` 触发时，若已安装系统服务且处于整体退出暂停态或尚未进入代理态，
+/// 在独立后台线程非阻塞唤醒后台服务（由 `service_manager::try_wake_services_on_launch` 原子防重入，绝不阻塞主线程/IPC 线程）。
+pub(crate) fn trigger_background_service_wake_if_needed(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.is_quitting() || !config_paths::is_service_managed() {
+        return;
+    }
+    let manual_stopped = config_paths::manual_stop_path().exists();
+    if !manual_stopped && st.is_service_proxy() {
+        return;
+    }
+    let app_wake = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("rc-wake-services".to_string())
+        .spawn(move || {
+            if !service_manager::try_wake_services_on_launch() {
+                return;
+            }
+            let report = sync_proxy_mode_after_wake(&app_wake);
+            let _ = app_wake.emit("service://status", &report);
+        });
+}
+
+/// IPC 命令：手动唤醒已安装的 macOS 系统级后台服务（清除 `manual-stop` 并拉起后台进程，无需重装或管理员密码）。
+#[tauri::command]
+pub async fn wake_system_services(app: AppHandle) -> Result<ServiceStatusReport, String> {
+    app.state::<AppState>().require_unlocked()?;
+    let app_for_blocking = app.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_blocking.state::<AppState>();
+        if st.is_quitting() {
+            return Err("应用正在退出，无法启动后台服务".to_string());
+        }
+        service_manager::wake_services_on_launch();
+        let report = sync_proxy_mode_after_wake(&app_for_blocking);
+        if !report.installed {
+            return Err("尚未安装系统级后台服务，请先点击「安装系统后台服务」".to_string());
+        }
+        if !report.proxy_active {
+            return Err(
+                "已尝试唤醒后台服务但进程仍未响应，请稍候重试或点击「重新安装服务」".to_string(),
+            );
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("启动系统后台服务任务异常：{e}"))??;
+    let _ = app.emit("service://status", &report);
+    Ok(report)
+}
+
 /// IPC 命令：一键安装并启动 macOS 系统级后台服务（LaunchDaemon + 双会话 LaunchAgent）。
 #[tauri::command]
 pub async fn install_system_service(app: AppHandle) -> Result<ServiceStatusReport, String> {
@@ -350,7 +468,7 @@ pub async fn install_system_service(app: AppHandle) -> Result<ServiceStatusRepor
         stop_auth_maintainer(&st);
         let _ = stop_host_service(&st, true);
         clear_controlled_panel_ui(&app_for_blocking);
-        let _ = stop_signal_client_for_logout(&st);
+        let _ = stop_signal_client_for_mode_switch(&st);
 
         let install_res = service_manager::install_system_service();
         match install_res {
@@ -368,6 +486,7 @@ pub async fn install_system_service(app: AppHandle) -> Result<ServiceStatusRepor
                 let use_proxy = report.proxy_active || (report.installed && !report.manual_stopped);
                 st.set_service_proxy(use_proxy);
                 if use_proxy {
+                    st.keep_awake.stop();
                     st.rebind_storage_to_active_paths();
                     rebind_gui_ipc(&app_for_blocking);
                     let _ = app_for_blocking.run_on_main_thread(move || {
@@ -392,6 +511,7 @@ pub async fn install_system_service(app: AppHandle) -> Result<ServiceStatusRepor
                     current.proxy_active || (current.installed && !current.manual_stopped);
                 st.set_service_proxy(keep_proxy);
                 if keep_proxy {
+                    st.keep_awake.stop();
                     st.rebind_storage_to_active_paths();
                     rebind_gui_ipc(&app_for_blocking);
                     let _ = app_for_blocking.run_on_main_thread(move || {
@@ -644,12 +764,14 @@ pub(crate) trait GuiIpcActions {
     fn on_open_main(&mut self);
     fn on_restart_busy(&mut self);
     fn on_restart_idle(&mut self, relaunch: bool);
+    fn on_quit_all(&mut self);
 }
 
-/// 处理 `gui.sock` 收到的本地单实例唤醒与升级重启请求（统一唯一实现，供 `rebind_gui_ipc` 与单测共用）。
+/// 处理 `gui.sock` 收到的本地单实例唤醒、整体退出与升级重启请求（统一唯一实现，供 `rebind_gui_ipc` 与单测共用）。
 ///
 /// - `Ping`：直接返回启动期缓存的 `binary_sha256` 与 `app_version`（不触及主线程事件循环）；
-/// - `OpenMainGui`：`is_quitting == true` 时拒绝，否则异步前置主窗口（不阻塞等待主线程事件循环）；
+/// - `OpenMainGui`：`is_quitting == true` 时拒绝，否则异步前置主窗口并按需非阻塞唤醒暂停态后台服务；
+/// - `QuitAll`（后台菜单栏发起「整体退出」）：先返回 `ServiceResponse::Ok` 避免阻塞后台退出，并异步触发前台干净退出；
 /// - `RestartForUpgrade`（后台无头升级通知）：仅在 `!is_quitting` 时按需查询 `is_busy` 与 `is_main_visible`；
 ///   忙碌时发送 `"app://update-restart-required"` 并返回 `active_session_busy`，空闲时按主窗可见性决定是否自拉起后退出；
 /// - `ExitForUpgradeTakeover`（新实例启动接管）：仅在 `!is_quitting` 时按需查询 `is_busy`；
@@ -673,6 +795,13 @@ pub(crate) fn dispatch_gui_ipc_request<A: GuiIpcActions>(
                 };
             }
             actions.on_open_main();
+            ServiceResponse::Ok
+        }
+        ServiceRequest::QuitAll => {
+            if ctx.is_quitting {
+                return ServiceResponse::Ok;
+            }
+            actions.on_quit_all();
             ServiceResponse::Ok
         }
         ServiceRequest::ShowControlledPanel => {
@@ -713,7 +842,7 @@ pub(crate) fn dispatch_gui_ipc_request<A: GuiIpcActions>(
         }
         _ => ServiceResponse::Error {
             message:
-                "gui.sock 仅支持 Ping、OpenMainGui、ShowControlledPanel、RestartForUpgrade 与 ExitForUpgradeTakeover"
+                "gui.sock 仅支持 Ping、OpenMainGui、QuitAll、ShowControlledPanel、RestartForUpgrade 与 ExitForUpgradeTakeover"
                     .to_string(),
         },
     }
@@ -734,6 +863,7 @@ impl GuiIpcActions for TauriGuiIpcActions<'_> {
     }
 
     fn on_open_main(&mut self) {
+        trigger_background_service_wake_if_needed(self.app);
         let app_ui = self.app.clone();
         let _ = self.app.run_on_main_thread(move || {
             show_and_focus_main_window(&app_ui);
@@ -752,6 +882,10 @@ impl GuiIpcActions for TauriGuiIpcActions<'_> {
 
     fn on_restart_idle(&mut self, relaunch: bool) {
         restart_gui_for_upgrade_inner(self.app, relaunch);
+    }
+
+    fn on_quit_all(&mut self) {
+        quit_frontend_for_background_quit_all(self.app);
     }
 }
 

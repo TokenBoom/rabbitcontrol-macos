@@ -307,6 +307,8 @@ pub struct ActiveSession<H = SessionHandle> {
     pub terminal_auto_unlock_in_flight: bool,
     /// 单调递增终端解锁操作代际号：防止自动解锁异步读钥匙串间隙被手动提交或状态切换竞争复用。
     pub terminal_unlock_seq: u64,
+    /// 最近一次协商成功状态（含 `local_ip`/`remote_ip`/`backend`/`mtls_active`，供 S1 晚挂载重放）。
+    pub last_negotiated: Option<SessionUpdate>,
     /// 最近一次被控端显示器/编码能力配置（M1：供 S1 晚挂载重放，防快速局域网连接丢 HiDPI/HEVC/AV1 能力）。
     pub last_display_config: Option<SessionUpdate>,
     /// 最近一次被控端隐私遮罩状态（供 S1 晚挂载重放）。
@@ -344,6 +346,7 @@ impl<H> ActiveSession<H> {
             pending_terminal_remember: None,
             terminal_auto_unlock_in_flight: false,
             terminal_unlock_seq: 0,
+            last_negotiated: None,
             last_display_config: None,
             last_privacy_state: None,
             last_host_mute_state: None,
@@ -749,6 +752,8 @@ pub fn current_session_snapshot<H>(
 pub struct CachedSessionAuxUpdates {
     /// 最近一次屏幕锁定/挂起状态（仅当为锁定或挂起时有值）。
     pub screen_state: Option<(bool, bool)>,
+    /// 最近一次协商成功状态（含 `local_ip`/`remote_ip`/`backend`）。
+    pub negotiated: Option<SessionUpdate>,
     /// 最近一次被控端显示器/编码能力配置。
     pub display_config: Option<SessionUpdate>,
     /// 最近一次被控端隐私遮罩状态。
@@ -787,6 +792,7 @@ pub fn current_session_snapshot_and_aux<H>(
         screen_state: active
             .host_screen_state
             .filter(|(locked, suspended)| *locked || *suspended),
+        negotiated: active.last_negotiated.clone(),
         display_config: active.last_display_config.clone(),
         privacy_state: active.last_privacy_state.clone(),
         host_mute_state: active.last_host_mute_state.clone(),

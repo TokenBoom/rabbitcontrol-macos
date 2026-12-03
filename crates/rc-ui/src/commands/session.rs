@@ -792,6 +792,7 @@ pub async fn open_session(
             cfg.audio_enabled
         },
         still_refinement_enabled: prefs_snap.still_refinement_enabled,
+        codec_selection_pref: prefs_snap.codec_selection_pref.sanitize_user_pref(),
         relay_grant,
         force_relay,
         connection_mode,

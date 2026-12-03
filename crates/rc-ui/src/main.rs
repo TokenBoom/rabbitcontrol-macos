@@ -96,8 +96,12 @@ fn main() {
                     }
                     thread::sleep(Duration::from_millis(150));
                 }
-                let manual_stopped = config_paths::manual_stop_path().exists();
-                detected_proxy = proxy_ok || !manual_stopped;
+                if !proxy_ok {
+                    eprintln!(
+                        "[rc-ui] 检测到已安装系统后台服务，但唤醒后 agent.sock 仍未就绪，暂回退独立托管模式（可在设置页一键启动后台服务）"
+                    );
+                }
+                detected_proxy = proxy_ok;
             } else if matches!(
                 IpcClient::call(
                     &config_paths::agent_socket_path(),
@@ -442,6 +446,9 @@ fn main() {
             commands::session::open_session,
             commands::session_modes::set_session_relay_mode,
             commands::session_modes::set_session_connection_mode,
+            commands::session_modes::set_session_codec_pref,
+            commands::session_modes::save_codec_selection_pref,
+            commands::session_modes::save_connection_mode,
             commands::session_modes::set_session_watch_only,
             commands::session_modes::set_session_mtls_mode,
             commands::network_reconnect::get_upnp_status,
@@ -488,6 +495,7 @@ fn main() {
             commands::service_lifecycle::get_service_status,
             commands::service_lifecycle::install_system_service,
             commands::service_lifecycle::uninstall_system_service,
+            commands::service_lifecycle::wake_system_services,
             commands::service_lifecycle::consume_tray_perm_check,
             commands::service_lifecycle::quit_app_completely,
             commands::service_lifecycle::restart_app_for_update,
@@ -575,6 +583,7 @@ fn main() {
             has_visible_windows,
             ..
         } => {
+            commands::trigger_background_service_wake_if_needed(app_handle);
             let st = app_handle.state::<AppState>();
             let main_win = app_handle.get_webview_window("main");
             let ctx = ReopenContext {

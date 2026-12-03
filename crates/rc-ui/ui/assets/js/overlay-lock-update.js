@@ -488,6 +488,10 @@
       var rel = res.release || {};
       var asset = res.selectedAsset || null;
 
+      if (window.RCOverlay && typeof window.RCOverlay.onUpdateCheckResult === "function") {
+        window.RCOverlay.onUpdateCheckResult(res);
+      }
+
       if (!hasUpd) {
         titleEl.textContent = "当前已是最新版本";
         badgeEl.hidden = false;

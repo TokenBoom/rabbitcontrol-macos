@@ -252,6 +252,20 @@
         <div class="titlebar__context" id="titlebarContext" data-tauri-drag-region></div>
 
         <div class="titlebar__actions" data-tauri-drag-region>
+          <button
+            type="button"
+            class="titlebar__local-update-btn"
+            id="btnLocalAppUpdate"
+            aria-label="发现新版本，点击升级本机程序"
+            title="发现新版本，点击升级本机程序"
+            hidden
+          >
+            <svg class="titlebar__local-update-icon" width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false">
+              <circle cx="10" cy="10" r="8.25" stroke="currentColor" stroke-width="1.65" />
+              <path d="M10 13.75V6.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+              <path d="M6.85 9.45L10 6.25L13.15 9.45" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
           <div class="titlebar__actions-inner" data-tauri-drag-region>
             <button type="button" class="rc-btn rc-btn--ghost" id="btnCopyWindow" aria-label="复制窗口">
               <svg class="ic ic--16" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg>

@@ -121,6 +121,7 @@
               <div class="rc-setting-row__detail" id="service-status-detail" hidden></div>
             </div>
             <div class="rc-setting-row__control">
+              <button type="button" class="rc-btn rc-btn--primary" id="btn-service-wake" hidden>启动后台服务</button>
               <button type="button" class="rc-btn rc-btn--primary" id="btn-service-install">安装系统后台服务</button>
               <button type="button" class="rc-btn rc-btn--secondary" id="btn-service-uninstall" hidden>卸载后台服务</button>
             </div>
@@ -146,6 +147,20 @@
 
         <!-- G2 画质增强 -->
         <section class="rc-group" aria-label="画质增强">
+          <div class="rc-setting-row">
+            <div class="rc-setting-row__main">
+              <div class="rc-setting-row__title" id="row-codec-pref">默认画质模式</div>
+              <div class="rc-setting-row__desc" id="desc-codec-pref">按网络与刷新率自动平衡画质与延迟</div>
+            </div>
+            <div class="rc-setting-row__control">
+              <div class="rc-seg" id="opt-codec-pref-seg" role="radiogroup" aria-labelledby="row-codec-pref">
+                <button type="button" class="rc-seg__btn is-active" role="radio" aria-checked="true" data-codec-pref="auto">自动均衡</button>
+                <button type="button" class="rc-seg__btn" role="radio" aria-checked="false" data-codec-pref="office_clear">办公清晰</button>
+                <button type="button" class="rc-seg__btn" role="radio" aria-checked="false" data-codec-pref="ultra_low_latency">游戏模式</button>
+              </div>
+            </div>
+          </div>
+
           <div class="rc-setting-row">
             <div class="rc-setting-row__main">
               <div class="rc-setting-row__title" id="row-still-refinement">静止画面无损文字锐化</div>
@@ -316,6 +331,23 @@
           </div>
         </section>
 
+        <!-- G1.2 默认连接模式 -->
+        <section class="rc-group" aria-label="默认连接模式">
+          <div class="rc-setting-row">
+            <div class="rc-setting-row__main">
+              <div class="rc-setting-row__title" id="row-default-conn-mode">默认连接模式</div>
+              <div class="rc-setting-row__desc" id="desc-default-conn-mode">新建远控连接时默认采用的链路策略</div>
+            </div>
+            <div class="rc-setting-row__control">
+              <div class="rc-seg" id="opt-conn-mode-seg" role="radiogroup" aria-labelledby="row-default-conn-mode">
+                <button type="button" class="rc-seg__btn is-active" role="radio" aria-checked="true" data-conn-mode="auto">自动</button>
+                <button type="button" class="rc-seg__btn" role="radio" aria-checked="false" data-conn-mode="p2p_only">仅 P2P</button>
+                <button type="button" class="rc-seg__btn" role="radio" aria-checked="false" data-conn-mode="tcp_relay">TCP 中继</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- G1.5 UPnP / NAT-PMP 端口映射 -->
         <section class="rc-group" aria-label="UPnP / NAT-PMP 端口映射">
           <div class="rc-setting-row">
@@ -476,10 +508,16 @@
         if (RCO && typeof RCO.toast === "function") RCO.toast(text);
       }
 
-      /* tabs 图标（Lucide 内联，size 16） */
+      /* tabs 图标（Lucide 内联，size 16，纯 DOM 导入避免 insertAdjacentHTML） */
       Array.prototype.forEach.call(document.querySelectorAll(".rc-tab[data-icon]"), function (tab) {
-        if (!RCO) return;
-        tab.insertAdjacentHTML("afterbegin", RCO.icon(tab.getAttribute("data-icon"), 16));
+        if (!RCO || typeof RCO.icon !== "function" || typeof DOMParser !== "function") return;
+        var svgMarkup = RCO.icon(tab.getAttribute("data-icon"), 16);
+        if (!svgMarkup) return;
+        var doc = new DOMParser().parseFromString(svgMarkup, "image/svg+xml");
+        var svgEl = doc && doc.documentElement;
+        if (svgEl && svgEl.tagName && svgEl.tagName.toLowerCase() === "svg") {
+          tab.insertBefore(document.importNode(svgEl, true), tab.firstChild);
+        }
       });
 
       /* ── Tab 切换（§7：常规 / 安全 / 网络有内容，键盘为空态）──── */
@@ -771,16 +809,97 @@
         applyDebugLogPathText("~/.config/rabbitcontrol/logs");
       }
 
-      if (IS_TAURI && optStillRefinement && typeof Bridge.getAppPrefs === "function") {
+      var optCodecPrefSeg = document.getElementById("opt-codec-pref-seg");
+      var descCodecPref = document.getElementById("desc-codec-pref");
+      var optConnModeSeg = document.getElementById("opt-conn-mode-seg");
+      var loadedCodecPref = "auto";
+      var savingCodecPref = false;
+      var loadedConnMode = "auto";
+      var savingConnMode = false;
+
+      var CODEC_PREF_LABELS = {
+        auto: "自动均衡",
+        office_clear: "办公清晰",
+        ultra_low_latency: "游戏模式"
+      };
+      var CODEC_PREF_DESCS = {
+        auto: "按网络与刷新率自动平衡画质与延迟",
+        office_clear: "优先文字清晰度，推荐开启静止画面无损锐化",
+        ultra_low_latency: "优先最低硬件延迟与满帧跟手，已自动暂停静止画面无损锐化"
+      };
+      var CONN_MODE_LABELS = {
+        auto: "自动",
+        p2p_only: "仅 P2P",
+        tcp_relay: "TCP 中继"
+      };
+
+      function normalizeCodecPref(raw) {
+        var s = String(raw || "").trim().toLowerCase();
+        if (s === "office_clear" || s === "office-clear") return "office_clear";
+        if (s === "ultra_low_latency" || s === "ultra-low-latency") return "ultra_low_latency";
+        return "auto";
+      }
+
+      function normalizeConnMode(raw) {
+        var s = String(raw || "").trim().toLowerCase();
+        if (s === "p2p_only" || s === "p2p-only" || s === "p2p") return "p2p_only";
+        if (s === "tcp_relay" || s === "tcp-relay" || s === "relay") return "tcp_relay";
+        return "auto";
+      }
+
+      function setSegBusy(segEl, busy) {
+        if (!segEl) return;
+        Array.prototype.forEach.call(segEl.querySelectorAll("button"), function (btn) {
+          btn.disabled = Boolean(busy);
+        });
+      }
+
+      function syncCodecPrefSegUi(pref) {
+        var mode = normalizeCodecPref(pref);
+        loadedCodecPref = mode;
+        if (optCodecPrefSeg) {
+          Array.prototype.forEach.call(
+            optCodecPrefSeg.querySelectorAll("[data-codec-pref]"),
+            function (btn) {
+              var active = btn.getAttribute("data-codec-pref") === mode;
+              btn.classList.toggle("is-active", active);
+              btn.setAttribute("aria-checked", active ? "true" : "false");
+            }
+          );
+        }
+        if (descCodecPref) {
+          descCodecPref.textContent = CODEC_PREF_DESCS[mode] || CODEC_PREF_DESCS.auto;
+        }
+      }
+
+      function syncConnModeSegUi(mode) {
+        var norm = normalizeConnMode(mode);
+        loadedConnMode = norm;
+        if (optConnModeSeg) {
+          Array.prototype.forEach.call(
+            optConnModeSeg.querySelectorAll("[data-conn-mode]"),
+            function (btn) {
+              var active = btn.getAttribute("data-conn-mode") === norm;
+              btn.classList.toggle("is-active", active);
+              btn.setAttribute("aria-checked", active ? "true" : "false");
+            }
+          );
+        }
+      }
+
+      if (IS_TAURI && typeof Bridge.getAppPrefs === "function") {
         Bridge.getAppPrefs()
           .then(function (ap) {
-            if (ap && typeof ap.stillRefinementEnabled === "boolean") {
+            if (!ap || typeof ap !== "object") return;
+            if (optStillRefinement && typeof ap.stillRefinementEnabled === "boolean") {
               loadedStillRefinementEnabled = ap.stillRefinementEnabled;
               optStillRefinement.checked = ap.stillRefinementEnabled;
             }
+            syncCodecPrefSegUi(ap.codecSelectionPref || "auto");
+            syncConnModeSegUi(ap.connectionMode || "auto");
           })
           .catch(function () {});
-        if (typeof Bridge.onStillRefinementPref === "function") {
+        if (optStillRefinement && typeof Bridge.onStillRefinementPref === "function") {
           Bridge.onStillRefinementPref(function (enabled) {
             if (typeof enabled === "boolean") {
               loadedStillRefinementEnabled = enabled;
@@ -788,29 +907,101 @@
             }
           });
         }
-        optStillRefinement.addEventListener("change", function () {
-          if (typeof Bridge.saveStreamPrefs !== "function") return;
-          var prev = loadedStillRefinementEnabled;
-          var desired = Boolean(optStillRefinement.checked);
-          optStillRefinement.disabled = true;
-          Bridge.saveStreamPrefs({ stillRefinementEnabled: desired })
-            .then(function (saved) {
-              var actual =
-                saved && typeof saved.stillRefinementEnabled === "boolean"
-                  ? saved.stillRefinementEnabled
-                  : desired;
-              loadedStillRefinementEnabled = actual;
-              optStillRefinement.checked = actual;
-              toast(actual ? "已开启静止画面无损文字锐化" : "已关闭静止画面无损文字锐化");
-            })
-            .catch(function (err) {
-              optStillRefinement.checked = prev;
-              toast("保存静止画面文字锐化设置失败：" + String(err));
-            })
-            .then(function () {
-              optStillRefinement.disabled = false;
+        if (optStillRefinement) {
+          optStillRefinement.addEventListener("change", function () {
+            if (typeof Bridge.saveStreamPrefs !== "function") return;
+            var prev = loadedStillRefinementEnabled;
+            var desired = Boolean(optStillRefinement.checked);
+            optStillRefinement.disabled = true;
+            Bridge.saveStreamPrefs({ stillRefinementEnabled: desired })
+              .then(function (saved) {
+                var actual =
+                  saved && typeof saved.stillRefinementEnabled === "boolean"
+                    ? saved.stillRefinementEnabled
+                    : desired;
+                loadedStillRefinementEnabled = actual;
+                optStillRefinement.checked = actual;
+                toast(actual ? "已开启静止画面无损文字锐化" : "已关闭静止画面无损文字锐化");
+              })
+              .catch(function (err) {
+                optStillRefinement.checked = prev;
+                toast("保存静止画面文字锐化设置失败：" + String(err));
+              })
+              .then(function () {
+                optStillRefinement.disabled = false;
+              });
+          });
+        }
+      }
+
+      if (optCodecPrefSeg) {
+        Array.prototype.forEach.call(
+          optCodecPrefSeg.querySelectorAll("[data-codec-pref]"),
+          function (btn) {
+            btn.addEventListener("click", function () {
+              if (savingCodecPref) return;
+              var desired = normalizeCodecPref(btn.getAttribute("data-codec-pref"));
+              if (desired === loadedCodecPref) return;
+              var prev = loadedCodecPref;
+              syncCodecPrefSegUi(desired);
+              if (!IS_TAURI || typeof Bridge.saveCodecSelectionPref !== "function") {
+                toast("已切换默认画质模式：" + (CODEC_PREF_LABELS[desired] || desired));
+                return;
+              }
+              savingCodecPref = true;
+              setSegBusy(optCodecPrefSeg, true);
+              Bridge.saveCodecSelectionPref(desired)
+                .then(function (saved) {
+                  var actual = normalizeCodecPref(saved || desired);
+                  syncCodecPrefSegUi(actual);
+                  toast("已保存默认画质模式：" + (CODEC_PREF_LABELS[actual] || actual));
+                })
+                .catch(function (err) {
+                  syncCodecPrefSegUi(prev);
+                  toast("保存默认画质模式失败：" + String(err));
+                })
+                .then(function () {
+                  savingCodecPref = false;
+                  setSegBusy(optCodecPrefSeg, false);
+                });
             });
-        });
+          }
+        );
+      }
+
+      if (optConnModeSeg) {
+        Array.prototype.forEach.call(
+          optConnModeSeg.querySelectorAll("[data-conn-mode]"),
+          function (btn) {
+            btn.addEventListener("click", function () {
+              if (savingConnMode) return;
+              var desired = normalizeConnMode(btn.getAttribute("data-conn-mode"));
+              if (desired === loadedConnMode) return;
+              var prev = loadedConnMode;
+              syncConnModeSegUi(desired);
+              if (!IS_TAURI || typeof Bridge.saveConnectionMode !== "function") {
+                toast("已切换默认连接模式：" + (CONN_MODE_LABELS[desired] || desired));
+                return;
+              }
+              savingConnMode = true;
+              setSegBusy(optConnModeSeg, true);
+              Bridge.saveConnectionMode(desired)
+                .then(function (saved) {
+                  var actual = normalizeConnMode(saved || desired);
+                  syncConnModeSegUi(actual);
+                  toast("已保存默认连接模式：" + (CONN_MODE_LABELS[actual] || actual));
+                })
+                .catch(function (err) {
+                  syncConnModeSegUi(prev);
+                  toast("保存默认连接模式失败：" + String(err));
+                })
+                .then(function () {
+                  savingConnMode = false;
+                  setSegBusy(optConnModeSeg, false);
+                });
+            });
+          }
+        );
       }
 
       if (btnChangeDownloadPath) {
@@ -874,13 +1065,21 @@
       var serviceText = document.getElementById("service-status-text");
       var serviceDetail = document.getElementById("service-status-detail");
       var serviceFvNote = document.getElementById("service-filevault-note");
+      var btnServiceWake = document.getElementById("btn-service-wake");
       var btnServiceInstall = document.getElementById("btn-service-install");
       var btnServiceUninstall = document.getElementById("btn-service-uninstall");
       var btnQuitAll = document.getElementById("btn-quit-all");
 
       function setServiceBusy(busy) {
+        if (btnServiceWake) btnServiceWake.disabled = busy;
         if (btnServiceInstall) btnServiceInstall.disabled = busy;
         if (btnServiceUninstall) btnServiceUninstall.disabled = busy;
+      }
+
+      function setInstallBtnVariant(primary) {
+        if (!btnServiceInstall) return;
+        btnServiceInstall.classList.toggle("rc-btn--primary", Boolean(primary));
+        btnServiceInstall.classList.toggle("rc-btn--secondary", !primary);
       }
 
       function applyServiceStatus(rep) {
@@ -895,6 +1094,8 @@
           serviceBadge.classList.add("rc-status-badge--disabled");
           serviceText.textContent = IS_TAURI ? "独立托管模式（未安装系统服务）" : "浏览器预览模式";
           serviceDetail.hidden = true;
+          if (btnServiceWake) btnServiceWake.hidden = true;
+          setInstallBtnVariant(true);
           return;
         }
         if (serviceFvNote) {
@@ -905,6 +1106,7 @@
           serviceText.textContent = "当前平台不支持系统服务安装";
           serviceDetail.textContent = rep.message || "";
           serviceDetail.hidden = !rep.message;
+          if (btnServiceWake) btnServiceWake.hidden = true;
           if (btnServiceInstall) btnServiceInstall.hidden = true;
           if (btnServiceUninstall) btnServiceUninstall.hidden = true;
           return;
@@ -917,33 +1119,47 @@
               ? "Aqua 桌面"
               : "后台";
           serviceText.textContent = "系统服务运行中（" + sessLabel + "）";
+          if (btnServiceWake) btnServiceWake.hidden = true;
           if (btnServiceInstall) {
             btnServiceInstall.hidden = false;
             btnServiceInstall.textContent = "重新安装服务";
+            setInstallBtnVariant(true);
           }
           if (btnServiceUninstall) btnServiceUninstall.hidden = false;
         } else if (rep.installed && rep.manualStopped) {
           serviceBadge.classList.add("rc-status-badge--disabled");
           serviceText.textContent = "已安装系统服务（当前已整体退出暂停）";
+          if (btnServiceWake) {
+            btnServiceWake.hidden = false;
+            btnServiceWake.textContent = "启动后台服务";
+          }
           if (btnServiceInstall) {
             btnServiceInstall.hidden = false;
-            btnServiceInstall.textContent = "重新启动/安装";
+            btnServiceInstall.textContent = "重新安装服务";
+            setInstallBtnVariant(false);
           }
           if (btnServiceUninstall) btnServiceUninstall.hidden = false;
         } else if (rep.installed) {
           serviceBadge.classList.add("rc-status-badge--error");
           serviceText.textContent = "已安装系统服务（后台进程未响应）";
+          if (btnServiceWake) {
+            btnServiceWake.hidden = false;
+            btnServiceWake.textContent = "启动后台服务";
+          }
           if (btnServiceInstall) {
             btnServiceInstall.hidden = false;
             btnServiceInstall.textContent = "修复并重载服务";
+            setInstallBtnVariant(false);
           }
           if (btnServiceUninstall) btnServiceUninstall.hidden = false;
         } else {
           serviceBadge.classList.add("rc-status-badge--disabled");
           serviceText.textContent = "未安装（当前为独立托管模式）";
+          if (btnServiceWake) btnServiceWake.hidden = true;
           if (btnServiceInstall) {
             btnServiceInstall.hidden = false;
             btnServiceInstall.textContent = "安装系统后台服务";
+            setInstallBtnVariant(true);
           }
           if (btnServiceUninstall) btnServiceUninstall.hidden = true;
         }
@@ -965,6 +1181,30 @@
         }
       } else {
         applyServiceStatus(null);
+      }
+
+      if (btnServiceWake) {
+        btnServiceWake.addEventListener("click", function () {
+          if (!IS_TAURI || typeof Bridge.wakeSystemServices !== "function") {
+            toast("请打包并在 macOS RabbitControl.app 中使用此功能");
+            return;
+          }
+          setServiceBusy(true);
+          Bridge.wakeSystemServices()
+            .then(function (rep) {
+              applyServiceStatus(rep);
+              toast("已启动系统级后台服务");
+            })
+            .catch(function (err) {
+              toast(String(err));
+              if (typeof Bridge.getServiceStatus === "function") {
+                Bridge.getServiceStatus().then(applyServiceStatus).catch(function () {});
+              }
+            })
+            .then(function () {
+              setServiceBusy(false);
+            });
+        });
       }
 
       if (btnServiceInstall) {

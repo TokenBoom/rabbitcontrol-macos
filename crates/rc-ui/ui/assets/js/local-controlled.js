@@ -17,11 +17,14 @@
     "use strict";
 
     var SVG_NS = "http://www.w3.org/2000/svg";
+    var DISCONNECT_FALLBACK_MS = 1500;
     var state = {
       initialized: false,
       authenticated: false,
       expanded: false,
       busyDisconnect: false,
+      disconnectSeq: 0,
+      disconnectFallbackTimer: null,
       controllers: [],
       timerRefs: [],
       timerId: null
@@ -33,6 +36,19 @@
 
     function isTauri() {
       return Boolean(getBridge().isTauri);
+    }
+
+    function showToast(msg) {
+      if (root.RCOverlay && typeof root.RCOverlay.toast === "function") {
+        root.RCOverlay.toast(String(msg || ""));
+      }
+    }
+
+    function clearDisconnectFallback() {
+      if (state.disconnectFallbackTimer && typeof root.clearTimeout === "function") {
+        root.clearTimeout(state.disconnectFallbackTimer);
+      }
+      state.disconnectFallbackTimer = null;
     }
 
     function pad2(num) {
@@ -222,7 +238,7 @@
       var discBtn = document.createElement("button");
       discBtn.type = "button";
       discBtn.className = "rc-btn rc-btn--secondary local-ctrl__disc";
-      discBtn.textContent = "断开远控";
+      discBtn.textContent = state.busyDisconnect ? "断开中…" : "断开远控";
       discBtn.disabled = state.busyDisconnect;
       discBtn.addEventListener("click", function () {
         triggerDisconnect(session.sessionId || null);
@@ -271,6 +287,7 @@
       }
       if (dom.disconnectAllBtn) {
         dom.disconnectAllBtn.disabled = state.busyDisconnect;
+        dom.disconnectAllBtn.textContent = state.busyDisconnect ? "断开中…" : "断开所有远控";
       }
       if (dom.expandBtn) {
         dom.expandBtn.setAttribute("aria-expanded", state.expanded ? "true" : "false");
@@ -306,6 +323,8 @@
     }
 
     function applyControllers(payload) {
+      clearDisconnectFallback();
+      state.disconnectSeq += 1;
       state.controllers = normalizeList(payload);
       state.busyDisconnect = false;
       if (state.controllers.length === 0) {
@@ -333,6 +352,8 @@
     }
 
     function clear() {
+      clearDisconnectFallback();
+      state.disconnectSeq += 1;
       state.authenticated = false;
       state.expanded = false;
       state.busyDisconnect = false;
@@ -355,13 +376,43 @@
         render();
         return Promise.resolve();
       }
+      clearDisconnectFallback();
+      state.disconnectSeq += 1;
+      var seq = state.disconnectSeq;
       state.busyDisconnect = true;
       render();
       return Bridge.disconnectActiveControllers(sessionId)
-        .catch(function () {})
-        .then(function () {
+        .then(function (disconnected) {
+          if (seq !== state.disconnectSeq || !state.authenticated) return;
+          if (disconnected === false) {
+            state.busyDisconnect = false;
+            return refresh();
+          }
+          if (typeof root.setTimeout === "function") {
+            state.disconnectFallbackTimer = root.setTimeout(function () {
+              state.disconnectFallbackTimer = null;
+              if (seq !== state.disconnectSeq) return;
+              state.busyDisconnect = false;
+              if (state.authenticated) {
+                refresh();
+              } else {
+                render();
+              }
+            }, DISCONNECT_FALLBACK_MS);
+          }
+        })
+        .catch(function (err) {
+          if (seq !== state.disconnectSeq) return;
+          clearDisconnectFallback();
           state.busyDisconnect = false;
-          return state.authenticated ? refresh() : undefined;
+          render();
+          var message =
+            err && typeof err === "object" && err.message
+              ? err.message
+              : typeof err === "string" && err.trim()
+                ? err.trim()
+                : "断开远控失败，请重试";
+          showToast(message);
         });
     }
 

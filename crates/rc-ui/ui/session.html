@@ -131,6 +131,16 @@
         </button>
       </div>
       <span class="sn-bar__sep" aria-hidden="true" data-tauri-drag-region></span>
+      <!-- 网络信号图标按钮：点击展开 4 段式网络/媒体详情浮层 -->
+      <button type="button" class="sn-bar__btn sn-net-btn is-offline" id="btn-net-signal"
+              aria-haspopup="dialog" aria-expanded="false" aria-controls="net-detail-popover"
+              aria-label="网络与媒体详情" title="网络与媒体详情">
+        <svg class="sn-ico sn-signal-ico" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <rect class="sn-signal-bar sn-signal-bar--1" x="2" y="10" width="2.6" height="4" rx="1" />
+          <rect class="sn-signal-bar sn-signal-bar--2" x="6.7" y="6.5" width="2.6" height="7.5" rx="1" />
+          <rect class="sn-signal-bar sn-signal-bar--3" x="11.4" y="3" width="2.6" height="11" rx="1" />
+        </svg>
+      </button>
       <!-- 计时器：FONT_MONO HH:MM:SS，注入时钟，从 00:00:00 起 -->
       <div class="sn-timer" role="timer" aria-live="off" data-tauri-drag-region>
         <svg class="sn-ico" width="16" height="16" aria-hidden="true"><use href="#i-timer" /></svg>
@@ -199,6 +209,7 @@
           <span>20 ms frm.</span>
           <span>0.0% loss</span>
           <span>2K</span>
+          <span hidden></span>
         </div>
       </div>
     </main>
@@ -206,6 +217,79 @@
     <!-- Toast：距窗口底缘 24 水平居中，1.8s，单条顶替（§4 / §3.6） -->
     <div class="sn-toast" id="session-toast" role="status" aria-live="polite"></div>
   </div>
+
+  <!-- ── 网络与媒体详情浮层（信号图标锚点，4 段式结构） ── -->
+  <section class="sn-popover sn-net-popover" id="net-detail-popover" role="dialog"
+           aria-label="网络详情" aria-modal="false" hidden>
+    <span class="sn-popover__arrow" aria-hidden="true"></span>
+    <div class="sn-net-pop__head">
+      <span class="sn-net-pop__signal is-offline" id="net-detail-signal" aria-hidden="true">
+        <svg class="sn-ico sn-signal-ico" width="16" height="16" viewBox="0 0 16 16">
+          <rect class="sn-signal-bar sn-signal-bar--1" x="2" y="10" width="2.6" height="4" rx="1" />
+          <rect class="sn-signal-bar sn-signal-bar--2" x="6.7" y="6.5" width="2.6" height="7.5" rx="1" />
+          <rect class="sn-signal-bar sn-signal-bar--3" x="11.4" y="3" width="2.6" height="11" rx="1" />
+        </svg>
+      </span>
+      <span class="sn-net-pop__title">网络延时: <span class="sn-net-pop__rtt" id="net-detail-rtt">--</span></span>
+    </div>
+    <div class="sn-pop__divider sn-net-pop__divider" aria-hidden="true"></div>
+    <div class="sn-net-pop__group">
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">帧延时：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-frame-ms">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">帧率：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-fps">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">带宽占用：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-bitrate">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">丢包率：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-loss">--</span>
+      </div>
+    </div>
+    <div class="sn-pop__divider sn-net-pop__divider" aria-hidden="true"></div>
+    <div class="sn-net-pop__group">
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">加密通道：</span>
+        <span class="sn-net-pop__val" id="net-detail-channel">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">被控端 IP：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-remote-ip">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">控制端 IP：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-local-ip">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">客户端版本：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-client-ver">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">客户端系统：</span>
+        <span class="sn-net-pop__val" id="net-detail-client-os">--</span>
+      </div>
+    </div>
+    <div class="sn-pop__divider sn-net-pop__divider" aria-hidden="true"></div>
+    <div class="sn-net-pop__group">
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">编解码器：</span>
+        <span class="sn-net-pop__val" id="net-detail-hw-codec">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">编码模式：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-codec">--</span>
+      </div>
+      <div class="sn-net-pop__row">
+        <span class="sn-net-pop__label">采集方式：</span>
+        <span class="sn-net-pop__val sn-net-pop__val--mono" id="net-detail-capture">--</span>
+      </div>
+    </div>
+  </section>
 
   <!-- ── S2 安全状态气泡（盾锚点，顶部箭头朝上，宽 300） ── -->
   <section class="sn-popover sn-security" id="security-popover" role="dialog"
@@ -389,29 +473,17 @@
       <span>流畅 4M</span>
     </button>
     <div class="sn-menu__sep" role="separator" aria-hidden="true"></div>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="fps" data-value="120" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span>120 帧</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="fps" data-value="90" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span>90 帧</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="fps" data-value="60" aria-checked="true">
-      <span class="sn-check"><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span>60 帧</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="fps" data-value="30" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span>30 帧</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitem" id="menu-fps-more"
-            aria-haspopup="menu" aria-expanded="false">
-      <span class="sn-check" id="menu-fps-more-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span class="sn-menu__label">更多帧率</span>
-      <span class="sn-menu__shortcut" id="menu-fps-more-val" hidden></span>
-      <span class="sn-menu__chevron"><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-chevron-right" /></svg></span>
-    </button>
+    <div class="sn-fps-list" id="fps-options-list" role="group" aria-label="目标帧率"></div>
+    <div class="sn-menu__sep" role="separator" aria-hidden="true"></div>
+    <div class="sn-submenu__block">
+      <div class="sn-submenu__block-label">画质模式</div>
+      <div class="sn-seg" id="codec-pref-seg" role="radiogroup" aria-label="画质模式">
+        <button type="button" class="sn-seg__btn is-active" role="radio" aria-checked="true" data-codec-pref="auto">自动均衡</button>
+        <button type="button" class="sn-seg__btn" role="radio" aria-checked="false" data-codec-pref="office_clear">办公清晰</button>
+        <button type="button" class="sn-seg__btn" role="radio" aria-checked="false" data-codec-pref="ultra_low_latency">游戏模式</button>
+      </div>
+      <p class="sn-submenu__hint" id="codec-pref-hint">按网络与刷新率自动平衡画质与延迟</p>
+    </div>
     <div class="sn-menu__sep" role="separator" aria-hidden="true"></div>
     <div class="sn-submenu__title">视频编码器</div>
     <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="av1" id="opt-codec-av1" aria-checked="false" hidden>
@@ -447,23 +519,6 @@
       </div>
       <p class="sn-submenu__hint">持久化保存，切换后立即按新模式连接。</p>
     </div>
-  </section>
-
-  <!-- ── S3 更多帧率三级悬浮菜单 ── -->
-  <section class="sn-popover sn-submenu sn-submenu--nested sn-submenu--fps-more" id="fps-more-menu" role="menu"
-           aria-label="更多帧率" hidden>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="fps" data-value="380" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span>380 帧</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="fps" data-value="240" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span>240 帧</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="fps" data-value="144" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span>144 帧</span>
-    </button>
   </section>
 
   <!-- ── S3 显示屏1分辨率子菜单 ── -->
@@ -814,6 +869,7 @@
   <script src="assets/js/session-state.js"></script>
   <script src="assets/js/session-hud.js"></script>
   <script src="assets/js/session-menus.js"></script>
+  <script src="assets/js/session-net-popover.js"></script>
   <script src="assets/js/session-quality.js"></script>
   <script src="assets/js/session-resolution.js"></script>
   <script src="assets/js/session-security.js"></script>

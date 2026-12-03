@@ -9,6 +9,7 @@
 //! 删除 `manual-stop` 后即恢复后台托管。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +75,29 @@ pub struct ServiceStatusReport {
     /// `rc-host-agent` 运行中二进制与当前应用包或磁盘配置不一致。
     #[serde(default)]
     pub agent_outdated: bool,
+}
+
+/// 进程内防重入守卫：防止快速双击 Dock、并发 IPC 与设置页按钮同时触发多路 `wake_services_on_launch` 风暴。
+static WAKE_SERVICES_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// 原子防重入守卫执行器：若 `in_flight` 已置位则立即返回 `false` 跳过重复执行；
+/// 否则占锁执行闭包并在返回（含 unwind）时自动复位。
+pub fn run_with_reentry_guard<F: FnOnce()>(in_flight: &AtomicBool, f: F) -> bool {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    struct ResetGuard<'a>(&'a AtomicBool);
+    impl Drop for ResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = ResetGuard(in_flight);
+    f();
+    true
 }
 
 /// 判断运行中后台进程指纹与磁盘二进制 SHA-256 是否不一致（需触发升级重启）。
@@ -729,14 +753,106 @@ mod macos_imp {
         }
     }
 
-    fn kickstart_agent(uid: &str, kill_existing: bool) {
-        let target = format!("gui/{uid}/{AGENT_LABEL}");
+    fn run_launchctl_kickstart(target: &str, kill_existing: bool) -> Result<(), String> {
         let args: &[&str] = if kill_existing {
-            &["kickstart", "-k", "-p", &target]
+            &["kickstart", "-k", "-p", target]
         } else {
-            &["kickstart", "-p", &target]
+            &["kickstart", "-p", target]
         };
-        let _ = Command::new("launchctl").args(args).output();
+        match Command::new("launchctl").args(args).output() {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(format!(
+                    "launchctl {} 退出码 {:?}: {}",
+                    args.join(" "),
+                    out.status.code(),
+                    if stderr.is_empty() {
+                        "<empty>"
+                    } else {
+                        &stderr
+                    }
+                ))
+            }
+            Err(err) => Err(format!("执行 launchctl {} 失败: {err}", args.join(" "))),
+        }
+    }
+
+    fn kickstart_agent(uid: &str, kill_existing: bool) -> bool {
+        let target = format!("gui/{uid}/{AGENT_LABEL}");
+        if let Err(first_err) = run_launchctl_kickstart(&target, kill_existing) {
+            eprintln!("[rc-ui] 唤醒后台 Agent 失败，尝试单次 bootstrap 兜底：{first_err}");
+            let domain = format!("gui/{uid}");
+            match Command::new("launchctl")
+                .args(["bootstrap", &domain, AGENT_PLIST_PATH])
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    eprintln!(
+                        "[rc-ui] launchctl bootstrap {domain} 退出码 {:?}: {}",
+                        out.status.code(),
+                        if stderr.is_empty() {
+                            "<empty>"
+                        } else {
+                            &stderr
+                        }
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[rc-ui] 执行 launchctl bootstrap {domain} 失败: {err}");
+                }
+            }
+            if let Err(second_err) = run_launchctl_kickstart(&target, kill_existing) {
+                eprintln!("[rc-ui] bootstrap 兜底后再次 kickstart 仍失败：{second_err}");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wait_for_services_awake(
+        daemon_sock: &Path,
+        agent_sock: &Path,
+        secret_path: &Path,
+        max_wait: Duration,
+    ) {
+        let start = std::time::Instant::now();
+        let mut daemon_ok = false;
+        let mut agent_ok = false;
+        while start.elapsed() < max_wait {
+            if !daemon_ok {
+                daemon_ok = matches!(
+                    IpcClient::call(
+                        daemon_sock,
+                        secret_path,
+                        ServiceRequest::Ping,
+                        Duration::from_millis(200),
+                    ),
+                    Ok(ServiceResponse::Pong { .. })
+                );
+            }
+            if !agent_ok {
+                agent_ok = matches!(
+                    IpcClient::call(
+                        agent_sock,
+                        secret_path,
+                        ServiceRequest::Ping,
+                        Duration::from_millis(200),
+                    ),
+                    Ok(ServiceResponse::Pong { .. })
+                );
+            }
+            if daemon_ok && agent_ok {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        eprintln!(
+            "[rc-ui] 唤醒后台服务等待超时（{}ms）：daemon_ok={daemon_ok}, agent_ok={agent_ok}",
+            max_wait.as_millis()
+        );
     }
 
     fn wait_for_service_ready(
@@ -782,11 +898,17 @@ mod macos_imp {
         }
     }
 
-    /// 清除「整体退出」标记、按磁盘二进制指纹自动热切换新版后台并唤醒服务（无需管理员密码）。
-    pub fn wake_services_on_launch() {
+    fn wake_services_on_launch_inner() {
         let stop_path = config_paths::manual_stop_path();
-        if stop_path.exists() {
-            let _ = std::fs::remove_file(&stop_path);
+        match std::fs::remove_file(&stop_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "[rc-ui] 删除 manual-stop 标记失败 ({}): {err}",
+                    stop_path.display()
+                );
+            }
         }
 
         let sys_dir = PathBuf::from(MACOS_SYSTEM_CONFIG_DIR);
@@ -800,6 +922,8 @@ mod macos_imp {
         let secret_path = config_paths::ipc_secret_path();
         let daemon_sock = config_paths::daemon_socket_path();
         let agent_sock = config_paths::agent_socket_path();
+
+        let mut need_awake_wait = false;
 
         // 1) 先检查 rc-daemon：与 plist 指向的磁盘二进制对比，不一致则优雅退出由 launchd 拉起新版。
         if let Some(disk_sha) = std::fs::read_to_string(DAEMON_PLIST_PATH)
@@ -823,11 +947,16 @@ mod macos_imp {
                         "[rc-ui] 后台 rc-daemon (pid={old_pid}) 为旧版本且不支持自动热重启，请在设置页重新安装或重启系统"
                     );
                 }
-                UpgradeRestartOutcome::UpToDate | UpgradeRestartOutcome::NotRunning => {}
+                UpgradeRestartOutcome::NotRunning => {
+                    need_awake_wait = true;
+                }
+                UpgradeRestartOutcome::UpToDate => {}
             }
+        } else {
+            need_awake_wait = true;
         }
 
-        // 2) 再检查 rc-host-agent：不一致则优雅重启（或对旧版 agent 免密 kickstart -k），未运行则 kickstart -p。
+        // 2) 再检查 rc-host-agent：不一致则优雅重启（或对旧版 agent 免密 kickstart -k），未运行则 kickstart -p（失败时单次 bootstrap 兜底）。
         let uid = current_console_uid();
         if let Some(disk_sha) = std::fs::read_to_string(AGENT_PLIST_PATH)
             .ok()
@@ -848,7 +977,7 @@ mod macos_imp {
                 }
                 UpgradeRestartOutcome::UnsupportedByLegacy { old_pid } => {
                     if let Some(u) = uid.as_deref() {
-                        kickstart_agent(u, true);
+                        let _ = kickstart_agent(u, true);
                         wait_for_service_ready(
                             &agent_sock,
                             &secret_path,
@@ -860,8 +989,9 @@ mod macos_imp {
                     }
                 }
                 UpgradeRestartOutcome::NotRunning => {
+                    need_awake_wait = true;
                     if let Some(u) = uid.as_deref() {
-                        kickstart_agent(u, false);
+                        let _ = kickstart_agent(u, false);
                     }
                 }
                 UpgradeRestartOutcome::UpToDate => {}
@@ -869,11 +999,32 @@ mod macos_imp {
         } else {
             let status = query_service_status();
             if status.installed && !status.agent_running {
+                need_awake_wait = true;
                 if let Some(u) = uid.as_deref() {
-                    kickstart_agent(u, false);
+                    let _ = kickstart_agent(u, false);
                 }
             }
         }
+
+        // 3) 若删去 manual-stop 后 daemon 或 agent 尚未就绪，有界等待最多 2s 供 launchd KeepAlive.PathState 拉起。
+        if need_awake_wait {
+            wait_for_services_awake(
+                &daemon_sock,
+                &agent_sock,
+                &secret_path,
+                Duration::from_millis(2_000),
+            );
+        }
+    }
+
+    /// 带原子防重入守卫的唤醒入口：若已有唤醒任务在途则立即返回 `false`，否则执行唤醒并返回 `true`。
+    pub fn try_wake_services_on_launch() -> bool {
+        run_with_reentry_guard(&WAKE_SERVICES_IN_FLIGHT, wake_services_on_launch_inner)
+    }
+
+    /// 清除「整体退出」标记、按磁盘二进制指纹自动热切换新版后台并唤醒服务（无需管理员密码，内置防重入守卫）。
+    pub fn wake_services_on_launch() {
+        let _ = try_wake_services_on_launch();
     }
 }
 
@@ -911,12 +1062,18 @@ mod macos_imp {
         Err("当前操作系统不支持 macOS 系统级后台服务卸载".to_string())
     }
 
+    /// 非 macOS 平台空实现：带防重入守卫的唤醒占位函数。
+    pub fn try_wake_services_on_launch() -> bool {
+        false
+    }
+
     /// 非 macOS 平台空实现：唤醒系统后台服务占位函数。
     pub fn wake_services_on_launch() {}
 }
 
 pub use macos_imp::{
-    install_system_service, query_service_status, uninstall_system_service, wake_services_on_launch,
+    install_system_service, query_service_status, try_wake_services_on_launch,
+    uninstall_system_service, wake_services_on_launch,
 };
 
 #[cfg(test)]

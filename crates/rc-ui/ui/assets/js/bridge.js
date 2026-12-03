@@ -391,6 +391,15 @@
     setSessionConnectionMode: function (mode) {
       return invoke("set_session_connection_mode", { mode: String(mode || "auto") });
     },
+    setSessionCodecPref: function (pref) {
+      return invoke("set_session_codec_pref", { pref: String(pref || "auto") });
+    },
+    saveCodecSelectionPref: function (pref) {
+      return invoke("save_codec_selection_pref", { pref: String(pref || "auto") });
+    },
+    saveConnectionMode: function (mode) {
+      return invoke("save_connection_mode", { mode: String(mode || "auto") });
+    },
     getUpnpStatus: function () {
       return invoke("get_upnp_status");
     },
@@ -491,6 +500,9 @@
     },
     uninstallSystemService: function () {
       return invoke("uninstall_system_service");
+    },
+    wakeSystemServices: function () {
+      return invoke("wake_system_services");
     },
     consumeTrayPermCheck: function () {
       return invoke("consume_tray_perm_check");

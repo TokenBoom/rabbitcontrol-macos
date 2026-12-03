@@ -449,7 +449,7 @@ async fn reconnect_with_saved_params(
         return Ok(());
     }
     let effective_target = resolve_reconnect_target(state, &mut meta, prefer_device_id_upgrade)?;
-    let still_refinement_enabled = {
+    let (still_refinement_enabled, codec_selection_pref) = {
         let prefs_snap = state
             .prefs
             .lock()
@@ -457,7 +457,10 @@ async fn reconnect_with_saved_params(
             .clone();
         meta.fps = prefs_snap.fps.max(1);
         meta.bitrate_bps = super::session::resolve_session_initial_bitrate_bps(None, &prefs_snap);
-        prefs_snap.still_refinement_enabled
+        (
+            prefs_snap.still_refinement_enabled,
+            prefs_snap.codec_selection_pref.sanitize_user_pref(),
+        )
     };
     let force_relay = meta.connection_mode == ConnectionMode::TcpRelay;
     meta.force_relay = force_relay;
@@ -531,6 +534,7 @@ async fn reconnect_with_saved_params(
             meta.audio_enabled
         },
         still_refinement_enabled,
+        codec_selection_pref,
         relay_grant,
         force_relay,
         connection_mode: meta.connection_mode,

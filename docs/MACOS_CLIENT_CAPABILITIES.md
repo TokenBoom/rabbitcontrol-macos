@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.36`（workspace `0.2.36`；无补丁同步 `core v0.2.39` 与 `apple-media v0.2.35`：完整继承 `core v0.2.39` 移动网络 `Auto` 模式 `TCP Relay -> UDP P2P` 升级切径根治（候选通道镜像 `SwitchPrepare` + 400ms 温和强排空、单侧随机对称 NAT 14s UDP 窗口对齐与 `<2s` 跳过 TCP P2P、切径中止一次性 15s 快速重试），以及 `v0.2.35` 真实显示器刷新率探测、1:1 原画直出与 Compute BWE 自适应全套能力） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，50ms 事件泵 + plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.39`（`CORE_ABI_VERSION = 2`；含 `v0.2.39` 移动网络 `Relay -> Direct` 镜像 `SwitchPrepare` + 400ms 温和强排空、单侧随机对称 NAT 14s 后台 UDP 窗口与 `<2s` 跳过 TCP P2P、切径中止一次性 15s 快速重试，以及 `v0.2.37` P2P TUN 源头物理旁路与 `v0.2.38` 显示器物理刷新率封顶 / 1:1 原画直出 / `ComputeBweController` 全闭环） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.37`（workspace `0.2.37`；无补丁同步 `core v0.2.40` 与 `apple-media v0.2.36`：菜单栏「整体退出」联动前台退出 + 重开自动唤醒后台服务 + 设置页「启动后台服务」兜底、`rc-encode-vt` 移除 `Drop` 中 `VTCompressionSessionCompleteFrames` 规避退出 `SIGABRT`、`rc-capture-macos` 覆写 `backend_name="SCK"`、本机更新顶部绿色向上箭头圆形按钮、远程桌面动态变色信号图标与 4 段式网络/媒体详情浮层、HUD HiDPI 拆 2 行、S3 画质菜单三档「自动均衡 / 办公清晰 / 游戏模式」与设置页默认画质/连接模式、单层动态帧率菜单 `30/60/90/120/144` + 命中真实刷新率贴 `屏幕原生` 徽章，以及「本机被控中」断开交互收敛） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，50ms 事件泵 + plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.40`（`CORE_ABI_VERSION = 2`；含 `v0.2.40` 断开远控点击无效三处根治、`HostPipeline::shutdown` 先编码后采集顺序与 `send_done_or_stop`、传输层本端/对端 IP 与 `capture_backend`/`encoder_hardware` 透传、`CodecSelectionPref` 游戏模式控制端全链路，承接 `v0.2.39` 移动网络切径与 `v0.2.38` Compute BWE 全闭环） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.13`（`1d94dbb`） | 独立服务端（复用 `:21116/tcp` TLS `TcpProbe`、双边 `tcp_punch_offer`/`tcp_punch_coord` + `nonce` 隔离 + `Error.session_id` + Dekker TOCTOU 闭环 + O(1) `PendingTcpPunchStore`） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.35` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` + `SIOCGIFMEDIA`/`SIOCGIFAFLAG_IN6` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json`（无 IP 条目自动用 `getifaddrs` 补全）/ `rc_net_iface_clear_snapshot`（对齐 `core v0.2.39`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.36` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` + `SIOCGIFMEDIA`/`SIOCGIFAFLAG_IN6` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json`（对齐 `core v0.2.40`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -40,7 +40,7 @@
 
 ### 1.3 六大 UI 窗口与前端 IPC 契约
 
-macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::command]`，含诊断日志目录打开命令 `open_debug_log_dir`）与 **18 个实时推送事件**，支撑 6 个独立 HTML 视图：
+macOS 桌面端（`crates/rc-ui`）共暴露 **135 个 IPC 命令**（`#[tauri::command]`，新增 `wake_system_services` / `set_session_codec_pref` / `save_codec_selection_pref` / `save_connection_mode`）与 **18 个实时推送事件**，支撑 6 个独立 HTML 视图：
 
 | 窗口 / 视图 | 文件路径 | 核心用途 |
 |---|---|---|
@@ -170,7 +170,8 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
    - 控制中心「画质」子菜单提供：
      - **8 档码率预设**：**自动 `auto`（默认，建连固定以 `14M` 起步不继承旧版存量高额偏好，入流后按实时流像素率经 `recommended_auto_bitrate_bps` 分档动态调整上限：`10M` / `14M` / `16M` / `24M` / `36M`，如 `3024×1964@60` 给 `16M`、`3024×1964@120` 给 `36M` 上限，日常桌面/UFO 借 `MinAllowedFrameQP=24` 自适应收敛在 `1–6 Mbps`）** / 极致 `150M` / 旗舰 `100M` / 臻享 `60M` / 原画 `30M` / 超清 `14M` / 高清 `8M` / **流畅 `4M`**（`4_000_000` bps）；`UiSessionConfig` 透传独立 `prefer_hardware_decode`；
      - **S1 会话状态快照同步与回滚**：`poller.rs` 缓存并经 `session_snapshot` 重放 `DisplayConfig`（含 `client_supports_av1`）、`PrivacyState`、`HostMuteState`、`MouseModeState`、`DisplaysState`、`CursorShapeState`；`session_command` 同步刷新 `active.meta` 与 `last_session_params`（切出/重开 S1 保留静音/剪贴板/码率/分辨率/帧率，重连从 `AppPrefs` 刷新 `fps`/`bitrate_bps`）；启动自动应用失败时正确回滚至 pre-prefs 初始态；
-     - **7 档帧率预设（两级收起，`#11` + `core v0.2.38` 物理刷新率封顶与自适应回显）**：外层仅展示常用 `120` / `90` / `60`（默认）/ `30` 帧，`144` / `240` / `380` 帧收起至二级「更多帧率（`#menu-fps-more`）」悬浮菜单（选中高刷档时外层「更多帧率」与内层档位同步勾选回显）；收到被控端上报 `max_fps` 后自动禁用超出显示器物理上限的帧率项（非标刷新率如 `75/110/200Hz` 正确收敛并勾选可用档位），当 `ComputeBweController` 触发自适应降帧/降分/切编解码时在菜单去重提示自适应原因并在分辨率项展示 `流 W×H` 徽标（且绝不将自适应物理降采样尺寸回写至被控 OS 逻辑分辨率，保持默认自动码率上限 `36 Mbps` 不变、`streamConfigVersion` 防异步回滚、1 Hz HUD FPS 单一真源）；
+     - **单层动态帧率菜单（`#fps-options-list` + 屏幕原生刷新率徽章）**：移除原二级「更多帧率」悬浮菜单，固定基础 5 档 `30` / `60` / `90` / `120` / `144` 帧；收到被控端上报 `max_fps` 后直接隐藏超出物理上限的档位，若真实刷新率不在基础 5 档中（如 `75`/`165`/`240Hz`）自动追加并按降序展示，且**凡等于屏幕真实刷新率 `max_fps` 的档位（含恰好命中 `60`/`120`/`144Hz`）均贴 `屏幕原生` 徽章**；断连或未上报时复位兜底 5 档；当 `ComputeBweController` 触发自适应降帧/降分/切编解码时在菜单去重提示自适应原因并在分辨率项展示 `流 W×H` 徽标（且绝不将自适应物理降采样尺寸回写至被控 OS 逻辑分辨率，保持默认自动码率上限 `36 Mbps` 不变、`streamConfigVersion` 防异步回滚、1 Hz HUD FPS 单一真源）；
+     - **画质模式偏好（`#codec-pref-seg`，`CodecSelectionPref`）**：支持「**自动均衡**（`auto`） / **办公清晰**（`office_clear`） / **游戏模式**（`ultra_low_latency`）」三档实时切换并持久化；切入「游戏模式」时优先最低硬件延迟档与满帧跟手并自动暂停静止画面无损文字锐化（同步在菜单标注「游戏模式已暂停」）；
      - **编解码器选择**：`AV1（高清省流）`（按本机解码能力 fail-closed）/ `HEVC (H.265)（高刷推荐）` / `H.264（兼容）`。
 3. **多显示器、虚拟屏、1:1 原画直出与 Compute BWE 编码算力自适应（`#11` + `v0.2.11` + `v0.2.35`）**
    - 顶栏屏幕 Tab 切换 + 快捷键 **「切换下一个屏幕（`⌥⌘N`）」** + 右键菜单与控制中心屏幕菜单切被控端分辨率：**建连、`SetCodec`、`SetStream(0,0,fps)`、`SwitchDisplay`、`RemoveVirtualDisplay` 全路径绝不调用 `CGDisplaySetDisplayMode` 改写被控端系统显示布局**；全生命周期（握手、空闲监听、切屏、虚拟屏增删、Detached 接管）自动以 `ClientPlatformHooks::display_max_refresh_hz` 封顶 `caps.fps`；撤销 HEVC/AV1 静态 `750M`/`500M` 像素率强缩，默认按 **1:1 物理 `backing` 原画直出**（仅保留协商编解码硬尺寸上限 + 16px 对齐及纯 H.264 `>=90fps` 1× 首连保护），并由独立纯状态机 `ComputeBweController` 基于零锁 `HostPipeline::compute_bwe_snapshot()` 在运行期真算力持续过载（排除预热 2s、静屏/低帧率源与网络背压 `d_tx_bp > 0`，3s 防抖）时阶梯降档（`SAFE_FPS_LADDER = [380, 240, 144, 120, 60, 30]` 跳过 `90fps` 守 `max_in_flight=3`、45s 冷却、30min 进程内存记忆上限 32 条、保纵横比非 HiDPI 下限，必要时透明切 H.264）；`Capabilities` / `DisplayConfig` 携带 `max_fps`、`display_width` / `display_height` / `display_hidpi` 及 4 项前向兼容自适应字段（`adaptive_reason` / `requested_width` / `requested_height` / `requested_fps`），使 `#11` 菜单准确高亮 `1512 × 982 (HiDPI) [原生]` 并区分 OS 显示模式与实际流尺寸；`partitionPresetsForMenu(..., 4)` 外层保留最多 **4 档**常用分辨率，其余收起至二级「更多」菜单，切 FPS 时发送 `(0, 0, fps)` 防误切系统模式；支持**会话结束自动恢复原分辨率** `DisplayModeSessionGuard`（回归测试见 `stream_menus_ui.rs` 与 `adaptive_stream_ui.rs`）；
@@ -185,8 +186,9 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
    - **音频采集自愈**：当被控端变更屏幕分辨率/拔插显示器导致采集流停机时，`AudioCapture::is_stopped()` 自动触发退避重启恢复（无需重连会话）；
    - **控制中心声音与安全项**：「播放远端声音」开关、「被控端静音运行」开关（`set_session_host_mute`，避免远程办公室外放泄露声音）及「远程结束后恢复被控端声音设置」；
    - **双向剪贴板同步**：支持文本实时同步及菜单栏一键启停开关。
-6. **实时网络状态 HUD 与安全盾悬浮窗**
-   - 实时展示传输通道（`UDP LAN` / `UDP P2P` / `TCP P2P` / `TCP Relay`，安全盾徽标将 `TCP P2P` / `UDP P2P` / `UDP LAN` 标识为直连路径，`TCP Relay` 展示为 `mTLS Relay`）、实时 FPS、实时码率、RTT、帧耗时、丢包率与当前分辨率档位，可由「更多 → 显示网络状态」切换；`HudSnapshot` 携带 `display_width` / `display_height` / `display_hidpi` 及统一计算好的 `resolution_label`（`format_hud_resolution_label`），配合前端 `session.js::formatHudResolution` 在 HiDPI 逻辑与物理流不一致时准确呈现双分辨率（如 `1512×982 HiDPI (3024x1964)` / `1728×1117 HiDPI (3108x2010)`），物理与逻辑一致或关闭 HiDPI 时精简显示实际流尺寸；
+6. **实时网络状态 HUD、动态信号详情浮层与安全盾悬浮窗**
+   - 顶部工具栏会话计时器左侧提供 **3 格动态变色信号图标（`#btn-net-signal`）**（按 RTT/丢包实时切绿 3 格 / 黄 2 格 / 红 1 格 / 断连灰态），点击展开 **4 段式网络与媒体详情浮层（`#net-detail-popover`）**：头部展示网络延时，第 1 组展示帧延时 / 帧率 / 带宽占用 / 丢包率，第 2 组展示加密通道（`UDP 局域网直连` / `UDP P2P 直连` / `TCP P2P` / `mTLS 中继`）、被控端 IP、控制端 IP、客户端版本与系统，第 3 组展示编解码器（`硬编/硬解` 等）、编码模式（`H265`/`H264`/`AV1`）与采集方式（`SCK`），浮层隐藏时零内部 DOM 写入；
+   - 实时性能 HUD 展示传输通道、实时 FPS、实时码率、RTT、帧耗时、丢包率与当前分辨率/编码档位，可由「更多 → 显示网络状态」切换；HiDPI 逻辑与物理流不一致时拆分为两行（`1512×982 HiDPI` 与 `3024×1964 · HEVC`），非 HiDPI 保持单行（`1920×1080 · HEVC`）；
    - 安全盾按钮弹出：当前加密状态（`mTLS` 是否激活与对端证书 SHA-256 指纹）、防窥状态、静音与自动锁屏状态摘要。
 
 ---
@@ -258,7 +260,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
    - `check_for_updates` / `get_cached_release` / `get_update_mirror_url` / `save_update_mirror_url` / `start_self_update` / `cancel_self_update` / `restart_app_for_update`；
    - 支持 HTTPS 更新镜像前缀、遵循代理配置、下载进度实时事件（`updater://progress`）、**防降级 SemVer 校验 + `SHA256SUMS` 校验 + 代码签名/证书钉扎复核 + 守护进程提权原子替换**；
    - 启动期通过 `OnceLock` 固定缓存自身可执行文件 SHA-256 与版本快照（`AppVersionInfo` / `resolve_current_app_version`），`ServiceResponse::Pong` 返回 `binary_sha256` 与 `app_version`；`gui.sock` 的 `Ping` 与 `OpenMainGui` 零主线程事件循环阻塞，单实例守卫启动比对 `gui.sock` 指纹，发现旧版且空闲时下发 `ExitForUpgradeTakeover` 令旧前台直接退场（不二次拉起新进程）并平滑接管。
-   - 主窗口静默更新检查采用 **10 分钟成功 TTL + 60 秒失败重试退避** 缓存（`runSilentUpdateCheckIfStale`），并在窗口回前台时按冷却节流刷新，避免进程期一次性锁死导致设备升级标识滞后；
+   - 主窗口静默更新检查采用 **10 分钟成功 TTL + 60 秒失败重试退避** 缓存（`runSilentUpdateCheckIfStale`），并在窗口回前台时按冷却节流刷新；检测到**本机程序**存在新版本时（仅比对本机 `get_app_info().version`，严格与被控端版本隔离），在主窗口顶部栏右上角胶囊左侧点亮独立绿色向上箭头圆形按钮（`#btnLocalAppUpdate`），点击直接弹出本机升级弹窗（`openUpdateDialog`）；
    - **安全 Markdown 更新说明渲染（`markdown.js` / `markdown.css`）**：主窗口本地「发现新版本」（`overlay.js`）、主窗口无头「远程升级被控端」（`app.js`）与 S1 会话「升级被控端」（`session.html` + `session.js`）三处更新弹窗的 Release Notes 统一通过 `RCMarkdown.renderTo` 纯 DOM 构建渲染（支持 ATX 标题、粗体、行内与围栏代码块、单层嵌套有序/无序列表与严格 `https:` 外链），零 `.innerHTML`/`.insertAdjacentHTML`，`<script>`/`javascript:` 等危险标签与 URL 均退化为纯文本。
 2. **远程升级同账号被控端（Owner-Only，含 `v0.2.3` 主窗自动收口与 `#2` 残留旧前台收口）**
    - S1 顶栏、「控制中心 → 更多 → 升级被控端」及主窗口设备卡片在检测到对端版本落后时亮起「升级被控端」（`get_session_host_version` / `trigger_remote_update` / `cancel_remote_update`），支持仅同账号归属者触发，弱网下可由控制端直接通过工具通道中转推送安装包分片；已修复 `session.js` 点击「控制中心 → 更多 → 升级被控端」误调不存在函数 `closeAllPopovers()` 导致的无响应 bug（改用 `closePopover()`）、补充 `refreshLatestReleaseForModal()`（优先 `getCachedRelease`，缺失时 `checkForUpdates` 回退补齐发布说明 `notes`）并允许仅凭 `targetVersion` 展示确认弹窗与发起升级（回归测试见 `remote_update_ui.rs`）；
@@ -279,10 +281,11 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
 |---|---|---|
 | **常规** | 开机自启动（`#opt-autostart`） | `AppPrefs.autostart` + 用户级 `~/Library/LaunchAgents/com.rabbitcontrol.autostart.plist`（零提权 `plutil`/`launchctl`，安装系统服务时自动说明共存语义） |
 | **常规** | 让这台 Mac 保持唤醒状态（`#opt-awake`：永不 / `10m` / `30m` / `1h`） | `AppPrefs.keep_awake_mode` + `KeepAwakeManager`（零 `unsafe` 托管 `/usr/bin/caffeinate -i -t <secs> -w <pid>`，`rc-ui` 独立模式与 `rc-host-agent` Aqua 会话协同生效，退出或切回 `never` 自动回收） |
+| **常规** | 默认画质模式（`#opt-codec-pref-seg`：自动均衡 / 办公清晰 / 游戏模式） | `AppPrefs.codec_selection_pref` + `save_codec_selection_pref`（与 S3 画质菜单双向同步，游戏模式自动暂停静帧锐化） |
 | **常规** | 静止画面无损文字锐化（`#opt-still-refinement`） | `AppPrefs.still_refinement_enabled`（W1 设置与 S3 画质菜单双向同步，会中实时 `SessionHandle::set_still_refinement_enabled`；对端不支持时提示且不阻断偏好持久化） |
 | **常规** | 关闭窗口时（隐藏到菜单栏 / 退出程序） | `AppPrefs.close_to_tray`（独立模式隐藏主窗并切 `Accessory` 隐去 Dock 图标，启用后台服务时锁定为仅留 `rc-host-agent` 菜单栏图标；若仍有活跃会话/工具窗则延后收口） |
 | **常规** | 允许通过远程开机启动（WoL） | `AppPrefs.allow_wol`（实时开关主网卡 MAC 采集与上报） |
-| **常规** | 系统级后台被控服务（安装 / 卸载 / 状态 / FileVault 说明） | `launchd` Daemon/Agent + 整体退出 `quit_app_completely` |
+| **常规** | 系统级后台被控服务（安装 / 卸载 / 启动后台服务 / 状态 / FileVault 说明） | `launchd` Daemon/Agent + 菜单栏/设置页整体退出（经 `gui.sock` 联动前台退出）+ 重开自动唤醒与 `wake_system_services` 兜底 |
 | **常规** | 移动设备传输文件存储路径（修改路径 / 打开文件夹） | `AppPrefs.file_transfer_dir`（热同步至主机引擎，含防穿越校验） |
 | **常规** | 诊断与日志：调试日志输出（`#opt-debug-log`）与打开日志目录（`#btn-open-debug-log-dir`） | `AppPrefs.debug_log_enabled`（默认关闭，零热路径开销；支持 `RC_DEBUG_LOG=1` 覆写），热同步 `rc-ui` 与后台 `rc-host-agent`（经 `ReloadPrefs`）；开启后由后台独立线程按 1 秒 UTC 墙钟对齐写入 `config_dir/logs/debug-host.log` 与 `debug-client.log`（16 MiB 自动轮转），覆盖采集→编码→Pacer/QUIC→重组/FEC→解码→Metal 呈现全链路单帧守恒对账、BWE 码率事件，以及统一接入的 **P2P 建连/打洞/升迁/回退结构化根因调试日志**（`P2pFailCause` 分类、候选路径与 `PunchRateBudget` 遥测）；经 `open_debug_log_dir` 一键在 Finder 打开日志目录 |
 | **安全** | 默认开启加密连接 (mTLS) | `AppPrefs.encrypt_by_default` |
@@ -290,6 +293,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **131 个 IPC 命令**（`#[tauri::
 | **安全** | 本机 mTLS 设备证书（状态与有效期 / 立即续签） | `CertManager` + REST CSR 签发 |
 | **键盘** | 快捷键扩展配置（当前桌面侧栏空态预留，核心快捷键已在 S1 外设子菜单就绪） | — |
 | **网络** | 启用中继服务器 / 服务器地址 / 信令端口 / 中继端口 / 连接状态测试与保存 | `server.json` + 信令热重连 |
+| **网络** | 默认连接模式（`#opt-conn-mode-seg`：自动 / 仅 P2P / TCP 中继） | `AppPrefs.connection_mode` + `save_connection_mode`（无会话即可持久化，新建连接生效） |
 | **网络** | PCP v2 / UPnP / NAT-PMP 端口映射开关与实时外网映射状态 | `AppPrefs.upnp_enabled` |
 | **网络** | 代理设置（不使用 / 系统代理 / 手动 SOCKS5 & HTTP CONNECT + 认证脱敏 + 清除已存密码） | `AppPrefs.proxy` + 活跃信令即时重连 |
 | **网络** | 更新镜像加速前缀 | HTTPS 前缀校验落盘 |

@@ -199,7 +199,12 @@ let nowMs = 1760000100000;
 let intervalCb = null;
 let controllersChangedCb = null;
 const disconnectCalls = [];
+const toastCalls = [];
 let nextFetchQueue = [];
+let fetchCount = 0;
+let disconnectResultMode = "resolve_true";
+let timeoutSeq = 1;
+const pendingTimeouts = new Map();
 
 class FakeDate extends Date {
   static now() {
@@ -216,6 +221,19 @@ const sandbox = {
     return 1;
   },
   clearInterval: () => {},
+  setTimeout: (fn, ms) => {
+    const id = timeoutSeq++;
+    pendingTimeouts.set(id, { fn, ms });
+    return id;
+  },
+  clearTimeout: (id) => {
+    pendingTimeouts.delete(id);
+  },
+  RCOverlay: {
+    toast: (msg) => {
+      toastCalls.push(String(msg));
+    },
+  },
   document: {
     getElementById: (id) => byId[id] || null,
     createElement: (tag) => new MockEl(tag),
@@ -223,10 +241,19 @@ const sandbox = {
   },
   RCBridge: {
     isTauri: true,
-    getActiveControllers: () => Promise.resolve(nextFetchQueue.length ? nextFetchQueue.shift() : []),
+    getActiveControllers: () => {
+      fetchCount += 1;
+      return Promise.resolve(nextFetchQueue.length ? nextFetchQueue.shift() : []);
+    },
     disconnectActiveControllers: (sid) => {
       disconnectCalls.push(sid);
-      return Promise.resolve();
+      if (disconnectResultMode === "reject") {
+        return Promise.reject(new Error("被控端服务未启动"));
+      }
+      if (disconnectResultMode === "resolve_false") {
+        return Promise.resolve(false);
+      }
+      return Promise.resolve(true);
     },
     onControllersChanged: (cb) => {
       controllersChangedCb = cb;
@@ -303,15 +330,19 @@ assert.ok(api, "RCLocalControlled 应挂载至 window");
   assert.strictEqual(byId.localControlledDrawer.hidden, true);
   assert.strictEqual(byId.localControlledExpand.getAttribute("aria-expanded"), "false");
 
-  // 单条断开按钮与全局「断开所有远控」按钮
+  // 单条断开按钮：点击后进入「断开中…」禁用态，不立刻 refresh()，待后端事件收敛并清理兜底定时器
   const discBtns = byId.localControlledGroups.findAll((el) => el.tagName === "BUTTON");
   assert.strictEqual(discBtns.length, 2);
-  nextFetchQueue.push([]);
+  const fetchBeforeSingle = fetchCount;
   discBtns[0].click();
   await new Promise((r) => setTimeout(r, 0));
   assert.strictEqual(disconnectCalls[0], "s-owner");
+  assert.strictEqual(fetchCount, fetchBeforeSingle);
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, true);
+  assert.strictEqual(byId.localControlledDisconnectAll.textContent, "断开中…");
+  assert.strictEqual(pendingTimeouts.size, 1);
 
-  // 模拟再次有连接，并点击「断开所有远控」
+  // 后端推送 controllers-changed 后自动收敛并清理兜底定时器
   controllersChangedCb([
     {
       session_id: "s-tools",
@@ -323,12 +354,48 @@ assert.ok(api, "RCLocalControlled 应挂载至 window");
       connected_at_ms: nowMs - 5000,
     },
   ]);
+  assert.strictEqual(pendingTimeouts.size, 0);
   assert.strictEqual(byId.localControlledBanner.hidden, false);
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, false);
+  assert.strictEqual(byId.localControlledDisconnectAll.textContent, "断开所有远控");
+
+  // 点击「断开所有远控」：不立刻 refresh()，兜底定时器超时后才 refresh() 并收敛
+  const fetchBeforeAll = fetchCount;
   nextFetchQueue.push([]);
   byId.localControlledDisconnectAll.click();
   await new Promise((r) => setTimeout(r, 0));
   assert.strictEqual(disconnectCalls[1], null);
+  assert.strictEqual(fetchCount, fetchBeforeAll);
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, true);
+  assert.strictEqual(byId.localControlledBanner.hidden, false);
+  assert.strictEqual(pendingTimeouts.size, 1);
+  const fallbackEntry = Array.from(pendingTimeouts.values())[0];
+  pendingTimeouts.clear();
+  fallbackEntry.fn();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(fetchCount, fetchBeforeAll + 1);
   assert.strictEqual(byId.localControlledBanner.hidden, true);
+
+  // 断开 IPC 失败时应弹 toast 提示并恢复按钮可点（不再静默吞错）
+  controllersChangedCb([
+    {
+      session_id: "s-err",
+      controller_device_id: "999888777",
+      controller_device_name: "Err Mac",
+      controller_os: "macos",
+      is_owner: true,
+      mode: "remote_control",
+      connected_at_ms: nowMs,
+    },
+  ]);
+  disconnectResultMode = "reject";
+  byId.localControlledDisconnectAll.click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.strictEqual(byId.localControlledDisconnectAll.disabled, false);
+  assert.strictEqual(byId.localControlledDisconnectAll.textContent, "断开所有远控");
+  assert.strictEqual(pendingTimeouts.size, 0);
+  assert.ok(toastCalls.some((m) => m.includes("被控端服务未启动")));
+  disconnectResultMode = "resolve_true";
 
   // 登录后再推送连接 -> 登出/锁屏 clear() 立即隐藏并折叠抽屉
   controllersChangedCb([

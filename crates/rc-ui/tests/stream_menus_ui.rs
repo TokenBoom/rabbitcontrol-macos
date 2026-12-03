@@ -49,10 +49,9 @@ fn stream_menus_html_css_js_contracts_hold() {
 
     for id in [
         "id=\"quality-menu\"",
-        "id=\"menu-fps-more\"",
-        "id=\"menu-fps-more-check\"",
-        "id=\"menu-fps-more-val\"",
-        "id=\"fps-more-menu\"",
+        "id=\"fps-options-list\"",
+        "id=\"codec-pref-seg\"",
+        "id=\"codec-pref-hint\"",
         "id=\"screen-main-res-list\"",
         "id=\"screen-res-list\"",
         "id=\"screen-more-menu\"",
@@ -62,6 +61,10 @@ fn stream_menus_html_css_js_contracts_hold() {
     ] {
         assert!(html.contains(id), "session.html 缺少 {id}");
     }
+    assert!(
+        !html.contains("id=\"fps-more-menu\"") && !html.contains("id=\"menu-fps-more\""),
+        "session.html 不得残留三级 #fps-more-menu 或 #menu-fps-more"
+    );
     assert!(html.contains("流畅 4M"), "session.html 缺少 流畅 4M 文案");
     assert!(
         html.contains("静止画面无损文字锐化"),
@@ -78,10 +81,21 @@ fn stream_menus_html_css_js_contracts_hold() {
         "settings.html 不得残留伪开关 opt-drag-send 或 rc.settings.v1 localStorage"
     );
     assert!(
+        !settings_html.contains(".innerHTML") && !settings_html.contains(".insertAdjacentHTML"),
+        "settings.html 严禁使用 .innerHTML / .insertAdjacentHTML"
+    );
+    assert!(
         settings_html.contains("id=\"opt-still-refinement\"")
             && settings_html.contains("静止画面无损文字锐化")
             && settings_html.contains("stillRefinementEnabled"),
         "settings.html 缺少静止画面无损文字锐化开关与保存接线"
+    );
+    assert!(
+        settings_html.contains("id=\"opt-codec-pref-seg\"")
+            && settings_html.contains("saveCodecSelectionPref")
+            && settings_html.contains("id=\"opt-conn-mode-seg\"")
+            && settings_html.contains("saveConnectionMode"),
+        "settings.html 缺少默认画质模式或默认连接模式三段切换与保存接线"
     );
     let overlay_js =
         std::fs::read_to_string(ui.join("assets/js/overlay.js")).expect("读取 overlay.js");
@@ -91,14 +105,15 @@ fn stream_menus_html_css_js_contracts_hold() {
     );
 
     assert!(
-        css.contains(".sn-submenu--fps-more"),
-        "session.css 缺少 .sn-submenu--fps-more 样式"
+        !css.contains(".sn-submenu--fps-more"),
+        "session.css 应已清理不再使用的 .sn-submenu--fps-more 样式"
     );
     assert!(
         js.contains("PRIMARY_RESOLUTION_LIMIT = 4")
-            && js.contains("getAllFpsOptions")
+            && js.contains("buildFpsOptions")
+            && js.contains("renderFpsMenuOptions")
             && js.contains("getMenuPresets"),
-        "session.js 缺少外层 4 档分辨率收起或跨菜单帧率同步逻辑"
+        "session.js 缺少外层 4 档分辨率收起或单层动态帧率渲染逻辑"
     );
 }
 
@@ -123,14 +138,12 @@ const sessionScripts = sessionScriptPaths.map((rel) => ({
   code: fs.readFileSync(path.join(uiDir, rel), "utf8"),
 }));
 
-// 1) 校验 #quality-menu 外层仅含 120/90/60/30，#fps-more-menu 含 380/240/144
+// 1) 校验 #quality-menu 使用单层动态容器 #fps-options-list，已移除 #fps-more-menu 与静态帧率按钮
 const qMatch = html.match(/id="quality-menu"[\s\S]*?<\/section>/);
-const fMatch = html.match(/id="fps-more-menu"[\s\S]*?<\/section>/);
-assert(qMatch && fMatch, "Missing quality-menu or fps-more-menu");
-const qFps = [...qMatch[0].matchAll(/data-group="fps"\s+data-value="(\d+)"/g)].map((m) => m[1]);
-const fFps = [...fMatch[0].matchAll(/data-group="fps"\s+data-value="(\d+)"/g)].map((m) => m[1]);
-assert.deepStrictEqual(qFps, ["120", "90", "60", "30"]);
-assert.deepStrictEqual(fFps, ["380", "240", "144"]);
+assert(qMatch, "Missing quality-menu");
+assert(qMatch[0].includes('id="fps-options-list"'), "quality-menu must contain #fps-options-list");
+assert(!html.includes('id="fps-more-menu"'), "fps-more-menu must be removed");
+assert.strictEqual([...qMatch[0].matchAll(/data-group="fps"/g)].length, 0, "static fps buttons must be removed");
 
 class MockEl {
   constructor(tag = "div") {
@@ -180,7 +193,11 @@ class MockEl {
     ev.target = ev.target || this;
     ev.preventDefault = ev.preventDefault || (() => {});
     ev.stopPropagation = ev.stopPropagation || (() => {});
-    for (const fn of this.listeners[ev.type] || []) fn(ev);
+    let cur = this;
+    while (cur) {
+      for (const fn of cur.listeners[ev.type] || []) fn(ev);
+      cur = cur.parentNode;
+    }
   }
   contains(node) {
     let cur = node;
@@ -202,8 +219,11 @@ class MockEl {
     const match = (el) => {
       if (sel === '.sn-submenu__item[data-group="fps"]') return el.classList.contains("sn-submenu__item") && el.getAttribute("data-group") === "fps";
       if (sel === ".sn-submenu__item[data-group]") return el.classList.contains("sn-submenu__item") && el.hasAttribute("data-group");
+      if (sel === ".sn-submenu__item, .sn-submenu__block") return el.classList.contains("sn-submenu__item") || el.classList.contains("sn-submenu__block");
       if (sel === ".sn-submenu__item") return el.classList.contains("sn-submenu__item");
       if (sel === ".sn-check") return el.classList.contains("sn-check");
+      if (sel === ".sn-res-badge") return el.classList.contains("sn-res-badge");
+      if (sel === "[data-codec-pref]") return el.hasAttribute("data-codec-pref");
       if (sel === ".sn-menu__item") return el.classList.contains("sn-menu__item");
       if (sel === ".sn-submenu__block") return el.classList.contains("sn-submenu__block");
       if (/^[a-zA-Z0-9-]+$/.test(sel)) return el.tagName === sel.toUpperCase();
@@ -230,7 +250,11 @@ const winEl = reg("session-window");
 const stageEl = reg("session-stage");
 const toastEl = reg("session-toast");
 const hudEl = reg("session-hud");
-for (let i = 0; i < 8; i++) hudEl.appendChild(new MockEl("span"));
+for (let i = 0; i < 9; i++) {
+  const s = new MockEl("span");
+  if (i === 8) s.hidden = true;
+  hudEl.appendChild(s);
+}
 const screenMainResList = reg("screen-main-res-list");
 const screenResList = reg("screen-res-list");
 const screenMoreEl = reg("screen-more-menu", "section", "sn-popover sn-submenu sn-submenu--res sn-submenu--nested");
@@ -240,40 +264,30 @@ screenMoreEl.appendChild(screenMoreResList);
 
 const qualityEl = reg("quality-menu", "section", "sn-popover sn-submenu");
 qualityEl.hidden = true;
-for (const fpsVal of ["120", "90", "60", "30"]) {
-  const b = reg(null, "button", "sn-submenu__item", {
-    "data-group": "fps",
-    "data-value": fpsVal,
-    "aria-checked": fpsVal === "60" ? "true" : "false",
+const fpsOptionsListEl = reg("fps-options-list", "div", "sn-fps-list");
+qualityEl.appendChild(fpsOptionsListEl);
+const codecPrefBlock = reg(null, "div", "sn-submenu__block");
+const codecPrefSegEl = reg("codec-pref-seg", "div", "sn-seg", { role: "radiogroup" });
+for (const [prefVal, label] of [["auto", "自动均衡"], ["office_clear", "办公清晰"], ["ultra_low_latency", "游戏模式"]]) {
+  const b = reg(null, "button", prefVal === "auto" ? "sn-seg__btn is-active" : "sn-seg__btn", {
+    role: "radio",
+    "aria-checked": prefVal === "auto" ? "true" : "false",
+    "data-codec-pref": prefVal,
   });
-  const ck = reg(null, "span", "sn-check");
-  ck.hidden = fpsVal !== "60";
-  b.appendChild(ck);
-  qualityEl.appendChild(b);
+  b.textContent = label;
+  codecPrefSegEl.appendChild(b);
 }
-const menuFpsMore = reg("menu-fps-more", "button", "sn-submenu__item", { "aria-expanded": "false" });
-const menuFpsMoreCheck = reg("menu-fps-more-check", "span", "sn-check");
-menuFpsMoreCheck.hidden = true;
-const menuFpsMoreVal = reg("menu-fps-more-val", "span", "sn-menu__shortcut");
-menuFpsMoreVal.hidden = true;
-menuFpsMore.appendChild(menuFpsMoreCheck);
-menuFpsMore.appendChild(menuFpsMoreVal);
-qualityEl.appendChild(menuFpsMore);
-qualityEl.appendChild(reg(null, "div", "sn-submenu__block"));
+const codecPrefHintEl = reg("codec-pref-hint", "p", "sn-submenu__hint");
+codecPrefBlock.appendChild(codecPrefSegEl);
+codecPrefBlock.appendChild(codecPrefHintEl);
+qualityEl.appendChild(codecPrefBlock);
 
-const fpsMoreEl = reg("fps-more-menu", "section", "sn-popover sn-submenu sn-submenu--nested sn-submenu--fps-more");
-fpsMoreEl.hidden = true;
-for (const fpsVal of ["380", "240", "144"]) {
-  const b = reg(null, "button", "sn-submenu__item", {
-    "data-group": "fps",
-    "data-value": fpsVal,
-    "aria-checked": "false",
-  });
-  const ck = reg(null, "span", "sn-check");
-  ck.hidden = true;
-  b.appendChild(ck);
-  fpsMoreEl.appendChild(b);
-}
+const stillRefinementBtn = reg("opt-still-refinement", "button", "sn-submenu__item", { "aria-checked": "true" });
+stillRefinementBtn.appendChild(reg(null, "span", "sn-check"));
+const stillRefinementStatusEl = reg("still-refinement-status", "span", "sn-menu__shortcut");
+stillRefinementStatusEl.hidden = true;
+stillRefinementBtn.appendChild(stillRefinementStatusEl);
+qualityEl.appendChild(stillRefinementBtn);
 
 const menuEl = reg("control-menu", "section", "sn-popover sn-menu");
 menuEl.hidden = true;
@@ -281,10 +295,12 @@ const qualityItem = reg("menu-quality", "button", "sn-menu__item", { "data-subme
 menuEl.appendChild(qualityItem);
 const ctrlBtn = reg("btn-control-center", "button", "sn-bar__ctrl");
 
-[winEl, stageEl, toastEl, hudEl, screenMainResList, screenResList, screenMoreEl, qualityEl, fpsMoreEl, menuEl, ctrlBtn].forEach((e) => root.appendChild(e));
+[winEl, stageEl, toastEl, hudEl, screenMainResList, screenResList, screenMoreEl, qualityEl, menuEl, ctrlBtn].forEach((e) => root.appendChild(e));
 
 let sessionUpdateCb = null;
 const sentCommands = [];
+const codecPrefCalls = [];
+let codecPrefHandler = (pref) => Promise.resolve(pref);
 const docListeners = {};
 const sandbox = {
   window: {
@@ -299,7 +315,8 @@ const sandbox = {
       isTauri: true,
       onSessionUpdate: (cb) => { sessionUpdateCb = cb; return Promise.resolve(); },
       sessionSnapshot: () => Promise.resolve(null),
-      getAppPrefs: () => Promise.resolve({ resolutionWidth: 1280, resolutionHeight: 720, fps: 60 }),
+      getAppPrefs: () => Promise.resolve({ resolutionWidth: 1280, resolutionHeight: 720, fps: 60, codecSelectionPref: "auto" }),
+      setSessionCodecPref: (pref) => { codecPrefCalls.push(pref); return codecPrefHandler(pref); },
       sessionCommand: (cmd) => { sentCommands.push(cmd); return Promise.resolve(); },
       stageRect: () => Promise.resolve(),
       listSessionDisplays: () => Promise.resolve(),
@@ -397,23 +414,82 @@ for (const s of sessionScripts) {
   assert.strictEqual(screenMainResList.children[4].querySelector(".sn-check").hidden, false);
   assert(screenMainResList.children[4].textContent.includes("1600×900"));
 
-  // 5) 帧率二级「更多帧率」与 ESC 层级关闭
+  // 5) 单层动态帧率菜单（240Hz / 165Hz / 144Hz / 60Hz 命中原生徽章）+ 容器事件委托 + ESC 层级关闭
   ctrlBtn.dispatchEvent({ type: "click" });
   qualityItem.dispatchEvent({ type: "click" });
   toastEl.textContent = "";
-  menuFpsMore.dispatchEvent({ type: "click" });
-  assert.strictEqual(fpsMoreEl.hidden, false);
-  assert(!toastEl.textContent.includes("下次连接"));
+  const fps240List = fpsOptionsListEl.children.map((el) => el.getAttribute("data-value"));
+  assert.deepStrictEqual(fps240List, ["240", "144", "120", "90", "60", "30"]);
+  assert.strictEqual(fpsOptionsListEl.children[0].querySelector(".sn-res-badge").textContent, "屏幕原生");
+  assert.strictEqual(fpsOptionsListEl.children[1].querySelector(".sn-res-badge"), null);
+  fpsOptionsListEl.children[0].dispatchEvent({ type: "click" });
+  assert.strictEqual(fpsOptionsListEl.children[0].getAttribute("aria-checked"), "true");
+  assert.strictEqual(sentCommands[sentCommands.length - 1].fps, 240);
 
-  const btn144 = fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')[2];
-  btn144.dispatchEvent({ type: "click" });
-  assert.strictEqual(btn144.getAttribute("aria-checked"), "true");
-  assert.strictEqual(menuFpsMoreCheck.hidden, false);
-  assert.strictEqual(menuFpsMoreVal.textContent, "144 帧");
+  for (const [cap, expectedList] of [
+    [60, ["60", "30"]],
+    [144, ["144", "120", "90", "60", "30"]],
+    [165, ["165", "144", "120", "90", "60", "30"]],
+  ]) {
+    sessionUpdateCb({
+      kind: "display_config",
+      data: {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        native_width: 1920,
+        native_height: 1080,
+        max_fps: cap,
+        codec: "hevc",
+        supported_codecs: ["hevc", "h264"],
+        client_supports_hevc: true,
+        presets: [{ width: 1920, height: 1080, label: "1920 × 1080", is_native: true, is_hidpi: false }],
+      },
+    });
+    assert.deepStrictEqual(
+      fpsOptionsListEl.children.map((el) => el.getAttribute("data-value")),
+      expectedList
+    );
+    const nativeBadges = fpsOptionsListEl.children.filter((el) => el.querySelector(".sn-res-badge"));
+    assert.strictEqual(nativeBadges.length, 1);
+    assert.strictEqual(nativeBadges[0].getAttribute("data-value"), String(cap));
+    assert.strictEqual(nativeBadges[0].querySelector(".sn-res-badge").textContent, "屏幕原生");
+  }
 
-  for (const fn of docListeners.keydown || []) fn({ key: "Escape", preventDefault: () => {} });
-  assert.strictEqual(fpsMoreEl.hidden, true);
-  assert.strictEqual(qualityEl.hidden, false);
+  // 6) 画质模式三档切换（游戏模式联动文字锐化提示 + 失败回滚 + 恢复）
+  const segBtns = codecPrefSegEl.querySelectorAll("[data-codec-pref]");
+  const btnAuto = segBtns[0];
+  const btnOffice = segBtns[1];
+  const btnGame = segBtns[2];
+  assert.strictEqual(btnAuto.getAttribute("aria-checked"), "true");
+  assert.strictEqual(stillRefinementStatusEl.hidden, true);
+
+  btnGame.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepStrictEqual(codecPrefCalls, ["ultra_low_latency"]);
+  assert.strictEqual(btnGame.getAttribute("aria-checked"), "true");
+  assert(codecPrefHintEl.textContent.includes("已自动暂停静止画面无损锐化"));
+  assert.strictEqual(stillRefinementBtn.getAttribute("aria-disabled"), "true");
+  assert.strictEqual(stillRefinementStatusEl.hidden, false);
+  assert.strictEqual(stillRefinementStatusEl.textContent, "游戏模式已暂停");
+
+  // 失败回滚
+  codecPrefHandler = () => Promise.reject("ipc failed");
+  btnOffice.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(btnGame.getAttribute("aria-checked"), "true");
+  assert.strictEqual(stillRefinementStatusEl.textContent, "游戏模式已暂停");
+  assert(toastEl.textContent.includes("切换画质模式失败"));
+
+  // 切回办公清晰后恢复文字锐化状态
+  codecPrefHandler = (pref) => Promise.resolve(pref);
+  btnOffice.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(btnOffice.getAttribute("aria-checked"), "true");
+  assert(codecPrefHintEl.textContent.includes("优先文字清晰度"));
+  assert.strictEqual(stillRefinementBtn.getAttribute("aria-disabled"), "false");
+  assert.strictEqual(stillRefinementStatusEl.hidden, true);
+
   for (const fn of docListeners.keydown || []) fn({ key: "Escape", preventDefault: () => {} });
   assert.strictEqual(qualityEl.hidden, true);
   assert.strictEqual(menuEl.hidden, false);
@@ -517,7 +593,11 @@ class MockEl {
     ev.target = ev.target || this;
     ev.preventDefault = ev.preventDefault || (() => {});
     ev.stopPropagation = ev.stopPropagation || (() => {});
-    for (const fn of this.listeners[ev.type] || []) fn(ev);
+    let cur = this;
+    while (cur) {
+      for (const fn of cur.listeners[ev.type] || []) fn(ev);
+      cur = cur.parentNode;
+    }
   }
   contains(node) {
     let cur = node;
@@ -568,7 +648,11 @@ const winEl = reg("session-window");
 const stageEl = reg("session-stage");
 const toastEl = reg("session-toast");
 const hudEl = reg("session-hud");
-for (let i = 0; i < 8; i++) hudEl.appendChild(new MockEl("span"));
+for (let i = 0; i < 9; i++) {
+  const s = new MockEl("span");
+  if (i === 8) s.hidden = true;
+  hudEl.appendChild(s);
+}
 const secTransportModeEl = reg("sec-transport-mode", "span", "sn-sec-link__badge");
 const screenMainResList = reg("screen-main-res-list");
 const screenResList = reg("screen-res-list");
@@ -596,45 +680,14 @@ for (const brVal of ["auto", "150m", "100m", "60m", "30m", "14m", "8m", "4m"]) {
   b.appendChild(ck);
   qualityEl.appendChild(b);
 }
-for (const fpsVal of ["120", "90", "60", "30"]) {
-  const b = reg(null, "button", "sn-submenu__item", {
-    "data-group": "fps",
-    "data-value": fpsVal,
-    "aria-checked": fpsVal === "60" ? "true" : "false",
-  });
-  const ck = reg(null, "span", "sn-check");
-  ck.hidden = fpsVal !== "60";
-  b.appendChild(ck);
-  qualityEl.appendChild(b);
-}
-const menuFpsMore = reg("menu-fps-more", "button", "sn-submenu__item", { "aria-expanded": "false" });
-const menuFpsMoreCheck = reg("menu-fps-more-check", "span", "sn-check");
-menuFpsMoreCheck.hidden = true;
-const menuFpsMoreVal = reg("menu-fps-more-val", "span", "sn-menu__shortcut");
-menuFpsMoreVal.hidden = true;
-menuFpsMore.appendChild(menuFpsMoreCheck);
-menuFpsMore.appendChild(menuFpsMoreVal);
-qualityEl.appendChild(menuFpsMore);
-
-const fpsMoreEl = reg("fps-more-menu", "section", "sn-popover sn-submenu sn-submenu--nested sn-submenu--fps-more");
-fpsMoreEl.hidden = true;
-for (const fpsVal of ["380", "240", "144"]) {
-  const b = reg(null, "button", "sn-submenu__item", {
-    "data-group": "fps",
-    "data-value": fpsVal,
-    "aria-checked": "false",
-  });
-  const ck = reg(null, "span", "sn-check");
-  ck.hidden = true;
-  b.appendChild(ck);
-  fpsMoreEl.appendChild(b);
-}
+const fpsOptionsListEl = reg("fps-options-list", "div", "sn-fps-list");
+qualityEl.appendChild(fpsOptionsListEl);
 
 [
   winEl, stageEl, toastEl, hudEl, secTransportModeEl,
   screenMainResList, screenResList, screenMoreEl,
   qualityAdvisoryHintEl, screenAdvisoryHintEl, screenResAdvisoryHintEl,
-  qualityEl, fpsMoreEl
+  qualityEl
 ].forEach((e) => root.appendChild(e));
 
 let sessionUpdateCb = null;
@@ -719,8 +772,14 @@ for (const s of sessionScripts) {
   assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "3024x1964@60 HEVC should be optimal");
   assert.strictEqual(
     hudEl.children[7].textContent,
-    "1512×982 HiDPI (3024x1964) · HEVC",
-    "HiDPI 流应同步展示逻辑显示模式与物理编码分辨率"
+    "1512×982 HiDPI",
+    "HiDPI 流 HUD 第 8 行应展示逻辑显示模式"
+  );
+  assert.strictEqual(hudEl.children[8].hidden, false, "HiDPI 流 HUD 第 9 行应可见");
+  assert.strictEqual(
+    hudEl.children[8].textContent,
+    "3024×1964 · HEVC",
+    "HiDPI 流 HUD 第 9 行应展示物理分辨率与编码器"
   );
 
   const bitratesAfter60 = sentCommands.filter((c) => c.type === "set_bitrate");
@@ -793,9 +852,11 @@ for (const s of sessionScripts) {
   assert.strictEqual(qualityAdvisoryHintEl.hidden, true, "3024x1964@120 HEVC should be optimal");
   assert.strictEqual(
     hudEl.children[7].textContent,
-    "1512×982 HiDPI (3024x1964) · HEVC",
-    "120Hz 原生 HiDPI 直出 3024x1964 时 HUD 应保持显示 1512×982 HiDPI (3024x1964)"
+    "1512×982 HiDPI",
+    "120Hz 原生 HiDPI 直出 3024x1964 时 HUD 第 8 行应保持显示 1512×982 HiDPI"
   );
+  assert.strictEqual(hudEl.children[8].hidden, false);
+  assert.strictEqual(hudEl.children[8].textContent, "3024×1964 · HEVC");
   const bitratesAfter120 = sentCommands.filter((c) => c.type === "set_bitrate");
   assert.strictEqual(bitratesAfter120.length, bitrateCountBefore120 + 1, "120Hz 回传必须全新下发 36M 上限");
   assert.strictEqual(bitratesAfter120[bitratesAfter120.length - 1].bps, 36000000);
@@ -868,7 +929,9 @@ for (const s of sessionScripts) {
       resolution_label: "1512×982 HiDPI (3024x1964)",
     },
   });
-  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (3024x1964) · HEVC");
+  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI");
+  assert.strictEqual(hudEl.children[8].hidden, false);
+  assert.strictEqual(hudEl.children[8].textContent, "3024×1964 · HEVC");
   // 旧版仅含 resolution 的 HudPayload 在 DisplayConfig 已到达时仍保留 HiDPI 双分辨率展示
   sessionUpdateCb({
     kind: "hud",
@@ -880,7 +943,9 @@ for (const s of sessionScripts) {
       resolution: "3024x1964",
     },
   });
-  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI (3024x1964) · HEVC");
+  assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI");
+  assert.strictEqual(hudEl.children[8].hidden, false);
+  assert.strictEqual(hudEl.children[8].textContent, "3024×1964 · HEVC");
 
   // 6) 主动切分辨率至 1512x982 后收到 HiDPI 物理直出 DisplayConfig，应弹出双尺寸确认 Toast
   toastEl.textContent = "";
@@ -946,7 +1011,9 @@ for (const s of sessionScripts) {
       ],
     },
   });
-  assert.strictEqual(hudEl.children[7].textContent, "1920x1200 · HEVC");
+  assert.strictEqual(hudEl.children[7].textContent, "1920×1200 · HEVC");
+  assert.strictEqual(hudEl.children[8].hidden, true);
+  assert.strictEqual(hudEl.children[8].textContent, "");
   sessionUpdateCb({
     kind: "hud",
     data: {
@@ -961,7 +1028,9 @@ for (const s of sessionScripts) {
       resolution_label: "1920x1200",
     },
   });
-  assert.strictEqual(hudEl.children[7].textContent, "1920x1200 · HEVC");
+  assert.strictEqual(hudEl.children[7].textContent, "1920×1200 · HEVC");
+  assert.strictEqual(hudEl.children[8].hidden, true);
+  assert.strictEqual(hudEl.children[8].textContent, "");
 
   // 7) Route C TCP P2P / UDP P2P / TCP Relay HUD 与安全盾传输标签渲染校验
   sessionUpdateCb({

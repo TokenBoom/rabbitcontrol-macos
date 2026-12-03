@@ -324,8 +324,11 @@
           state.streamState.displayHidpi = Boolean(snap.display_hidpi);
         }
         if (snap.resolution) {
-          dom.hudRows[7].textContent = ctx.fn.formatHudResolution(String(snap.resolution), snap);
+          ctx.fn.applyHudResolutionRows(String(snap.resolution), snap);
         }
+      }
+      if (typeof ctx.fn.updateNetDetailFromHud === 'function') {
+        ctx.fn.updateNetDetailFromHud(snap);
       }
     }
 
@@ -351,6 +354,9 @@
       state.hasHardwareVideo = false;
       setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.resetNetDetailSession === 'function') {
+        ctx.fn.resetNetDetailSession();
+      }
       if (typeof ctx.fn.syncCursorVisibility === 'function') {
         ctx.fn.syncCursorVisibility();
       }
@@ -372,6 +378,9 @@
           state.hasHardwareVideo = false;
           setHasVideo(false);
           state.realSessionActive = false;
+          if (typeof ctx.fn.resetNetDetailSession === 'function') {
+            ctx.fn.resetNetDetailSession();
+          }
           if (typeof ctx.fn.syncCursorVisibility === 'function') {
             ctx.fn.syncCursorVisibility();
           }
@@ -425,6 +434,9 @@
       state.hasHardwareVideo = false;
       setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.syncSignalIcon === 'function') {
+        ctx.fn.syncSignalIcon();
+      }
       if (typeof ctx.fn.syncCursorVisibility === 'function') {
         ctx.fn.syncCursorVisibility();
       }
@@ -442,12 +454,19 @@
             ? Bridge.reconnectLastSession
             : null;
       if (!fn) {
+        state.sessionLifecycleState = 'ended';
+        if (typeof ctx.fn.syncSignalIcon === 'function') {
+          ctx.fn.syncSignalIcon();
+        }
         showStageOverlay('ended', '连接失败', '当前版本暂不支持手动重连');
         return;
       }
       fn(useTakeover).catch(function (err) {
         var errMsg = String(err || '重新连接失败');
         state.sessionLifecycleState = 'ended';
+        if (typeof ctx.fn.syncSignalIcon === 'function') {
+          ctx.fn.syncSignalIcon();
+        }
         if (!useTakeover && isBusyControlledError(err)) {
           showStageOverlay(
             'ended',

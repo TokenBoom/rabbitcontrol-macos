@@ -637,6 +637,17 @@ fn disconnect_controllers_and_show_controlled_panel_roundtrip() {
         legacy_disc,
         ServiceRequest::DisconnectControllers { session_id: None }
     );
+
+    for resp in [
+        ServiceResponse::ControllersDisconnected { disconnected: true },
+        ServiceResponse::ControllersDisconnected {
+            disconnected: false,
+        },
+    ] {
+        let encoded = serde_json::to_string(&resp).unwrap();
+        let decoded: ServiceResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, resp);
+    }
 }
 
 #[test]

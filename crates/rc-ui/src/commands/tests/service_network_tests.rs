@@ -508,6 +508,7 @@ fn gui_ipc_request_lazy_queries_and_takeover_semantics() {
         open_calls: usize,
         busy_calls: usize,
         idle_calls: Vec<bool>,
+        quit_all_calls: usize,
     }
     impl GuiIpcActions for FakeActions {
         fn is_busy(&mut self) -> bool {
@@ -526,6 +527,9 @@ fn gui_ipc_request_lazy_queries_and_takeover_semantics() {
         }
         fn on_restart_idle(&mut self, relaunch: bool) {
             self.idle_calls.push(relaunch);
+        }
+        fn on_quit_all(&mut self) {
+            self.quit_all_calls += 1;
         }
     }
 
@@ -605,7 +609,20 @@ fn gui_ipc_request_lazy_queries_and_takeover_semantics() {
     assert_eq!(act.visible_queries, 0);
     assert!(act.idle_calls.is_empty());
 
-    let resp_other = dispatch_gui_ipc_request(ServiceRequest::QuitAll, &base_ctx, &mut act);
+    // QuitAll：先返回 Ok 避免阻塞后台退出并触发退出钩子；已在退出中时幂等返回 Ok 且不重复触发。
+    let resp_quit_quitting =
+        dispatch_gui_ipc_request(ServiceRequest::QuitAll, &quitting_ctx, &mut act);
+    assert_eq!(resp_quit_quitting, ServiceResponse::Ok);
+    assert_eq!(act.quit_all_calls, 0);
+
+    let resp_quit = dispatch_gui_ipc_request(ServiceRequest::QuitAll, &base_ctx, &mut act);
+    assert_eq!(resp_quit, ServiceResponse::Ok);
+    assert_eq!(act.quit_all_calls, 1);
+    assert_eq!(act.busy_queries, 0);
+    assert_eq!(act.visible_queries, 0);
+
+    // 不支持的请求仍应返回 Error。
+    let resp_other = dispatch_gui_ipc_request(ServiceRequest::ReloadPrefs, &base_ctx, &mut act);
     assert!(matches!(resp_other, ServiceResponse::Error { .. }));
     assert_eq!(act.busy_queries, 0);
     assert_eq!(act.visible_queries, 0);
@@ -687,6 +704,7 @@ fn gui_ipc_show_controlled_panel_is_harmless_noop_and_respects_quitting_flag() {
         fn on_open_main(&mut self) {}
         fn on_restart_busy(&mut self) {}
         fn on_restart_idle(&mut self, _relaunch: bool) {}
+        fn on_quit_all(&mut self) {}
     }
     let ctx = GuiIpcContext {
         pid: 1001,

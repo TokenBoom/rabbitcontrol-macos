@@ -858,6 +858,8 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         codec: Some("hevc".to_string()),
         supported_codecs: vec!["hevc".to_string(), "h264".to_string()],
         client_supports_hevc: true,
+        capture_backend: Some("SCK".to_string()),
+        encoder_hardware: Some(true),
         presets: Vec::new(),
         advisory: rc_ui::display_ctrl::HighRefreshAdvisory::default(),
         adaptive_reason: None,

@@ -2,7 +2,7 @@
 //!
 //! 本 crate 的**全部 `unsafe` 都集中在这个模块**：
 //! - `VTCompressionSession` 的 C API（Create / SetProperty / EncodeFrame /
-//!   CompleteFrames / Invalidate）在这里声明与包装；
+//!   PrepareToEncodeFrames / Invalidate）在这里声明与包装；
 //! - 压缩输出回调（`VTCompressionOutputCallback`）在这里定义：只做
 //!   retain + 投递邮箱，不做重活；
 //! - `CMSampleBuffer` 的提取（CMBlockBuffer 拷出字节、格式描述里的
@@ -721,14 +721,17 @@ impl CompressionSession {
 impl Drop for CompressionSession {
     fn drop(&mut self) {
         // SAFETY: self.session 是 Create 返回的 +1 引用；Apple 文档要求
-        // Invalidate 必须先于释放。顺序：
-        // 1. CompleteFrames(非数值时间) 冲刷在途帧（此时 shared 与 in_flight 守卫
-        //    仍存活，可能触发的回调与正在编码的像素缓冲安全）；
-        // 2. Invalidate：返回后不再有新回调；
-        // 3. 锁屏障：等任何正在执行的回调离开临界区并清空邮箱状态；
-        // 4. CFRelease 会话，随后清理在途守卫；结构体字段逆序释放（shared 的 Arc 最后）。
+        // Invalidate 必须先于释放。这里刻意不调用 `VTCompressionSessionCompleteFrames`，
+        // 避免应用退出或孤儿重建会话时强行冲刷异常 XPC 编码会话导致阻塞或撞上
+        // macOS 27 `VCPRateControlSessionBeforeEmitEncodedFrame` `SIGABRT`。
+        // 严格销毁顺序：
+        // 1. Invalidate：Apple 文档保证返回后不再触发新输出回调，也不会强行冲刷在途帧；
+        // 2. 锁屏障：等任何正在执行的回调离开临界区并清空邮箱状态；
+        // 3. CFRelease 会话；
+        // 4. 随后清空 `ready_callbacks` 与 `tracker`（释放 `CVPixelBuffer` 守卫，
+        //    保证像素缓冲活过 Invalidate 与 CFRelease）；结构体字段最后按声明释放
+        //    （`shared` 的 `Arc` 晚于 Invalidate/锁屏障/CFRelease 释放）。
         unsafe {
-            raw::VTCompressionSessionCompleteFrames(self.session.as_ptr(), CMTIME_INVALID);
             raw::VTCompressionSessionInvalidate(self.session.as_ptr());
             let mut guard = lock(&self.shared.state);
             guard.sync = CallbackState::Empty;

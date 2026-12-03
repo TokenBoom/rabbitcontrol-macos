@@ -95,70 +95,54 @@
       });
     }
 
-    function getAllFpsOptions() {
-      var list = [];
-      if (dom.qualityEl) {
-        list = list.concat(
-          Array.prototype.slice.call(
-            dom.qualityEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')
-          )
-        );
+    var BASE_FPS_PRESETS = [30, 60, 90, 120, 144];
+
+    function buildFpsOptions(maxFps) {
+      var raw = Number(maxFps);
+      var cap = isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+      if (!(cap > 0)) {
+        return BASE_FPS_PRESETS.slice()
+          .sort(function (a, b) {
+            return b - a;
+          })
+          .map(function (v) {
+            return { fps: v, isNative: false };
+          });
       }
-      if (dom.fpsMoreEl) {
-        list = list.concat(
-          Array.prototype.slice.call(
-            dom.fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')
-          )
-        );
+      var values = BASE_FPS_PRESETS.filter(function (v) {
+        return v <= cap;
+      });
+      if (values.indexOf(cap) === -1) {
+        values.push(cap);
       }
-      return list;
+      values.sort(function (a, b) {
+        return b - a;
+      });
+      return values.map(function (v) {
+        return { fps: v, isNative: v === cap };
+      });
     }
 
-    function syncFpsMenuLimits() {
-      if (!dom.qualityEl && !dom.fpsMoreEl) return;
-      var maxFps = Number(streamState.maxFps);
-      var hasCap = isFinite(maxFps) && maxFps > 0;
-      var capLabel = hasCap ? Math.round(maxFps) : 0;
-      var fpsOpts = getAllFpsOptions();
-      fpsOpts.forEach(function (opt) {
-        var v = Number(opt.getAttribute('data-value'));
-        var exceeded = hasCap && isFinite(v) && v > maxFps;
-        opt.setAttribute('aria-disabled', exceeded ? 'true' : 'false');
-        opt.classList.toggle('is-disabled', exceeded);
-        opt.title = exceeded ? '超过显示器上限 ' + capLabel + 'Hz' : '';
-      });
-      if (dom.fpsMoreMenuItem && dom.fpsMoreEl) {
-        var moreOpts = Array.prototype.slice.call(
-          dom.fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group="fps"]')
-        );
-        var allMoreExceeded =
-          hasCap &&
-          moreOpts.length > 0 &&
-          moreOpts.every(function (opt) {
-            return opt.getAttribute('aria-disabled') === 'true';
-          });
-        dom.fpsMoreMenuItem.title = allMoreExceeded
-          ? '更多高刷档位均超过显示器上限 ' + capLabel + 'Hz'
-          : '';
-      }
+    function getAllFpsOptions() {
+      var host = dom.fpsOptionsListEl || dom.qualityEl;
+      if (!host) return [];
+      return Array.prototype.slice.call(
+        host.querySelectorAll('.sn-submenu__item[data-group="fps"]')
+      );
     }
 
     function syncFpsMenuUi(fps) {
-      if (!dom.qualityEl && !dom.fpsMoreEl) return;
-      syncFpsMenuLimits();
-      var target = Number(fps);
-      if (!isFinite(target) || target <= 0) return;
       var fpsOpts = getAllFpsOptions();
       if (!fpsOpts.length) return;
-      var enabledOpts = fpsOpts.filter(function (opt) {
-        return opt.getAttribute('aria-disabled') !== 'true';
-      });
-      var candidates = enabledOpts.length ? enabledOpts : fpsOpts;
+      var target = Number(fps);
+      if (!isFinite(target) || target <= 0) {
+        target = Number(streamState.fps) || 60;
+      }
       var matchedOpt = null;
       var closestOpt = null;
       var closestDiff = Infinity;
       var closestVal = Infinity;
-      candidates.forEach(function (opt) {
+      fpsOpts.forEach(function (opt) {
         var v = Number(opt.getAttribute('data-value'));
         if (!isFinite(v)) return;
         if (Math.round(target) === v) {
@@ -178,19 +162,44 @@
         var check = opt.querySelector('.sn-check');
         if (check) check.hidden = !checked;
       });
-      var inMore = Boolean(dom.fpsMoreEl && activeOpt && dom.fpsMoreEl.contains(activeOpt));
-      if (dom.fpsMoreCheckEl) {
-        dom.fpsMoreCheckEl.hidden = !inMore;
+    }
+
+    function renderFpsMenuOptions() {
+      if (!dom.fpsOptionsListEl) return;
+      while (dom.fpsOptionsListEl.firstChild) {
+        dom.fpsOptionsListEl.removeChild(dom.fpsOptionsListEl.firstChild);
       }
-      if (dom.fpsMoreValEl) {
-        if (inMore && activeOpt) {
-          dom.fpsMoreValEl.textContent = activeOpt.getAttribute('data-value') + ' 帧';
-          dom.fpsMoreValEl.hidden = false;
-        } else {
-          dom.fpsMoreValEl.textContent = '';
-          dom.fpsMoreValEl.hidden = true;
+      var items = buildFpsOptions(streamState.maxFps);
+      items.forEach(function (item) {
+        var btn = document.createElement('button');
+        btn.setAttribute('type', 'button');
+        btn.setAttribute('class', 'sn-submenu__item');
+        btn.setAttribute('role', 'menuitemradio');
+        btn.setAttribute('data-group', 'fps');
+        btn.setAttribute('data-value', String(item.fps));
+        btn.setAttribute('aria-checked', 'false');
+
+        var ck = document.createElement('span');
+        ck.setAttribute('class', 'sn-check');
+        ck.hidden = true;
+        ck.appendChild(ns.createSvgIcon('i-check', 14));
+        btn.appendChild(ck);
+
+        var label = document.createElement('span');
+        label.setAttribute('class', 'sn-res-label');
+        label.textContent = item.fps + ' 帧';
+        btn.appendChild(label);
+
+        if (item.isNative) {
+          var badge = document.createElement('span');
+          badge.setAttribute('class', 'sn-res-badge');
+          badge.textContent = '屏幕原生';
+          btn.appendChild(badge);
         }
-      }
+
+        dom.fpsOptionsListEl.appendChild(btn);
+      });
+      syncFpsMenuUi(streamState.fps);
     }
 
     function effectiveCodec() {
@@ -341,31 +350,77 @@
       return '较低分辨率';
     }
 
-    function formatHudResolution(resText, snap) {
+    function formatHudResolutionLines(resText, snap) {
       var clean = String(resText || '').trim();
-      if (!clean) return '';
+      if (!clean) return { line1: '', line2: '' };
       var hasSnapDisplay =
         snap && Number(snap.display_width) > 0 && Number(snap.display_height) > 0;
       var dispW = hasSnapDisplay ? Number(snap.display_width) : streamState.displayWidth;
       var dispH = hasSnapDisplay ? Number(snap.display_height) : streamState.displayHeight;
       var dispHidpi = hasSnapDisplay ? Boolean(snap.display_hidpi) : streamState.displayHidpi;
-      var body = clean;
+      var tag = ns.formatCodecHudTag(streamState.codec);
+
       if (snap && snap.resolution_label && (hasSnapDisplay || streamState.displayWidth === 0)) {
-        body = String(snap.resolution_label).trim() || clean;
-      } else {
-        var m = clean.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
-        if (m) {
-          var sw = Number(m[1]);
-          var sh = Number(m[2]);
-          body =
-            dispHidpi && dispW > 0 && dispH > 0 && (dispW !== sw || dispH !== sh)
-              ? dispW + '×' + dispH + ' HiDPI (' + sw + 'x' + sh + ')'
-              : sw + 'x' + sh;
+        var lbl = String(snap.resolution_label).trim();
+        var hidpiMatch = lbl.match(
+          /^(\d+)\s*[x×]\s*(\d+)\s+HiDPI\s*\((\d+)\s*[x×]\s*(\d+)\)$/i
+        );
+        if (hidpiMatch) {
+          var physText = hidpiMatch[3] + '×' + hidpiMatch[4];
+          return {
+            line1: hidpiMatch[1] + '×' + hidpiMatch[2] + ' HiDPI',
+            line2: tag ? physText + ' · ' + tag : physText
+          };
+        }
+        var simpleLblMatch = lbl.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+        var simpleLbl = simpleLblMatch ? simpleLblMatch[1] + '×' + simpleLblMatch[2] : lbl || clean;
+        return {
+          line1: tag ? simpleLbl + ' · ' + tag : simpleLbl,
+          line2: ''
+        };
+      }
+
+      var m = clean.match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+      if (m) {
+        var sw = Number(m[1]);
+        var sh = Number(m[2]);
+        if (dispHidpi && dispW > 0 && dispH > 0 && (dispW !== sw || dispH !== sh)) {
+          var phys = sw + '×' + sh;
+          return {
+            line1: dispW + '×' + dispH + ' HiDPI',
+            line2: tag ? phys + ' · ' + tag : phys
+          };
+        }
+        var single = sw + '×' + sh;
+        return {
+          line1: tag ? single + ' · ' + tag : single,
+          line2: ''
+        };
+      }
+      return {
+        line1: tag ? clean + ' · ' + tag : clean,
+        line2: ''
+      };
+    }
+
+    function formatHudResolution(resText, snap) {
+      var lines = formatHudResolutionLines(resText, snap);
+      return lines.line2 ? lines.line1 + ' ' + lines.line2 : lines.line1;
+    }
+
+    function applyHudResolutionRows(resText, snap) {
+      if (dom.hudRows.length < 8) return;
+      var lines = formatHudResolutionLines(resText, snap);
+      dom.hudRows[7].textContent = lines.line1;
+      if (dom.hudRows.length >= 9) {
+        if (lines.line2) {
+          dom.hudRows[8].textContent = lines.line2;
+          dom.hudRows[8].hidden = false;
+        } else {
+          dom.hudRows[8].textContent = '';
+          dom.hudRows[8].hidden = true;
         }
       }
-      var tag = ns.formatCodecHudTag(streamState.codec);
-      if (!tag) return body;
-      return body + ' · ' + tag;
     }
 
     function syncCodecMenuUi() {
@@ -404,19 +459,85 @@
 
     function syncStillRefinementUi() {
       var on = Boolean(state.stillRefinementEnabled);
+      var pausedByGameMode = state.codecSelectionPref === 'ultra_low_latency';
       var unsupportedByPeer = state.peerSupportsStillRefinement === false;
       if (dom.stillRefinementBtn) {
         dom.stillRefinementBtn.setAttribute('aria-checked', on ? 'true' : 'false');
-        dom.stillRefinementBtn.classList.toggle('is-peer-unsupported', unsupportedByPeer);
-        dom.stillRefinementBtn.title = unsupportedByPeer
-          ? '当前被控端暂不支持静止画面无损文字锐化；开关偏好仍会保留并在连接支持的设备时生效'
-          : '画面静止约 0.5 秒后无损锐化模糊文字与细节（静态零额外编码开销）';
+        dom.stillRefinementBtn.setAttribute('aria-disabled', pausedByGameMode ? 'true' : 'false');
+        dom.stillRefinementBtn.classList.toggle('is-disabled', pausedByGameMode);
+        dom.stillRefinementBtn.classList.toggle(
+          'is-peer-unsupported',
+          !pausedByGameMode && unsupportedByPeer
+        );
+        dom.stillRefinementBtn.title = pausedByGameMode
+          ? '游戏模式已自动暂停静止画面无损文字锐化，切回自动均衡或办公清晰后恢复'
+          : unsupportedByPeer
+            ? '当前被控端暂不支持静止画面无损文字锐化；开关偏好仍会保留并在连接支持的设备时生效'
+            : '画面静止约 0.5 秒后无损锐化模糊文字与细节（静态零额外编码开销）';
         var ck = dom.stillRefinementBtn.querySelector('.sn-check');
         if (ck) ck.hidden = !on;
       }
       if (dom.stillRefinementStatusEl) {
-        dom.stillRefinementStatusEl.hidden = !unsupportedByPeer;
+        if (pausedByGameMode) {
+          dom.stillRefinementStatusEl.textContent = '游戏模式已暂停';
+          dom.stillRefinementStatusEl.hidden = false;
+        } else if (unsupportedByPeer) {
+          dom.stillRefinementStatusEl.textContent = '对端暂不支持';
+          dom.stillRefinementStatusEl.hidden = false;
+        } else {
+          dom.stillRefinementStatusEl.textContent = '对端暂不支持';
+          dom.stillRefinementStatusEl.hidden = true;
+        }
       }
+    }
+
+    function syncCodecPrefUi(pref) {
+      var mode = ns.normalizeCodecPref(pref != null ? pref : state.codecSelectionPref);
+      state.codecSelectionPref = mode;
+      if (dom.codecPrefSegEl) {
+        var btns = Array.prototype.slice.call(
+          dom.codecPrefSegEl.querySelectorAll('[data-codec-pref]')
+        );
+        btns.forEach(function (btn) {
+          var active = btn.getAttribute('data-codec-pref') === mode;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-checked', active ? 'true' : 'false');
+        });
+      }
+      if (dom.codecPrefHintEl) {
+        dom.codecPrefHintEl.textContent =
+          ns.CODEC_PREF_HINTS[mode] || ns.CODEC_PREF_HINTS.auto;
+      }
+      syncStillRefinementUi();
+    }
+
+    function switchCodecPref(rawPref) {
+      var next = ns.normalizeCodecPref(rawPref);
+      if (state.codecPrefBusy) return;
+      if (next === state.codecSelectionPref) {
+        syncCodecPrefUi(next);
+        return;
+      }
+      var prev = state.codecSelectionPref;
+      var label = ns.CODEC_PREF_LABELS[next] || next;
+      syncCodecPrefUi(next);
+      if (!IS_TAURI || typeof Bridge.setSessionCodecPref !== 'function') {
+        toast('已切换画质模式：' + label);
+        return;
+      }
+      state.codecPrefBusy = true;
+      Bridge.setSessionCodecPref(next)
+        .then(function (saved) {
+          state.codecPrefBusy = false;
+          var actual = ns.normalizeCodecPref(saved || next);
+          syncCodecPrefUi(actual);
+          toast('已切换画质模式：' + (ns.CODEC_PREF_LABELS[actual] || actual));
+        })
+        .catch(function (err) {
+          state.codecPrefBusy = false;
+          syncCodecPrefUi(prev);
+          toast('切换画质模式失败：' + String(err || '未知错误'));
+        });
     }
 
     function syncPeerStillRefinementFromHostVersion(hv) {
@@ -576,47 +697,140 @@
       return { autoHevc: false, text: '' };
     }
 
-    /* ── 画质子菜单 & 更多帧率三级菜单选项事件绑定 ────────────── */
-    if (dom.qualityEl || dom.fpsMoreEl) {
-      if (dom.qualityEl) {
-        Array.prototype.forEach.call(
-          dom.qualityEl.querySelectorAll('.sn-submenu__item'),
-          function (item) {
-            if (item === dom.fpsMoreMenuItem) return;
-            item.addEventListener('pointerenter', function () {
-              ctx.fn.scheduleNestedClose();
-            });
+    function handleFpsOptionClick(opt) {
+      var val = opt.getAttribute('data-value');
+      var fpsNum = Number(val);
+      if (!isFinite(fpsNum) || fpsNum <= 0) return;
+      var prevFpsVal = streamState.fps;
+      var prevFpsRawCodec = streamState.codec;
+      var prevAdaptiveReason = streamState.adaptiveReason;
+      var prevRequestedWidth = streamState.requestedWidth;
+      var prevRequestedHeight = streamState.requestedHeight;
+      var prevRequestedFps = streamState.requestedFps;
+      var prevLastAdaptiveNoticeKey = state.lastAdaptiveNoticeKey;
+      var prevCodec = effectiveCodec();
+      state.streamConfigVersion += 1;
+      var reqVersion = state.streamConfigVersion;
+      streamState.adaptiveReason = null;
+      streamState.requestedWidth = null;
+      streamState.requestedHeight = null;
+      streamState.requestedFps = null;
+      state.lastAdaptiveNoticeKey = '';
+      streamState.fps = fpsNum;
+      syncFpsMenuUi(fpsNum);
+      var fpsFeedback = buildHighRefreshSwitchToast(
+        streamState.width,
+        streamState.height,
+        fpsNum,
+        prevCodec,
+        '已切换目标帧率至 ' + val + ' fps'
+      );
+      if (fpsFeedback.autoHevc) {
+        streamState.codec = 'hevc';
+        syncCodecMenuUi();
+        if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
+          applyHudResolutionRows(streamState.width + 'x' + streamState.height);
+        }
+        if (typeof ctx.fn.renderNetDetailPopover === 'function') {
+          ctx.fn.renderNetDetailPopover();
+        }
+      }
+      ctx.fn.renderAllResolutionLists();
+      if (IS_TAURI) {
+        if (typeof Bridge.saveStreamPrefs === 'function') {
+          Bridge.saveStreamPrefs({ fps: fpsNum }).catch(function () {});
+        }
+        Bridge.sessionCommand({
+          type: 'set_stream_params',
+          width: 0,
+          height: 0,
+          fps: fpsNum
+        }).catch(function (err) {
+          if (state.streamConfigVersion !== reqVersion) {
+            toast('切换帧率失败：' + String(err || '未知错误'));
+            return;
           }
-        );
-        var qualityBlock = dom.qualityEl.querySelector('.sn-submenu__block');
-        if (qualityBlock) {
-          qualityBlock.addEventListener('pointerenter', function () {
+          streamState.fps = prevFpsVal;
+          streamState.codec = prevFpsRawCodec;
+          streamState.adaptiveReason = prevAdaptiveReason;
+          streamState.requestedWidth = prevRequestedWidth;
+          streamState.requestedHeight = prevRequestedHeight;
+          streamState.requestedFps = prevRequestedFps;
+          state.lastAdaptiveNoticeKey = prevLastAdaptiveNoticeKey;
+          syncFpsMenuUi(prevFpsVal);
+          syncCodecMenuUi();
+          ctx.fn.renderAllResolutionLists();
+          if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
+            applyHudResolutionRows(streamState.width + 'x' + streamState.height);
+          }
+          if (typeof ctx.fn.renderNetDetailPopover === 'function') {
+            ctx.fn.renderNetDetailPopover();
+          }
+          toast('切换帧率失败：' + String(err || '未知错误'));
+        });
+      }
+      toast(fpsFeedback.text || '已切换目标帧率至 ' + val + ' fps');
+    }
+
+    /* ── 画质子菜单（码率 / 动态帧率 / 画质模式 / 视频编码器 / 文字锐化）事件绑定 ── */
+    if (dom.qualityEl) {
+      Array.prototype.forEach.call(
+        dom.qualityEl.querySelectorAll('.sn-submenu__item, .sn-submenu__block'),
+        function (item) {
+          item.addEventListener('pointerenter', function () {
             ctx.fn.scheduleNestedClose();
           });
         }
+      );
+      if (dom.fpsOptionsListEl) {
+        dom.fpsOptionsListEl.addEventListener('pointerenter', function () {
+          ctx.fn.scheduleNestedClose();
+        });
+        dom.fpsOptionsListEl.addEventListener('click', function (e) {
+          var target = e && e.target;
+          var opt = null;
+          var cur = target;
+          while (cur && cur !== dom.fpsOptionsListEl) {
+            if (
+              cur.classList &&
+              cur.classList.contains('sn-submenu__item') &&
+              cur.getAttribute('data-group') === 'fps'
+            ) {
+              opt = cur;
+              break;
+            }
+            cur = cur.parentNode;
+          }
+          if (!opt || !dom.fpsOptionsListEl.contains(opt)) return;
+          handleFpsOptionClick(opt);
+        });
       }
-      var options = [];
-      if (dom.qualityEl) {
-        options = options.concat(
-          Array.prototype.slice.call(
-            dom.qualityEl.querySelectorAll('.sn-submenu__item[data-group]')
-          )
-        );
-      }
-      if (dom.fpsMoreEl) {
-        options = options.concat(
-          Array.prototype.slice.call(
-            dom.fpsMoreEl.querySelectorAll('.sn-submenu__item[data-group]')
-          )
+      if (dom.codecPrefSegEl) {
+        Array.prototype.forEach.call(
+          dom.codecPrefSegEl.querySelectorAll('[data-codec-pref]'),
+          function (btn) {
+            btn.addEventListener('click', function (e) {
+              e.preventDefault();
+              switchCodecPref(btn.getAttribute('data-codec-pref'));
+            });
+          }
         );
       }
       if (dom.stillRefinementBtn) {
         dom.stillRefinementBtn.addEventListener('click', function (e) {
           e.preventDefault();
+          if (state.codecSelectionPref === 'ultra_low_latency') {
+            toast('游戏模式已暂停静止画面无损文字锐化，切回其他画质模式后恢复');
+            return;
+          }
           applyStillRefinementEnabled(!state.stillRefinementEnabled, true, true);
         });
-        syncStillRefinementUi();
       }
+      var options = Array.prototype.slice
+        .call(dom.qualityEl.querySelectorAll('.sn-submenu__item[data-group]'))
+        .filter(function (opt) {
+          return opt.getAttribute('data-group') !== 'fps';
+        });
       options.forEach(function (opt) {
         opt.addEventListener('click', function () {
           var group = opt.getAttribute('data-group');
@@ -650,9 +864,10 @@
             syncCodecMenuUi();
             ctx.fn.renderAllResolutionLists();
             if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-              dom.hudRows[7].textContent = formatHudResolution(
-                streamState.width + 'x' + streamState.height
-              );
+              applyHudResolutionRows(streamState.width + 'x' + streamState.height);
+            }
+            if (typeof ctx.fn.renderNetDetailPopover === 'function') {
+              ctx.fn.renderNetDetailPopover();
             }
             if (IS_TAURI) {
               state.pendingUserCodecTarget = targetCodec;
@@ -666,9 +881,10 @@
                 syncCodecMenuUi();
                 ctx.fn.renderAllResolutionLists();
                 if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-                  dom.hudRows[7].textContent = formatHudResolution(
-                    streamState.width + 'x' + streamState.height
-                  );
+                  applyHudResolutionRows(streamState.width + 'x' + streamState.height);
+                }
+                if (typeof ctx.fn.renderNetDetailPopover === 'function') {
+                  ctx.fn.renderNetDetailPopover();
                 }
                 toast('切换编码器失败：' + String(err || '未知错误'));
               });
@@ -691,79 +907,6 @@
             } else {
               toast('已切换视频编码器至 ' + codecLabel);
             }
-            return;
-          }
-          if (group === 'fps') {
-            var fpsNum = Number(val);
-            var prevFpsVal = streamState.fps;
-            var prevFpsRawCodec = streamState.codec;
-            var prevAdaptiveReason = streamState.adaptiveReason;
-            var prevRequestedWidth = streamState.requestedWidth;
-            var prevRequestedHeight = streamState.requestedHeight;
-            var prevRequestedFps = streamState.requestedFps;
-            var prevLastAdaptiveNoticeKey = state.lastAdaptiveNoticeKey;
-            var prevCodec = effectiveCodec();
-            state.streamConfigVersion += 1;
-            var reqVersion = state.streamConfigVersion;
-            streamState.adaptiveReason = null;
-            streamState.requestedWidth = null;
-            streamState.requestedHeight = null;
-            streamState.requestedFps = null;
-            state.lastAdaptiveNoticeKey = '';
-            if (isFinite(fpsNum) && fpsNum > 0) {
-              streamState.fps = fpsNum;
-              syncFpsMenuUi(fpsNum);
-            }
-            var fpsFeedback = buildHighRefreshSwitchToast(
-              streamState.width,
-              streamState.height,
-              fpsNum,
-              prevCodec,
-              '已切换目标帧率至 ' + val + ' fps'
-            );
-            if (fpsFeedback.autoHevc) {
-              streamState.codec = 'hevc';
-              syncCodecMenuUi();
-              if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-                dom.hudRows[7].textContent = formatHudResolution(
-                  streamState.width + 'x' + streamState.height
-                );
-              }
-            }
-            ctx.fn.renderAllResolutionLists();
-            if (IS_TAURI) {
-              if (typeof Bridge.saveStreamPrefs === 'function' && isFinite(fpsNum) && fpsNum > 0) {
-                Bridge.saveStreamPrefs({ fps: fpsNum }).catch(function () {});
-              }
-              Bridge.sessionCommand({
-                type: 'set_stream_params',
-                width: 0,
-                height: 0,
-                fps: Number(val)
-              }).catch(function (err) {
-                if (state.streamConfigVersion !== reqVersion) {
-                  toast('切换帧率失败：' + String(err || '未知错误'));
-                  return;
-                }
-                streamState.fps = prevFpsVal;
-                streamState.codec = prevFpsRawCodec;
-                streamState.adaptiveReason = prevAdaptiveReason;
-                streamState.requestedWidth = prevRequestedWidth;
-                streamState.requestedHeight = prevRequestedHeight;
-                streamState.requestedFps = prevRequestedFps;
-                state.lastAdaptiveNoticeKey = prevLastAdaptiveNoticeKey;
-                syncFpsMenuUi(prevFpsVal);
-                syncCodecMenuUi();
-                ctx.fn.renderAllResolutionLists();
-                if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-                  dom.hudRows[7].textContent = formatHudResolution(
-                    streamState.width + 'x' + streamState.height
-                  );
-                }
-                toast('切换帧率失败：' + String(err || '未知错误'));
-              });
-            }
-            toast(fpsFeedback.text || '已切换目标帧率至 ' + val + ' fps');
             return;
           }
           if (group === 'bitrate') {
@@ -854,12 +997,18 @@
       });
     }
 
+    renderFpsMenuOptions();
+    syncCodecPrefUi(state.codecSelectionPref);
+
     ctx.fn.recommendedAutoBitrateBps = recommendedAutoBitrateBps;
     ctx.fn.maybeSyncAutoBitrate = maybeSyncAutoBitrate;
     ctx.fn.syncBitrateMenuUi = syncBitrateMenuUi;
+    ctx.fn.buildFpsOptions = buildFpsOptions;
     ctx.fn.getAllFpsOptions = getAllFpsOptions;
-    ctx.fn.syncFpsMenuLimits = syncFpsMenuLimits;
+    ctx.fn.renderFpsMenuOptions = renderFpsMenuOptions;
     ctx.fn.syncFpsMenuUi = syncFpsMenuUi;
+    ctx.fn.syncCodecPrefUi = syncCodecPrefUi;
+    ctx.fn.switchCodecPref = switchCodecPref;
     ctx.fn.effectiveCodec = effectiveCodec;
     ctx.fn.hostSupportsHevc = hostSupportsHevc;
     ctx.fn.canUseHevc = canUseHevc;
@@ -870,7 +1019,9 @@
     ctx.fn.evaluateHighRefreshAdvisoryLocal = evaluateHighRefreshAdvisoryLocal;
     ctx.fn.formatRecommendedTarget = formatRecommendedTarget;
     ctx.fn.formatAdaptiveNoticeText = formatAdaptiveNoticeText;
+    ctx.fn.formatHudResolutionLines = formatHudResolutionLines;
     ctx.fn.formatHudResolution = formatHudResolution;
+    ctx.fn.applyHudResolutionRows = applyHudResolutionRows;
     ctx.fn.syncCodecMenuUi = syncCodecMenuUi;
     ctx.fn.syncStillRefinementUi = syncStillRefinementUi;
     ctx.fn.syncPeerStillRefinementFromHostVersion = syncPeerStillRefinementFromHostVersion;

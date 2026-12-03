@@ -49,6 +49,55 @@
     return isNewerSemver(ctx, latestRelease.version, device.appVersion);
   }
 
+  function updateLocalAppUpdateButton(ctx, releaseOverride, currentVersionOverride) {
+    var btn = document.getElementById("btnLocalAppUpdate");
+    if (!btn) return;
+    if (!ctx || !ctx.IS_TAURI) {
+      btn.hidden = true;
+      return;
+    }
+    var latestRelease =
+      releaseOverride !== undefined ? releaseOverride : ctx.runtime.latestRelease;
+    var currentVersion =
+      currentVersionOverride !== undefined
+        ? currentVersionOverride
+        : ctx.runtime.localAppVersion;
+    if (
+      !latestRelease ||
+      !latestRelease.version ||
+      !currentVersion ||
+      !isNewerSemver(ctx, latestRelease.version, currentVersion)
+    ) {
+      btn.hidden = true;
+      return;
+    }
+    var label = "发现新版本 v" + latestRelease.version + "，点击升级本机程序";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.hidden = false;
+  }
+
+  function ensureLocalAppVersionThenSync(ctx) {
+    if (ctx.runtime.localAppVersion) {
+      updateLocalAppUpdateButton(ctx);
+      return;
+    }
+    if (!ctx.IS_TAURI || typeof ctx.Bridge.getAppInfo !== "function") {
+      updateLocalAppUpdateButton(ctx);
+      return;
+    }
+    ctx.Bridge.getAppInfo()
+      .then(function (info) {
+        if (info && info.version) {
+          ctx.runtime.localAppVersion = String(info.version);
+        }
+        updateLocalAppUpdateButton(ctx);
+      })
+      .catch(function () {
+        updateLocalAppUpdateButton(ctx);
+      });
+  }
+
   function runSilentUpdateCheckIfStale(ctx, force) {
     if (!ctx.IS_TAURI || typeof ctx.Bridge.checkForUpdates !== "function") return;
     if (ctx.runtime.silentUpdateCheckInFlight) return;
@@ -72,6 +121,9 @@
     ctx.Bridge.checkForUpdates()
       .then(function (res) {
         ctx.runtime.lastSilentUpdateCheckAt = Date.now();
+        if (res && res.currentVersion) {
+          ctx.runtime.localAppVersion = String(res.currentVersion);
+        }
         if (res && res.release && res.release.version) {
           ctx.runtime.latestRelease = res.release;
           if (ctx.state.route === "p3") ns.renderP3(ctx);
@@ -80,6 +132,7 @@
             ns.renderTitlebar(ctx);
           }
         }
+        ensureLocalAppVersionThenSync(ctx);
       })
       .catch(function () {})
       .then(function () {
@@ -689,6 +742,7 @@
   ns.isVersionAtLeast = isVersionAtLeast;
   ns.formatBytesHuman = formatBytesHuman;
   ns.hasDeviceUpdate = hasDeviceUpdate;
+  ns.updateLocalAppUpdateButton = updateLocalAppUpdateButton;
   ns.runSilentUpdateCheckIfStale = runSilentUpdateCheckIfStale;
   ns.runSilentUpdateCheckOnce = runSilentUpdateCheckOnce;
   ns.cleanupMainRemoteUpdate = cleanupMainRemoteUpdate;

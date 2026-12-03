@@ -112,7 +112,8 @@ fn sync_proxy_state_and_emit(
     app: &AppHandle,
     prev_agent: &mut Option<AgentSnapshot>,
     prev_server: &mut Option<ServerStatusSnapshot>,
-) {
+) -> bool {
+    let mut agent_reachable = false;
     let st = app.state::<AppState>();
     if let Ok(_transition_guard) = st.service_transition_lock.try_lock() {
         if st.is_service_proxy() {
@@ -147,6 +148,7 @@ fn sync_proxy_state_and_emit(
     if let Ok(ServiceResponse::Snapshot(cur)) =
         commands::call_agent_ipc(ServiceRequest::GetSnapshot, Duration::from_millis(350))
     {
+        agent_reachable = true;
         let cur = *cur;
         let prev = prev_agent.as_ref();
         if prev.map_or(true, |p| p.enabled != cur.enabled) {
@@ -235,6 +237,7 @@ fn sync_proxy_state_and_emit(
     if let Ok(ServiceResponse::ServerStatus(srv)) =
         commands::call_agent_ipc(ServiceRequest::GetServerStatus, Duration::from_millis(350))
     {
+        agent_reachable = true;
         let raw = *srv;
         let changed = prev_server.as_ref().map_or(true, |prev| {
             prev.enabled != raw.enabled
@@ -296,6 +299,8 @@ fn sync_proxy_state_and_emit(
             let _ = app.emit("signal://device-control-state", &ctrl_ev);
         }
     }
+
+    agent_reachable
 }
 
 /// 查询当前进程已注册平台是否具备 AV1 硬件解码能力（M3/M4 为 `true`，M1/M2 为 `false`）。
@@ -339,6 +344,41 @@ pub(crate) fn inject_client_supports_av1_if_missing(
     }
 }
 
+/// 代理模式后台「整体退出」兜底看门狗：
+/// 仅在进入代理态并确认过一次「`agent.sock` 在线且无 `manual-stop`」的稳定基线后才进入武装状态，
+/// 防止刚重开应用、正在删 `manual-stop` 唤醒后台的瞬间误杀；武装后若连续 2 个 tick 检测到
+/// `agent.sock` 断开且 `manual-stop` 存在，则判定后台已整体退出（即便 `gui.sock` 通知漏发）并触发前台干净退出。
+#[derive(Debug, Default)]
+pub(crate) struct ProxyQuitWatchdog {
+    armed: bool,
+    consecutive_stopped_ticks: u8,
+}
+
+impl ProxyQuitWatchdog {
+    pub(crate) fn reset(&mut self) {
+        self.armed = false;
+        self.consecutive_stopped_ticks = 0;
+    }
+
+    pub(crate) fn observe(&mut self, agent_reachable: bool, manual_stop_exists: bool) -> bool {
+        if agent_reachable && !manual_stop_exists {
+            self.armed = true;
+            self.consecutive_stopped_ticks = 0;
+            return false;
+        }
+        if !self.armed {
+            self.consecutive_stopped_ticks = 0;
+            return false;
+        }
+        if !agent_reachable && manual_stop_exists {
+            self.consecutive_stopped_ticks = self.consecutive_stopped_ticks.saturating_add(1);
+            return self.consecutive_stopped_ticks >= 2;
+        }
+        self.consecutive_stopped_ticks = 0;
+        false
+    }
+}
+
 /// 启动独立的低频系统状态同步线程（与 `rc-ui-poller` 彻底解耦）：
 /// 每 500ms 执行代理状态 UDS 同步、打开权限检查信号、独立菜单栏图标刷新及无锁输入门禁镜像刷新，
 /// 避免最多 4×350ms 的 UDS IPC 超时或 TCC 探针拖卡 20ms 音视频/键鼠前端事件泵。
@@ -349,6 +389,7 @@ pub(crate) fn start_status_sync_worker(app: AppHandle) {
             let mut sync_tick: u64 = 0;
             let mut prev_proxy_agent: Option<AgentSnapshot> = None;
             let mut prev_proxy_server: Option<ServerStatusSnapshot> = None;
+            let mut quit_watchdog = ProxyQuitWatchdog::default();
             loop {
                 thread::sleep(Duration::from_millis(500));
                 sync_tick = sync_tick.wrapping_add(1);
@@ -365,10 +406,24 @@ pub(crate) fn start_status_sync_worker(app: AppHandle) {
                 let st = app.state::<AppState>();
                 st.sync_input_gates();
                 if st.is_service_proxy() {
-                    sync_proxy_state_and_emit(&app, &mut prev_proxy_agent, &mut prev_proxy_server);
+                    let agent_reachable = sync_proxy_state_and_emit(
+                        &app,
+                        &mut prev_proxy_agent,
+                        &mut prev_proxy_server,
+                    );
+                    let manual_stop_exists = config_paths::manual_stop_path().exists();
+                    if !st.is_quitting()
+                        && quit_watchdog.observe(agent_reachable, manual_stop_exists)
+                    {
+                        eprintln!(
+                            "[rc-ui] 检测到后台 agent.sock 断开且 manual-stop 已出现，触发前台兜底干净退出"
+                        );
+                        commands::quit_frontend_for_background_quit_all(&app);
+                    }
                 } else {
                     prev_proxy_agent = None;
                     prev_proxy_server = None;
+                    quit_watchdog.reset();
                     if sync_tick % 2 == 0 {
                         commands::sync_standalone_status_bar(&st);
                     }

@@ -191,12 +191,15 @@
       streamState.requestedFps = null;
       streamState.hasServerPresets = false;
       streamState.presets = ns.DEFAULT_MOCK_PRESETS.slice();
-      if (typeof ctx.fn.syncFpsMenuLimits === 'function') {
-        ctx.fn.syncFpsMenuLimits();
+      if (typeof ctx.fn.renderFpsMenuOptions === 'function') {
+        ctx.fn.renderFpsMenuOptions();
       }
       ctx.fn.syncCodecMenuUi();
       ctx.fn.renderAllResolutionLists();
       ctx.fn.resetRemoteUpdateState(state.sessionSwitchingPending);
+      if (typeof ctx.fn.resetNetDetailSession === 'function') {
+        ctx.fn.resetNetDetailSession();
+      }
     }
 
     function applyMediaStreamActive(data, isMediaResumed) {
@@ -224,11 +227,15 @@
       }
       ctx.fn.renderAllResolutionLists();
       if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-        dom.hudRows[7].textContent = ctx.fn.formatHudResolution(
-          streamState.width + 'x' + streamState.height
-        );
+        ctx.fn.applyHudResolutionRows(streamState.width + 'x' + streamState.height);
       } else if (dom.hudRows.length >= 8 && data.width && data.height) {
-        dom.hudRows[7].textContent = ctx.fn.formatHudResolution(data.width + 'x' + data.height);
+        ctx.fn.applyHudResolutionRows(data.width + 'x' + data.height);
+      }
+      if (backendStr && state.netDetailState) {
+        state.netDetailState.backend = backendStr;
+        if (typeof ctx.fn.renderNetDetailPopover === 'function') {
+          ctx.fn.renderNetDetailPopover();
+        }
       }
       if (typeof ctx.fn.syncCursorVisibility === 'function') {
         ctx.fn.syncCursorVisibility();
@@ -283,9 +290,11 @@
       streamState.maxFps = isFinite(maxFps) && maxFps > 0 ? maxFps : 0;
       if (isFinite(cfgFps) && cfgFps > 0) {
         streamState.fps = cfgFps;
+      }
+      if (typeof ctx.fn.renderFpsMenuOptions === 'function') {
+        ctx.fn.renderFpsMenuOptions();
+      } else if (isFinite(cfgFps) && cfgFps > 0) {
         ctx.fn.syncFpsMenuUi(cfgFps);
-      } else if (typeof ctx.fn.syncFpsMenuLimits === 'function') {
-        ctx.fn.syncFpsMenuLimits();
       }
       var rawAdaptiveReason =
         typeof data.adaptive_reason === 'string'
@@ -346,9 +355,10 @@
         dom.hudRows[2].textContent = Math.round(cfgFps) + ' fps';
       }
       if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-        dom.hudRows[7].textContent = ctx.fn.formatHudResolution(
-          streamState.width + 'x' + streamState.height
-        );
+        ctx.fn.applyHudResolutionRows(streamState.width + 'x' + streamState.height);
+      }
+      if (typeof ctx.fn.updateNetDetailFromDisplayConfig === 'function') {
+        ctx.fn.updateNetDetailFromDisplayConfig(data);
       }
       state.hasDisplayConfig = true;
       ctx.fn.syncCodecMenuUi();
@@ -444,8 +454,8 @@
       streamState.requestedWidth = null;
       streamState.requestedHeight = null;
       streamState.requestedFps = null;
-      if (typeof ctx.fn.syncFpsMenuLimits === 'function') {
-        ctx.fn.syncFpsMenuLimits();
+      if (typeof ctx.fn.renderFpsMenuOptions === 'function') {
+        ctx.fn.renderFpsMenuOptions();
       }
       ctx.fn.renderAllResolutionLists();
     }
@@ -483,6 +493,9 @@
         state.degradedVideoNotice = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        if (typeof ctx.fn.resetNetDetailSession === 'function') {
+          ctx.fn.resetNetDetailSession();
+        }
         if (typeof ctx.fn.syncCursorVisibility === 'function') {
           ctx.fn.syncCursorVisibility();
         }
@@ -508,6 +521,9 @@
         state.hasHardwareVideo = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        if (typeof ctx.fn.resetNetDetailSession === 'function') {
+          ctx.fn.resetNetDetailSession();
+        }
         if (typeof ctx.fn.syncCursorVisibility === 'function') {
           ctx.fn.syncCursorVisibility();
         }
@@ -561,6 +577,9 @@
       state.degradedVideoNotice = false;
       ctx.fn.setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.resetNetDetailSession === 'function') {
+        ctx.fn.resetNetDetailSession();
+      }
       if (typeof ctx.fn.syncCursorVisibility === 'function') {
         ctx.fn.syncCursorVisibility();
       }
@@ -665,6 +684,9 @@
         state.hasHardwareVideo = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        if (typeof ctx.fn.resetNetDetailSession === 'function') {
+          ctx.fn.resetNetDetailSession();
+        }
         if (typeof ctx.fn.syncCursorVisibility === 'function') {
           ctx.fn.syncCursorVisibility();
         }
@@ -723,6 +745,9 @@
           ? String(data.peer_cert_fingerprint)
           : '';
         ctx.fn.syncTransportUi(data.transport);
+        if (typeof ctx.fn.updateNetDetailFromNegotiated === 'function') {
+          ctx.fn.updateNetDetailFromNegotiated(data);
+        }
         applyMediaStreamActive(data, false);
         return;
       }
@@ -922,6 +947,9 @@
           ctx.fn.applyLockOnExit(Boolean(prefs.lockOnExit), false, false);
           if (typeof ctx.fn.applyStillRefinementEnabled === 'function') {
             ctx.fn.applyStillRefinementEnabled(prefs.stillRefinementEnabled !== false, false, false);
+          }
+          if (typeof ctx.fn.syncCodecPrefUi === 'function') {
+            ctx.fn.syncCodecPrefUi(prefs.codecSelectionPref || 'auto');
           }
           if (prefs.bitratePreset || prefs.bitrateBps) {
             ctx.fn.syncBitrateMenuUi(prefs.bitratePreset || prefs.bitrateBps);
