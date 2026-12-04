@@ -139,7 +139,7 @@ body {
   flex: none;
 }
 
-/* 去掉多余灰底胶囊，直接呈现 4 枚精致 ghost 按钮 */
+/* 去掉多余灰底胶囊，直接呈现 3 枚精致 ghost 按钮 */
 .titlebar__actions-inner {
   display: flex;
   align-items: center;
@@ -152,37 +152,6 @@ body {
   width: 32px;
   height: 32px;
   border-radius: var(--r-control);
-}
-
-.titlebar__bell-icon {
-  position: relative;
-  display: inline-flex;
-  width: 16px;
-  height: 16px;
-}
-
-.badge {
-  position: absolute;
-  top: -4px;
-  right: -4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 14px;
-  height: 14px;
-  padding: 0 3.5px;
-  border-radius: var(--r-pill);
-  background: var(--danger);
-  box-shadow: 0 0 0 1.5px var(--bg-window);
-  color: var(--on-accent);
-  font-size: var(--size-micro);
-  font-weight: var(--font-weight-semibold);
-  line-height: 1;
-  pointer-events: none;
-}
-
-.badge[hidden] {
-  display: none;
 }
 
 /* ────────────────────────────────────────────────────────────────

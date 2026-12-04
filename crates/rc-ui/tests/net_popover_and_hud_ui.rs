@@ -56,9 +56,19 @@ fn session_html_and_css_contain_net_popover_and_9th_hud_row() {
         ".is-poor",
         ".is-offline",
         ".sn-net-popover",
+        "var(--hud-overlay-bg)",
+        ".sn-hud-wrap *",
     ] {
         assert!(css.contains(cls), "session.css must define {cls}");
     }
+
+    // 性能 HUD 必须全程点击穿透（不可由 session-input.js 拦截 hudWrap 目标）
+    let input_js = std::fs::read_to_string(ui_root().join("assets/js/session-input.js"))
+        .expect("read session-input.js");
+    assert!(
+        !input_js.contains("dom.hudWrap.contains(target)"),
+        "session-input.js must not block pointer/wheel input targeting hudWrap"
+    );
 
     // 严禁 innerHTML / insertAdjacentHTML
     assert!(

@@ -847,10 +847,10 @@
         ro.observe(dom.stage);
       }
 
-      /* Stage 指针与滚轮输入转发（按实时 watchMode 动态门控，观看模式零注入，T21 U9 / U-M7） */
+      /* Stage 指针与滚轮输入转发（按实时 watchMode 动态门控，观看模式零注入，T21 U9 / U-M7）
+       * 性能 HUD 全程点击穿透，绝不拦截落在其区域的指针/滚轮事件。 */
       function isStageInputTarget(target) {
         if (!target) return false;
-        if (dom.hudWrap && dom.hudWrap.contains(target)) return false;
         if (dom.stageOverlayEl && !dom.stageOverlayEl.hidden && dom.stageOverlayEl.contains(target)) {
           return false;
         }

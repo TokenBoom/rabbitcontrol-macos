@@ -505,7 +505,7 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
 }
 
 /* ────────────────────────────────────────────────────────────────
- * S4 性能 HUD（磨砂暗色卡片 + 首行时间分隔线）
+ * S4 性能 HUD（浅灰半透明穿透卡片，不遮挡后方画面且全程鼠标点击穿透）
  * ──────────────────────────────────────────────────────────────── */
 .sn-hud-wrap {
   position: absolute;
@@ -515,25 +515,35 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   align-items: flex-end;
   gap: 8px;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sn-hud-wrap * {
+  pointer-events: none;
 }
 
 .sn-hud {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  min-width: 148px;
-  padding: 10px 14px;
-  border: 1px solid var(--hud-border);
-  border-radius: 10px;
-  background: var(--hud-bg);
-  box-shadow: var(--shadow-hud);
-  color: var(--terminal-muted);
+  gap: 3px;
+  min-width: 142px;
+  padding: 8px 12px;
+  border: 1px solid var(--hud-overlay-border);
+  border-radius: 8px;
+  background: var(--hud-overlay-bg);
+  box-shadow: var(--hud-overlay-shadow);
+  color: var(--hud-overlay-fg);
   font-family: var(--font-mono);
   font-size: var(--size-caption);
+  font-weight: var(--font-weight-medium);
   line-height: 16px;
   font-variant-numeric: tabular-nums;
+  text-shadow: var(--hud-overlay-text-shadow);
   white-space: nowrap;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .sn-hud[hidden] {
@@ -541,11 +551,11 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
 }
 
 .sn-hud__elapsed {
-  padding-bottom: 5px;
-  margin-bottom: 2px;
-  border-bottom: 1px solid var(--hud-divider);
-  color: var(--terminal-fg);
-  font-weight: var(--font-weight-medium);
+  padding-bottom: 4px;
+  margin-bottom: 1px;
+  border-bottom: 1px solid var(--hud-overlay-divider);
+  color: var(--hud-overlay-fg-strong);
+  font-weight: var(--font-weight-semibold);
 }
 
 /* ────────────────────────────────────────────────────────────────
@@ -1200,8 +1210,7 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   cursor: none;
 }
 
-.sn-stage__overlay,
-.sn-hud-wrap {
+.sn-stage__overlay {
   cursor: default;
 }
 

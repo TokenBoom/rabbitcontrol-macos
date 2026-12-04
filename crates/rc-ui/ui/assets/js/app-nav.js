@@ -71,7 +71,7 @@
     titlebarContext.appendChild(title);
   }
 
-  /* ── 标题栏图标（§5.1：本机更新图标 / copy 多窗占位 / bell / account / menu）──── */
+  /* ── 标题栏图标（§5.1：本机更新图标 / copy 多窗占位 / account / menu）──── */
   function wireTitlebar(ctx) {
     var btnLocalAppUpdate = ns.$("#btnLocalAppUpdate");
     if (btnLocalAppUpdate) {
@@ -97,13 +97,6 @@
     var btnCopyWindow = ns.$("#btnCopyWindow");
     if (btnCopyWindow) {
       btnCopyWindow.addEventListener("click", function () {
-        ns.closeHistory(ctx);
-        ns.toast(ctx, "功能开发中");
-      });
-    }
-    var btnBell = ns.$("#btnBell");
-    if (btnBell) {
-      btnBell.addEventListener("click", function () {
         ns.closeHistory(ctx);
         ns.toast(ctx, "功能开发中");
       });

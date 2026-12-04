@@ -90,6 +90,13 @@
   --hud-bg: rgba(20, 22, 26, 0.82);
   --hud-border: rgba(255, 255, 255, 0.10);
   --hud-divider: rgba(255, 255, 255, 0.08);
+  --hud-overlay-bg: rgba(24, 26, 30, 0.36);
+  --hud-overlay-border: rgba(255, 255, 255, 0.16);
+  --hud-overlay-divider: rgba(255, 255, 255, 0.22);
+  --hud-overlay-fg: rgba(255, 255, 255, 0.94);
+  --hud-overlay-fg-strong: #FFFFFF;
+  --hud-overlay-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --hud-overlay-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
 
   --popover-bg: rgba(255, 255, 255, 0.90);
   --mask: rgba(15, 18, 24, 0.34);
