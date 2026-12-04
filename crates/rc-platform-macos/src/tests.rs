@@ -579,3 +579,72 @@ fn async_input_activity_injector_is_nonblocking_coalesces_moves_and_preserves_or
     assert!(entries[2].contains("pressed: false"));
     assert_eq!(entries[3], "size:1920x1080");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_mdns_provider_registers_and_discovers_via_system_bonjour() {
+    use rc_client_core::lan_discovery::{
+        detect_local_lan_ipv4, LanDiscoveryConfig, LanDiscoveryHandle,
+    };
+    use std::time::Duration;
+
+    register_all();
+
+    let mdns_only = LanDiscoveryConfig {
+        enable_legacy_multicast: false,
+        enable_mdns: true,
+        enable_active_probe: false,
+    };
+    let host_iid = 0x51a0_0000_0000_0001u64 ^ u64::from(std::process::id());
+    let client_iid = host_iid.wrapping_add(1);
+    let test_did = "987654321";
+
+    let mut host =
+        LanDiscoveryHandle::spawn_with_config(host_iid, "Bonjour Mac Host".to_string(), mdns_only);
+    let mut client = LanDiscoveryHandle::spawn_with_config(
+        client_iid,
+        "Bonjour Mac Client".to_string(),
+        mdns_only,
+    );
+
+    host.set_local_device_id(Some(test_did.to_string()));
+    host.set_advertising(Some((19905, true)));
+
+    // 若本机具备有效私有局域网 IPv4，验证真实 mDNSResponder 可完成注册 -> 发现 -> 解析 -> TXT 更新 -> 注销。
+    if detect_local_lan_ipv4().is_some_and(|ip| ip.is_private()) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut found = Vec::new();
+        while Instant::now() < deadline {
+            found = client.lookup_lan_addrs(test_did);
+            if !found.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !found.is_empty(),
+            "系统 mDNSResponder 应在 4s 内通过 Bonjour 发现本机注册的 _rabbitcontrol._udp 服务"
+        );
+        assert!(
+            found.iter().any(|a| a.port() == 19905),
+            "解析端口应匹配注册端口 19905，实际 {found:?}"
+        );
+
+        // 原地更新密码标志（触发 DNSServiceUpdateRecord）不应崩溃或掉线。
+        host.set_advertising(Some((19905, false)));
+        // 停止广播触发 Goodbye (TTL=0)，客户端应在短时间内摘除。
+        host.set_advertising(None);
+        let rm_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < rm_deadline && !client.lookup_lan_addrs(test_did).is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            client.lookup_lan_addrs(test_did).is_empty(),
+            "停止广播后 Bonjour Goodbye 应使客户端移除该节点"
+        );
+    }
+
+    client.clear_and_refresh();
+    client.stop();
+    host.stop();
+}

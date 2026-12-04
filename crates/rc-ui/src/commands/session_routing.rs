@@ -370,6 +370,7 @@ pub(super) struct PreparedSessionSecurity {
     pub(super) owner_grant: Option<OwnerGrantPayload>,
     pub(super) owner_signer: Option<Arc<dyn OwnerTicketSigner>>,
     pub(super) lan_direct_addr: Option<SocketAddr>,
+    pub(super) lan_direct_addrs: Vec<SocketAddr>,
 }
 
 pub(super) fn prepare_session_security(
@@ -379,14 +380,19 @@ pub(super) fn prepare_session_security(
     force_relay: bool,
     encrypt_connection: bool,
 ) -> Result<PreparedSessionSecurity, String> {
-    let lan_direct_addr = if !force_relay {
-        relay_target_id.and_then(|did| {
-            let lan = state.lan.lock().unwrap_or_else(|e| e.into_inner());
-            lan.as_ref().and_then(|h| h.lookup_lan_addr(did))
-        })
+    let lan_direct_addrs = if !force_relay {
+        relay_target_id
+            .map(|did| {
+                let lan = state.lan.lock().unwrap_or_else(|e| e.into_inner());
+                lan.as_ref()
+                    .map(|h| h.lookup_lan_addrs(did))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
     } else {
-        None
+        Vec::new()
     };
+    let lan_direct_addr = lan_direct_addrs.first().copied();
 
     let owner_grant = relay_grant.and_then(|g| g.owner_grant.clone());
     let owner_signer = match owner_grant.as_ref() {
@@ -428,6 +434,7 @@ pub(super) fn prepare_session_security(
         owner_grant,
         owner_signer,
         lan_direct_addr,
+        lan_direct_addrs,
     })
 }
 

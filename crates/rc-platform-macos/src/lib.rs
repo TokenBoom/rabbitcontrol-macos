@@ -28,6 +28,7 @@ use rc_pipeline::{
 use rc_render::Renderer;
 use rc_types::{Resolution, Result};
 
+mod mdns_macos;
 mod net_iface_macos;
 
 struct MacosMediaProvider;
@@ -1436,6 +1437,7 @@ pub fn register_all() {
     let _ = rc_clipboard_macos::register();
     let _ = rc_client_core::platform::register_platform_hooks(Arc::new(MacosClientPlatformHooks));
     net_iface_macos::register();
+    mdns_macos::register();
 }
 
 #[cfg(test)]

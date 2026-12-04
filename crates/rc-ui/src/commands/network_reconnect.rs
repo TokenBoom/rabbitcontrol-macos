@@ -544,6 +544,7 @@ async fn reconnect_with_saved_params(
         owner_grant: security.owner_grant,
         owner_signer: security.owner_signer,
         lan_direct_addr: security.lan_direct_addr,
+        lan_direct_addrs: security.lan_direct_addrs,
         signal_client,
         target_device_id: meta.relay_target_id.clone(),
         self_device_id,
