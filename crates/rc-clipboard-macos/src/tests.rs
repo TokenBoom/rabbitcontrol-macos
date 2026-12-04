@@ -1,0 +1,482 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use rc_session::clipboard::{ClipboardAction, ClipboardBackend, ClipboardChannel, ClipboardConfig};
+use rc_types::Result;
+
+use super::async_backend::PasteboardWorker;
+use super::*;
+
+fn spawn_stoppable_test_backend<F>(factory: F) -> AsyncPasteboardBackend
+where
+    F: FnMut() -> Result<Box<dyn ClipboardBackend>> + Send + 'static,
+{
+    PasteboardWorker::spawn(true, Box::new(factory)).acquire_handle()
+}
+
+fn stop_worker_cleanly(worker: &PasteboardWorker) {
+    let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.stop = true;
+    worker.cv.notify_all();
+}
+
+#[derive(Default)]
+struct MockClipboardState {
+    change_count: u64,
+    text: Option<String>,
+    read_calls: usize,
+    write_calls: usize,
+    written_history: Vec<String>,
+}
+
+struct MockClipboardGate {
+    block_reads: AtomicBool,
+    in_read_notify: Mutex<bool>,
+    in_read_cv: Condvar,
+    release_read_cv: Condvar,
+    block_writes: AtomicBool,
+    release_write_cv: Condvar,
+}
+
+impl MockClipboardGate {
+    fn new() -> Self {
+        Self {
+            block_reads: AtomicBool::new(false),
+            in_read_notify: Mutex::new(false),
+            in_read_cv: Condvar::new(),
+            release_read_cv: Condvar::new(),
+            block_writes: AtomicBool::new(false),
+            release_write_cv: Condvar::new(),
+        }
+    }
+}
+
+struct MockClipboardBackend {
+    shared: Arc<Mutex<MockClipboardState>>,
+    gate: Arc<MockClipboardGate>,
+}
+
+impl ClipboardBackend for MockClipboardBackend {
+    fn change_count(&mut self) -> Result<u64> {
+        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(st.change_count)
+    }
+
+    fn read_text(&mut self) -> Result<Option<String>> {
+        if self.gate.block_reads.load(Ordering::Acquire) {
+            let mut flag = self
+                .gate
+                .in_read_notify
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *flag = true;
+            self.gate.in_read_cv.notify_all();
+            while self.gate.block_reads.load(Ordering::Acquire) {
+                flag = self
+                    .gate
+                    .release_read_cv
+                    .wait(flag)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.read_calls += 1;
+        Ok(st.text.clone())
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<()> {
+        if self.gate.block_writes.load(Ordering::Acquire) {
+            let mut flag = self
+                .gate
+                .in_read_notify
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while self.gate.block_writes.load(Ordering::Acquire) {
+                flag = self
+                    .gate
+                    .release_write_cv
+                    .wait(flag)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.write_calls += 1;
+        st.written_history.push(text.to_string());
+        // 精确模拟真实 NspasteboardBackend::write_text 的行为：
+        // 写入空串清空 flavor 后 read_text 返回 None，且显式递增 change_count。
+        st.text = if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        };
+        st.change_count = st.change_count.wrapping_add(1);
+        Ok(())
+    }
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pred()
+}
+
+#[test]
+fn async_backend_cb5_echo_suppression_and_no_spurious_read_after_write() {
+    let shared = Arc::new(Mutex::new(MockClipboardState::default()));
+    let gate = Arc::new(MockClipboardGate::new());
+    let s_clone = Arc::clone(&shared);
+    let g_clone = Arc::clone(&gate);
+
+    let mut backend = spawn_stoppable_test_backend(move || {
+        Ok(Box::new(MockClipboardBackend {
+            shared: Arc::clone(&s_clone),
+            gate: Arc::clone(&g_clone),
+        }))
+    });
+
+    let mut ch = ClipboardChannel::new(ClipboardConfig::default());
+    // 首拍建立基线
+    assert_eq!(
+        ch.pump_local(&mut backend, 1_000).unwrap(),
+        ClipboardAction::Idle
+    );
+
+    // 1) 写入非空对端文本：立刻命中 CB5 回声抑制，且后台落盘后不得触发冗余 read_text 或二次自增 change_count
+    ch.on_peer_text(&mut backend, "hello-peer").unwrap();
+    assert_eq!(
+        ch.pump_local(&mut backend, 3_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(ch.stats().echo_suppressed, 1);
+
+    assert!(wait_until(Duration::from_millis(500), || {
+        shared.lock().unwrap().write_calls == 1
+    }));
+    // 等待足够时间超过 2 个 50ms 轮询周期，确认后台未误判自写为本机变更
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        ch.pump_local(&mut backend, 130_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    {
+        let st = shared.lock().unwrap();
+        assert_eq!(st.written_history, vec!["hello-peer".to_string()]);
+        assert_eq!(
+            st.read_calls, 0,
+            "worker must refresh raw_last_count after write_text without spurious read_text"
+        );
+    }
+
+    // 2) 写入空串同样不得触发冗余 read_text 或把 latest_text 翻成 None 引发非文本丢弃计数漂移
+    ch.on_peer_text(&mut backend, "").unwrap();
+    assert_eq!(
+        ch.pump_local(&mut backend, 141_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert!(wait_until(Duration::from_millis(500), || {
+        shared.lock().unwrap().write_calls == 2
+    }));
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        ch.pump_local(&mut backend, 270_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    {
+        let st = shared.lock().unwrap();
+        assert_eq!(st.read_calls, 0);
+    }
+    assert_eq!(ch.stats().non_text_dropped, 0);
+}
+
+#[test]
+fn async_backend_cb6_silent_baseline_sync_prevents_pre_session_leak() {
+    let shared = Arc::new(Mutex::new(MockClipboardState {
+        change_count: 10,
+        text: Some("secret-before-session-1".to_string()),
+        ..Default::default()
+    }));
+    let gate = Arc::new(MockClipboardGate::new());
+    let s_clone = Arc::clone(&shared);
+    let g_clone = Arc::clone(&gate);
+
+    // 使用非停机共享 worker 完整复现：会话 1 -> active_handles 归 0 休眠 -> 本机离线复制隐私 -> 会话 2 激活
+    let worker = PasteboardWorker::spawn(
+        false,
+        Box::new(move || {
+            Ok(Box::new(MockClipboardBackend {
+                shared: Arc::clone(&s_clone),
+                gate: Arc::clone(&g_clone),
+            }))
+        }),
+    );
+
+    // 1) 会话 1：会话前本机已有剪贴板内容绝不外发（CB6）
+    let mut handle1 = worker.acquire_handle();
+    let c0 = handle1.change_count().unwrap();
+    assert_eq!(handle1.read_text().unwrap(), None);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        handle1.change_count().unwrap(),
+        c0,
+        "pre-existing clipboard before session 1 must not trigger change"
+    );
+
+    // 2) 会话 1 内本机复制新内容 -> 正常同步到共享快照
+    {
+        let mut st = shared.lock().unwrap();
+        st.change_count += 1;
+        st.text = Some("copied-during-session-1".to_string());
+    }
+    assert!(wait_until(Duration::from_millis(500), || {
+        handle1.change_count().unwrap() > c0
+    }));
+    assert_eq!(
+        handle1.read_text().unwrap().as_deref(),
+        Some("copied-during-session-1")
+    );
+
+    // 3) 会话 1 结束（active_handles: 1 -> 0），工作线程进入休眠
+    drop(handle1);
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 4) 无会话期间用户在本机复制敏感内容
+    {
+        let mut st = shared.lock().unwrap();
+        st.change_count += 1;
+        st.text = Some("secret-copied-between-sessions".to_string());
+    }
+
+    // 5) 会话 2 启动（active_handles: 0 -> 1）：工作线程必须静默基线对齐，绝不把会话前隐私推给新会话！
+    let mut handle2 = worker.acquire_handle();
+    let mut ch2 = ClipboardChannel::new(ClipboardConfig::default());
+    assert_eq!(
+        ch2.pump_local(&mut handle2, 1_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    std::thread::sleep(Duration::from_millis(140));
+    assert_eq!(
+        ch2.pump_local(&mut handle2, 150_000).unwrap(),
+        ClipboardAction::Idle,
+        "CB6 violation: clipboard copied between sessions must never leak on session 2 connect"
+    );
+
+    // 6) 会话 2 启动之后的新本机复制仍正常推送
+    {
+        let mut st = shared.lock().unwrap();
+        st.change_count += 1;
+        st.text = Some("copied-during-session-2".to_string());
+    }
+    assert!(wait_until(Duration::from_millis(500), || {
+        matches!(
+            ch2.pump_local(&mut handle2, 300_000).unwrap(),
+            ClipboardAction::SendToPeer(ref s) if s == "copied-during-session-2"
+        )
+    }));
+
+    drop(handle2);
+    stop_worker_cleanly(&worker);
+}
+
+#[test]
+fn async_backend_aba_stale_read_never_overwrites_newer_peer_write() {
+    let shared = Arc::new(Mutex::new(MockClipboardState::default()));
+    let gate = Arc::new(MockClipboardGate::new());
+    let s_clone = Arc::clone(&shared);
+    let g_clone = Arc::clone(&gate);
+
+    let mut backend = spawn_stoppable_test_backend(move || {
+        Ok(Box::new(MockClipboardBackend {
+            shared: Arc::clone(&s_clone),
+            gate: Arc::clone(&g_clone),
+        }))
+    });
+
+    // 等 worker 初始化完毕
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 让下一次底层 read_text 阻塞（模拟 Handoff XPC 卡顿）
+    gate.block_reads.store(true, Ordering::Release);
+    {
+        let mut st = shared.lock().unwrap();
+        st.change_count += 1;
+        st.text = Some("stale-local-handoff".to_string());
+    }
+
+    // 等待 worker 进入阻塞的 read_text
+    {
+        let mut flag = gate.in_read_notify.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !*flag && Instant::now() < deadline {
+            let (next, _) = gate
+                .in_read_cv
+                .wait_timeout(flag, Duration::from_millis(50))
+                .unwrap();
+            flag = next;
+        }
+        assert!(*flag, "worker must enter blocked read_text");
+    }
+
+    // 当 worker 卡在旧读期间，主线程的 change_count / read_text / write_text 必须全部 < 5ms 非阻塞返回！
+    let t0 = Instant::now();
+    let _ = backend.change_count().unwrap();
+    let _ = backend.read_text().unwrap();
+    backend.write_text("newer-peer-wins").unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(20),
+        "main-thread clipboard calls must stay non-blocking while worker XPC is stalled: {:?}",
+        t0.elapsed()
+    );
+    let cc_after_write = backend.change_count().unwrap();
+    assert_eq!(
+        backend.read_text().unwrap().as_deref(),
+        Some("newer-peer-wins")
+    );
+
+    // 放行被卡住的陈旧 read_text，验证陈旧读结果被 write_gen 护栏丢弃，且 "newer-peer-wins" 最终落盘
+    gate.block_reads.store(false, Ordering::Release);
+    gate.release_read_cv.notify_all();
+
+    assert!(wait_until(Duration::from_millis(500), || {
+        shared
+            .lock()
+            .unwrap()
+            .written_history
+            .last()
+            .map(String::as_str)
+            == Some("newer-peer-wins")
+    }));
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        backend.read_text().unwrap().as_deref(),
+        Some("newer-peer-wins"),
+        "stale read must never overwrite newer peer write"
+    );
+    assert_eq!(
+        backend.change_count().unwrap(),
+        cc_after_write,
+        "discarded stale read must not bump change_count"
+    );
+}
+
+#[test]
+fn async_backend_drop_is_bounded_even_when_worker_blocked_in_xpc() {
+    let shared = Arc::new(Mutex::new(MockClipboardState::default()));
+    let gate = Arc::new(MockClipboardGate::new());
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let s_clone = Arc::clone(&shared);
+    let g_clone = Arc::clone(&gate);
+    let fc_clone = Arc::clone(&factory_calls);
+
+    let mut backend = spawn_stoppable_test_backend(move || {
+        fc_clone.fetch_add(1, Ordering::AcqRel);
+        Ok(Box::new(MockClipboardBackend {
+            shared: Arc::clone(&s_clone),
+            gate: Arc::clone(&g_clone),
+        }))
+    });
+
+    assert!(wait_until(Duration::from_millis(500), || {
+        factory_calls.load(Ordering::Acquire) == 1
+    }));
+
+    // 让底层 write_text 永久卡住（模拟 10s XPC 阻塞），触发一次写入后立刻 Drop
+    gate.block_writes.store(true, Ordering::Release);
+    backend.write_text("stalled-write").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+
+    let drop_start = Instant::now();
+    drop(backend);
+    let drop_elapsed = drop_start.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_millis(300),
+        "Drop must stay bounded (<=150ms + margin) even when worker is stuck in XPC: {drop_elapsed:?}"
+    );
+
+    // 释放阻塞以便后台线程整洁退出
+    gate.block_writes.store(false, Ordering::Release);
+    gate.release_write_cv.notify_all();
+}
+
+#[test]
+fn async_backend_factory_error_throttles_without_busy_spin_and_recovers() {
+    let shared = Arc::new(Mutex::new(MockClipboardState::default()));
+    let gate = Arc::new(MockClipboardGate::new());
+    let factory_attempts = Arc::new(AtomicUsize::new(0));
+    let allow_init = Arc::new(AtomicBool::new(false));
+    let s_clone = Arc::clone(&shared);
+    let g_clone = Arc::clone(&gate);
+    let attempts_clone = Arc::clone(&factory_attempts);
+    let allow_clone = Arc::clone(&allow_init);
+
+    let mut backend = spawn_stoppable_test_backend(move || {
+        attempts_clone.fetch_add(1, Ordering::AcqRel);
+        if !allow_clone.load(Ordering::Acquire) {
+            return Err(rc_types::Error::Io(std::io::Error::other(
+                "simulated unavailable pasteboard",
+            )));
+        }
+        Ok(Box::new(MockClipboardBackend {
+            shared: Arc::clone(&s_clone),
+            gate: Arc::clone(&g_clone),
+        }))
+    });
+
+    // 并发写入 pending_write，同时 factory 持续报错约 160ms：
+    // 若存在忙等空转，160ms 内调用次数会飙升到数万次；正确退避（50ms）下应严格 <= 8 次。
+    backend.write_text("pending-while-unavailable").unwrap();
+    std::thread::sleep(Duration::from_millis(160));
+    let calls_during_err = factory_attempts.load(Ordering::Acquire);
+    assert!(
+        (1..=8).contains(&calls_during_err),
+        "factory error retry must throttle to ~50ms without busy-spin, got {calls_during_err} calls in 160ms"
+    );
+
+    // 恢复粘贴板可用后，之前排队的写入必须被正常落盘，且后续恢复正常工作
+    allow_init.store(true, Ordering::Release);
+    assert!(wait_until(Duration::from_millis(500), || {
+        shared.lock().unwrap().written_history == vec!["pending-while-unavailable".to_string()]
+    }));
+}
+
+/// 真机剪贴板读写回环（`#[ignore]`：无需 TCC，但会覆盖当前登录会话的真实剪贴板）。
+///
+/// 验证：
+/// 1. `write_text` 递增 `change_count`，另一个独立 `NspasteboardBackend` 实例
+///    经 `PasteboardSynchronize` 也能观测到变更并回读一致的 UTF-8 文本（排除坑 3
+///    私有粘贴板假绿）；
+/// 2. 清空（无文本 flavor）后 `read_text` 返回 `Ok(None)` 而非错误。
+#[test]
+#[ignore = "会读写当前登录会话的真实系统剪贴板，需手动触发"]
+fn real_pasteboard_write_read_roundtrip() {
+    let mut writer = NspasteboardBackend::new().expect("创建 writer 剪贴板后端");
+    let mut reader = NspasteboardBackend::new().expect("创建 reader 剪贴板后端");
+
+    let w0 = writer.change_count().expect("writer 初始 change_count");
+    let r0 = reader.change_count().expect("reader 初始 change_count");
+
+    let payload = "RabbitControl 剪贴板测试 🐰 line1\nline2";
+    writer.write_text(payload).expect("write_text");
+
+    let w1 = writer.change_count().expect("writer 写后 change_count");
+    assert!(w1 > w0, "写入后本端 change_count 必须递增: {w0} -> {w1}");
+
+    let r1 = reader.change_count().expect("reader 同步 change_count");
+    assert!(
+        r1 > r0,
+        "独立实例必须通过全局剪贴板观测到变更（排除私有粘贴板坑 3）: {r0} -> {r1}"
+    );
+
+    let got = reader.read_text().expect("read_text");
+    assert_eq!(got.as_deref(), Some(payload));
+
+    // 写入空串（clear-only）→ 无文本 flavor 状态 → read_text 返回 Ok(None)
+    writer.write_text("").expect("clear pasteboard");
+    let cleared = reader.read_text().expect("read_text after clear");
+    assert_eq!(cleared, None);
+}

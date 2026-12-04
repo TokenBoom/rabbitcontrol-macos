@@ -32,10 +32,19 @@ use core_foundation::string::{CFString, CFStringRef};
 use rc_session::clipboard::ClipboardBackend;
 use rc_types::{Error, Result};
 
+mod async_backend;
+#[cfg(test)]
+mod tests;
+
+pub use async_backend::AsyncPasteboardBackend;
+
 /// 将 macOS 全局系统剪贴板构造器注册到核心层 [`rc_session`]。
+///
+/// 默认注册非阻塞异步封装 [`AsyncPasteboardBackend`]，将所有 CarbonCore Pasteboard
+/// XPC 调用迁出 120Hz 媒体主循环；同步实现 [`NspasteboardBackend`] 仍保留公开导出。
 pub fn register() -> bool {
     rc_session::register_clipboard_provider(Arc::new(|| {
-        Ok(Box::new(NspasteboardBackend::new()?) as Box<dyn ClipboardBackend>)
+        Ok(Box::new(AsyncPasteboardBackend::shared_system()) as Box<dyn ClipboardBackend>)
     }))
 }
 
@@ -284,47 +293,5 @@ impl ClipboardBackend for NspasteboardBackend {
         let _ = unsafe { raw::PasteboardSynchronize(self.pb) };
         self.change_count = self.change_count.wrapping_add(1);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 真机剪贴板读写回环（`#[ignore]`：无需 TCC，但会覆盖当前登录会话的真实剪贴板）。
-    ///
-    /// 验证：
-    /// 1. `write_text` 递增 `change_count`，另一个独立 `NspasteboardBackend` 实例
-    ///    经 `PasteboardSynchronize` 也能观测到变更并回读一致的 UTF-8 文本（排除坑 3
-    ///    私有粘贴板假绿）；
-    /// 2. 清空（无文本 flavor）后 `read_text` 返回 `Ok(None)` 而非错误。
-    #[test]
-    #[ignore = "会读写当前登录会话的真实系统剪贴板，需手动触发"]
-    fn real_pasteboard_write_read_roundtrip() {
-        let mut writer = NspasteboardBackend::new().expect("创建 writer 剪贴板后端");
-        let mut reader = NspasteboardBackend::new().expect("创建 reader 剪贴板后端");
-
-        let w0 = writer.change_count().expect("writer 初始 change_count");
-        let r0 = reader.change_count().expect("reader 初始 change_count");
-
-        let payload = "RabbitControl 剪贴板测试 🐰 line1\nline2";
-        writer.write_text(payload).expect("write_text");
-
-        let w1 = writer.change_count().expect("writer 写后 change_count");
-        assert!(w1 > w0, "写入后本端 change_count 必须递增: {w0} -> {w1}");
-
-        let r1 = reader.change_count().expect("reader 同步 change_count");
-        assert!(
-            r1 > r0,
-            "独立实例必须通过全局剪贴板观测到变更（排除私有粘贴板坑 3）: {r0} -> {r1}"
-        );
-
-        let got = reader.read_text().expect("read_text");
-        assert_eq!(got.as_deref(), Some(payload));
-
-        // 写入空串（clear-only）→ 无文本 flavor 状态 → read_text 返回 Ok(None)
-        writer.write_text("").expect("clear pasteboard");
-        let cleared = reader.read_text().expect("read_text after clear");
-        assert_eq!(cleared, None);
     }
 }
