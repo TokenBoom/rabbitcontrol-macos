@@ -35,7 +35,8 @@ pub struct DisplayModeNativeCandidate {
 /// - 仅采纳同时具备 `kDisplayModeValidFlag` 与 `kDisplayModeNativeFlag`、且非隔行扫描
 ///   （`!kDisplayModeInterlacedFlag`）、像素宽高均 `>= 2` 的模式；
 /// - 存在多条原生模式（如双模屏或不同刷新率/HiDPI 副本）时，按
-///   `(usable_for_desktop, u64 pixel_area, is_default)` 择优，选出真实面板物理像素矩阵；
+///   `(usable_for_desktop, u64 pixel_area, is_default, pixel_width, pixel_height)` 确定性择优，
+///   消除数组枚举顺序依赖；
 /// - 无匹配项（如无原生标志的转接器、虚拟屏或空列表）时返回 `None`。
 pub fn select_native_panel_resolution(
     candidates: &[DisplayModeNativeCandidate],
@@ -53,8 +54,30 @@ pub fn select_native_panel_resolution(
         .max_by_key(|c| {
             let area = u64::from(c.pixel_width).saturating_mul(u64::from(c.pixel_height));
             let is_default = (c.io_flags & K_DISPLAY_MODE_DEFAULT_FLAG) != 0;
-            (c.usable_for_desktop, area, is_default)
+            (
+                c.usable_for_desktop,
+                area,
+                is_default,
+                c.pixel_width,
+                c.pixel_height,
+            )
         })
         .map(|c| Resolution::new(c.pixel_width, c.pixel_height).to_even())
         .filter(|r| r.width >= 2 && r.height >= 2)
+}
+
+/// 按 CoreGraphics `CGDisplayRotation` 角度（度）对齐面板分辨率朝向。
+///
+/// `CGDisplayModeGetPixelWidth/Height` 返回未旋转的硬件模式像素尺寸；当显示器处于
+/// 90° 或 270° 竖屏旋转态时交换宽高，使其与屏幕逻辑边界及采集帧方向一致。
+pub fn apply_display_rotation(res: Resolution, rotation_degrees: f64) -> Resolution {
+    if !rotation_degrees.is_finite() {
+        return res;
+    }
+    let norm = (rotation_degrees.round() as i64).rem_euclid(360);
+    if norm == 90 || norm == 270 {
+        Resolution::new(res.height, res.width)
+    } else {
+        res
+    }
 }

@@ -339,17 +339,36 @@ pub(super) fn display_backing_resolution(display_id: u32) -> Option<Resolution> 
 
 /// 同步查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（基于 `kDisplayModeNativeFlag`，零 AppKit、零 TCC 弹窗）。
 ///
-/// 仅作尽力而为（best-effort）查询：在 `display_id == Some(0)`、离线/熄屏、虚拟显示器、虚拟屏镜像或
-/// 缺失原生标志的设备上返回 `None`，调用方应回退至 [`main_display_backing_resolution`]。
+/// 仅作尽力而为（best-effort）查询：
+/// - 在 `display_id == Some(0)`、离线/失效显示器、镜像组（`CGDisplayIsInMirrorSet`）、
+///   虚拟显示器或缺失原生标志的设备上返回 `None`，调用方应回退至 [`main_display_backing_resolution`]；
+/// - 若显示器处于 90°/270° 旋转态（`CGDisplayRotation`），同步交换宽高使其与当前桌面朝向一致。
 pub(crate) fn display_native_resolution(display_id: Option<u32>) -> Option<Resolution> {
     let target_id = display_id.unwrap_or_else(main_display_id);
     if target_id == 0 {
         return None;
     }
+    // SAFETY: 纯只读 CoreGraphics 显示器在线与镜像组查询（boolean_t 非零为真），零 AppKit/TCC 依赖。
+    let (is_online, is_mirrored) = unsafe {
+        (
+            raw::CGDisplayIsOnline(target_id) != 0,
+            raw::CGDisplayIsInMirrorSet(target_id) != 0,
+        )
+    };
+    if !is_online || is_mirrored {
+        return None;
+    }
+
     let opts = duplicate_low_res_modes_options();
     let modes = copy_all_display_modes(target_id, opts.as_deref()).or_else(|| {
-        opts.as_ref()
-            .and_then(|_| copy_all_display_modes(target_id, None))
+        opts.as_ref().and_then(|_| {
+            // SAFETY: 仅在显示器仍在线时回退无 options 重试，避免对刚离线/销毁 ID 发双次 WindowServer IPC。
+            if unsafe { raw::CGDisplayIsOnline(target_id) != 0 } {
+                copy_all_display_modes(target_id, None)
+            } else {
+                None
+            }
+        })
     })?;
 
     let count = modes.count();
@@ -378,7 +397,10 @@ pub(crate) fn display_native_resolution(display_id: Option<u32>) -> Option<Resol
             });
         }
     }
-    crate::native_panel::select_native_panel_resolution(&candidates)
+    let res = crate::native_panel::select_native_panel_resolution(&candidates)?;
+    // SAFETY: 纯只读 CoreGraphics 显示器旋转角度查询，零 AppKit/TCC 依赖。
+    let rotation = unsafe { raw::CGDisplayRotation(target_id) };
+    Some(crate::native_panel::apply_display_rotation(res, rotation))
 }
 
 /// 枚举主显示器可用桌面显示模式（960..=3840 × 600..=2160，去重偏好 HiDPI 与高刷）。

@@ -127,6 +127,9 @@ mod raw {
             display_count: *mut u32,
         ) -> i32;
         pub fn CGDisplayIsAsleep(display: u32) -> i32;
+        pub fn CGDisplayIsOnline(display: u32) -> i32;
+        pub fn CGDisplayIsInMirrorSet(display: u32) -> i32;
+        pub fn CGDisplayRotation(display: u32) -> f64;
         pub fn CGSessionCopyCurrentDictionary() -> *const CFDictionary;
 
         pub fn CGDisplayCopyAllDisplayModes(

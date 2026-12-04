@@ -45,8 +45,9 @@ pub mod refresh_rate;
 pub mod sck;
 
 pub use native_panel::{
-    select_native_panel_resolution, DisplayModeNativeCandidate, K_DISPLAY_MODE_DEFAULT_FLAG,
-    K_DISPLAY_MODE_INTERLACED_FLAG, K_DISPLAY_MODE_NATIVE_FLAG, K_DISPLAY_MODE_VALID_FLAG,
+    apply_display_rotation, select_native_panel_resolution, DisplayModeNativeCandidate,
+    K_DISPLAY_MODE_DEFAULT_FLAG, K_DISPLAY_MODE_INTERLACED_FLAG, K_DISPLAY_MODE_NATIVE_FLAG,
+    K_DISPLAY_MODE_VALID_FLAG,
 };
 
 #[cfg(target_os = "macos")]
@@ -128,12 +129,13 @@ pub fn main_display_backing_resolution() -> Option<rc_types::Resolution> {
     ffi::main_display_backing_resolution()
 }
 
-/// 同步查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（已按偶数对齐，零 AppKit、零 TCC 弹窗）。
+/// 同步查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（已按偶数对齐并匹配当前旋转朝向，零 AppKit、零 TCC 弹窗）。
 ///
 /// 基于 CoreGraphics `CGDisplayCopyAllDisplayModes` 与 `kDisplayModeNativeFlag` 做尽力而为（best-effort）判定：
 /// - 可区分真实 5K 面板与 2K/4K 面板上的 HiDPI 超采样帧缓冲（含系统自带缩放与 BetterDisplay 缩放模式注入）；
-/// - 在虚拟显示器、BetterDisplay 虚拟屏镜像、EDID 覆写、无原生标志转接器或非 macOS 平台上返回 `None`，
-///   调用方应回退至 [`main_display_backing_resolution`]。
+/// - 90°/270° 旋转竖屏按 `CGDisplayRotation` 对齐返回竖屏宽高；
+/// - 在离线/无效显示器、镜像组（`CGDisplayIsInMirrorSet`）、虚拟显示器、EDID 覆写、无原生标志转接器或
+///   非 macOS 平台上返回 `None`，调用方应回退至 [`main_display_backing_resolution`]。
 pub fn display_native_resolution(display_id: Option<u32>) -> Option<rc_types::Resolution> {
     #[cfg(target_os = "macos")]
     {
