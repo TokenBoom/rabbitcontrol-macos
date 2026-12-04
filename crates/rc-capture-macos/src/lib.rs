@@ -37,11 +37,17 @@
 
 #[cfg(target_os = "macos")]
 pub mod ffi;
+pub mod native_panel;
 #[cfg(target_os = "macos")]
 pub mod permission;
 pub mod refresh_rate;
 #[cfg(target_os = "macos")]
 pub mod sck;
+
+pub use native_panel::{
+    select_native_panel_resolution, DisplayModeNativeCandidate, K_DISPLAY_MODE_DEFAULT_FLAG,
+    K_DISPLAY_MODE_INTERLACED_FLAG, K_DISPLAY_MODE_NATIVE_FLAG, K_DISPLAY_MODE_VALID_FLAG,
+};
 
 #[cfg(target_os = "macos")]
 pub use permission::{PermissionKind, PermissionStatus};
@@ -109,14 +115,40 @@ pub fn main_display_logical_resolution() -> Option<rc_types::Resolution> {
     ffi::main_display_logical_resolution()
 }
 
-/// 查询当前主显示器的物理像素分辨率（backing pixels，已按偶数对齐）。
+/// 查询当前主显示器的合成帧缓冲像素分辨率（backing pixels，已按偶数对齐）。
 ///
-/// 优先同步查询 `CGDisplay::main().display_mode()` 的物理像素尺寸（不可用时回退至
-/// `pixels_wide()/pixels_high()`），不触发屏幕录制权限弹窗；供被控端在热切换分辨率时
-/// 提供 Retina/超清模式上界。
+/// 优先同步查询 `CGDisplay::main().display_mode()` 的 `pixel_width/pixel_height`（不可用时回退至
+/// `pixels_wide()/pixels_high()`），不触发屏幕录制权限弹窗。
+///
+/// **注意**：返回值描述的是 WindowServer 当前合成帧缓冲尺寸，在 HiDPI 超采样或非整数缩放档位下
+/// （例如 2K/4K 屏开启「看起来像 2560×1440」时为 `5120×2880`）可能大于面板原生像素；
+/// 如需尽力查询物理面板原生像素上限，请使用 [`main_display_native_resolution`] 或 [`display_native_resolution`]。
 #[cfg(target_os = "macos")]
 pub fn main_display_backing_resolution() -> Option<rc_types::Resolution> {
     ffi::main_display_backing_resolution()
+}
+
+/// 同步查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（已按偶数对齐，零 AppKit、零 TCC 弹窗）。
+///
+/// 基于 CoreGraphics `CGDisplayCopyAllDisplayModes` 与 `kDisplayModeNativeFlag` 做尽力而为（best-effort）判定：
+/// - 可区分真实 5K 面板与 2K/4K 面板上的 HiDPI 超采样帧缓冲（含系统自带缩放与 BetterDisplay 缩放模式注入）；
+/// - 在虚拟显示器、BetterDisplay 虚拟屏镜像、EDID 覆写、无原生标志转接器或非 macOS 平台上返回 `None`，
+///   调用方应回退至 [`main_display_backing_resolution`]。
+pub fn display_native_resolution(display_id: Option<u32>) -> Option<rc_types::Resolution> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::display_native_resolution(display_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display_id;
+        None
+    }
+}
+
+/// 同步查询主显示器面板的原生像素分辨率（[`display_native_resolution`]`(None)` 快捷入口）。
+pub fn main_display_native_resolution() -> Option<rc_types::Resolution> {
+    display_native_resolution(None)
 }
 
 /// 同步查询指定显示器（`None` 表示主显示器）的最高刷新率（Hz，5 级降级链）。

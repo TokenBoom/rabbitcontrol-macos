@@ -63,6 +63,25 @@ use rc_encode::{EncodedFrame, Encoder, Preset};
 #[cfg(target_os = "macos")]
 use rc_types::{Error, FrameKind, Result, Timestamp};
 
+/// 查询指定编解码器在 VideoToolbox 硬件编码后端允许的最大单帧分辨率。
+///
+/// 与 [`VtEncoder`] 构造期校验及 `Encoder::capabilities().max_resolution` 共用唯一真源：
+/// - `Codec::H264`：`4096×4096`
+/// - `Codec::Hevc`：`8192×4320`
+/// - `Codec::Av1`：`0×0`（Apple VideoToolbox 无 AV1 硬件编码器）
+///
+/// 纯只读跨平台查询，供调用方在构造采集与编码管线前统一夹紧目标分辨率，避免握手期触发
+/// `Error::InvalidConfig` 硬失败。
+pub fn max_resolution_for(codec: rc_encode::Codec) -> Resolution {
+    match codec {
+        // Apple Silicon HEVC 硬件编码支持 5K (5120x2880) / 8K；H.264 硬件编码上限为 4096x4096。
+        rc_encode::Codec::Hevc => Resolution::new(8192, 4320),
+        rc_encode::Codec::H264 => Resolution::new(4096, 4096),
+        // Apple VideoToolbox 无 AV1 硬件编码器，绝不虚报硬件能力或分辨率上限。
+        rc_encode::Codec::Av1 => Resolution::new(0, 0),
+    }
+}
+
 /// 能力声明是配置的纯函数：任何平台（含无 GPU 的 CI）都可校验。
 /// 调用方在 macOS 的 `VtEncoder` 里；空壳构建同样容忍无调用者。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -72,13 +91,7 @@ fn caps_for(cfg: &EncoderConfig) -> EncoderCaps {
         rc_encode::Codec::H264 => &[100], // H.264 High Profile (CABAC + 8x8 DCT)
         rc_encode::Codec::Av1 => &[],
     };
-    let max_resolution = match cfg.codec {
-        // Apple Silicon HEVC 硬件编码支持 5K (5120x2880) / 8K；H.264 硬件编码上限为 4096x4096。
-        rc_encode::Codec::Hevc => Resolution::new(8192, 4320),
-        rc_encode::Codec::H264 => Resolution::new(4096, 4096),
-        // Apple VideoToolbox 无 AV1 硬件编码器，绝不虚报硬件能力或分辨率上限。
-        rc_encode::Codec::Av1 => Resolution::new(0, 0),
-    };
+    let max_resolution = max_resolution_for(cfg.codec);
     let hardware = matches!(cfg.codec, rc_encode::Codec::H264 | rc_encode::Codec::Hevc);
     let bitstream_format = match cfg.codec {
         // ffi 侧重排为 Annex-B（见模块文档「输出格式」）。

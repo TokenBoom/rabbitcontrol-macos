@@ -317,6 +317,18 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         }
     }
 
+    fn display_native_resolution(&self, display_id: Option<u32>) -> Option<Resolution> {
+        #[cfg(target_os = "macos")]
+        {
+            rc_capture_macos::display_native_resolution(display_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = display_id;
+            None
+        }
+    }
+
     fn list_main_display_modes(&self) -> Vec<PlatformDisplayMode> {
         #[cfg(target_os = "macos")]
         {

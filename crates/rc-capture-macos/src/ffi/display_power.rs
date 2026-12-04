@@ -75,10 +75,11 @@ pub(crate) fn main_display_logical_resolution() -> Option<Resolution> {
     (res.width >= 2 && res.height >= 2).then_some(res)
 }
 
-/// 查询主显示器物理像素分辨率（backing pixels，向下取偶以匹配 YUV 4:2:0 / 编码器要求）。
+/// 查询主显示器的合成帧缓冲像素分辨率（backing pixels，向下取偶以匹配 YUV 4:2:0 / 编码器要求）。
 ///
-/// 优先使用 `CGDisplay::main().display_mode()` 的 `pixel_width/pixel_height` 获取真实 Retina
-/// 物理像素（例如 14" MBP `3024×1964`），不可用时回退至 `pixels_wide/pixels_high`；
+/// 优先使用 `CGDisplay::main().display_mode()` 的 `pixel_width/pixel_height` 获取 WindowServer 当前
+/// 合成帧缓冲像素（例如 14" MBP `3024×1964`；注意在 HiDPI 超采样或非整数缩放档位下可能大于面板原生像素，
+/// 若需尽力查询面板原生像素上限请使用 [`display_native_resolution`]），不可用时回退至 `pixels_wide/pixels_high`；
 /// 全程同步查询 CoreGraphics，绝不触发任何 TCC 权限弹窗。
 pub(crate) fn main_display_backing_resolution() -> Option<Resolution> {
     let display = core_graphics::display::CGDisplay::main();
@@ -309,7 +310,7 @@ fn mode_metrics(mode: *const c_void) -> Option<DisplayModeMetrics> {
     Some((w, h, pw, ph, refresh_hz, is_hidpi))
 }
 
-/// 查询指定显示器的真实物理像素分辨率（backing pixels，优先读取 `CGDisplayCopyDisplayMode`，回退 `CGDisplay::pixels_wide/high`）。
+/// 查询指定显示器的当前合成帧缓冲像素分辨率（backing pixels，优先读取 `CGDisplayCopyDisplayMode`，回退 `CGDisplay::pixels_wide/high`）。
 pub(super) fn display_backing_resolution(display_id: u32) -> Option<Resolution> {
     // SAFETY: 纯只读查询当前显示模式，返回 +1 所有权 CF 对象或 null，交由 CfOwned 自动释放。
     let mode_ptr = unsafe { raw::CGDisplayCopyDisplayMode(display_id) };
@@ -334,6 +335,50 @@ pub(super) fn display_backing_resolution(display_id: u32) -> Option<Resolution> 
         return None;
     }
     Some(Resolution::new(w, h).to_even())
+}
+
+/// 同步查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（基于 `kDisplayModeNativeFlag`，零 AppKit、零 TCC 弹窗）。
+///
+/// 仅作尽力而为（best-effort）查询：在 `display_id == Some(0)`、离线/熄屏、虚拟显示器、虚拟屏镜像或
+/// 缺失原生标志的设备上返回 `None`，调用方应回退至 [`main_display_backing_resolution`]。
+pub(crate) fn display_native_resolution(display_id: Option<u32>) -> Option<Resolution> {
+    let target_id = display_id.unwrap_or_else(main_display_id);
+    if target_id == 0 {
+        return None;
+    }
+    let opts = duplicate_low_res_modes_options();
+    let modes = copy_all_display_modes(target_id, opts.as_deref()).or_else(|| {
+        opts.as_ref()
+            .and_then(|_| copy_all_display_modes(target_id, None))
+    })?;
+
+    let count = modes.count();
+    let mut candidates = Vec::with_capacity(usize::try_from(count.max(0)).unwrap_or(0));
+    for i in 0..count {
+        // SAFETY: `i < count` 在合法范围内，`modes` 在循环期间保活。
+        let raw_mode = unsafe { modes.value_at_index(i) };
+        if raw_mode.is_null() {
+            continue;
+        }
+        // SAFETY: `raw_mode` 为 `modes` 数组持有的有效 `CGDisplayModeRef`，以下均为只读属性查询。
+        let (pw, ph, io_flags, usable) = unsafe {
+            (
+                raw::CGDisplayModeGetPixelWidth(raw_mode),
+                raw::CGDisplayModeGetPixelHeight(raw_mode),
+                raw::CGDisplayModeGetIOFlags(raw_mode),
+                raw::CGDisplayModeIsUsableForDesktopGUI(raw_mode),
+            )
+        };
+        if let (Ok(pixel_width), Ok(pixel_height)) = (u32::try_from(pw), u32::try_from(ph)) {
+            candidates.push(crate::native_panel::DisplayModeNativeCandidate {
+                pixel_width,
+                pixel_height,
+                io_flags,
+                usable_for_desktop: usable,
+            });
+        }
+    }
+    crate::native_panel::select_native_panel_resolution(&candidates)
 }
 
 /// 枚举主显示器可用桌面显示模式（960..=3840 × 600..=2160，去重偏好 HiDPI 与高刷）。

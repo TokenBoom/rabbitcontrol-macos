@@ -492,6 +492,11 @@ fn device_hardware_info_parsers_and_gpu_fallback_work() {
                 assert!(snap.bgra.is_empty());
             }
         }
+
+        assert_eq!(hooks.display_native_resolution(Some(0)), None);
+        if let Some(nat) = hooks.display_native_resolution(None) {
+            assert!(nat.width >= 2 && nat.height >= 2 && nat.is_even());
+        }
     }
 }
 

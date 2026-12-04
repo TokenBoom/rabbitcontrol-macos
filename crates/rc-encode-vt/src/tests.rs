@@ -759,6 +759,34 @@ mod e6_cache_tests {
             validate_supported(&cfg_hevc_over_8k),
             Err(Error::InvalidConfig(_))
         ));
+
+        // 公开只读查询 max_resolution_for 与内部 caps_for 严格一致
+        for codec in [
+            rc_encode::Codec::H264,
+            rc_encode::Codec::Hevc,
+            rc_encode::Codec::Av1,
+        ] {
+            let probe_cfg = EncoderConfig {
+                codec,
+                ..EncoderConfig::default()
+            };
+            assert_eq!(
+                max_resolution_for(codec),
+                caps_for(&probe_cfg).max_resolution
+            );
+        }
+        assert_eq!(
+            max_resolution_for(rc_encode::Codec::H264),
+            Resolution::new(4096, 4096)
+        );
+        assert_eq!(
+            max_resolution_for(rc_encode::Codec::Hevc),
+            Resolution::new(8192, 4320)
+        );
+        assert_eq!(
+            max_resolution_for(rc_encode::Codec::Av1),
+            Resolution::new(0, 0)
+        );
     }
 
     #[test]

@@ -49,8 +49,8 @@ use display_power::{
     MAX_WAKE_REASON_UTF16_LEN,
 };
 pub(crate) use display_power::{
-    display_max_refresh_hz, is_display_asleep, is_screen_locked, list_main_display_modes,
-    lock_screen_now, main_display_backing_resolution, main_display_id,
+    display_max_refresh_hz, display_native_resolution, is_display_asleep, is_screen_locked,
+    list_main_display_modes, lock_screen_now, main_display_backing_resolution, main_display_id,
     main_display_logical_resolution, main_display_wallpaper_jpeg, promote_current_thread_qos,
     wake_display_if_asleep, DisplayModeGuard, DisplayWakeAssertion, LatencyCriticalActivity,
 };
@@ -139,6 +139,7 @@ mod raw {
         pub fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
         pub fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
         pub fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+        pub fn CGDisplayModeGetIOFlags(mode: *const c_void) -> u32;
         pub fn CGDisplayModeIsUsableForDesktopGUI(mode: *const c_void) -> bool;
 
         pub fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
