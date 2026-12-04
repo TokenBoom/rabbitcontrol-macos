@@ -4,7 +4,12 @@
 //! - **被控端公告**：经 `DNSServiceRegister` 发布 `_rabbitcontrol._udp`，支持 `LoginWindow` 与 `Aqua` 双会话，
 //!   TXT 变更时优先调用 `DNSServiceUpdateRecord` 原地更新（零闪烁），停服/析构自动发 Goodbye (`TTL=0`)；
 //! - **主控端发现**：经 `DNSServiceBrowse` → `DNSServiceResolve` → `DNSServiceGetAddrInfo`（IPv4/IPv6）
-//!   事件驱动解析对端全部局域网地址，零 5353 端口冲突、零轮询、自动响应系统睡眠唤醒。
+//!   事件驱动解析对端全部局域网地址，零 5353 端口冲突、零轮询、自动响应系统睡眠唤醒与 `mDNSResponder` 重启。
+//! - **并发与内存安全不变量**：
+//!   - 所有 `<dns_sd.h>` 句柄与 `DNSServiceProcessResult` 仅由单一 `rc-macos-mdns` 线程独占；
+//!   - C 回调上下文使用 `RawCtx<T>`（`Box::into_raw` 裸指针封装，不经 `&mut` 或 `Box` 移动触发 Stacked/Tree Borrows UB），
+//!     结构体字段顺序保证 `DnsServiceGuard`（`DNSServiceRefDeallocate`）先于 `RawCtx<T>` 析构；
+//!   - 通过递增 `browse_epoch` + `live_services` 多网卡聚合，杜绝切网脏回调、在途查询复活已移除节点及单网卡断开误杀。
 
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -24,256 +29,50 @@ pub(crate) fn register() {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "mdns_macos_ffi.rs"]
+mod ffi;
+
+#[cfg(target_os = "macos")]
 mod imp {
     use std::any::Any;
     use std::collections::{BTreeMap, HashMap};
-    use std::ffi::{c_char, c_int, c_void, CStr, CString};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::pin::Pin;
+    use std::ffi::{c_int, c_void, CString};
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use rc_client_core::lan_discovery::{
-        decode_mdns_txt_record, encode_mdns_txt_record, format_mdns_instance_name,
-        is_acceptable_mdns_addr, parse_mdns_instance_name, MdnsEvent, MdnsEventCallback,
-        MdnsProvider, MdnsServiceRecord, ParsedMdnsTxt, MDNS_SERVICE_TYPE,
+        encode_mdns_txt_record, format_mdns_instance_name, is_acceptable_mdns_addr,
+        parse_mdns_instance_name, MdnsEvent, MdnsEventCallback, MdnsProvider, MdnsServiceRecord,
+        ParsedMdnsTxt, MDNS_SERVICE_TYPE,
     };
 
-    type DnsServiceRef = *mut c_void;
-    type DnsRecordRef = *mut c_void;
-    type DnsServiceFlags = u32;
-    type DnsServiceErrorType = i32;
-    type DnsServiceProtocol = u32;
-
-    const K_DNS_SERVICE_ERR_NO_ERROR: DnsServiceErrorType = 0;
-    const K_DNS_SERVICE_FLAGS_MORE_COMING: DnsServiceFlags = 0x1;
-    const K_DNS_SERVICE_FLAGS_ADD: DnsServiceFlags = 0x2;
-    const K_DNS_SERVICE_PROTOCOL_IPV4: DnsServiceProtocol = 0x01;
-    const K_DNS_SERVICE_PROTOCOL_IPV6: DnsServiceProtocol = 0x02;
+    use super::ffi::{
+        create_wake_pipe, drain_wake_pipe, on_addrinfo_reply, on_browse_reply, on_resolve_reply,
+        wake_pipe_notify, AddrQueryCtx, BrowseCtx, CallbackMsg, DNSServiceBrowse,
+        DNSServiceGetAddrInfo, DNSServiceRegister, DNSServiceResolve, DnsServiceGuard,
+        DnsServiceRef, FdGuard, RawCtx, ResolveCtx, ServiceKey, K_DNS_SERVICE_ERR_NO_ERROR,
+        K_DNS_SERVICE_PROTOCOL_IPV4, K_DNS_SERVICE_PROTOCOL_IPV6,
+    };
 
     const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
     const ADDR_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+    const IPV4_GRACE_AFTER_IPV6: Duration = Duration::from_millis(350);
+    const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
+    const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
     const POLL_TIMEOUT_MS: c_int = 250;
     const MAX_ACTIVE_QUERIES: usize = 64;
+    const MAX_KNOWN_PEERS: usize = 256;
 
-    type DnsServiceRegisterReply = Option<
-        unsafe extern "C" fn(
-            sd_ref: DnsServiceRef,
-            flags: DnsServiceFlags,
-            error_code: DnsServiceErrorType,
-            name: *const c_char,
-            regtype: *const c_char,
-            domain: *const c_char,
-            context: *mut c_void,
-        ),
-    >;
-
-    type DnsServiceBrowseReply = unsafe extern "C" fn(
-        sd_ref: DnsServiceRef,
-        flags: DnsServiceFlags,
-        interface_index: u32,
-        error_code: DnsServiceErrorType,
-        service_name: *const c_char,
-        regtype: *const c_char,
-        reply_domain: *const c_char,
-        context: *mut c_void,
-    );
-
-    type DnsServiceResolveReply = unsafe extern "C" fn(
-        sd_ref: DnsServiceRef,
-        flags: DnsServiceFlags,
-        interface_index: u32,
-        error_code: DnsServiceErrorType,
-        fullname: *const c_char,
-        hosttarget: *const c_char,
-        port: u16,
-        txt_len: u16,
-        txt_record: *const u8,
-        context: *mut c_void,
-    );
-
-    type DnsServiceGetAddrInfoReply = unsafe extern "C" fn(
-        sd_ref: DnsServiceRef,
-        flags: DnsServiceFlags,
-        interface_index: u32,
-        error_code: DnsServiceErrorType,
-        hostname: *const c_char,
-        address: *const libc::sockaddr,
-        ttl: u32,
-        context: *mut c_void,
-    );
-
-    extern "C" {
-        fn DNSServiceRegister(
-            sd_ref: *mut DnsServiceRef,
-            flags: DnsServiceFlags,
-            interface_index: u32,
-            name: *const c_char,
-            regtype: *const c_char,
-            domain: *const c_char,
-            host: *const c_char,
-            port: u16,
-            txt_len: u16,
-            txt_record: *const c_void,
-            call_back: DnsServiceRegisterReply,
-            context: *mut c_void,
-        ) -> DnsServiceErrorType;
-
-        fn DNSServiceUpdateRecord(
-            sd_ref: DnsServiceRef,
-            record_ref: DnsRecordRef,
-            flags: DnsServiceFlags,
-            rdlen: u16,
-            rdata: *const c_void,
-            ttl: u32,
-        ) -> DnsServiceErrorType;
-
-        fn DNSServiceBrowse(
-            sd_ref: *mut DnsServiceRef,
-            flags: DnsServiceFlags,
-            interface_index: u32,
-            regtype: *const c_char,
-            domain: *const c_char,
-            call_back: DnsServiceBrowseReply,
-            context: *mut c_void,
-        ) -> DnsServiceErrorType;
-
-        fn DNSServiceResolve(
-            sd_ref: *mut DnsServiceRef,
-            flags: DnsServiceFlags,
-            interface_index: u32,
-            name: *const c_char,
-            regtype: *const c_char,
-            domain: *const c_char,
-            call_back: DnsServiceResolveReply,
-            context: *mut c_void,
-        ) -> DnsServiceErrorType;
-
-        fn DNSServiceGetAddrInfo(
-            sd_ref: *mut DnsServiceRef,
-            flags: DnsServiceFlags,
-            interface_index: u32,
-            protocol: DnsServiceProtocol,
-            hostname: *const c_char,
-            call_back: DnsServiceGetAddrInfoReply,
-            context: *mut c_void,
-        ) -> DnsServiceErrorType;
-
-        fn DNSServiceRefSockFD(sd_ref: DnsServiceRef) -> c_int;
-        fn DNSServiceProcessResult(sd_ref: DnsServiceRef) -> DnsServiceErrorType;
-        fn DNSServiceRefDeallocate(sd_ref: DnsServiceRef);
-    }
-
-    struct DnsServiceGuard(DnsServiceRef);
-
-    impl DnsServiceGuard {
-        fn sock_fd(&self) -> c_int {
-            if self.0.is_null() {
-                return -1;
-            }
-            // SAFETY: `self.0` 是成功的 DNSService* 调用返回且尚未释放的有效句柄。
-            unsafe { DNSServiceRefSockFD(self.0) }
-        }
-
-        fn process_result(&self) -> DnsServiceErrorType {
-            if self.0.is_null() {
-                return -1;
-            }
-            // SAFETY: `self.0` 仅由单一工作线程独占调用，无并发竞争。
-            unsafe { DNSServiceProcessResult(self.0) }
-        }
-
-        fn update_txt_record(&self, txt: &[u8]) -> DnsServiceErrorType {
-            if self.0.is_null() || txt.len() > usize::from(u16::MAX) {
-                return -1;
-            }
-            // SAFETY: `self.0` 为有效 `DNSServiceRegister` 句柄，`record_ref = NULL` 表示原地更新主 TXT 记录。
-            unsafe {
-                DNSServiceUpdateRecord(
-                    self.0,
-                    std::ptr::null_mut(),
-                    0,
-                    txt.len() as u16,
-                    txt.as_ptr().cast::<c_void>(),
-                    0,
-                )
-            }
-        }
-    }
-
-    impl Drop for DnsServiceGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` 由此守卫独占，仅在 Drop 时释放一次；由结构体字段声明顺序保证先于回调上下文释放。
-                unsafe { DNSServiceRefDeallocate(self.0) };
-                self.0 = std::ptr::null_mut();
-            }
-        }
-    }
-
-    struct FdGuard(c_int);
-
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if self.0 >= 0 {
-                // SAFETY: `self.0` 是本结构独占的有效管道文件描述符。
-                unsafe { libc::close(self.0) };
-                self.0 = -1;
-            }
-        }
-    }
-
-    fn create_wake_pipe() -> Option<(FdGuard, FdGuard)> {
-        let mut fds = [-1 as c_int; 2];
-        // SAFETY: `fds` 为 2 元素栈数组，`pipe` 写入读写端 fd。
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        for &fd in &fds {
-            // SAFETY: 对刚创建的管道 fd 设置 `O_NONBLOCK` 与 `FD_CLOEXEC`。
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-                if fd_flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-                }
-            }
-        }
-        Some((FdGuard(fds[0]), FdGuard(fds[1])))
-    }
-
-    fn wake_pipe_notify(write_fd: c_int) {
-        if write_fd < 0 {
-            return;
-        }
-        let byte = 1u8;
-        // SAFETY: 非阻塞管道写入单字节用于唤醒 `poll()`。
-        let _ = unsafe { libc::write(write_fd, (&byte as *const u8).cast::<c_void>(), 1) };
-    }
-
-    fn drain_wake_pipe(read_fd: c_int) {
-        let mut buf = [0u8; 64];
-        loop {
-            // SAFETY: 非阻塞管道读空直至 `EAGAIN`。
-            let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-    struct ServiceKey {
-        name: String,
-        regtype: String,
-        domain: String,
-        interface_index: u32,
+    #[derive(Default, Clone)]
+    struct LiveInterfacePeer {
+        instance_id: Option<u64>,
+        txt: Option<ParsedMdnsTxt>,
+        addrs: Vec<SocketAddr>,
+        updated_at: Option<Instant>,
     }
 
     enum WorkerCmd {
@@ -291,39 +90,6 @@ mod imp {
         Refresh,
     }
 
-    enum CallbackMsg {
-        Browse {
-            added: bool,
-            key: ServiceKey,
-        },
-        Resolved {
-            key: ServiceKey,
-            hosttarget: String,
-            port: u16,
-            txt: ParsedMdnsTxt,
-        },
-        AddrInfo {
-            query_id: u64,
-            added: bool,
-            more_coming: bool,
-            ip: Option<IpAddr>,
-        },
-    }
-
-    struct BrowseCtx {
-        tx: Sender<CallbackMsg>,
-    }
-
-    struct ResolveCtx {
-        tx: Sender<CallbackMsg>,
-        key: ServiceKey,
-    }
-
-    struct AddrQueryCtx {
-        tx: Sender<CallbackMsg>,
-        query_id: u64,
-    }
-
     struct ActiveRegistration {
         guard: DnsServiceGuard,
         record: MdnsServiceRecord,
@@ -332,158 +98,26 @@ mod imp {
     /// 字段声明顺序保证 `guard`（`DNSServiceRefDeallocate`）一定先于 `_ctx` 析构。
     struct ActiveBrowse {
         guard: DnsServiceGuard,
-        _ctx: Pin<Box<BrowseCtx>>,
+        _ctx: RawCtx<BrowseCtx>,
     }
 
     /// 字段声明顺序保证 `guard`（`DNSServiceRefDeallocate`）一定先于 `_ctx` 析构。
     struct ActiveResolve {
         guard: DnsServiceGuard,
-        _ctx: Pin<Box<ResolveCtx>>,
+        _ctx: RawCtx<ResolveCtx>,
         started_at: Instant,
     }
 
     /// 字段声明顺序保证 `guard`（`DNSServiceRefDeallocate`）一定先于 `_ctx` 析构。
     struct ActiveAddrQuery {
         guard: DnsServiceGuard,
-        _ctx: Pin<Box<AddrQueryCtx>>,
+        _ctx: RawCtx<AddrQueryCtx>,
+        key: ServiceKey,
         port: u16,
         txt: ParsedMdnsTxt,
         addrs: Vec<SocketAddr>,
         started_at: Instant,
-    }
-
-    unsafe fn c_str_to_string(ptr: *const c_char) -> Option<String> {
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: 调用方保证非空 `ptr` 为系统 `mDNSResponder` 回调传入的有效 NUL 结尾 C 字符串。
-        unsafe { CStr::from_ptr(ptr) }
-            .to_str()
-            .ok()
-            .map(str::to_string)
-    }
-
-    unsafe fn parse_sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
-        if sa.is_null() {
-            return None;
-        }
-        // SAFETY: 系统 `DNSServiceGetAddrInfo` 回调传入有效 `sockaddr` 指针。
-        let family = i32::from(unsafe { (*sa).sa_family });
-        if family == libc::AF_INET {
-            // SAFETY: `sa_family == AF_INET` 时可安全按 `sockaddr_in` 读取 4 字节 IPv4 地址。
-            let sin = unsafe { &*(sa.cast::<libc::sockaddr_in>()) };
-            let octets = sin.sin_addr.s_addr.to_ne_bytes();
-            return Some(IpAddr::V4(Ipv4Addr::from(octets)));
-        }
-        if family == libc::AF_INET6 {
-            // SAFETY: `sa_family == AF_INET6` 时可安全按 `sockaddr_in6` 读取 16 字节 IPv6 地址。
-            let sin6 = unsafe { &*(sa.cast::<libc::sockaddr_in6>()) };
-            return Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
-        }
-        None
-    }
-
-    unsafe extern "C" fn on_browse_reply(
-        _sd_ref: DnsServiceRef,
-        flags: DnsServiceFlags,
-        interface_index: u32,
-        error_code: DnsServiceErrorType,
-        service_name: *const c_char,
-        regtype: *const c_char,
-        reply_domain: *const c_char,
-        context: *mut c_void,
-    ) {
-        if error_code != K_DNS_SERVICE_ERR_NO_ERROR || context.is_null() {
-            return;
-        }
-        let _ = std::panic::catch_unwind(|| {
-            // SAFETY: `context` 指向存活期长于 `DNSServiceRef` 的 `Pin<Box<BrowseCtx>>`。
-            let ctx = unsafe { &*(context.cast::<BrowseCtx>()) };
-            // SAFETY: 系统回调传入的有效 C 字符串指针。
-            let (Some(name), Some(rt), Some(domain)) = (
-                unsafe { c_str_to_string(service_name) },
-                unsafe { c_str_to_string(regtype) },
-                unsafe { c_str_to_string(reply_domain) },
-            ) else {
-                return;
-            };
-            let _ = ctx.tx.send(CallbackMsg::Browse {
-                added: (flags & K_DNS_SERVICE_FLAGS_ADD) != 0,
-                key: ServiceKey {
-                    name,
-                    regtype: rt,
-                    domain,
-                    interface_index,
-                },
-            });
-        });
-    }
-
-    unsafe extern "C" fn on_resolve_reply(
-        _sd_ref: DnsServiceRef,
-        _flags: DnsServiceFlags,
-        _interface_index: u32,
-        error_code: DnsServiceErrorType,
-        _fullname: *const c_char,
-        hosttarget: *const c_char,
-        port_be: u16,
-        txt_len: u16,
-        txt_record: *const u8,
-        context: *mut c_void,
-    ) {
-        if error_code != K_DNS_SERVICE_ERR_NO_ERROR || context.is_null() {
-            return;
-        }
-        let _ = std::panic::catch_unwind(|| {
-            // SAFETY: `context` 指向存活期长于 `DNSServiceRef` 的 `Pin<Box<ResolveCtx>>`。
-            let ctx = unsafe { &*(context.cast::<ResolveCtx>()) };
-            // SAFETY: `hosttarget` 为系统回调传入的有效 C 字符串指针。
-            let Some(host) = (unsafe { c_str_to_string(hosttarget) }) else {
-                return;
-            };
-            let port = u16::from_be(port_be);
-            if port == 0 || txt_record.is_null() || txt_len == 0 {
-                return;
-            }
-            // SAFETY: `txt_record` 指向 `txt_len` 字节有效只读缓冲区。
-            let raw_txt = unsafe { std::slice::from_raw_parts(txt_record, usize::from(txt_len)) };
-            let Some(txt) = decode_mdns_txt_record(raw_txt) else {
-                return;
-            };
-            let _ = ctx.tx.send(CallbackMsg::Resolved {
-                key: ctx.key.clone(),
-                hosttarget: host,
-                port,
-                txt,
-            });
-        });
-    }
-
-    unsafe extern "C" fn on_addrinfo_reply(
-        _sd_ref: DnsServiceRef,
-        flags: DnsServiceFlags,
-        _interface_index: u32,
-        error_code: DnsServiceErrorType,
-        _hostname: *const c_char,
-        address: *const libc::sockaddr,
-        _ttl: u32,
-        context: *mut c_void,
-    ) {
-        if error_code != K_DNS_SERVICE_ERR_NO_ERROR || context.is_null() {
-            return;
-        }
-        let _ = std::panic::catch_unwind(|| {
-            // SAFETY: `context` 指向存活期长于 `DNSServiceRef` 的 `Pin<Box<AddrQueryCtx>>`。
-            let ctx = unsafe { &*(context.cast::<AddrQueryCtx>()) };
-            // SAFETY: `address` 为系统回调传入的 `sockaddr` 指针。
-            let ip = unsafe { parse_sockaddr_ip(address) };
-            let _ = ctx.tx.send(CallbackMsg::AddrInfo {
-                query_id: ctx.query_id,
-                added: (flags & K_DNS_SERVICE_FLAGS_ADD) != 0,
-                more_coming: (flags & K_DNS_SERVICE_FLAGS_MORE_COMING) != 0,
-                ip,
-            });
-        });
+        grace_deadline: Option<Instant>,
     }
 
     struct WorkerState {
@@ -495,20 +129,41 @@ mod imp {
         desired_registrations: HashMap<u64, MdnsServiceRecord>,
         subscribers: BTreeMap<u64, MdnsEventCallback>,
         browse: Option<ActiveBrowse>,
+        browse_epoch: u64,
+        live_services: HashMap<ServiceKey, LiveInterfacePeer>,
         resolves: HashMap<ServiceKey, ActiveResolve>,
         addr_queries: HashMap<u64, ActiveAddrQuery>,
         known_peers: HashMap<u64, MdnsEvent>,
         next_query_id: u64,
+        reconnect_backoff: Duration,
+        next_retry_at: Option<Instant>,
     }
 
     impl WorkerState {
+        fn reset_browsing_state(&mut self) {
+            self.browse_epoch = self.browse_epoch.wrapping_add(1);
+            self.browse = None;
+            self.resolves.clear();
+            self.addr_queries.clear();
+            self.live_services.clear();
+            self.known_peers.clear();
+            while self.cb_rx.try_recv().is_ok() {}
+        }
+
         fn emit_event(&mut self, event: MdnsEvent) {
             match &event {
                 MdnsEvent::Upsert { instance_id, .. } => {
+                    if !self.known_peers.contains_key(instance_id)
+                        && self.known_peers.len() >= MAX_KNOWN_PEERS
+                    {
+                        return;
+                    }
                     self.known_peers.insert(*instance_id, event.clone());
                 }
                 MdnsEvent::Remove { instance_id } => {
-                    self.known_peers.remove(instance_id);
+                    if self.known_peers.remove(instance_id).is_none() {
+                        return;
+                    }
                 }
             }
             for cb in self.subscribers.values() {
@@ -516,27 +171,72 @@ mod imp {
             }
         }
 
-        fn ensure_registration(&mut self, owner_id: u64, record: MdnsServiceRecord) {
+        /// 按 `instance_id` 汇总全部存活物理网卡接口地址并决定发射 `Upsert` 或 `Remove`，
+        /// 防止多网卡互覆及单网卡断开误杀仍在主网卡在线的节点。
+        fn reconcile_instance(&mut self, instance_id: u64) {
+            let mut merged_addrs: Vec<SocketAddr> = Vec::new();
+            let mut latest_txt: Option<(Instant, ParsedMdnsTxt)> = None;
+            for peer in self.live_services.values() {
+                if peer.instance_id != Some(instance_id) {
+                    continue;
+                }
+                for &sa in &peer.addrs {
+                    if !merged_addrs.contains(&sa) {
+                        merged_addrs.push(sa);
+                    }
+                }
+                if let (Some(ts), Some(ref txt)) = (peer.updated_at, &peer.txt) {
+                    let replace = latest_txt
+                        .as_ref()
+                        .map(|(cur_ts, _)| ts >= *cur_ts)
+                        .unwrap_or(true);
+                    if replace {
+                        latest_txt = Some((ts, txt.clone()));
+                    }
+                }
+            }
+            if merged_addrs.is_empty() {
+                self.emit_event(MdnsEvent::Remove { instance_id });
+            } else if let Some((_, txt)) = latest_txt {
+                self.emit_event(MdnsEvent::Upsert {
+                    instance_id: txt.instance_id,
+                    name: txt.name,
+                    addrs: merged_addrs,
+                    requires_password: txt.requires_password,
+                    device_id: txt.device_id,
+                });
+            }
+        }
+
+        fn ensure_registration(&mut self, owner_id: u64, record: MdnsServiceRecord) -> bool {
             let txt = encode_mdns_txt_record(&record);
+            let Ok(txt_len) = u16::try_from(txt.len()) else {
+                return false;
+            };
             if let Some(existing) = self.registrations.get_mut(&owner_id) {
                 if existing.record.instance_id == record.instance_id
                     && existing.record.listen_port == record.listen_port
                     && existing.guard.update_txt_record(&txt) == K_DNS_SERVICE_ERR_NO_ERROR
                 {
                     existing.record = record;
-                    return;
+                    return true;
                 }
             }
             self.registrations.remove(&owner_id);
 
             let Ok(name_c) = CString::new(format_mdns_instance_name(record.instance_id)) else {
-                return;
+                return false;
             };
             let Ok(regtype_c) = CString::new(MDNS_SERVICE_TYPE) else {
-                return;
+                return false;
+            };
+            let txt_ptr = if txt.is_empty() {
+                std::ptr::null()
+            } else {
+                txt.as_ptr().cast::<c_void>()
             };
             let mut sd_ref: DnsServiceRef = std::ptr::null_mut();
-            // SAFETY: 全部 C 字符串以 NUL 结尾，`port` 按网络字节序传入，回调为 `None`。
+            // SAFETY: 全部 C 字符串以 NUL 结尾，`port` 按网络字节序传入，`txt_len` 已校验，回调为 `None`。
             let err = unsafe {
                 DNSServiceRegister(
                     &mut sd_ref,
@@ -547,8 +247,8 @@ mod imp {
                     std::ptr::null(),
                     std::ptr::null(),
                     record.listen_port.to_be(),
-                    txt.len() as u16,
-                    txt.as_ptr().cast::<c_void>(),
+                    txt_len,
+                    txt_ptr,
                     None,
                     std::ptr::null_mut(),
                 )
@@ -561,29 +261,29 @@ mod imp {
                         record,
                     },
                 );
+                true
+            } else {
+                false
             }
         }
 
-        fn ensure_browse(&mut self) {
+        fn ensure_browse(&mut self) -> bool {
             if self.subscribers.is_empty() {
-                self.browse = None;
-                self.resolves.clear();
-                self.addr_queries.clear();
-                self.known_peers.clear();
-                return;
+                self.reset_browsing_state();
+                return true;
             }
             if self.browse.is_some() {
-                return;
+                return true;
             }
             let Ok(regtype_c) = CString::new(MDNS_SERVICE_TYPE) else {
-                return;
+                return false;
             };
-            let ctx = Box::pin(BrowseCtx {
+            let ctx = RawCtx::new(BrowseCtx {
                 tx: self.cb_tx.clone(),
+                epoch: self.browse_epoch,
             });
-            let ctx_ptr = (&*ctx as *const BrowseCtx).cast_mut().cast::<c_void>();
             let mut sd_ref: DnsServiceRef = std::ptr::null_mut();
-            // SAFETY: `ctx_ptr` 指向堆固定 `Pin<Box<BrowseCtx>>`，将在 `ActiveBrowse` 中晚于 `DnsServiceGuard` 释放。
+            // SAFETY: `ctx` 托管堆上 `BrowseCtx`，将在 `ActiveBrowse` 中晚于 `DnsServiceGuard` 释放。
             let err = unsafe {
                 DNSServiceBrowse(
                     &mut sd_ref,
@@ -592,7 +292,7 @@ mod imp {
                     regtype_c.as_ptr(),
                     std::ptr::null(),
                     on_browse_reply,
-                    ctx_ptr,
+                    ctx.as_void_ptr(),
                 )
             };
             if err == K_DNS_SERVICE_ERR_NO_ERROR && !sd_ref.is_null() {
@@ -600,6 +300,49 @@ mod imp {
                     guard: DnsServiceGuard(sd_ref),
                     _ctx: ctx,
                 });
+                true
+            } else {
+                false
+            }
+        }
+
+        fn schedule_reconnect(&mut self) {
+            self.next_retry_at = Some(Instant::now() + self.reconnect_backoff);
+            self.reconnect_backoff = (self.reconnect_backoff * 2).min(MAX_RECONNECT_BACKOFF);
+        }
+
+        fn maybe_retry_daemon_handles(&mut self) {
+            let needs_browse = !self.subscribers.is_empty() && self.browse.is_none();
+            let missing_regs: Vec<(u64, MdnsServiceRecord)> = self
+                .desired_registrations
+                .iter()
+                .filter(|(k, _)| !self.registrations.contains_key(k))
+                .map(|(&k, v)| (k, v.clone()))
+                .collect();
+            if !needs_browse && missing_regs.is_empty() {
+                self.reconnect_backoff = INITIAL_RECONNECT_BACKOFF;
+                self.next_retry_at = None;
+                return;
+            }
+            if let Some(deadline) = self.next_retry_at {
+                if Instant::now() < deadline {
+                    return;
+                }
+            }
+            let mut all_ok = true;
+            if needs_browse && !self.ensure_browse() {
+                all_ok = false;
+            }
+            for (owner_id, rec) in missing_regs {
+                if !self.ensure_registration(owner_id, rec) {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                self.reconnect_backoff = INITIAL_RECONNECT_BACKOFF;
+                self.next_retry_at = None;
+            } else {
+                self.schedule_reconnect();
             }
         }
 
@@ -614,13 +357,13 @@ mod imp {
             ) else {
                 return;
             };
-            let ctx = Box::pin(ResolveCtx {
+            let ctx = RawCtx::new(ResolveCtx {
                 tx: self.cb_tx.clone(),
+                epoch: self.browse_epoch,
                 key: key.clone(),
             });
-            let ctx_ptr = (&*ctx as *const ResolveCtx).cast_mut().cast::<c_void>();
             let mut sd_ref: DnsServiceRef = std::ptr::null_mut();
-            // SAFETY: `ctx_ptr` 指向 `Pin<Box<ResolveCtx>>`，在 `ActiveResolve` 中晚于 `DnsServiceGuard` 释放。
+            // SAFETY: `ctx` 托管堆上 `ResolveCtx`，在 `ActiveResolve` 中晚于 `DnsServiceGuard` 释放。
             let err = unsafe {
                 DNSServiceResolve(
                     &mut sd_ref,
@@ -630,7 +373,7 @@ mod imp {
                     regtype_c.as_ptr(),
                     domain_c.as_ptr(),
                     on_resolve_reply,
-                    ctx_ptr,
+                    ctx.as_void_ptr(),
                 )
             };
             if err == K_DNS_SERVICE_ERR_NO_ERROR && !sd_ref.is_null() {
@@ -647,11 +390,13 @@ mod imp {
 
         fn start_addr_query(
             &mut self,
-            interface_index: u32,
+            key: ServiceKey,
             hosttarget: String,
             port: u16,
             txt: ParsedMdnsTxt,
         ) {
+            // 替换同 key 在途地址查询，避免同一接口重复查询。
+            self.addr_queries.retain(|_, q| q.key != key);
             if self.addr_queries.len() >= MAX_ACTIVE_QUERIES {
                 return;
             }
@@ -660,22 +405,22 @@ mod imp {
             };
             self.next_query_id = self.next_query_id.wrapping_add(1).max(1);
             let query_id = self.next_query_id;
-            let ctx = Box::pin(AddrQueryCtx {
+            let ctx = RawCtx::new(AddrQueryCtx {
                 tx: self.cb_tx.clone(),
+                epoch: self.browse_epoch,
                 query_id,
             });
-            let ctx_ptr = (&*ctx as *const AddrQueryCtx).cast_mut().cast::<c_void>();
             let mut sd_ref: DnsServiceRef = std::ptr::null_mut();
-            // SAFETY: `ctx_ptr` 指向 `Pin<Box<AddrQueryCtx>>`，在 `ActiveAddrQuery` 中晚于 `DnsServiceGuard` 释放。
+            // SAFETY: `ctx` 托管堆上 `AddrQueryCtx`，在 `ActiveAddrQuery` 中晚于 `DnsServiceGuard` 释放。
             let err = unsafe {
                 DNSServiceGetAddrInfo(
                     &mut sd_ref,
                     0,
-                    interface_index,
+                    key.interface_index,
                     K_DNS_SERVICE_PROTOCOL_IPV4 | K_DNS_SERVICE_PROTOCOL_IPV6,
                     host_c.as_ptr(),
                     on_addrinfo_reply,
-                    ctx_ptr,
+                    ctx.as_void_ptr(),
                 )
             };
             if err == K_DNS_SERVICE_ERR_NO_ERROR && !sd_ref.is_null() {
@@ -684,116 +429,195 @@ mod imp {
                     ActiveAddrQuery {
                         guard: DnsServiceGuard(sd_ref),
                         _ctx: ctx,
+                        key,
                         port,
                         txt,
                         addrs: Vec::new(),
                         started_at: Instant::now(),
+                        grace_deadline: None,
                     },
                 );
             }
         }
 
-        fn handle_commands(&mut self) {
-            while let Ok(cmd) = self.cmd_rx.try_recv() {
-                match cmd {
-                    WorkerCmd::SetAdvertising { owner_id, record } => match record {
-                        Some(rec) => {
-                            self.desired_registrations.insert(owner_id, rec.clone());
-                            self.ensure_registration(owner_id, rec);
-                        }
-                        None => {
-                            self.desired_registrations.remove(&owner_id);
-                            self.registrations.remove(&owner_id);
-                        }
-                    },
-                    WorkerCmd::AddSubscriber { sub_id, cb } => {
+        /// 处理命令队列；通道断开返回 `false` 触发工作线程干净退出。
+        fn handle_commands(&mut self) -> bool {
+            let mut pending_adv: HashMap<u64, Option<MdnsServiceRecord>> = HashMap::new();
+            let mut do_refresh = false;
+            loop {
+                match self.cmd_rx.try_recv() {
+                    Ok(WorkerCmd::SetAdvertising { owner_id, record }) => {
+                        pending_adv.insert(owner_id, record);
+                    }
+                    Ok(WorkerCmd::AddSubscriber { sub_id, cb }) => {
                         for existing in self.known_peers.values() {
                             cb(existing.clone());
                         }
                         self.subscribers.insert(sub_id, cb);
-                        self.ensure_browse();
+                        if !self.ensure_browse() {
+                            self.schedule_reconnect();
+                        }
                     }
-                    WorkerCmd::RemoveSubscriber { sub_id } => {
+                    Ok(WorkerCmd::RemoveSubscriber { sub_id }) => {
                         self.subscribers.remove(&sub_id);
                         self.ensure_browse();
                     }
-                    WorkerCmd::Refresh => {
-                        self.browse = None;
-                        self.resolves.clear();
-                        self.addr_queries.clear();
-                        self.known_peers.clear();
-                        self.ensure_browse();
-                        let desired: Vec<(u64, MdnsServiceRecord)> = self
-                            .desired_registrations
-                            .iter()
-                            .map(|(&k, v)| (k, v.clone()))
-                            .collect();
-                        for (owner_id, rec) in desired {
-                            self.registrations.remove(&owner_id);
-                            self.ensure_registration(owner_id, rec);
+                    Ok(WorkerCmd::Refresh) => {
+                        do_refresh = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return false,
+                }
+            }
+
+            // 合并同一 owner 的突发 SetAdvertising，仅落盘最终态。
+            for (owner_id, record) in pending_adv {
+                match record {
+                    Some(rec) => {
+                        self.desired_registrations.insert(owner_id, rec.clone());
+                        if !do_refresh && !self.ensure_registration(owner_id, rec) {
+                            self.schedule_reconnect();
                         }
+                    }
+                    None => {
+                        self.desired_registrations.remove(&owner_id);
+                        self.registrations.remove(&owner_id);
                     }
                 }
             }
+
+            if do_refresh {
+                self.reset_browsing_state();
+                self.reconnect_backoff = INITIAL_RECONNECT_BACKOFF;
+                self.next_retry_at = None;
+                if !self.ensure_browse() {
+                    self.schedule_reconnect();
+                }
+                let desired: Vec<(u64, MdnsServiceRecord)> = self
+                    .desired_registrations
+                    .iter()
+                    .map(|(&k, v)| (k, v.clone()))
+                    .collect();
+                for (owner_id, rec) in desired {
+                    self.registrations.remove(&owner_id);
+                    if !self.ensure_registration(owner_id, rec) {
+                        self.schedule_reconnect();
+                    }
+                }
+            }
+            true
         }
 
         fn handle_callbacks(&mut self) {
             while let Ok(msg) = self.cb_rx.try_recv() {
                 match msg {
-                    CallbackMsg::Browse { added, key } => {
+                    CallbackMsg::Browse { epoch, added, key } => {
+                        if epoch != self.browse_epoch || self.subscribers.is_empty() {
+                            continue;
+                        }
                         if added {
-                            self.start_resolve(key);
+                            if self.live_services.len() < MAX_KNOWN_PEERS * 4
+                                || self.live_services.contains_key(&key)
+                            {
+                                let entry = self.live_services.entry(key.clone()).or_default();
+                                if entry.instance_id.is_none() {
+                                    entry.instance_id = parse_mdns_instance_name(&key.name);
+                                }
+                                self.start_resolve(key);
+                            }
                         } else {
                             self.resolves.remove(&key);
-                            if let Some(iid) = parse_mdns_instance_name(&key.name) {
-                                self.emit_event(MdnsEvent::Remove { instance_id: iid });
+                            self.addr_queries.retain(|_, q| q.key != key);
+                            let removed = self.live_services.remove(&key);
+                            let iid = removed
+                                .and_then(|s| s.instance_id)
+                                .or_else(|| parse_mdns_instance_name(&key.name));
+                            if let Some(iid) = iid {
+                                self.reconcile_instance(iid);
                             }
                         }
                     }
                     CallbackMsg::Resolved {
+                        epoch,
                         key,
                         hosttarget,
                         port,
                         txt,
                     } => {
+                        if epoch != self.browse_epoch || self.subscribers.is_empty() {
+                            continue;
+                        }
                         self.resolves.remove(&key);
-                        self.start_addr_query(key.interface_index, hosttarget, port, txt);
+                        // 仅当该服务仍处于活跃列表才启动地址解析，杜绝同轮 Remove+Resolved 复活僵尸节点。
+                        let Some(live) = self.live_services.get_mut(&key) else {
+                            continue;
+                        };
+                        if let Some(name_iid) = parse_mdns_instance_name(&key.name) {
+                            if name_iid != txt.instance_id {
+                                continue;
+                            }
+                        }
+                        live.instance_id = Some(txt.instance_id);
+                        live.txt = Some(txt.clone());
+                        live.updated_at = Some(Instant::now());
+                        self.start_addr_query(key, hosttarget, port, txt);
                     }
                     CallbackMsg::AddrInfo {
+                        epoch,
                         query_id,
                         added,
                         more_coming,
                         ip,
                     } => {
-                        let mut finished_event: Option<MdnsEvent> = None;
+                        if epoch != self.browse_epoch || self.subscribers.is_empty() {
+                            continue;
+                        }
+                        let mut reconcile_iid: Option<u64> = None;
                         let mut finish_query = false;
                         if let Some(q) = self.addr_queries.get_mut(&query_id) {
-                            if added {
+                            if let Some(live) = self.live_services.get_mut(&q.key) {
+                                let mut changed = false;
                                 if let Some(ip_addr) = ip {
                                     let sa = SocketAddr::new(ip_addr, q.port);
-                                    if is_acceptable_mdns_addr(sa) && !q.addrs.contains(&sa) {
-                                        q.addrs.push(sa);
+                                    if added {
+                                        if is_acceptable_mdns_addr(sa) && !q.addrs.contains(&sa) {
+                                            q.addrs.push(sa);
+                                            changed = true;
+                                        }
+                                    } else {
+                                        let prev_len = q.addrs.len();
+                                        q.addrs.retain(|a| *a != sa);
+                                        if q.addrs.len() != prev_len {
+                                            changed = true;
+                                        }
                                     }
                                 }
-                            }
-                            if !more_coming {
-                                if !q.addrs.is_empty() {
-                                    finished_event = Some(MdnsEvent::Upsert {
-                                        instance_id: q.txt.instance_id,
-                                        name: q.txt.name.clone(),
-                                        addrs: q.addrs.clone(),
-                                        requires_password: q.txt.requires_password,
-                                        device_id: q.txt.device_id.clone(),
-                                    });
+                                if changed {
+                                    live.instance_id = Some(q.txt.instance_id);
+                                    live.txt = Some(q.txt.clone());
+                                    live.addrs = q.addrs.clone();
+                                    live.updated_at = Some(Instant::now());
+                                    reconcile_iid = Some(q.txt.instance_id);
                                 }
+                                if !more_coming && !q.addrs.is_empty() {
+                                    let has_v4 = q.addrs.iter().any(|a| a.is_ipv4());
+                                    if has_v4 {
+                                        finish_query = true;
+                                    } else if q.grace_deadline.is_none() {
+                                        // 仅收到 IPv6 时先立即可用，并保留 350ms 短窗口待 IPv4 补齐。
+                                        q.grace_deadline =
+                                            Some(Instant::now() + IPV4_GRACE_AFTER_IPV6);
+                                    }
+                                }
+                            } else {
                                 finish_query = true;
                             }
                         }
                         if finish_query {
                             self.addr_queries.remove(&query_id);
                         }
-                        if let Some(ev) = finished_event {
-                            self.emit_event(ev);
+                        if let Some(iid) = reconcile_iid {
+                            self.reconcile_instance(iid);
                         }
                     }
                 }
@@ -807,19 +631,28 @@ mod imp {
             let expired_ids: Vec<u64> = self
                 .addr_queries
                 .iter()
-                .filter(|(_, q)| now.saturating_duration_since(q.started_at) >= ADDR_QUERY_TIMEOUT)
+                .filter(|(_, q)| {
+                    now.saturating_duration_since(q.started_at) >= ADDR_QUERY_TIMEOUT
+                        || q.grace_deadline.is_some_and(|d| now >= d)
+                })
                 .map(|(&id, _)| id)
                 .collect();
             for qid in expired_ids {
                 if let Some(q) = self.addr_queries.remove(&qid) {
                     if !q.addrs.is_empty() {
-                        self.emit_event(MdnsEvent::Upsert {
-                            instance_id: q.txt.instance_id,
-                            name: q.txt.name,
-                            addrs: q.addrs,
-                            requires_password: q.txt.requires_password,
-                            device_id: q.txt.device_id,
-                        });
+                        let iid = q.txt.instance_id;
+                        let updated = if let Some(live) = self.live_services.get_mut(&q.key) {
+                            live.instance_id = Some(iid);
+                            live.txt = Some(q.txt);
+                            live.addrs = q.addrs;
+                            live.updated_at = Some(now);
+                            true
+                        } else {
+                            false
+                        };
+                        if updated {
+                            self.reconcile_instance(iid);
+                        }
                     }
                 }
             }
@@ -835,9 +668,12 @@ mod imp {
             }
 
             loop {
-                self.handle_commands();
+                if !self.handle_commands() {
+                    break;
+                }
                 self.handle_callbacks();
                 self.expire_stale_queries();
+                self.maybe_retry_daemon_handles();
 
                 let mut pfds: Vec<libc::pollfd> = Vec::new();
                 let mut slots: Vec<FdSlot> = Vec::new();
@@ -902,7 +738,13 @@ mod imp {
                         POLL_TIMEOUT_MS,
                     )
                 };
-                if ready <= 0 {
+                if ready == 0 {
+                    continue;
+                }
+                if ready < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                        thread::sleep(Duration::from_millis(50));
+                    }
                     continue;
                 }
 
@@ -910,13 +752,21 @@ mod imp {
                 let mut browse_broken = false;
                 let mut broken_resolves = Vec::new();
                 let mut broken_addrs = Vec::new();
+                let mut wake_closed = false;
 
                 for (pfd, slot) in pfds.iter().zip(slots) {
                     if pfd.revents == 0 {
                         continue;
                     }
                     match slot {
-                        FdSlot::Wake => drain_wake_pipe(self.wake_read.0),
+                        FdSlot::Wake => {
+                            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                            {
+                                wake_closed = true;
+                            } else {
+                                drain_wake_pipe(self.wake_read.0);
+                            }
+                        }
                         FdSlot::Reg(owner_id) => {
                             if let Some(reg) = self.registrations.get(&owner_id) {
                                 if reg.guard.process_result() != K_DNS_SERVICE_ERR_NO_ERROR {
@@ -948,21 +798,28 @@ mod imp {
                     }
                 }
 
+                if wake_closed {
+                    break;
+                }
+
+                let mut any_daemon_broken = false;
                 for owner_id in broken_regs {
                     self.registrations.remove(&owner_id);
-                    if let Some(rec) = self.desired_registrations.get(&owner_id).cloned() {
-                        self.ensure_registration(owner_id, rec);
-                    }
+                    any_daemon_broken = true;
                 }
                 if browse_broken {
-                    self.browse = None;
-                    self.ensure_browse();
+                    self.reset_browsing_state();
+                    any_daemon_broken = true;
                 }
                 for key in broken_resolves {
                     self.resolves.remove(&key);
                 }
                 for qid in broken_addrs {
                     self.addr_queries.remove(&qid);
+                }
+                // 使用指数退避重连 `mDNSResponder`，避免守护进程重启瞬间触发 100% CPU 重连风暴或永久失联。
+                if any_daemon_broken {
+                    self.schedule_reconnect();
                 }
             }
         }
@@ -1026,10 +883,14 @@ mod imp {
                                 desired_registrations: HashMap::new(),
                                 subscribers: BTreeMap::new(),
                                 browse: None,
+                                browse_epoch: 1,
+                                live_services: HashMap::new(),
                                 resolves: HashMap::new(),
                                 addr_queries: HashMap::new(),
                                 known_peers: HashMap::new(),
                                 next_query_id: 1,
+                                reconnect_backoff: INITIAL_RECONNECT_BACKOFF,
+                                next_retry_at: None,
                             };
                             state.run();
                         });

@@ -322,6 +322,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <string>RabbitControl 需要系统音频采集权限以将本机音频传输给控制端。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>RabbitControl 需要本地网络权限以发现局域网内的设备并建立低延迟直连。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_rabbitcontrol._udp</string>
+    </array>
 </dict>
 </plist>
 EOF
