@@ -570,6 +570,7 @@ const MAX_DEFERRED_BITRATE_AGE: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingBitrateUpdate {
     pub(crate) bps: u32,
+    pub(crate) manual: bool,
     pub(crate) queued_at: Instant,
     pub(crate) deferred_frames: u8,
     pub(crate) retried_after_err: bool,
@@ -585,13 +586,30 @@ pub(crate) fn should_flush_pending_bitrate(
     if in_flight == 0 {
         return true;
     }
-    if pending.retried_after_err {
-        // 失败后的单次兜底重试仅在 `in_flight == 0` 间隙执行，避免错误风暴叠加管线阻塞。
+    if pending.retried_after_err || pending.manual {
+        // 失败后的单次兜底重试与手动切码率均严禁在 `in_flight > 0` 期强写 VT 属性：
+        // 手动切码率通过 `wants_idle_drain_for_pending_update()` 主动短排空至 `in_flight == 0` 再落盘，
+        // 彻底避免冷启/高分在途期触发 Apple `VCPRateControlSession` 死锁或 AVE 停顿。
         return false;
     }
     allow_deadline_force
         && (pending.deferred_frames >= MAX_DEFERRED_BITRATE_FRAMES
             || now.saturating_duration_since(pending.queued_at) >= MAX_DEFERRED_BITRATE_AGE)
+}
+
+/// 判定异步编码循环是否应短暂暂停提交新帧，将当前 `in_flight > 0` 帧排空至 `0` 后再落盘挂起的码率更新。
+#[cfg(target_os = "macos")]
+pub(crate) fn should_request_idle_drain_for_bitrate(
+    pending: PendingBitrateUpdate,
+    in_flight: usize,
+    now: Instant,
+) -> bool {
+    if in_flight == 0 || pending.retried_after_err {
+        return false;
+    }
+    pending.manual
+        || pending.deferred_frames >= MAX_DEFERRED_BITRATE_FRAMES
+        || now.saturating_duration_since(pending.queued_at) >= MAX_DEFERRED_BITRATE_AGE
 }
 
 /// 判定内容自适应上浮码率（从静载衰减态回拉至高码率）在 `in_flight > 0` 期间是否应立即落盘：
@@ -621,6 +639,8 @@ pub struct VtEncoder {
     pending_bitrate_update: Option<PendingBitrateUpdate>,
     /// 内容自适应上浮码率因 `in_flight > 0` 连续推迟的帧数（超过上限时强制落盘一次防饥饿）。
     deferred_attack_frames: u8,
+    /// 本编码器已收到硬件回调完成的累计帧数（冷启首帧未完成前绝不在 `in_flight > 0` 强写 VT 属性）。
+    completed_frames: u64,
     /// `request_idr` 置位，下一次成功编码消费。
     idr_requested: bool,
     /// 首个正式帧强制 IDR：E6 自检帧的输出不进管线（被丢弃），解码端
@@ -745,6 +765,24 @@ impl VtEncoder {
         Ok(())
     }
 
+    /// 同步执行一次手动 `set_bitrate_manual` 的 VT 属性写入与控制器重置（仅在 `in_flight == 0` 调用）。
+    fn apply_manual_bitrate_update_now(&mut self, bps: u32) -> Result<()> {
+        let target_qp = ffi::min_allowed_frame_qp_for_ceiling(bps);
+        let matches_live = bps == self.cfg.bitrate_bps
+            && self.rate_ctrl.active_bps() == bps
+            && target_qp == self.motion_qp.target_qp();
+        if !matches_live {
+            self.session
+                .set_bitrate_with_ceiling(bps, bps)
+                .map_err(Error::Encoder)?;
+        }
+        self.cfg.bitrate_bps = bps;
+        self.rate_ctrl.reset_manual_ceiling(bps);
+        self.motion_qp.reset_for_ceiling(bps);
+        self.deferred_attack_frames = 0;
+        Ok(())
+    }
+
     /// 在 `in_flight == 0` 间隙或超过有界推迟上限（12 帧 / 100ms）时应用暂存的 `set_bitrate` 更新。
     fn maybe_apply_pending_bitrate(
         &mut self,
@@ -755,12 +793,18 @@ impl VtEncoder {
             return;
         };
         let in_flight = self.session.in_flight_count();
-        if should_flush_pending_bitrate(pending, in_flight, Instant::now(), allow_deadline_force) {
+        let force_allowed = allow_deadline_force && self.completed_frames > 0;
+        if should_flush_pending_bitrate(pending, in_flight, Instant::now(), force_allowed) {
             self.pending_bitrate_update = None;
-            if let Err(err) = self.apply_bitrate_update_now(pending.bps) {
+            let res = if pending.manual {
+                self.apply_manual_bitrate_update_now(pending.bps)
+            } else {
+                self.apply_bitrate_update_now(pending.bps)
+            };
+            if let Err(err) = res {
                 eprintln!(
-                    "[rc-encode-vt] deferred set_bitrate({}) failed: {err}",
-                    pending.bps
+                    "[rc-encode-vt] deferred set_bitrate({}, manual={}) failed: {err}",
+                    pending.bps, pending.manual
                 );
                 if !pending.retried_after_err {
                     pending.retried_after_err = true;
@@ -776,17 +820,21 @@ impl VtEncoder {
     /// 全部异步在途槽位均被超时未归还的孤儿帧占满时，安全销毁旧会话（`Invalidate` + `CFRelease`
     /// 释放全部旧守卫）并原地重建新会话，同时置位 `idr_requested` 以新关键帧恢复。
     fn rebuild_session_for_wedged_orphans(&mut self) -> Result<()> {
-        let pending_bps = self.pending_bitrate_update.map(|p| p.bps);
+        let pending = self.pending_bitrate_update;
         let mut next_cfg = self.cfg;
-        if let Some(bps) = pending_bps {
-            next_cfg.bitrate_bps = bps;
+        if let Some(p) = pending {
+            next_cfg.bitrate_bps = p.bps;
         }
         // 先成功创建新会话，再提交任何 pending/cfg/rate_ctrl/motion_qp 状态变更，防止失败时状态与旧硬件会话脱节。
         let mut fresh = Self::create_session_from_cfg(&next_cfg)?;
-        let (ceiling_bps, avg_bps, target_qp) = if let Some(bps) = pending_bps {
-            let (next_active, _) = self.rate_ctrl.plan_ceiling_change(bps);
-            let qp = self.motion_qp.preview_target_qp_for_ceiling(bps);
-            (bps, next_active, qp)
+        let (ceiling_bps, avg_bps, target_qp) = if let Some(p) = pending {
+            if p.manual {
+                (p.bps, p.bps, ffi::min_allowed_frame_qp_for_ceiling(p.bps))
+            } else {
+                let (next_active, _) = self.rate_ctrl.plan_ceiling_change(p.bps);
+                let qp = self.motion_qp.preview_target_qp_for_ceiling(p.bps);
+                (p.bps, next_active, qp)
+            }
         } else {
             let c = self.rate_ctrl.ceiling_bps();
             (
@@ -800,11 +848,16 @@ impl VtEncoder {
         {
             let _ = fresh.set_bitrate_with_ceiling_and_qp(avg_bps, ceiling_bps, target_qp);
         }
-        if let Some(bps) = pending_bps {
+        if let Some(p) = pending {
             self.pending_bitrate_update = None;
-            self.cfg.bitrate_bps = bps;
-            self.rate_ctrl.commit_ceiling_change(bps, avg_bps);
-            self.motion_qp.sync_ceiling(bps);
+            self.cfg.bitrate_bps = p.bps;
+            if p.manual {
+                self.rate_ctrl.reset_manual_ceiling(p.bps);
+                self.motion_qp.reset_for_ceiling(p.bps);
+            } else {
+                self.rate_ctrl.commit_ceiling_change(p.bps, avg_bps);
+                self.motion_qp.sync_ceiling(p.bps);
+            }
         }
         self.session = fresh;
         self.idr_requested = true;
@@ -840,6 +893,7 @@ impl VtEncoder {
             motion_qp,
             pending_bitrate_update: None,
             deferred_attack_frames: 0,
+            completed_frames: 0,
             idr_requested: false,
             first_frame_pending: true,
         };
@@ -1095,6 +1149,7 @@ impl Encoder for VtEncoder {
             Err(ffi::EncodeError::Failed(msg)) => return Err(Error::Encoder(msg)),
         };
         self.first_frame_pending = false;
+        self.completed_frames = self.completed_frames.saturating_add(1);
         // force 已随本帧提交，IDR 请求已消费。
         self.idr_requested = false;
         let elapsed_us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
@@ -1142,6 +1197,7 @@ impl Encoder for VtEncoder {
         let deferred_frames = self.pending_bitrate_update.map_or(0, |p| p.deferred_frames);
         self.pending_bitrate_update = Some(PendingBitrateUpdate {
             bps,
+            manual: false,
             queued_at,
             deferred_frames,
             retried_after_err: false,
@@ -1155,13 +1211,35 @@ impl Encoder for VtEncoder {
                 "rc-encode-vt: bitrate must be > 0".to_string(),
             ));
         }
-        self.session
-            .set_bitrate_with_ceiling(bps, bps)
-            .map_err(Error::Encoder)?;
-        self.pending_bitrate_update = None;
-        self.cfg.bitrate_bps = bps;
-        self.rate_ctrl.reset_manual_ceiling(bps);
-        self.motion_qp.reset_for_ceiling(bps);
+        let target_qp = ffi::min_allowed_frame_qp_for_ceiling(bps);
+        let matches_live = bps == self.cfg.bitrate_bps
+            && self.rate_ctrl.active_bps() == bps
+            && target_qp == self.motion_qp.target_qp();
+        if matches_live {
+            self.pending_bitrate_update = None;
+            self.rate_ctrl.reset_manual_ceiling(bps);
+            self.motion_qp.reset_for_ceiling(bps);
+            self.deferred_attack_frames = 0;
+            return Ok(());
+        }
+        if self.session.in_flight_count() == 0 {
+            self.pending_bitrate_update = None;
+            return self.apply_manual_bitrate_update_now(bps);
+        }
+        // 在途期严禁直接同步调用 `VTSessionSetProperty`（3024×1964@60 冷启实测会引发 Apple
+        // `VCPRateControlSession` 死锁或 150ms Invalidate 超时）；交由 `wants_idle_drain_for_pending_update()`
+        // 排空在途帧至 `in_flight == 0` 后无感落盘。
+        let queued_at = self
+            .pending_bitrate_update
+            .map_or_else(Instant::now, |p| p.queued_at);
+        let deferred_frames = self.pending_bitrate_update.map_or(0, |p| p.deferred_frames);
+        self.pending_bitrate_update = Some(PendingBitrateUpdate {
+            bps,
+            manual: true,
+            queued_at,
+            deferred_frames,
+            retried_after_err: false,
+        });
         Ok(())
     }
 
@@ -1236,6 +1314,7 @@ impl Encoder for VtEncoder {
             self.maybe_apply_pending_bitrate(false, false);
             return Ok(None);
         };
+        self.completed_frames = self.completed_frames.saturating_add(1);
         // 仅当刚收完一帧后在途彻底归零时落盘延迟的 `set_bitrate`（禁止在 `in_flight > 0` 时强刷拖慢已完成帧交付）。
         self.maybe_apply_pending_bitrate(false, false);
         let token = out.token;
@@ -1294,6 +1373,16 @@ impl Encoder for VtEncoder {
 
     fn in_flight_count(&self) -> usize {
         self.session.in_flight_count()
+    }
+
+    fn wants_idle_drain_for_pending_update(&self) -> bool {
+        self.pending_bitrate_update.is_some_and(|pending| {
+            should_request_idle_drain_for_bitrate(
+                pending,
+                self.session.in_flight_count(),
+                Instant::now(),
+            )
+        })
     }
 }
 

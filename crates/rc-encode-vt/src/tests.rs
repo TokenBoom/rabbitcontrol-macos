@@ -939,29 +939,57 @@ mod e6_cache_tests {
         let t0 = Instant::now();
         let pending = PendingBitrateUpdate {
             bps: 24_000_000,
+            manual: false,
             queued_at: t0,
             deferred_frames: 0,
             retried_after_err: false,
         };
         // 1) in_flight == 0 始终立刻落盘（含 recv_encoded 路径 allow_deadline_force=false）
         assert!(should_flush_pending_bitrate(pending, 0, t0, false));
+        assert!(!should_request_idle_drain_for_bitrate(pending, 0, t0));
         // 2) in_flight > 0 且未到上限：延迟推迟，不阻塞 AVE
         assert!(!should_flush_pending_bitrate(pending, 1, t0, true));
+        assert!(!should_request_idle_drain_for_bitrate(pending, 1, t0));
         // 3) recv_encoded 路径即使到达帧数/时长上限也不得在 in_flight > 0 时强刷
         let overdue = PendingBitrateUpdate {
             deferred_frames: MAX_DEFERRED_BITRATE_FRAMES,
             ..pending
         };
         assert!(!should_flush_pending_bitrate(overdue, 1, t0, false));
-        // 4) submit_encode 路径到达帧数上限（12 帧）或 100ms 上限时强制落盘，防饥饿
+        // 4) submit_encode 路径到达帧数上限（12 帧）或 100ms 上限时触发排空/兜底落盘，防饥饿
         assert!(should_flush_pending_bitrate(overdue, 1, t0, true));
+        assert!(should_request_idle_drain_for_bitrate(overdue, 1, t0));
         assert!(should_flush_pending_bitrate(
             pending,
             1,
             t0 + MAX_DEFERRED_BITRATE_AGE,
             true
         ));
-        // 5) FFI 失败后的单次兜底重试仅在 in_flight == 0 间隙执行
+        assert!(should_request_idle_drain_for_bitrate(
+            pending,
+            1,
+            t0 + MAX_DEFERRED_BITRATE_AGE
+        ));
+        // 5) 手动切码率（manual=true）：严禁在 in_flight > 0 强刷，立即请求短排空至 in_flight == 0 落盘
+        let manual_pending = PendingBitrateUpdate {
+            manual: true,
+            deferred_frames: MAX_DEFERRED_BITRATE_FRAMES,
+            ..pending
+        };
+        assert!(!should_flush_pending_bitrate(
+            manual_pending,
+            1,
+            t0 + MAX_DEFERRED_BITRATE_AGE,
+            true
+        ));
+        assert!(should_request_idle_drain_for_bitrate(manual_pending, 1, t0));
+        assert!(should_flush_pending_bitrate(manual_pending, 0, t0, false));
+        assert!(!should_request_idle_drain_for_bitrate(
+            manual_pending,
+            0,
+            t0
+        ));
+        // 6) FFI 失败后的单次兜底重试仅在 in_flight == 0 间隙执行且不再阻塞提交
         let retry_pending = PendingBitrateUpdate {
             deferred_frames: MAX_DEFERRED_BITRATE_FRAMES,
             retried_after_err: true,
@@ -973,9 +1001,14 @@ mod e6_cache_tests {
             t0 + MAX_DEFERRED_BITRATE_AGE,
             true
         ));
+        assert!(!should_request_idle_drain_for_bitrate(
+            retry_pending,
+            1,
+            t0 + MAX_DEFERRED_BITRATE_AGE
+        ));
         assert!(should_flush_pending_bitrate(retry_pending, 0, t0, false));
 
-        // 6) 内容自适应上浮码率在连续 120fps 满载（in_flight > 0）下最多推迟 12 帧即强制回拉，杜绝永久卡死低码率
+        // 7) 内容自适应上浮码率在连续 120fps 满载（in_flight > 0）下最多推迟 12 帧即强制回拉，杜绝永久卡死低码率
         assert!(should_apply_adaptive_attack(0, 0));
         assert!(!should_apply_adaptive_attack(1, 0));
         assert!(!should_apply_adaptive_attack(
