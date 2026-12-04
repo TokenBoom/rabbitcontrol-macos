@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.43`（同步 `core v0.2.48` + `apple-media v0.2.44`；根治 Android 连 macOS 首连多秒黑屏：`rc-encode-vt` `set_bitrate_manual` 新增当前活码率/QP 幂等短路、`in_flight > 0` 强制延迟至 `in_flight == 0` 经 `wants_idle_drain_for_pending_update()` 短排空落盘及冷启首帧完成前禁止 deadline 强刷，彻底消除 3K@60 冷启 `VTSessionSetProperty` 引发 `VCPRateControlSession` 4s 死锁与 7.5–8s 黑屏；承接 `v0.2.42` `macos#6` 面板原生软封顶与 `v0.2.41` `DisplayModeGuard::switch_to` 幂等短路） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，50ms 事件泵 + plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.48`（`CORE_ABI_VERSION = 2`；新增 `Encoder::wants_idle_drain_for_pending_update()` + `run_pipelined_encode_loop` 有界短排空、`HostSession` + `host_bridge` 有界 `120ms` 延迟首次建流（仅真实硬件提供方就绪时启用，收到 `ClientMediaCaps`/`SetStream` 一次按目标分辨率与 HEVC 建流并补发 `DisplayCaps`，消除每次首连先建 H.264 8ms 后强拆重建的 ~1s 黑屏，`tools_only` 零建流）；承接 `v0.2.47` 五维并发/状态一致性加固与面板原生软封顶） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.44`（同步 `core v0.2.50` + `apple-media v0.2.45`；`rc-clipboard-macos` 新增纯安全进程级惰性单后台工作线程 `AsyncPasteboardBackend`——0ms 构造/读/写/析构、`AtomicU64` 零锁 `change_count`、50ms 轮询、CB5/CB6/ABA 全护栏与 `factory` 报错退避防忙等，彻底将通用剪贴板 Handoff 5–10s 同步 XPC 阻塞迁出 120Hz 媒体主循环；保留 `NspasteboardBackend` 公开导出；承接 `v0.2.43` `rc-encode-vt` 冷启延迟落盘与 `v0.2.42` 面板原生软封顶） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，50ms 事件泵 + plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.50`（`CORE_ABI_VERSION = 2`；根治双 Mac `v0.2.43` 实机日志 5 项根因：① P2P 黑洞 `[1.5s, 5.5s]` 有界带外降级认领 + 非 `RCSW` 候选即时中止与静默僵尸释放；② `step_streaming` 零开销全路径 RAII `StepStallGuard` `[STALL HOST]` 耗时打点；③ 120fps 大 IDR `+2` 瞬时恢复缓冲 `(6,8)` + 注入 `u32` 时钟 80ms/排空回 `<=4` 有界尾窗 + `InFlightCounters::sync` 全量重算；④ `Transport::is_reliable_media()` 全量透传、可靠 TCP 豁免 FEC（保留 `last_tx_loss_rate` 供 `still_refine` 暂停）+ 384 KiB 编码前背压 + `poll_path_switch_runtime()` 提前消除切路 `16M→4M→16M` 抖动；⑤ `codec_selector` 短路未注册进程默认缓存读写 + `<file_stem>.tmp.` 陈旧孤儿文件 fail-closed 清扫；承接 `v0.2.49` Android 预编码透传参考链保护） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.14`（`404d07e`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.44` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` + `SIOCGIFMEDIA`/`SIOCGIFAFLAG_IN6` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json`（对齐 `core v0.2.48`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.45` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` + `SIOCGIFMEDIA`/`SIOCGIFAFLAG_IN6` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json`（对齐 `core v0.2.50`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -185,7 +185,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **135 个 IPC 命令**（`#[tauri::
    - 48 kHz 立体声 IMA-ADPCM 实时音频，内置 **DTX 静音门控**（静音 200ms 后降至 `0 Kbps`）；
    - **音频采集自愈**：当被控端变更屏幕分辨率/拔插显示器导致采集流停机时，`AudioCapture::is_stopped()` 自动触发退避重启恢复（无需重连会话）；
    - **控制中心声音与安全项**：「播放远端声音」开关、「被控端静音运行」开关（`set_session_host_mute`，避免远程办公室外放泄露声音）及「远程结束后恢复被控端声音设置」；
-   - **双向剪贴板同步**：支持文本实时同步及菜单栏一键启停开关。
+   - **双向剪贴板同步**：支持文本实时同步及菜单栏一键启停开关；macOS 后端默认走 `AsyncPasteboardBackend` 进程级单后台工作线程异步 XPC（零阻塞主循环、严守 CB5 回声抑制与 CB6 会话前隐私不外发）。
 6. **实时网络状态 HUD、动态信号详情浮层与安全盾悬浮窗**
    - 顶部工具栏会话计时器左侧提供 **3 格动态变色信号图标（`#btn-net-signal`）**（按 RTT/丢包实时切绿 3 格 / 黄 2 格 / 红 1 格 / 断连灰态），点击展开 **4 段式网络与媒体详情浮层（`#net-detail-popover`）**：头部展示网络延时，第 1 组展示帧延时 / 帧率 / 带宽占用 / 丢包率，第 2 组展示加密通道（`UDP 局域网直连` / `UDP P2P 直连` / `TCP P2P` / `mTLS 中继`）、被控端 IP、控制端 IP、客户端版本与系统，第 3 组展示编解码器（`硬编/硬解` 等）、编码模式（`H265`/`H264`/`AV1`）与采集方式（`SCK`），浮层隐藏时零内部 DOM 写入；
    - 实时性能 HUD 展示传输通道、实时 FPS、实时码率、RTT、帧耗时、丢包率与当前分辨率/编码档位，可由「更多 → 显示网络状态」切换；HiDPI 逻辑与物理流不一致时拆分为两行（`1512×982 HiDPI` 与 `3024×1964 · HEVC`），非 HiDPI 保持单行（`1920×1080 · HEVC`）；
