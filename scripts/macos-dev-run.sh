@@ -49,18 +49,21 @@ package_and_sign() {
     cp "$src_bin" "$APP_DIR/Contents/MacOS/$EXEC_NAME"
     chmod +x "$APP_DIR/Contents/MacOS/$EXEC_NAME"
 
-    local dev_version="0.1.7"
-    if [[ -f "$REPO_ROOT/crates/rc-ui/tauri.conf.json" ]]; then
-        dev_version="$(python3 -c '
-import json, sys
-try:
-    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
-    v = str(cfg.get("version", "")).strip().lstrip("v")
-    print(v or "0.1.7")
-except Exception:
-    print("0.1.7")
-' "$REPO_ROOT/crates/rc-ui/tauri.conf.json")"
-    fi
+    local dev_version
+    dev_version="$(python3 -c '
+import json, re, sys
+cargo_text = open(sys.argv[2], encoding="utf-8").read()
+m_sec = re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)(?:^\[|\Z)", cargo_text)
+m_ver = re.search(r"(?m)^\s*version\s*=\s*\"([^\"]+)\"", m_sec.group(1)) if m_sec else None
+cargo_ver = m_ver.group(1).strip().lstrip("v") if m_ver else ""
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+tauri_ver = str(cfg.get("version", "")).strip().lstrip("v")
+if not cargo_ver or not tauri_ver:
+    sys.exit("无法从 Cargo.toml 或 tauri.conf.json 读取版本号")
+if cargo_ver != tauri_ver:
+    sys.exit(f"版本漂移：Cargo.toml ({cargo_ver}) != tauri.conf.json ({tauri_ver})，请先同步版本号")
+print(tauri_ver)
+' "$REPO_ROOT/crates/rc-ui/tauri.conf.json" "$REPO_ROOT/Cargo.toml")" || die "版本号校验失败"
 
     cat > "$APP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>

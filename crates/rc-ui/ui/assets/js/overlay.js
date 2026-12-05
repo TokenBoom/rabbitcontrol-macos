@@ -443,7 +443,7 @@
 
     var data = info && typeof info === "object" ? info : {};
     var name = String(data.name || "RabbitControl");
-    var guiVer = normalizeAboutVersion(data.version || "0.1.7") || "0.1.7";
+    var guiVer = normalizeAboutVersion(data.version || "0.0.0-dev") || "0.0.0-dev";
     var build = data.build ? String(data.build).trim() : "";
     var description = String(data.description || "低延迟远程桌面控制软件");
     var os = String(data.os || "macOS");

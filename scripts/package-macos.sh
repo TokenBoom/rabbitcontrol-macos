@@ -90,19 +90,33 @@ done
 [[ -f "$TAURI_CONF" ]] || die "找不到 $TAURI_CONF"
 [[ -f "$ICON_ICNS" ]] || die "找不到图标文件 $ICON_ICNS"
 
-# 从 tauri.conf.json 读取应用元信息
-read -r PRODUCT_NAME APP_VERSION BUNDLE_ID MIN_MACOS < <(
+[[ -f "$REPO_ROOT/Cargo.toml" ]] || die "找不到 $REPO_ROOT/Cargo.toml"
+
+# 校验 Cargo.toml [workspace.package].version 与 tauri.conf.json version 严格一致，并读取应用元信息
+META_LINE="$(
     python3 -c '
-import json, sys
+import json, re, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+cargo_text = open(sys.argv[2], encoding="utf-8").read()
+m_sec = re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)(?:^\[|\Z)", cargo_text)
+m_ver = re.search(r"(?m)^\s*version\s*=\s*\"([^\"]+)\"", m_sec.group(1)) if m_sec else None
+cargo_ver = m_ver.group(1).strip().lstrip("v") if m_ver else ""
+tauri_ver = str(cfg.get("version", "")).strip().lstrip("v")
+if not cargo_ver:
+    sys.exit("无法从 Cargo.toml [workspace.package] 读取 version")
+if not tauri_ver:
+    sys.exit("无法从 tauri.conf.json 读取 version")
+if cargo_ver != tauri_ver:
+    sys.exit(f"版本漂移：Cargo.toml ({cargo_ver}) != tauri.conf.json ({tauri_ver})，请先同步版本号")
 print(
     cfg.get("productName", "RabbitControl"),
-    cfg.get("version", "0.1.0"),
+    tauri_ver,
     cfg.get("identifier", "com.rabbitcontrol.dev"),
     cfg.get("bundle", {}).get("macOS", {}).get("minimumSystemVersion", "13.0"),
 )
-' "$TAURI_CONF"
-)
+' "$TAURI_CONF" "$REPO_ROOT/Cargo.toml"
+)" || die "读取应用元信息或校验版本号失败"
+read -r PRODUCT_NAME APP_VERSION BUNDLE_ID MIN_MACOS <<< "$META_LINE"
 
 # 允许本地开发运行器（macos-dev-run.sh ui）覆盖为独立 Bundle ID，避免与 /Applications 正式版冲突
 if [[ -n "${RC_BUNDLE_ID_OVERRIDE:-}" ]]; then
