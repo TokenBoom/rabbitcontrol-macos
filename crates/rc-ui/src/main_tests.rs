@@ -784,3 +784,102 @@ fn proxy_quit_watchdog_prevents_startup_false_positive_and_catches_missed_quit_a
     assert!(!wd.observe(false, true));
     assert!(!wd.observe(false, true));
 }
+
+#[test]
+fn sync_tauri_commands_forbid_blocking_calls() {
+    let commands_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    let forbidden = [
+        "call_agent_ipc",
+        "acquire_file_lock",
+        "IpcClient::call",
+        ".output(",
+        "sync_prefs_from_disk_if_proxy",
+        "apply_autostart",
+        "set_client_lock_password",
+        "verify_client_lock_password",
+        "terminal_get_cached_remote_font",
+        "sync_shortcut_tap_runtime",
+        "sync_shortcut_tap_with_params",
+        "load_from_path",
+        "save_to_path",
+        "snapshot_views",
+        "privacy_file_to_data_url",
+        "gate_status_snapshot",
+    ];
+
+    let mut files_scanned = 0usize;
+    let mut sync_commands_scanned = 0usize;
+    let mut violations: Vec<String> = Vec::new();
+
+    for entry in std::fs::read_dir(&commands_dir).expect("read src/commands dir") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        files_scanned += 1;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let src = std::fs::read_to_string(&path).expect("read command source");
+        let lines: Vec<&str> = src.lines().collect();
+
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = lines[i].trim();
+            if trimmed.starts_with("#[tauri::command") {
+                let is_attr_async = trimmed.contains("async");
+                let mut j = i + 1;
+                while j < lines.len() && !lines[j].contains("fn ") {
+                    j += 1;
+                }
+                if j >= lines.len() {
+                    break;
+                }
+                let sig = lines[j].trim();
+                let is_async_fn = sig.contains("async fn ");
+                if !is_async_fn && !is_attr_async {
+                    sync_commands_scanned += 1;
+                    let mut depth: i32 = 0;
+                    let mut started = false;
+                    let mut k = j;
+                    while k < lines.len() {
+                        let line = lines[k];
+                        let code_part = line.split("//").next().unwrap_or("");
+                        for pat in forbidden {
+                            if code_part.contains(pat) {
+                                violations.push(format!(
+                                    "{file_name}:{} ({sig}) contains forbidden blocking call `{pat}`",
+                                    k + 1
+                                ));
+                            }
+                        }
+                        depth += code_part.matches('{').count() as i32;
+                        depth -= code_part.matches('}').count() as i32;
+                        if code_part.contains('{') {
+                            started = true;
+                        }
+                        if started && depth <= 0 {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    assert!(
+        files_scanned >= 10 && sync_commands_scanned >= 10,
+        "static gate failed to scan expected command files (files={files_scanned}, sync_cmds={sync_commands_scanned})"
+    );
+    assert!(
+        violations.is_empty(),
+        "synchronous #[tauri::command] functions must not run blocking work on WebKit main thread:\n{}",
+        violations.join("\n")
+    );
+}
