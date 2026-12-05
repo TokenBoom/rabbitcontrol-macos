@@ -1,5 +1,36 @@
 use super::*;
 
+impl PipelinedTracker {
+    fn orphaned_len(&self) -> usize {
+        self.orphaned.len()
+    }
+
+    fn is_discarding_until_keyframe(&self) -> bool {
+        self.discard_until_keyframe
+    }
+
+    fn take_for_callback(&mut self, submit_id: usize) -> Option<InFlightMeta> {
+        if self
+            .in_flight
+            .front()
+            .is_some_and(|m| m.submit_id == submit_id)
+        {
+            return self.in_flight.pop_front();
+        }
+        if let Some(idx) = self.in_flight.iter().position(|m| m.submit_id == submit_id) {
+            return self.in_flight.remove(idx);
+        }
+        self.reap_orphan(submit_id);
+        None
+    }
+
+    fn clear(&mut self) {
+        self.in_flight.clear();
+        self.orphaned.clear();
+        self.discard_until_keyframe = false;
+    }
+}
+
 impl CompressionSession {
     /// E3 真机诊断：重试设置 `MaxFrameDelayCount = 0`，返回原始 OSStatus。
     pub(crate) fn probe_max_frame_delay_zero_status(&mut self) -> Result<OSStatus, String> {

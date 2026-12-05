@@ -61,14 +61,14 @@ pub(crate) const fn pipelined_in_flight_limit(fps: u32) -> usize {
 /// 异步流水线在途追踪器：统一管理活跃在途帧、超时孤儿守卫与参考链恢复屏障。
 pub(super) struct PipelinedTracker {
     max_in_flight: usize,
-    in_flight: VecDeque<InFlightMeta>,
+    pub(super) in_flight: VecDeque<InFlightMeta>,
     /// 已触发看门狗超时、但 VT 硬件回调尚未归还的孤儿帧守卫：
     /// 1. 在迟到回调真正到达（或会话销毁）前持续保活底层像素缓冲守卫；
     /// 2. 计入硬件真实在途占位，防止超时后继续向阻塞的硬件队列超额灌帧。
-    orphaned: VecDeque<(usize, Option<Arc<dyn Any + Send + Sync>>)>,
+    pub(super) orphaned: VecDeque<(usize, Option<Arc<dyn Any + Send + Sync>>)>,
     /// 参考链恢复屏障：发生看门狗超时丢弃在途帧输出时置 `true`，直到下一张真正产出的
     /// 关键帧（IDR）放行前，所有已带毒的旧在途 P 帧均在编码侧直接拦截，绝不发往对端解码器。
-    discard_until_keyframe: bool,
+    pub(super) discard_until_keyframe: bool,
 }
 
 impl PipelinedTracker {
@@ -98,16 +98,6 @@ impl PipelinedTracker {
         !self.orphaned.is_empty()
     }
 
-    #[cfg(test)]
-    pub(super) fn orphaned_len(&self) -> usize {
-        self.orphaned.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_discarding_until_keyframe(&self) -> bool {
-        self.discard_until_keyframe
-    }
-
     /// 硬件真实在途占位（活跃 + 尚未回调归还的孤儿帧）未达上限时才允许继续提交。
     pub(super) fn can_submit(&self) -> bool {
         self.in_flight.len() + self.orphaned.len() < self.max_in_flight
@@ -133,23 +123,6 @@ impl PipelinedTracker {
 
     pub(super) fn front_deadline(&self) -> Option<Instant> {
         self.in_flight.front().map(|m| m.deadline)
-    }
-
-    /// 按回调携带的 `submit_id` 匹配活跃在途帧；若命中的是超时孤儿帧，则安全回收其守卫并返回 `None`。
-    #[cfg(test)]
-    pub(super) fn take_for_callback(&mut self, submit_id: usize) -> Option<InFlightMeta> {
-        if self
-            .in_flight
-            .front()
-            .is_some_and(|m| m.submit_id == submit_id)
-        {
-            return self.in_flight.pop_front();
-        }
-        if let Some(idx) = self.in_flight.iter().position(|m| m.submit_id == submit_id) {
-            return self.in_flight.remove(idx);
-        }
-        self.reap_orphan(submit_id);
-        None
     }
 
     /// 回收已到达迟到回调的孤儿帧守卫；返回 `true` 表示命中并移除。
@@ -184,13 +157,6 @@ impl PipelinedTracker {
         } else {
             Ok(output)
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn clear(&mut self) {
-        self.in_flight.clear();
-        self.orphaned.clear();
-        self.discard_until_keyframe = false;
     }
 }
 

@@ -2,8 +2,6 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-#[cfg(test)]
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -131,7 +129,7 @@ impl From<SecurityPrefsPatch> for UiSecurityPrefsPatch {
 }
 
 impl UiSecurityPrefsPatch {
-    fn apply_to(self, prefs: &mut AppPrefs) -> Result<(), String> {
+    pub(super) fn apply_to(self, prefs: &mut AppPrefs) -> Result<(), String> {
         let allow_ft = self.allow_assist_file_transfer;
         prefs.apply_security_patch(SecurityPrefsPatch {
             allow_remote_assist: self.allow_remote_assist,
@@ -458,32 +456,6 @@ pub(super) fn security_prefs_snapshot(state: &AppState) -> SecurityPrefsSnapshot
         show_lan_devices: prefs.show_lan_devices,
         cert_status: state.cert_status(),
     }
-}
-
-#[cfg(test)]
-pub(super) fn save_security_prefs_to_path(
-    state: &AppState,
-    patch: impl Into<UiSecurityPrefsPatch>,
-    path: &Path,
-) -> Result<SecurityPrefsSnapshot, String> {
-    let patch: UiSecurityPrefsPatch = patch.into();
-    let _io = state
-        .prefs_io_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let next = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        patch.apply_to(&mut prefs)?;
-        prefs.clone()
-    };
-    app_prefs::save_to_path(path, &next)?;
-    Ok(SecurityPrefsSnapshot {
-        default_encrypt_connection: next.default_encrypt_connection,
-        allow_remote_assist: next.allow_remote_assist,
-        allow_assist_file_transfer: next.allow_assist_file_transfer,
-        show_lan_devices: next.show_lan_devices,
-        cert_status: state.cert_status(),
-    })
 }
 
 /// IPC 命令：读取安全与 mTLS 加密偏好设置（异步在工作线程执行，避免文件锁与证书解析阻塞主线程）。

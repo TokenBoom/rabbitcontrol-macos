@@ -172,16 +172,6 @@ pub(crate) fn start_host_service_with_policy(
     Ok(host.snapshot())
 }
 
-/// 启动被控端服务（可指定绑定地址与后端偏好，便于测试使用 `127.0.0.1:0`）。
-#[cfg(test)]
-pub(crate) fn start_host_service_on(
-    state: &AppState,
-    listen_addr: SocketAddr,
-    prefer_hardware: bool,
-) -> Result<HostStatusSnapshot, String> {
-    start_host_service_with_policy(state, listen_addr, prefer_hardware, true)
-}
-
 /// 停止被控端服务并撤回局域网广播，同时返回被取消的在途审批代次（U-M5 / U-M6）；
 /// `blocking = true` 时同步回收工作线程（供退出时调用）。
 pub(crate) fn stop_host_service_with_cancelled(
@@ -525,17 +515,6 @@ pub(super) fn persist_prefs_mutation(
     app_prefs::save_to_path(path, &next)?;
     *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn persist_allow_remote_assist_to_path(
-    state: &AppState,
-    enabled: bool,
-    path: &Path,
-) -> Result<(), String> {
-    persist_prefs_mutation(state, path, |prefs| {
-        prefs.allow_remote_assist = enabled;
-    })
 }
 
 pub(super) fn persist_custom_host_password_to_path(

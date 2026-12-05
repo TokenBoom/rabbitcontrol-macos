@@ -8,15 +8,16 @@ use rc_ui::server_config::{self, ServerConfig};
 
 use crate::state::{AppGateState, AppState};
 
+use super::{save_security_prefs_to_path, start_host_service_on};
 use crate::commands::auth::{
     clear_controlled_panel_ui_with, probe_and_save_server_to_path, ProbeAndSaveServerRequest,
     HOST_CONTROLLERS_CHANGED_EVENT,
 };
 use crate::commands::devices_security::{
-    map_my_device_entry, map_my_device_entry_with_hw, save_security_prefs_to_path,
-    security_prefs_snapshot, sort_my_device_entries, MyDeviceEntry, UiSecurityPrefsPatch,
+    map_my_device_entry, map_my_device_entry_with_hw, security_prefs_snapshot,
+    sort_my_device_entries, MyDeviceEntry, UiSecurityPrefsPatch,
 };
-use crate::commands::host::{start_host_service_on, stop_host_service_with_cancelled};
+use crate::commands::host::stop_host_service_with_cancelled;
 use crate::commands::session_routing::{
     apply_local_device_status_policy, build_signal_client_options,
 };

@@ -9,12 +9,12 @@ use rc_ui::ui_error::codes;
 
 use crate::state::{AppGateState, AppState, HostRuntime};
 
+use super::{persist_allow_remote_assist_to_path, start_host_service_on};
 use crate::commands::host::{
     disconnect_active_controllers_inner, disconnect_host_client_inner,
     force_disconnect_remote_device_inner, get_active_controllers_inner, open_permission_settings,
-    persist_allow_remote_assist_to_path, persist_custom_host_password_to_path,
-    respond_approval_inner, set_host_password_inner, start_host_service_on, stop_host_service,
-    stop_host_service_with_cancelled,
+    persist_custom_host_password_to_path, respond_approval_inner, set_host_password_inner,
+    stop_host_service, stop_host_service_with_cancelled,
 };
 use crate::commands::server_prefs::{
     collect_local_lan_addrs, filter_usable_display_lan_addr, get_server_config_inner,
