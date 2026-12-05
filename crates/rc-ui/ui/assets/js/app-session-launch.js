@@ -96,6 +96,11 @@
             openToolKind: extra.openToolKind,
             takeover: true
           });
+        },
+        onCancel: function () {
+          if (extra.openToolKind === "app-windows" && typeof ns.onAppWindowSessionCancelled === "function") {
+            ns.onAppWindowSessionCancelled(ctx);
+          }
         }
       });
       return;
@@ -302,9 +307,26 @@
                 true,
                 extraMeta
               );
+            },
+            onCancel: function () {
+              if (
+                extraMeta &&
+                extraMeta.openToolKind === "app-windows" &&
+                typeof ns.onAppWindowSessionCancelled === "function"
+              ) {
+                ns.onAppWindowSessionCancelled(ctx);
+              }
             }
           });
           return;
+        }
+        if (
+          myLaunchSeq === ctx.runtime.sessionLaunchSeq &&
+          extraMeta &&
+          extraMeta.openToolKind === "app-windows" &&
+          typeof ns.onAppWindowSessionFailed === "function"
+        ) {
+          ns.onAppWindowSessionFailed(ctx, err);
         }
         if (!ns.hasRecentFailureToast(ctx)) {
           ns.markFailureToastShown(ctx);
@@ -378,7 +400,15 @@
       title: title,
       content: field.wrap,
       actions: actions,
-      focusEl: input
+      focusEl: input,
+      onCancel: function () {
+        if (
+          options.openToolKind === "app-windows" &&
+          typeof ns.onAppWindowSessionCancelled === "function"
+        ) {
+          ns.onAppWindowSessionCancelled(ctx);
+        }
+      }
     });
   }
 
@@ -443,6 +473,14 @@
                 openToolKind: options.openToolKind,
                 takeover: true
               });
+            },
+            onCancel: function () {
+              if (
+                options.openToolKind === "app-windows" &&
+                typeof ns.onAppWindowSessionCancelled === "function"
+              ) {
+                ns.onAppWindowSessionCancelled(ctx);
+              }
             }
           });
           return;

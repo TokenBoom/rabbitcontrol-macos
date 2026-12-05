@@ -67,10 +67,25 @@ fn window_mode_runtime_tracks_desired_apps_and_clears_on_terminal_end() {
     );
     assert!(snap.audio_enabled);
     assert!(snap.mute_host);
+    assert!(!snap.capabilities_received);
     assert_eq!(snap.display_scheme, WindowDisplaySchemeMode::PhysicalScreen);
 
+    {
+        let mut cache = rt.cache.lock().unwrap();
+        cache.capabilities_received = true;
+    }
+    let snap_with_caps = rt.snapshot(&coord);
+    assert!(snap_with_caps.capabilities_received);
+    let json = serde_json::to_value(&snap_with_caps).expect("serialize snapshot");
+    assert_eq!(
+        json.get("capabilitiesReceived"),
+        Some(&serde_json::json!(true))
+    );
+
     rt.prepare_for_new_session_replay();
-    assert_eq!(rt.snapshot(&coord).desired_apps.len(), 2);
+    let after_replay = rt.snapshot(&coord);
+    assert_eq!(after_replay.desired_apps.len(), 2);
+    assert!(!after_replay.capabilities_received);
 
     rt.untrack_desired_app("com.apple.TextEdit");
     assert_eq!(
@@ -78,8 +93,14 @@ fn window_mode_runtime_tracks_desired_apps_and_clears_on_terminal_end() {
         vec!["com.tencent.xinWeChat".to_string()]
     );
 
+    {
+        let mut cache = rt.cache.lock().unwrap();
+        cache.capabilities_received = true;
+    }
     rt.clear_session_runtime();
-    assert!(rt.snapshot(&coord).desired_apps.is_empty());
+    let cleared = rt.snapshot(&coord);
+    assert!(cleared.desired_apps.is_empty());
+    assert!(!cleared.capabilities_received);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

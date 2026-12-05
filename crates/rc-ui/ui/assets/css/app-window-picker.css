@@ -1,19 +1,47 @@
-/* app-window-picker.css —— P1 单应用无缝窗口选择器面板（严守 tokens.css 唯一色值来源） */
+/* app-window-picker.css —— P1 单应用无缝窗口选择器居中模态弹窗（严守 tokens.css 唯一色值来源） */
 
 .app-picker {
-  margin-top: 14px;
-  background: var(--bg-window);
-  border: 1px solid var(--stroke);
-  border-radius: var(--r-card);
-  box-shadow: var(--shadow-card);
-  padding: 16px 18px;
+  position: fixed;
+  inset: 0;
+  z-index: 80;
   display: flex;
-  flex-direction: column;
-  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--mask);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
 }
 
 .app-picker[hidden] {
   display: none;
+}
+
+.app-picker__dialog {
+  width: min(780px, 100%);
+  max-height: min(640px, calc(100vh - 56px));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  overflow: hidden;
+  background: var(--bg-window);
+  border: 1px solid var(--stroke-popover);
+  border-radius: var(--r-modal);
+  box-shadow: var(--shadow-popover);
+  animation: rc-pop-in var(--dur-fast) var(--ease-out);
+}
+
+.app-picker__head-slot,
+.app-picker__controls {
+  flex: none;
+}
+
+.app-picker__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .app-picker__head {
@@ -145,7 +173,7 @@
 }
 
 .app-picker__status {
-  padding: 18px 12px;
+  padding: 28px 16px;
   text-align: center;
   font-size: var(--size-secondary);
   color: var(--text-secondary);
@@ -157,8 +185,6 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
   gap: 10px;
-  max-height: 292px;
-  overflow-y: auto;
   padding: 2px;
 }
 

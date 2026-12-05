@@ -43,6 +43,8 @@ static TEST_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowModeStateSnapshot {
+    /// 是否已收到当前会话对端上报的能力协商帧（未收到前前端维持加载态，不误报不支持）。
+    pub capabilities_received: bool,
     /// 对端上报的单应用窗口模式能力摘要。
     pub capabilities: WindowModeCapabilities,
     /// 最近一次拉取的远端应用列表。
@@ -71,6 +73,7 @@ pub struct WindowModeStateSnapshot {
 
 #[derive(Debug, Clone)]
 pub(crate) struct WindowModeCache {
+    pub(crate) capabilities_received: bool,
     pub(crate) capabilities: WindowModeCapabilities,
     pub(crate) apps: Vec<RemoteAppInfo>,
     pub(crate) icons_base64: HashMap<String, String>,
@@ -88,6 +91,7 @@ pub(crate) struct WindowModeCache {
 impl Default for WindowModeCache {
     fn default() -> Self {
         Self {
+            capabilities_received: false,
             capabilities: WindowModeCapabilities::default(),
             apps: Vec::new(),
             icons_base64: HashMap::new(),
@@ -198,6 +202,7 @@ impl WindowModeRuntime {
         let watch_only = coordinator.is_watch_only();
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         WindowModeStateSnapshot {
+            capabilities_received: cache.capabilities_received,
             capabilities: cache.capabilities,
             apps: cache.apps.clone(),
             icons: cache.icons_base64.clone(),
@@ -233,6 +238,7 @@ impl WindowModeRuntime {
     /// 清空全部期望打开应用与会话期临时拓扑缓存（终态断开、锁屏或登出时调用）。
     pub(crate) fn clear_session_runtime(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.capabilities_received = false;
         cache.capabilities = WindowModeCapabilities::default();
         cache.apps.clear();
         cache.icons_base64.clear();
@@ -246,6 +252,7 @@ impl WindowModeRuntime {
     /// 重置重连重放标记（保留 `desired_open_apps` 与音频/显示方案供新会话自动重放）。
     pub(crate) fn prepare_for_new_session_replay(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.capabilities_received = false;
         cache.replayed_for_sid = None;
         cache.topology.clear();
     }

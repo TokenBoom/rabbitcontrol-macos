@@ -18,11 +18,55 @@
 
   var pickerState = {
     open: false, loading: false, connecting: false, query: "", targetDeviceId: null,
-    capabilities: defaultCapabilities(),
+    capabilitiesReceived: false, capabilities: defaultCapabilities(),
     apps: [], icons: {}, activeApps: [], desiredApps: [],
     audioEnabled: true, muteHost: true, audioMode: "shared_apps_only",
     displayScheme: "physical_screen", badges: {}, watchOnly: false, lastError: ""
   };
+  var modalDismissWired = false;
+  var activePickerCtx = null;
+  var awaitingAppsTimer = null;
+
+  function clearAwaitingAppsTimer() {
+    if (awaitingAppsTimer !== null) {
+      window.clearTimeout(awaitingAppsTimer);
+      awaitingAppsTimer = null;
+    }
+  }
+
+  function closePicker(ctx) {
+    clearAwaitingAppsTimer();
+    pickerState.open = false;
+    pickerState.connecting = false;
+    pickerState.loading = false;
+    renderPicker(ctx);
+  }
+
+  function hasBlockingTopModal() {
+    if (document.querySelector(".rc-modal-backdrop")) return true;
+    var gate = document.getElementById("gateOverlay");
+    return Boolean(gate && !gate.hidden);
+  }
+
+  function ensureModalDismissListeners(ctx) {
+    activePickerCtx = ctx;
+    if (modalDismissWired) return;
+    modalDismissWired = true;
+    var container = getContainer();
+    if (container) {
+      container.addEventListener("click", function (e) {
+        if (e.target === container && pickerState.open && activePickerCtx) {
+          closePicker(activePickerCtx);
+        }
+      });
+    }
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape" || !pickerState.open || !activePickerCtx) return;
+      if (hasBlockingTopModal()) return;
+      e.preventDefault();
+      closePicker(activePickerCtx);
+    });
+  }
 
   function getContainer() {
     return document.getElementById("p1AppPicker");
@@ -74,6 +118,11 @@
 
   function applySnapshot(snap) {
     if (!snap || typeof snap !== "object") return;
+    if (typeof snap.capabilitiesReceived === "boolean") {
+      pickerState.capabilitiesReceived = snap.capabilitiesReceived;
+    } else if (typeof snap.capabilities_received === "boolean") {
+      pickerState.capabilitiesReceived = snap.capabilities_received;
+    }
     if (snap.capabilities) pickerState.capabilities = normalizeCaps(snap.capabilities);
     if (Array.isArray(snap.apps)) pickerState.apps = snap.apps;
     if (snap.icons && typeof snap.icons === "object") {
@@ -101,15 +150,17 @@
       pickerState.badges = nextBadges;
     }
     if (typeof snap.watchOnly === "boolean") pickerState.watchOnly = snap.watchOnly;
-    if (pickerState.apps.length > 0) pickerState.loading = false;
+    if (
+      pickerState.apps.length > 0 ||
+      (pickerState.capabilitiesReceived && !pickerState.capabilities.supports_window_mode)
+    ) {
+      clearAwaitingAppsTimer();
+      pickerState.loading = false;
+    }
   }
 
-  function resetAppWindowPicker(ctx) {
-    pickerState.open = false;
-    pickerState.loading = false;
-    pickerState.connecting = false;
-    pickerState.query = "";
-    pickerState.targetDeviceId = null;
+  function clearSessionSnapshotFields() {
+    pickerState.capabilitiesReceived = false;
     pickerState.capabilities = defaultCapabilities();
     pickerState.apps = [];
     pickerState.icons = {};
@@ -117,6 +168,16 @@
     pickerState.desiredApps = [];
     pickerState.badges = {};
     pickerState.watchOnly = false;
+  }
+
+  function resetAppWindowPicker(ctx) {
+    clearAwaitingAppsTimer();
+    pickerState.open = false;
+    pickerState.loading = false;
+    pickerState.connecting = false;
+    pickerState.query = "";
+    pickerState.targetDeviceId = null;
+    clearSessionSnapshotFields();
     pickerState.lastError = "";
     renderPicker(ctx);
   }
@@ -148,6 +209,7 @@
       renderPicker(ctx);
       return;
     }
+    clearAwaitingAppsTimer();
     pickerState.loading = true;
     pickerState.lastError = "";
     renderPicker(ctx);
@@ -160,9 +222,27 @@
       })
       .catch(function (err) {
         pickerState.lastError = String(err || "获取应用列表失败");
+        pickerState.loading = false;
       })
       .then(function () {
-        pickerState.loading = false;
+        if (
+          pickerState.lastError ||
+          pickerState.apps.length > 0 ||
+          (pickerState.capabilitiesReceived && !pickerState.capabilities.supports_window_mode)
+        ) {
+          pickerState.loading = false;
+          renderPicker(ctx);
+          return;
+        }
+        // 已下发 WindowListAppsReq 但远端异步回包尚未到达，短暂保持加载态避免闪现空列表。
+        clearAwaitingAppsTimer();
+        awaitingAppsTimer = window.setTimeout(function () {
+          awaitingAppsTimer = null;
+          if (pickerState.loading) {
+            pickerState.loading = false;
+            if (pickerState.open) renderPicker(ctx);
+          }
+        }, 2500);
         renderPicker(ctx);
       });
   }
@@ -254,9 +334,13 @@
       titleWrap.appendChild(
         ns.el("span", "app-picker__pill", "已开 " + pickerState.activeApps.length + " 个独立窗口")
       );
-    } else if (hasReadyConnection(ctx, device) && !pickerState.capabilities.supports_window_mode) {
+    } else if (
+      hasReadyConnection(ctx, device) &&
+      pickerState.capabilitiesReceived &&
+      !pickerState.capabilities.supports_window_mode
+    ) {
       titleWrap.appendChild(
-        ns.el("span", "app-picker__pill app-picker__pill--warn", "对端暂未启用单应用模式")
+        ns.el("span", "app-picker__pill app-picker__pill--warn", "对端暂不支持单应用模式")
       );
     }
     head.appendChild(titleWrap);
@@ -290,12 +374,11 @@
       );
     }
 
-    actions.appendChild(
-      makeBtn("rc-btn rc-btn--ghost", "收起", function () {
-        pickerState.open = false;
-        renderPicker(ctx);
-      })
-    );
+    var closeBtn = makeBtn("rc-btn rc-btn--ghost", "关闭", function () {
+      closePicker(ctx);
+    });
+    closeBtn.setAttribute("aria-label", "关闭应用窗口选择器");
+    actions.appendChild(closeBtn);
     head.appendChild(actions);
     return head;
   }
@@ -458,7 +541,7 @@
     var device = currentDeviceForPicker(ctx);
     if (pickerState.connecting && !hasReadyConnection(ctx, device)) {
       bodyEl.appendChild(
-        ns.el("div", "app-picker__status", "正在静默建立加密连接，请等待对端就绪…")
+        ns.el("div", "app-picker__status", "正在连接并获取远端应用列表…")
       );
       return;
     }
@@ -469,7 +552,7 @@
     if (
       ctx.IS_TAURI &&
       hasReadyConnection(ctx, device) &&
-      !pickerState.loading &&
+      pickerState.capabilitiesReceived &&
       !pickerState.capabilities.supports_window_mode &&
       pickerState.apps.length === 0
     ) {
@@ -477,13 +560,19 @@
         ns.el(
           "div",
           "app-picker__status",
-          "对端当前处于锁屏/登录界面或旧版客户端，暂不支持单应用无缝窗口模式，请点击上方「进入完整桌面」。"
+          "对端暂不支持单应用模式（可能处于锁屏/登录界面或旧版客户端），请点击上方「进入完整桌面」。"
         )
       );
       return;
     }
-    if (pickerState.loading && pickerState.apps.length === 0) {
-      bodyEl.appendChild(ns.el("div", "app-picker__status", "正在拉取远端应用列表…"));
+    if (
+      (ctx.IS_TAURI &&
+        hasReadyConnection(ctx, device) &&
+        !pickerState.capabilitiesReceived &&
+        pickerState.apps.length === 0) ||
+      (pickerState.loading && pickerState.apps.length === 0)
+    ) {
+      bodyEl.appendChild(ns.el("div", "app-picker__status", "正在获取远端应用列表…"));
       return;
     }
 
@@ -515,6 +604,7 @@
   function renderPicker(ctx) {
     var container = getContainer();
     if (!container) return;
+    ensureModalDismissListeners(ctx);
     if (!pickerState.open) {
       container.hidden = true;
       clearNode(container);
@@ -523,21 +613,24 @@
     container.hidden = false;
 
     var device = currentDeviceForPicker(ctx);
-    var headSlot = container.querySelector(".app-picker__head-slot");
-    var togglesEl = container.querySelector(".app-picker__toggles");
-    var bodyEl = container.querySelector(".app-picker__body");
-    var searchInput = container.querySelector(".app-picker__search");
+    var dialog = container.querySelector(".app-picker__dialog");
+    var headSlot = dialog && dialog.querySelector(".app-picker__head-slot");
+    var togglesEl = dialog && dialog.querySelector(".app-picker__toggles");
+    var bodyEl = dialog && dialog.querySelector(".app-picker__body");
+    var searchInput = dialog && dialog.querySelector(".app-picker__search");
 
-    // 首次展开构建持久外壳；后续增量局部刷新 header/toggles/body，绝不销毁搜索框焦点与 IME 拼写状态。
-    if (!headSlot || !togglesEl || !bodyEl || !searchInput) {
+    // 首次展开构建持久模态壳；后续增量局部刷新 header/toggles/body，绝不销毁搜索框焦点与 IME 拼写状态。
+    if (!dialog || !headSlot || !togglesEl || !bodyEl || !searchInput) {
       clearNode(container);
+      dialog = ns.el("div", "app-picker__dialog");
       headSlot = ns.el("div", "app-picker__head-slot");
       headSlot.appendChild(buildHeader(ctx, device));
-      container.appendChild(headSlot);
-      container.appendChild(buildControlsBar(ctx));
+      dialog.appendChild(headSlot);
+      dialog.appendChild(buildControlsBar(ctx));
       bodyEl = ns.el("div", "app-picker__body");
       fillPickerBody(ctx, bodyEl);
-      container.appendChild(bodyEl);
+      dialog.appendChild(bodyEl);
+      container.appendChild(dialog);
       return;
     }
 
@@ -557,6 +650,7 @@
     if (!ns.guardRemoteControlTarget(ctx, device, "当前为本机设备，请选择其他在线设备")) return;
     if (!ctx.IS_TAURI) {
       pickerState.open = !pickerState.open;
+      pickerState.capabilitiesReceived = true;
       pickerState.capabilities.supports_window_mode = true;
       pickerState.apps = [
         { app_id: "com.apple.Safari", name: "Safari 浏览器", is_running: true, window_count: 2 },
@@ -571,6 +665,10 @@
       ns.go(ctx, "p2", "assist");
       return;
     }
+    if (device.isMine && !device.allowRemoteControl) {
+      ns.toast(ctx, "设备「" + device.name + "」未开启允许远程控制，请先在设备端开启");
+      return;
+    }
     if (!device.online && !ns.hasActiveSessionForDevice(ctx, device)) {
       ns.toast(ctx, "设备「" + device.name + "」当前离线");
       return;
@@ -583,7 +681,10 @@
       refreshStateAndApps(ctx);
       return;
     }
+    clearAwaitingAppsTimer();
+    clearSessionSnapshotFields();
     pickerState.connecting = true;
+    pickerState.loading = true;
     pickerState.lastError = "";
     renderPicker(ctx);
     ns.openSession(ctx, false, device, { headless: true, openToolKind: "app-windows" });
@@ -595,14 +696,35 @@
     refreshStateAndApps(ctx);
   }
 
+  function onAppWindowSessionFailed(ctx, err) {
+    if (!pickerState.open) return;
+    clearAwaitingAppsTimer();
+    pickerState.connecting = false;
+    pickerState.loading = false;
+    pickerState.lastError = "连接目标设备失败：" + String(err || "请稍后重试");
+    renderPicker(ctx);
+  }
+
+  function onAppWindowSessionCancelled(ctx) {
+    if (!pickerState.open || !pickerState.connecting) return;
+    closePicker(ctx);
+  }
+
   function handleAppWindowSessionState(ctx, raw) {
     var s = raw && typeof raw === "object" ? raw : {};
     if (!s.active) {
+      if (pickerState.open && (pickerState.connecting || ctx.runtime.sessionLaunching)) {
+        // 切换目标设备或重建会话期间旧会话断开产生的瞬态 !s.active，保留弹窗等待新会话就绪。
+        clearSessionSnapshotFields();
+        renderPicker(ctx);
+        return;
+      }
       resetAppWindowPicker(ctx);
       return;
     }
     if (!pickerState.open) return;
-    if (s.active && s.connected) {
+    var device = currentDeviceForPicker(ctx);
+    if (s.active && s.connected && (!device || ns.hasActiveSessionForDevice(ctx, device))) {
       if (pickerState.connecting || pickerState.apps.length === 0) {
         pickerState.connecting = false;
         refreshStateAndApps(ctx);
@@ -611,6 +733,7 @@
   }
 
   function wireAppWindowPicker(ctx) {
+    ensureModalDismissListeners(ctx);
     var Bridge = ctx.Bridge;
     if (!ctx.IS_TAURI || !Bridge) return;
     if (typeof Bridge.onWindowModeState === "function") {
@@ -645,6 +768,8 @@
   ns.openAppWindowPicker = openAppWindowPicker;
   ns.resetAppWindowPicker = resetAppWindowPicker;
   ns.onAppWindowSessionReady = onAppWindowSessionReady;
+  ns.onAppWindowSessionFailed = onAppWindowSessionFailed;
+  ns.onAppWindowSessionCancelled = onAppWindowSessionCancelled;
   ns.handleAppWindowSessionState = handleAppWindowSessionState;
   ns.wireAppWindowPicker = wireAppWindowPicker;
 })();

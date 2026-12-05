@@ -122,16 +122,26 @@ pub(crate) fn handle_window_session_update(
 ) -> bool {
     match upd {
         SessionUpdate::WindowModeCapabilities(caps) => {
-            {
+            let should_auto_list_apps = {
                 let mut cache = st
                     .window_mode
                     .cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 cache.capabilities = *caps;
-            }
+                cache.capabilities_received = true;
+                caps.supports_window_mode && cache.apps.is_empty()
+            };
             if caps.supports_window_mode {
                 replay_open_apps_after_capabilities(st, sid);
+            }
+            if should_auto_list_apps {
+                let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = slot.as_ref().filter(|a| a.id == sid && !a.disconnecting) {
+                    active
+                        .handle
+                        .send_window_ctrl(DisplayControlMsg::WindowListAppsReq);
+                }
             }
             let _ = app.emit("window-mode://capabilities", caps);
             let snap = st.window_mode.snapshot(&st.dock_proxies);

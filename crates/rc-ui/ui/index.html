@@ -415,9 +415,6 @@
                 </button>
               </div>
             </div>
-
-            <!-- 单应用无缝窗口选择器（纯 DOM 渲染，按需展开） -->
-            <section class="app-picker" id="p1AppPicker" aria-label="远端应用窗口选择器" hidden></section>
           </div>
         </section>
 
@@ -527,6 +524,9 @@
       </main>
     </div>
   </div>
+
+  <!-- 单应用无缝窗口选择器（独立居中模态弹窗，纯 DOM 渲染，按需展开） -->
+  <section class="app-picker" id="p1AppPicker" role="dialog" aria-modal="true" aria-label="远端应用窗口选择器" hidden></section>
 
   <!-- ────────────────────────────────────────────────────────────────
        首次启动双阶强门禁遮罩（仅真桌面客户端 IS_TAURI == true 激活；浏览器静态预览保持隐藏）
