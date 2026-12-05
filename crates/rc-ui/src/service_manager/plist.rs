@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config_paths::{ENV_CONFIG_DIR, ENV_DAEMON_MODE};
 
+use super::permissions::ENV_SERVICE_OWNER_UID;
 use super::{AGENT_LABEL, APP_BUNDLE_ID, DAEMON_LABEL};
 
 /// 对 XML 文本内容做安全转义。
@@ -114,18 +115,55 @@ pub(super) fn render_launchctl_bootstrap_with_retry(
     )
 }
 
+fn render_owner_uid_env_entry(owner_uid: Option<u32>) -> String {
+    match owner_uid.filter(|&uid| uid > 0) {
+        Some(uid) => {
+            format!("\n        <key>{ENV_SERVICE_OWNER_UID}</key>\n        <string>{uid}</string>")
+        }
+        None => String::new(),
+    }
+}
+
+/// 判断已安装的 launchd plist 是否仍使用旧版不安全权限/日志配置（缺少绑定用户 UID 或日志落在共享配置目录内）。
+pub fn is_plist_security_outdated(
+    daemon_plist_xml: &str,
+    agent_plist_xml: &str,
+    sys_cfg_dir: &Path,
+) -> bool {
+    let owner_key = format!("<key>{ENV_SERVICE_OWNER_UID}</key>");
+    if !daemon_plist_xml.contains(&owner_key) || !agent_plist_xml.contains(&owner_key) {
+        return true;
+    }
+    let legacy_logs_prefix = escape_xml(&sys_cfg_dir.join("logs").to_string_lossy());
+    if daemon_plist_xml.contains(&legacy_logs_prefix) {
+        return true;
+    }
+    if agent_plist_xml.contains("<key>StandardOutPath</key>")
+        || agent_plist_xml.contains("<key>StandardErrorPath</key>")
+    {
+        return true;
+    }
+    false
+}
+
 /// 生成 `com.rabbitcontrol.daemon` 的 LaunchDaemon plist XML 文本。
+///
+/// - `daemon_log_dir` 应指向 `root:wheel 0700` 的独立守护日志目录（如 `/Library/Logs/RabbitControl`），
+///   彻底与用户可写配置目录隔离；
+/// - `owner_uid` 写入 `RC_SERVICE_OWNER_UID` 供 root 进程安全收敛共享文件属主与校验 IPC 对端身份。
 pub fn render_daemon_plist(
     daemon_bin: &Path,
     manual_stop_path: &Path,
-    log_dir: &Path,
+    daemon_log_dir: &Path,
     config_dir: &Path,
+    owner_uid: Option<u32>,
 ) -> String {
     let bin = escape_xml(&daemon_bin.to_string_lossy());
     let stop_path = escape_xml(&manual_stop_path.to_string_lossy());
-    let out_log = escape_xml(&log_dir.join("daemon.stdout.log").to_string_lossy());
-    let err_log = escape_xml(&log_dir.join("daemon.stderr.log").to_string_lossy());
+    let out_log = escape_xml(&daemon_log_dir.join("daemon.stdout.log").to_string_lossy());
+    let err_log = escape_xml(&daemon_log_dir.join("daemon.stderr.log").to_string_lossy());
     let cfg = escape_xml(&config_dir.to_string_lossy());
+    let owner_env = render_owner_uid_env_entry(owner_uid);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -143,7 +181,7 @@ pub fn render_daemon_plist(
         <key>{ENV_DAEMON_MODE}</key>
         <string>1</string>
         <key>{ENV_CONFIG_DIR}</key>
-        <string>{cfg}</string>
+        <string>{cfg}</string>{owner_env}
     </dict>
     <key>RunAtLoad</key>
     <true/>
@@ -185,17 +223,19 @@ pub fn render_daemon_plist(
 ///
 /// 关键属性：`LimitLoadToSessionType = [LoginWindow, Aqua]` 与 `ProcessType = Interactive`，
 /// 使 macOS 在登录密码输入界面即可拉起被控端 Agent，并在桌面登录后无缝迁移至 Aqua 会话。
+///
+/// 安全约束：不再将双会话（root LoginWindow + 用户 Aqua）的 `StandardOutPath`/`StandardErrorPath`
+/// 指向任何共享可写文件路径，彻底消除 launchd symlink 风险、跨会话属主冲突与无轮转日志膨胀。
 pub fn render_agent_plist(
     agent_bin: &Path,
     manual_stop_path: &Path,
-    log_dir: &Path,
     config_dir: &Path,
+    owner_uid: Option<u32>,
 ) -> String {
     let bin = escape_xml(&agent_bin.to_string_lossy());
     let stop_path = escape_xml(&manual_stop_path.to_string_lossy());
-    let out_log = escape_xml(&log_dir.join("agent.stdout.log").to_string_lossy());
-    let err_log = escape_xml(&log_dir.join("agent.stderr.log").to_string_lossy());
     let cfg = escape_xml(&config_dir.to_string_lossy());
+    let owner_env = render_owner_uid_env_entry(owner_uid);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -213,7 +253,7 @@ pub fn render_agent_plist(
         <key>{ENV_DAEMON_MODE}</key>
         <string>1</string>
         <key>{ENV_CONFIG_DIR}</key>
-        <string>{cfg}</string>
+        <string>{cfg}</string>{owner_env}
     </dict>
     <key>LimitLoadToSessionType</key>
     <array>
@@ -246,10 +286,6 @@ pub fn render_agent_plist(
     <array>
         <string>{APP_BUNDLE_ID}</string>
     </array>
-    <key>StandardOutPath</key>
-    <string>{out_log}</string>
-    <key>StandardErrorPath</key>
-    <string>{err_log}</string>
 </dict>
 </plist>
 "#

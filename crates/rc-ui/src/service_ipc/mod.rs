@@ -419,14 +419,11 @@ pub fn current_exe_sha256() -> Option<String> {
 
 /// 读取现有 IPC 共享密钥，或以安全随机源生成新密钥并写入 `path`。
 ///
-/// 在系统服务托管目录（[`crate::config_paths::is_shared_system_path`]）下使用 `0660`，
-/// 用户态目录下使用 `0600`，避免同机其他普通用户读取本地服务密钥。
+/// 统一使用严格 `0600` 文件权限与 `0700` 父目录权限（root 写入系统目录时自动 `lchown` 归属绑定用户 `U:wheel`），
+/// 彻底避免同机其他普通用户读取本地服务密钥；读取阶段附加 `O_NOFOLLOW` 拒绝符号链接。
 pub fn read_or_create_ipc_secret(path: &Path) -> Result<String, String> {
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        let trimmed = existing.trim();
-        if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(trimmed.to_string());
-        }
+    if let Ok(existing) = read_ipc_secret(path) {
+        return Ok(existing);
     }
 
     use rand::rngs::OsRng;
@@ -438,22 +435,26 @@ pub fn read_or_create_ipc_secret(path: &Path) -> Result<String, String> {
     let hex = encode_hex_lower(&raw);
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建 IPC 运行时目录失败 {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = crate::config_paths::dir_mode_for(parent);
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode));
+        if !parent.as_os_str().is_empty() {
+            crate::service_manager::permissions::ensure_private_dir(parent)
+                .map_err(|e| format!("创建 IPC 运行时目录失败 {}: {e}", parent.display()))?;
         }
     }
 
     let mut suffix = [0u8; 8];
     OsRng.fill_bytes(&mut suffix);
     let suffix_hex = encode_hex_lower(&suffix);
-    let tmp_path = path.with_extension(format!("tmp.{}.{suffix_hex}", std::process::id()));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ipc.secret");
+    let tmp_name = format!(".{file_name}.tmp.{}.{suffix_hex}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
     #[cfg(unix)]
-    let mode = crate::config_paths::file_mode_for(path);
+    let mode = crate::service_manager::permissions::PRIVATE_FILE_MODE;
 
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
@@ -470,6 +471,7 @@ pub fn read_or_create_ipc_secret(path: &Path) -> Result<String, String> {
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode));
+            crate::service_manager::permissions::sync_shared_system_ownership(&tmp_path);
         }
         Ok(())
     })();
@@ -482,7 +484,7 @@ pub fn read_or_create_ipc_secret(path: &Path) -> Result<String, String> {
     }
 
     // 使用 hard_link 原子抢占目标路径（仅当目标不存在时成功），彻底消除并发进程启动时的密钥脑裂；
-    // 若已有同名文件但校验发现为空或损坏，则原子覆盖修复。
+    // 若已有同名文件但校验发现为空、损坏或为符号链接，则原子覆盖修复。
     match std::fs::hard_link(&tmp_path, path) {
         Ok(()) => {
             let _ = std::fs::remove_file(&tmp_path);
@@ -519,15 +521,65 @@ pub fn read_or_create_ipc_secret(path: &Path) -> Result<String, String> {
     }
 }
 
-/// 读取并校验现有 IPC 共享密钥（至少 32 位十六进制字符）。
+/// 读取并校验现有 IPC 共享密钥（至少 32 位十六进制字符，拒绝符号链接、非普通文件与超大文件）。
 pub fn read_ipc_secret(path: &Path) -> Result<String, String> {
-    let raw = std::fs::read_to_string(path)
+    use std::fs::OpenOptions;
+    use std::io::Read;
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "拒绝读取非常规文件或符号链接 IPC 密钥 {}",
+                path.display()
+            ));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::service_manager::permissions::MACOS_O_NOFOLLOW_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
         .map_err(|e| format!("读取 IPC 密钥失败 {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取 IPC 密钥属性失败 {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("IPC 密钥路径不是普通文件 {}", path.display()));
+    }
+    let mut raw = String::new();
+    file.take(4096)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("读取 IPC 密钥内容失败 {}: {e}", path.display()))?;
     let trimmed = raw.trim();
     if trimmed.len() < 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("IPC 密钥格式无效或长度不足 {}", path.display()));
     }
     Ok(trimmed.to_string())
+}
+
+/// 校验 Unix Domain Socket 对端有效 UID 是否在授权主体集合内（fail-closed）。
+///
+/// - 用户态独立模式（`is_shared_system == false`）：仅允许与本进程相同 UID；
+/// - 系统后台服务模式（`is_shared_system == true`）：仅允许 `root (0)` 或系统服务绑定的唯一桌面用户 `U`；
+///   其余所有同机本地用户一律拒绝，构成共享密钥之外的第二道内核级防线。
+pub(crate) fn is_peer_uid_authorized(
+    peer_uid: u32,
+    my_uid: u32,
+    is_shared_system: bool,
+    service_owner_uid: Option<u32>,
+) -> bool {
+    if !is_shared_system {
+        return peer_uid == my_uid;
+    }
+    if peer_uid == 0 {
+        return true;
+    }
+    service_owner_uid.is_some_and(|owner| owner > 0 && peer_uid == owner)
 }
 
 #[cfg(unix)]
@@ -561,26 +613,78 @@ mod imp {
     }
 
     impl IpcServer {
-        /// 在 `socket_path` 启动单线非阻塞 accept 轮询的 IPC 服务端。
+        /// 在 `socket_path` 启动单线非阻塞 accept 轮询的 IPC 服务端（原子绑定 `0600` Socket + 对端 UID 内核级校验）。
         pub fn bind<F>(socket_path: PathBuf, secret: String, handler: F) -> Result<Self, String>
         where
             F: Fn(ServiceRequest) -> ServiceResponse + Send + Sync + 'static,
         {
+            use rand::rngs::OsRng;
+            use rand::RngCore;
+
             if let Some(parent) = socket_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建 socket 目录失败 {}: {e}", parent.display()))?;
-                let dir_mode = crate::config_paths::dir_mode_for(parent);
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(dir_mode));
+                if !parent.as_os_str().is_empty() {
+                    crate::service_manager::permissions::ensure_private_dir(parent)
+                        .map_err(|e| format!("创建 socket 目录失败 {}: {e}", parent.display()))?;
+                }
             }
-            if std::fs::symlink_metadata(&socket_path).is_ok() {
-                let _ = std::fs::remove_file(&socket_path);
+            if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+                if meta.file_type().is_dir() {
+                    return Err(format!(
+                        "socket 路径被目录占用，拒绝绑定: {}",
+                        socket_path.display()
+                    ));
+                }
             }
 
-            let listener = UnixListener::bind(&socket_path)
-                .map_err(|e| format!("绑定 Unix Socket 失败 {}: {e}", socket_path.display()))?;
-            let sock_mode = crate::config_paths::file_mode_for(&socket_path);
-            let _ =
-                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(sock_mode));
+            let sock_mode = crate::service_manager::permissions::PRIVATE_FILE_MODE;
+            let mut rand_suffix = [0u8; 4];
+            OsRng.fill_bytes(&mut rand_suffix);
+            let file_name = socket_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ipc.sock");
+            let tmp_name = format!(
+                ".{file_name}.tmp.{}.{}",
+                std::process::id(),
+                encode_hex_lower(&rand_suffix)
+            );
+            let tmp_sock = socket_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(&tmp_name))
+                .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+            // macOS sockaddr_un.sun_path 上限 104 字节：路径允许时先在同目录以随机临时名 bind + 0600 + lchown，
+            // 再原子 rename 上线，彻底消除 umask 暴露窗口与先删后绑断连间隙。
+            let listener = if tmp_sock.as_os_str().len() <= 100 {
+                let listener = UnixListener::bind(&tmp_sock).map_err(|e| {
+                    format!("绑定临时 Unix Socket 失败 {}: {e}", tmp_sock.display())
+                })?;
+                let _ =
+                    std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(sock_mode));
+                crate::service_manager::permissions::sync_shared_system_ownership(&tmp_sock);
+                if let Err(e) = std::fs::rename(&tmp_sock, &socket_path) {
+                    let _ = std::fs::remove_file(&tmp_sock);
+                    return Err(format!(
+                        "原子发布 Unix Socket 失败 {}: {e}",
+                        socket_path.display()
+                    ));
+                }
+                listener
+            } else {
+                if std::fs::symlink_metadata(&socket_path).is_ok() {
+                    let _ = std::fs::remove_file(&socket_path);
+                }
+                let listener = UnixListener::bind(&socket_path)
+                    .map_err(|e| format!("绑定 Unix Socket 失败 {}: {e}", socket_path.display()))?;
+                let _ = std::fs::set_permissions(
+                    &socket_path,
+                    std::fs::Permissions::from_mode(sock_mode),
+                );
+                crate::service_manager::permissions::sync_shared_system_ownership(&socket_path);
+                listener
+            };
+
             let sock_id = std::fs::symlink_metadata(&socket_path)
                 .ok()
                 .map(|m| (m.dev(), m.ino()));
@@ -588,6 +692,12 @@ mod imp {
                 .set_nonblocking(true)
                 .map_err(|e| format!("设置 Unix Socket 非阻塞失败: {e}"))?;
 
+            let is_shared_system = crate::config_paths::is_shared_system_path(&socket_path);
+            let cached_owner_uid = if is_shared_system {
+                crate::service_manager::permissions::resolve_service_owner_uid()
+            } else {
+                None
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let handler = Arc::new(handler);
@@ -643,7 +753,13 @@ mod imp {
                                     .name("rc-ipc-worker".to_string())
                                     .spawn(move || {
                                         let _guard = guard;
-                                        handle_client_stream(stream, sec.as_str(), h.as_ref());
+                                        handle_client_stream(
+                                            stream,
+                                            sec.as_str(),
+                                            is_shared_system,
+                                            cached_owner_uid,
+                                            h.as_ref(),
+                                        );
                                     })
                                 {
                                     // 线程创建失败时 guard 随闭包丢弃自动归还计数。
@@ -698,13 +814,57 @@ mod imp {
         }
     }
 
-    fn handle_client_stream<F>(mut stream: UnixStream, expected_secret: &str, handler: &F)
-    where
+    fn verify_peer_credentials(
+        stream: &UnixStream,
+        is_shared_system: bool,
+        cached_owner_uid: Option<u32>,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let peer_uid = rc_platform_macos::unix_stream_peer_uid(stream)
+                .map_err(|e| format!("无法校验 IPC 对端身份: {e}"))?;
+            let my_uid = rc_platform_macos::current_effective_uid()
+                .ok_or_else(|| "无法获取当前进程有效 UID".to_string())?;
+            let owner_uid = if is_shared_system {
+                cached_owner_uid
+                    .or_else(crate::service_manager::permissions::resolve_service_owner_uid)
+            } else {
+                None
+            };
+            if is_peer_uid_authorized(peer_uid, my_uid, is_shared_system, owner_uid) {
+                Ok(())
+            } else {
+                Err("IPC 对端身份未授权".to_string())
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (stream, is_shared_system, cached_owner_uid);
+            Ok(())
+        }
+    }
+
+    fn handle_client_stream<F>(
+        mut stream: UnixStream,
+        expected_secret: &str,
+        is_shared_system: bool,
+        cached_owner_uid: Option<u32>,
+        handler: &F,
+    ) where
         F: Fn(ServiceRequest) -> ServiceResponse,
     {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+        if let Err(message) = verify_peer_credentials(&stream, is_shared_system, cached_owner_uid) {
+            if let Ok(mut bytes) = serde_json::to_vec(&ServiceResponse::Error { message }) {
+                bytes.push(b'\n');
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            }
+            return;
+        }
 
         let Ok(cloned) = stream.try_clone() else {
             return;

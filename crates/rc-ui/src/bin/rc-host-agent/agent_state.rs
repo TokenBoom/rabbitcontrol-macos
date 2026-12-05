@@ -92,13 +92,18 @@ impl AgentInner {
             }
         }
         let certs_dir = cert_manager::default_certs_dir();
-        let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir)?);
+        let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir.clone())?);
+        let auth_path = auth_client::default_auth_path();
         let auth = Arc::new(AuthSessionManager::new(
             cfg.clone(),
-            auth_client::default_auth_path(),
+            auth_path.clone(),
             cert_mgr,
         ));
         let _ = auth.restore_on_startup();
+        if session_type == ServiceSessionType::LoginWindow {
+            rc_ui::service_manager::permissions::tighten_dir_tree_shallow(&certs_dir);
+            rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&auth_path);
+        }
 
         let (password, custom_password) =
             resolve_host_password_mode(session_type, prefs.custom_host_password.clone(), false, "");
@@ -893,6 +898,7 @@ impl AgentInner {
             let prev = latest.allow_remote_assist;
             latest.allow_remote_assist = enabled;
             app_prefs::save_to_path(&prefs_path, &latest)?;
+            rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
             self.prefs = latest;
             prev
         };
@@ -908,6 +914,7 @@ impl AgentInner {
                     let mut reverted = app_prefs::load_from_path(&prefs_path);
                     reverted.allow_remote_assist = prev_allow;
                     let _ = app_prefs::save_to_path(&prefs_path, &reverted);
+                    rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
                     self.prefs = reverted;
                 }
                 if self.host.is_none() {
@@ -930,6 +937,7 @@ impl AgentInner {
             let mut latest = app_prefs::load_from_path(&prefs_path);
             latest.allow_assist_file_transfer = enabled;
             app_prefs::save_to_path(&prefs_path, &latest)?;
+            rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
             self.prefs = latest;
         }
         if let Some(ref host) = self.host {
@@ -954,6 +962,7 @@ impl AgentInner {
         let mut latest = app_prefs::load_from_path(&prefs_path);
         latest.custom_host_password = Some(persisted_pw.clone());
         app_prefs::save_to_path(&prefs_path, &latest)?;
+        rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
         self.prefs = latest;
 
         self.custom_password = true;
@@ -981,6 +990,7 @@ impl AgentInner {
         let mut latest = app_prefs::load_from_path(&prefs_path);
         latest.custom_host_password = None;
         app_prefs::save_to_path(&prefs_path, &latest)?;
+        rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
         self.prefs = latest;
         let code = host_bridge::generate_temp_code();
         self.password = code.clone();

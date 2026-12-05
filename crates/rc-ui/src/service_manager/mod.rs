@@ -15,14 +15,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::service_ipc::ServiceSessionType;
 
+pub mod permissions;
 mod plist;
 
 pub use plist::{
-    escape_xml, is_plist_pointing_to_other_bundle, parse_plist_program_path, render_agent_plist,
-    render_daemon_plist, unescape_xml,
+    escape_xml, is_plist_pointing_to_other_bundle, is_plist_security_outdated,
+    parse_plist_program_path, render_agent_plist, render_daemon_plist, unescape_xml,
 };
-#[cfg(any(target_os = "macos", test))]
-use plist::{render_launchctl_bootstrap_with_retry, render_launchctl_wait_unloaded};
 
 /// LaunchDaemon 任务标签。
 pub const DAEMON_LABEL: &str = "com.rabbitcontrol.daemon";
@@ -311,14 +310,28 @@ mod macos_imp {
     use std::time::Duration;
 
     fn run_osascript_admin_shell(shell_script: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::Stdio;
+
         let escaped_for_as = shell_script.replace('\\', "\\\\").replace('"', "\\\"");
         let apple_script =
-            format!("do shell script \"{escaped_for_as}\" with administrator privileges");
-        let out = Command::new("osascript")
-            .arg("-e")
-            .arg(&apple_script)
-            .output()
+            format!("do shell script \"{escaped_for_as}\" with administrator privileges\n");
+        // 经 stdin 传入 AppleScript 而非 `-e` argv，避免管理员授权弹窗期间通过 `ps` 暴露完整提权脚本。
+        let mut child = Command::new("/usr/bin/osascript")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("调用 macOS 管理员授权失败: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(apple_script.as_bytes())
+                .map_err(|e| format!("写入管理员授权脚本失败: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("等待 macOS 管理员授权失败: {e}"))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -334,6 +347,19 @@ mod macos_imp {
                 Err(format!("管理员命令执行失败: {stderr}"))
             }
         }
+    }
+
+    fn resolve_caller_desktop_uid_gid() -> Result<(u32, u32), String> {
+        let uid = rc_platform_macos::current_effective_uid()
+            .ok_or_else(|| "无法获取当前桌面用户 UID".to_string())?;
+        if uid < 500 {
+            return Err(format!(
+                "拒绝将系统级后台服务绑定到系统账号（uid={uid}），请在普通桌面用户会话下操作"
+            ));
+        }
+        let gid = rc_platform_macos::current_effective_gid()
+            .ok_or_else(|| "无法获取当前桌面用户主组 GID".to_string())?;
+        Ok((uid, gid))
     }
 
     /// 查询当前系统级后台服务安装、运行及 FileVault 状态。
@@ -353,20 +379,22 @@ mod macos_imp {
         let current_bundle = std::env::current_exe()
             .ok()
             .and_then(|exe| locate_app_bundle_from_exe(&exe));
-        let daemon_plist_bin = if installed {
-            std::fs::read_to_string(DAEMON_PLIST_PATH)
-                .ok()
-                .and_then(|xml| parse_plist_program_path(&xml))
+        let daemon_plist_xml = if installed {
+            std::fs::read_to_string(DAEMON_PLIST_PATH).ok()
         } else {
             None
         };
-        let agent_plist_bin = if installed {
-            std::fs::read_to_string(AGENT_PLIST_PATH)
-                .ok()
-                .and_then(|xml| parse_plist_program_path(&xml))
+        let agent_plist_xml = if installed {
+            std::fs::read_to_string(AGENT_PLIST_PATH).ok()
         } else {
             None
         };
+        let daemon_plist_bin = daemon_plist_xml
+            .as_deref()
+            .and_then(parse_plist_program_path);
+        let agent_plist_bin = agent_plist_xml
+            .as_deref()
+            .and_then(parse_plist_program_path);
 
         let expected_daemon_sha = current_bundle
             .as_ref()
@@ -415,9 +443,19 @@ mod macos_imp {
                         .map_or(true, |b| is_plist_pointing_to_other_bundle(b, Some(cur)))
             });
 
+            let plist_security_outdated = daemon_plist_xml
+                .as_deref()
+                .zip(agent_plist_xml.as_deref())
+                .is_some_and(|(d, a)| is_plist_security_outdated(d, a, &sys_dir));
+
             if other_bundle {
                 Some(
                     "系统后台服务当前指向其他路径的应用包，请点击「重新安装服务」以切换至当前应用"
+                        .to_string(),
+                )
+            } else if plist_security_outdated {
+                Some(
+                    "检测到系统后台服务使用旧版权限/日志配置，请点击「重新安装服务」以升级安全隔离并轮换本地密钥"
                         .to_string(),
                 )
             } else if daemon_outdated || agent_outdated {
@@ -464,155 +502,49 @@ mod macos_imp {
             );
         }
 
+        let (caller_uid, _caller_gid) = resolve_caller_desktop_uid_gid()?;
         let sys_cfg = PathBuf::from(MACOS_SYSTEM_CONFIG_DIR);
+        let daemon_log_dir = PathBuf::from(super::permissions::MACOS_SYSTEM_LOG_DIR);
         let run_dir = sys_cfg.join("run");
-        let certs_dir = sys_cfg.join("certs");
-        let log_dir = sys_cfg.join("logs");
         let manual_stop = run_dir.join("manual-stop");
         let marker = sys_cfg.join(SERVICE_MANAGED_MARKER);
 
-        let daemon_plist = render_daemon_plist(&daemon_bin, &manual_stop, &log_dir, &sys_cfg);
-        let agent_plist = render_agent_plist(&agent_bin, &manual_stop, &log_dir, &sys_cfg);
+        let daemon_plist = render_daemon_plist(
+            &daemon_bin,
+            &manual_stop,
+            &daemon_log_dir,
+            &sys_cfg,
+            Some(caller_uid),
+        );
+        let agent_plist = render_agent_plist(&agent_bin, &manual_stop, &sys_cfg, Some(caller_uid));
 
-        // 先写到用户临时目录，再由单次提权命令复制并配置权限。
-        let nonce = format!("rc-svc-install-{}", std::process::id());
-        let stage_dir = std::env::temp_dir().join(&nonce);
-        std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时暂存目录失败: {e}"))?;
+        // 先在原子 0700 随机暂存目录中以 0600 落盘 plist，再经单次提权命令校验属主后安装。
+        let stage_dir = super::permissions::create_secure_staging_dir("rc-svc-install")?;
+        struct StageDirGuard(PathBuf);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _stage_guard = StageDirGuard(stage_dir.clone());
         let tmp_daemon = stage_dir.join("com.rabbitcontrol.daemon.plist");
         let tmp_agent = stage_dir.join("com.rabbitcontrol.agent.plist");
-        std::fs::write(&tmp_daemon, daemon_plist.as_bytes())
-            .map_err(|e| format!("写入临时 daemon plist 失败: {e}"))?;
-        std::fs::write(&tmp_agent, agent_plist.as_bytes())
-            .map_err(|e| format!("写入临时 agent plist 失败: {e}"))?;
+        super::permissions::write_staged_file_0600(&tmp_daemon, daemon_plist.as_bytes())?;
+        super::permissions::write_staged_file_0600(&tmp_agent, agent_plist.as_bytes())?;
 
         let fresh_install = !marker.exists();
         let user_cfg = config_paths::user_config_dir();
-        let copy_files = ["server.json", "auth.json", "prefs.json"]
-            .into_iter()
-            .filter_map(|name| {
-                let src = user_cfg.join(name);
-                let dst = sys_cfg.join(name);
-                let src_q = shell_quote_posix(&src.to_string_lossy());
-                let dst_q = shell_quote_posix(&dst.to_string_lossy());
-                if src.is_file() {
-                    if fresh_install {
-                        Some(format!(
-                            "if [ -f {src} ] && [ ! -L {src} ]; then rm -f {dst}; cp -P {src} {dst}; fi",
-                            src = src_q,
-                            dst = dst_q,
-                        ))
-                    } else {
-                        Some(format!(
-                            "if [ -f {src} ] && [ ! -L {src} ]; then if [ -L {dst} ]; then rm -f {dst}; fi; if [ ! -e {dst} ]; then cp -P {src} {dst}; fi; fi",
-                            src = src_q,
-                            dst = dst_q,
-                        ))
-                    }
-                } else if fresh_install && name == "auth.json" {
-                    Some(format!("rm -f {dst}", dst = dst_q))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-
-        let user_certs = user_cfg.join("certs");
-        let copy_certs = if user_certs.is_dir() {
-            let src_q = shell_quote_posix(&user_certs.to_string_lossy());
-            let dst_q = shell_quote_posix(&certs_dir.to_string_lossy());
-            if fresh_install {
-                format!(
-                    concat!(
-                        "if [ -d {src} ] && [ ! -L {src} ]; then ",
-                        "if [ -L {dst} ]; then rm -f {dst}; fi; ",
-                        "mkdir -p {dst} && find {dst} -maxdepth 1 -type l -delete 2>/dev/null || true && ",
-                        "cp -RP {src}/. {dst}/; fi"
-                    ),
-                    src = src_q,
-                    dst = dst_q,
-                )
-            } else {
-                format!(
-                    concat!(
-                        "if [ -d {src} ] && [ ! -L {src} ]; then ",
-                        "if [ -L {dst} ]; then rm -f {dst}; fi; ",
-                        "mkdir -p {dst} && find {dst} -maxdepth 1 -type l -delete 2>/dev/null || true; ",
-                        "if [ ! -e {dst_meta} ]; then cp -RP {src}/. {dst}/; fi; fi"
-                    ),
-                    src = src_q,
-                    dst = dst_q,
-                    dst_meta = shell_quote_posix(&certs_dir.join("device_cert.pem").to_string_lossy()),
-                )
-            }
-        } else {
-            String::new()
-        };
-
-        let script = format!(
-            concat!(
-                "set -e; ",
-                "CONSOLE_UID=$(stat -f '%u' /dev/console 2>/dev/null || echo 501); ",
-                "for d in {sys_cfg} {run_dir} {certs_dir} {log_dir}; do if [ -L \"$d\" ]; then rm -f \"$d\"; fi; done; ",
-                "mkdir -p {sys_cfg} {run_dir} {certs_dir} {log_dir}; ",
-                "{copy_files} ",
-                "{copy_certs} ",
-                "rm -f {manual_stop} {marker}; ",
-                "printf '1\\n' > {marker}; ",
-                "chown -RP \"$CONSOLE_UID:20\" {sys_cfg}; ",
-                "chmod 2770 {sys_cfg} {run_dir} {certs_dir} {log_dir}; ",
-                "find {sys_cfg} -maxdepth 2 -type f ! -type l -exec chmod 660 {{}} +; ",
-                "cp {tmp_daemon} {daemon_plist}; ",
-                "cp {tmp_agent} {agent_plist}; ",
-                "chown root:wheel {daemon_plist} {agent_plist}; ",
-                "chmod 644 {daemon_plist} {agent_plist}; ",
-                "launchctl bootout system/{daemon_label} >/dev/null 2>&1 || true; ",
-                "launchctl bootout \"gui/$CONSOLE_UID/{agent_label}\" >/dev/null 2>&1 || true; ",
-                "{wait_daemon_unloaded}; ",
-                "{wait_agent_unloaded}; ",
-                "{bootstrap_daemon}; ",
-                "{bootstrap_agent}"
-            ),
-            sys_cfg = shell_quote_posix(&sys_cfg.to_string_lossy()),
-            run_dir = shell_quote_posix(&run_dir.to_string_lossy()),
-            certs_dir = shell_quote_posix(&certs_dir.to_string_lossy()),
-            log_dir = shell_quote_posix(&log_dir.to_string_lossy()),
-            copy_files = if copy_files.is_empty() {
-                String::new()
-            } else {
-                format!("{copy_files};")
-            },
-            copy_certs = if copy_certs.is_empty() {
-                String::new()
-            } else {
-                format!("{copy_certs};")
-            },
-            manual_stop = shell_quote_posix(&manual_stop.to_string_lossy()),
-            marker = shell_quote_posix(&marker.to_string_lossy()),
-            tmp_daemon = shell_quote_posix(&tmp_daemon.to_string_lossy()),
-            tmp_agent = shell_quote_posix(&tmp_agent.to_string_lossy()),
-            daemon_plist = shell_quote_posix(DAEMON_PLIST_PATH),
-            agent_plist = shell_quote_posix(AGENT_PLIST_PATH),
-            daemon_label = DAEMON_LABEL,
-            agent_label = AGENT_LABEL,
-            wait_daemon_unloaded = render_launchctl_wait_unloaded(&format!("system/{DAEMON_LABEL}")),
-            wait_agent_unloaded =
-                render_launchctl_wait_unloaded(&format!("\"gui/$CONSOLE_UID/{AGENT_LABEL}\"")),
-            bootstrap_daemon = render_launchctl_bootstrap_with_retry(
-                "system",
-                &format!("system/{DAEMON_LABEL}"),
-                &shell_quote_posix(DAEMON_PLIST_PATH),
-            ),
-            bootstrap_agent = render_launchctl_bootstrap_with_retry(
-                "\"gui/$CONSOLE_UID\"",
-                &format!("\"gui/$CONSOLE_UID/{AGENT_LABEL}\""),
-                &shell_quote_posix(AGENT_PLIST_PATH),
-            ),
+        let script = super::permissions::build_install_privilege_script(
+            caller_uid,
+            &sys_cfg,
+            &daemon_log_dir,
+            &user_cfg,
+            &tmp_daemon,
+            &tmp_agent,
+            fresh_install,
         );
 
-        let res = run_osascript_admin_shell(&script);
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        res?;
+        run_osascript_admin_shell(&script)?;
 
         // 轻量等待 daemon.sock 与 agent.sock 均就绪（最多 ~3s），避免轮询期间重复哈希大二进制。
         let secret_path = config_paths::ipc_secret_path();
@@ -647,97 +579,16 @@ mod macos_imp {
 
     /// 卸载 macOS 系统级后台服务并恢复配置至用户态目录。
     pub fn uninstall_system_service() -> Result<ServiceStatusReport, String> {
+        let (caller_uid, caller_gid) = resolve_caller_desktop_uid_gid()?;
         let sys_cfg = PathBuf::from(MACOS_SYSTEM_CONFIG_DIR);
-        let marker = sys_cfg.join(SERVICE_MANAGED_MARKER);
-        let manual_stop = sys_cfg.join("run/manual-stop");
+        let daemon_log_dir = PathBuf::from(super::permissions::MACOS_SYSTEM_LOG_DIR);
         let user_cfg = config_paths::user_config_dir();
-
-        let sys_certs = sys_cfg.join("certs");
-        let usr_certs = user_cfg.join("certs");
-        let restore_certs = format!(
-            concat!(
-                "if [ -L {usr_certs} ]; then rm -f {usr_certs}; fi; ",
-                "if [ ! -L {usr_certs} ]; then ",
-                "if [ ! -f {sys_cert_pem} ] || [ -L {sys_cert_pem} ]; then rm -f {usr_cert_pem} {usr_cert_meta}; fi; ",
-                "if [ ! -f {sys_cert_meta} ] || [ -L {sys_cert_meta} ]; then rm -f {usr_cert_meta}; fi; ",
-                "fi; ",
-                "if [ -d {sys_certs} ] && [ ! -L {sys_certs} ]; then ",
-                "mkdir -p {usr_certs} && ",
-                "find {usr_certs} -maxdepth 1 -type l -delete 2>/dev/null || true && ",
-                "cp -RP {sys_certs}/. {usr_certs}/ && ",
-                "chown -RP \"$CONSOLE_UID:20\" {usr_certs} && chmod 700 {usr_certs} && ",
-                "find {usr_certs} -maxdepth 1 -type f ! -type l -exec chmod 600 {{}} +; fi"
-            ),
-            sys_certs = shell_quote_posix(&sys_certs.to_string_lossy()),
-            usr_certs = shell_quote_posix(&usr_certs.to_string_lossy()),
-            sys_cert_pem = shell_quote_posix(&sys_certs.join("device_cert.pem").to_string_lossy()),
-            sys_cert_meta = shell_quote_posix(&sys_certs.join("device_cert_meta.json").to_string_lossy()),
-            usr_cert_pem = shell_quote_posix(&usr_certs.join("device_cert.pem").to_string_lossy()),
-            usr_cert_meta = shell_quote_posix(&usr_certs.join("device_cert_meta.json").to_string_lossy()),
-        );
-
-        // 若系统目录已有较新配置，安全写回至用户态保留用户账号和设置（若服务态已登出则清理旧用户凭据）。
-        let restore_user_cfg = ["server.json", "auth.json", "prefs.json"]
-            .into_iter()
-            .map(|name| {
-                let sys_f = sys_cfg.join(name);
-                let usr_f = user_cfg.join(name);
-                let sys_q = shell_quote_posix(&sys_f.to_string_lossy());
-                let usr_q = shell_quote_posix(&usr_f.to_string_lossy());
-                if name == "auth.json" {
-                    format!(
-                        "if [ -f {sys_f} ] && [ ! -L {sys_f} ]; then rm -f {usr_f}; cp -P {sys_f} {usr_f} && chown -h \"$CONSOLE_UID:20\" {usr_f} && chmod 600 {usr_f}; else rm -f {usr_f}; fi",
-                        sys_f = sys_q,
-                        usr_f = usr_q,
-                    )
-                } else {
-                    format!(
-                        "if [ -f {sys_f} ] && [ ! -L {sys_f} ]; then rm -f {usr_f}; cp -P {sys_f} {usr_f} && chown -h \"$CONSOLE_UID:20\" {usr_f} && chmod 600 {usr_f}; fi",
-                        sys_f = sys_q,
-                        usr_f = usr_q,
-                    )
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-
-        let cleanup_sys_cfg = format!(
-            "rm -f {sys_srv} {sys_auth} {sys_prefs}; rm -rf {sys_certs}",
-            sys_srv = shell_quote_posix(&sys_cfg.join("server.json").to_string_lossy()),
-            sys_auth = shell_quote_posix(&sys_cfg.join("auth.json").to_string_lossy()),
-            sys_prefs = shell_quote_posix(&sys_cfg.join("prefs.json").to_string_lossy()),
-            sys_certs = shell_quote_posix(&sys_certs.to_string_lossy()),
-        );
-
-        let script = format!(
-            concat!(
-                "set -e; ",
-                "CONSOLE_UID=$(stat -f '%u' /dev/console 2>/dev/null || echo 501); ",
-                "if [ -L {user_cfg} ]; then echo 'refusing symlink user config dir' >&2; exit 1; fi; ",
-                "mkdir -p {user_cfg}; ",
-                "chown -h \"$CONSOLE_UID:20\" {user_cfg} 2>/dev/null || true; ",
-                "launchctl bootout \"gui/$CONSOLE_UID/{agent_label}\" >/dev/null 2>&1 || true; ",
-                "launchctl bootout system/{daemon_label} >/dev/null 2>&1 || true; ",
-                "{wait_agent_unloaded}; ",
-                "{wait_daemon_unloaded}; ",
-                "{restore_user_cfg}; ",
-                "{restore_certs}; ",
-                "rm -f {agent_plist} {daemon_plist} {marker} {manual_stop}; ",
-                "{cleanup_sys_cfg}"
-            ),
-            user_cfg = shell_quote_posix(&user_cfg.to_string_lossy()),
-            restore_user_cfg = restore_user_cfg,
-            restore_certs = restore_certs,
-            cleanup_sys_cfg = cleanup_sys_cfg,
-            agent_label = AGENT_LABEL,
-            daemon_label = DAEMON_LABEL,
-            wait_agent_unloaded =
-                render_launchctl_wait_unloaded(&format!("\"gui/$CONSOLE_UID/{AGENT_LABEL}\"")),
-            wait_daemon_unloaded = render_launchctl_wait_unloaded(&format!("system/{DAEMON_LABEL}")),
-            agent_plist = shell_quote_posix(AGENT_PLIST_PATH),
-            daemon_plist = shell_quote_posix(DAEMON_PLIST_PATH),
-            marker = shell_quote_posix(&marker.to_string_lossy()),
-            manual_stop = shell_quote_posix(&manual_stop.to_string_lossy()),
+        let script = super::permissions::build_uninstall_privilege_script(
+            caller_uid,
+            caller_gid,
+            &sys_cfg,
+            &daemon_log_dir,
+            &user_cfg,
         );
         run_osascript_admin_shell(&script)?;
         Ok(query_service_status())

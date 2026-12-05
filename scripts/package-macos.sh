@@ -213,9 +213,9 @@ cat > "$APP_BUNDLE/Contents/Resources/com.rabbitcontrol.daemon.plist.template" <
         <integer>8192</integer>
     </dict>
     <key>StandardOutPath</key>
-    <string>/Library/Application Support/RabbitControl/logs/daemon.stdout.log</string>
+    <string>/Library/Logs/RabbitControl/daemon.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/Library/Application Support/RabbitControl/logs/daemon.stderr.log</string>
+    <string>/Library/Logs/RabbitControl/daemon.stderr.log</string>
     <key>AssociatedBundleIdentifiers</key>
     <array>
         <string>${BUNDLE_ID}</string>
@@ -269,10 +269,6 @@ cat > "$APP_BUNDLE/Contents/Resources/com.rabbitcontrol.agent.plist.template" <<
             <false/>
         </dict>
     </dict>
-    <key>StandardOutPath</key>
-    <string>/Library/Application Support/RabbitControl/logs/agent.stdout.log</string>
-    <key>StandardErrorPath</key>
-    <string>/Library/Application Support/RabbitControl/logs/agent.stderr.log</string>
     <key>AssociatedBundleIdentifiers</key>
     <array>
         <string>${BUNDLE_ID}</string>

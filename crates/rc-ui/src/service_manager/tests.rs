@@ -1,3 +1,4 @@
+use super::plist::{render_launchctl_bootstrap_with_retry, render_launchctl_wait_unloaded};
 use super::*;
 use crate::config_paths::ENV_DAEMON_MODE;
 
@@ -6,7 +7,7 @@ fn renders_valid_plists_with_dual_session_and_xml_escaping() {
     let daemon_bin = Path::new("/Applications/RabbitControl & Dev.app/Contents/MacOS/rc-daemon");
     let agent_bin = Path::new("/Applications/RabbitControl & Dev.app/Contents/MacOS/rc-host-agent");
     let stop_path = Path::new("/Library/Application Support/RabbitControl/run/manual-stop");
-    let log_dir = Path::new("/Library/Application Support/RabbitControl/logs");
+    let daemon_log_dir = Path::new(permissions::MACOS_SYSTEM_LOG_DIR);
     let cfg_dir = Path::new("/Library/Application Support/RabbitControl");
 
     let expected_soft_limits = concat!(
@@ -24,23 +25,32 @@ fn renders_valid_plists_with_dual_session_and_xml_escaping() {
         "    </dict>",
     );
 
-    let d = render_daemon_plist(daemon_bin, stop_path, log_dir, cfg_dir);
+    let d = render_daemon_plist(daemon_bin, stop_path, daemon_log_dir, cfg_dir, Some(501));
     assert!(d.contains(DAEMON_LABEL));
     assert!(d.contains("RabbitControl &amp; Dev.app"));
     assert!(d.contains("<key>PathState</key>"));
     assert!(d.contains("<false/>"));
     assert!(d.contains(APP_BUNDLE_ID));
+    assert!(d.contains("<key>RC_SERVICE_OWNER_UID</key>"));
+    assert!(d.contains("<string>501</string>"));
+    assert!(d.contains("/Library/Logs/RabbitControl/daemon.stdout.log"));
+    assert!(d.contains("/Library/Logs/RabbitControl/daemon.stderr.log"));
+    assert!(!d.contains("/Library/Application Support/RabbitControl/logs/daemon"));
     assert!(d.contains(expected_soft_limits));
     assert!(d.contains(expected_hard_limits));
 
-    let a = render_agent_plist(agent_bin, stop_path, log_dir, cfg_dir);
+    let a = render_agent_plist(agent_bin, stop_path, cfg_dir, Some(501));
     assert!(a.contains(AGENT_LABEL));
     assert!(a.contains("<string>LoginWindow</string>"));
     assert!(a.contains("<string>Aqua</string>"));
     assert!(a.contains("<string>Interactive</string>"));
     assert!(a.contains(ENV_DAEMON_MODE));
+    assert!(a.contains("<key>RC_SERVICE_OWNER_UID</key>"));
+    assert!(!a.contains("<key>StandardOutPath</key>"));
+    assert!(!a.contains("<key>StandardErrorPath</key>"));
     assert!(a.contains(expected_soft_limits));
     assert!(a.contains(expected_hard_limits));
+    assert!(!is_plist_security_outdated(&d, &a, cfg_dir));
 
     #[cfg(target_os = "macos")]
     {
@@ -100,10 +110,10 @@ fn locates_app_bundle_only_when_both_daemons_present() {
 fn parses_plist_program_path_with_xml_escaping_and_rejects_invalid() {
     let daemon_bin = Path::new("/Applications/RabbitControl & Dev.app/Contents/MacOS/rc-daemon");
     let stop_path = Path::new("/Library/Application Support/RabbitControl/run/manual-stop");
-    let log_dir = Path::new("/Library/Application Support/RabbitControl/logs");
+    let log_dir = Path::new(permissions::MACOS_SYSTEM_LOG_DIR);
     let cfg_dir = Path::new("/Library/Application Support/RabbitControl");
 
-    let plist = render_daemon_plist(daemon_bin, stop_path, log_dir, cfg_dir);
+    let plist = render_daemon_plist(daemon_bin, stop_path, log_dir, cfg_dir, Some(501));
     assert_eq!(
         parse_plist_program_path(&plist),
         Some(daemon_bin.to_path_buf())
@@ -526,4 +536,197 @@ fn reentry_guard_prevents_concurrent_wake_storm_and_resets_after_completion() {
     });
     assert!(ran_after);
     assert_eq!(executed.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn install_and_uninstall_scripts_eliminate_staff_2770_660_and_clean_secrets() {
+    let sys_cfg = Path::new("/Library/Application Support/RabbitControl");
+    let daemon_logs = Path::new(permissions::MACOS_SYSTEM_LOG_DIR);
+    let user_cfg = Path::new("/Users/tester/.config/rabbitcontrol");
+    let tmp_d = Path::new("/var/folders/xx/rc-svc-install/com.rabbitcontrol.daemon.plist");
+    let tmp_a = Path::new("/var/folders/xx/rc-svc-install/com.rabbitcontrol.agent.plist");
+
+    let install_sh = permissions::build_install_privilege_script(
+        502,
+        sys_cfg,
+        daemon_logs,
+        user_cfg,
+        tmp_d,
+        tmp_a,
+        true,
+    );
+    assert!(!install_sh.contains(":20"), "安装脚本严禁出现 staff gid 20");
+    assert!(!install_sh.contains("2770"), "安装脚本严禁出现 2770");
+    assert!(!install_sh.contains("660"), "安装脚本严禁出现 660");
+    assert!(
+        !install_sh.contains("/dev/console"),
+        "安装脚本不得依赖 /dev/console 猜测 UID"
+    );
+    assert!(install_sh.contains("TARGET_UID=502"));
+    assert!(install_sh.contains("chown -Rh \"$TARGET_UID:0\""));
+    assert!(install_sh
+        .contains("find '/Library/Application Support/RabbitControl' -type d -exec chmod 700"));
+    assert!(install_sh
+        .contains("find '/Library/Application Support/RabbitControl' -type f -exec chmod 600"));
+    assert!(install_sh.contains("chown -Rh root:wheel '/Library/Logs/RabbitControl'"));
+    assert!(install_sh.contains("chmod 700 '/Library/Logs/RabbitControl'"));
+    assert!(install_sh.contains("ipc.secret"));
+    assert!(install_sh.contains("cp -P "));
+
+    // 确认先 bootout 停旧服务，再清密钥/刷权限并 bootstrap 新服务，防止旧进程竞态回写。
+    let bootout_pos = install_sh.find("launchctl bootout").unwrap();
+    let rm_secret_pos = install_sh.find("ipc.secret").unwrap();
+    let bootstrap_pos = install_sh.find("launchctl bootstrap").unwrap();
+    assert!(bootout_pos < rm_secret_pos && rm_secret_pos < bootstrap_pos);
+
+    let uninstall_sh =
+        permissions::build_uninstall_privilege_script(502, 20, sys_cfg, daemon_logs, user_cfg);
+    assert!(!uninstall_sh.contains(":20\""), "卸载脚本不得硬编码 :20");
+    assert!(!uninstall_sh.contains("/dev/console"));
+    assert!(uninstall_sh.contains("TARGET_UID=502; TARGET_GID=20;"));
+    assert!(uninstall_sh.contains("chmod 700 '/Users/tester/.config/rabbitcontrol'"));
+    assert!(uninstall_sh.contains("'/Library/Application Support/RabbitControl/run'"));
+    assert!(uninstall_sh.contains("'/Library/Application Support/RabbitControl/wallpapers'"));
+    assert!(uninstall_sh.contains("'/Library/Logs/RabbitControl'"));
+}
+
+#[test]
+fn detects_legacy_outdated_plists() {
+    let sys_cfg = Path::new("/Library/Application Support/RabbitControl");
+    let daemon_bin = Path::new("/Applications/RabbitControl.app/Contents/MacOS/rc-daemon");
+    let agent_bin = Path::new("/Applications/RabbitControl.app/Contents/MacOS/rc-host-agent");
+    let stop_path = sys_cfg.join("run/manual-stop");
+
+    let new_d = render_daemon_plist(
+        daemon_bin,
+        &stop_path,
+        Path::new(permissions::MACOS_SYSTEM_LOG_DIR),
+        sys_cfg,
+        Some(501),
+    );
+    let new_a = render_agent_plist(agent_bin, &stop_path, sys_cfg, Some(501));
+    assert!(!is_plist_security_outdated(&new_d, &new_a, sys_cfg));
+
+    // 旧版缺少 RC_SERVICE_OWNER_UID
+    let legacy_d =
+        render_daemon_plist(daemon_bin, &stop_path, &sys_cfg.join("logs"), sys_cfg, None);
+    assert!(is_plist_security_outdated(&legacy_d, &new_a, sys_cfg));
+
+    // 旧版 agent 仍含 StandardOutPath
+    let legacy_a = format!(
+        "{}<key>StandardOutPath</key><string>/Library/Application Support/RabbitControl/logs/agent.stdout.log</string>",
+        new_a
+    );
+    assert!(is_plist_security_outdated(&new_d, &legacy_a, sys_cfg));
+}
+
+#[cfg(unix)]
+#[test]
+fn harden_config_tree_and_daemon_log_rotation_enforce_security_invariants() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let stage = permissions::create_secure_staging_dir("rc-harden-test").unwrap();
+    let stage_mode = std::fs::symlink_metadata(&stage)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(stage_mode, 0o700);
+
+    let staged_file = stage.join("test.plist");
+    permissions::write_staged_file_0600(&staged_file, b"<plist/>").unwrap();
+    let staged_mode = std::fs::symlink_metadata(&staged_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(staged_mode, 0o600);
+
+    // 模拟旧版宽松权限目录树（含 0755 wallpapers、0660 凭证、符号链接）
+    let tree = stage.join("sys");
+    let run_dir = tree.join("run");
+    let wallpapers = tree.join("wallpapers");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&wallpapers).unwrap();
+    std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o770)).unwrap();
+    std::fs::set_permissions(&wallpapers, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let secret = run_dir.join("ipc.secret");
+    std::fs::write(&secret, b"deadbeef01234567deadbeef01234567\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let victim = stage.join("outside-victim.txt");
+    std::fs::write(&victim, b"safe").unwrap();
+    let evil_link = tree.join("evil-link");
+    std::os::unix::fs::symlink(&victim, &evil_link).unwrap();
+
+    // 热升级模式（rotate=false）：收紧全部目录/文件、清除 symlink，但不删 ipc.secret。
+    let r1 = permissions::harden_config_tree_at(&tree, None, false);
+    assert!(r1.had_legacy_permissive_mode);
+    assert_eq!(r1.removed_symlinks, 1);
+    assert!(!r1.rotated_ipc_secret);
+    assert!(secret.exists());
+    assert!(!evil_link.exists());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "safe");
+    assert_eq!(
+        std::fs::symlink_metadata(&tree)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&wallpapers)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&secret)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+
+    // 冷启动模式（rotate=true）且检测到宽松权限：轮换删除旧 ipc.secret。
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o660)).unwrap();
+    let r2 = permissions::harden_config_tree_at(&tree, None, true);
+    assert!(r2.had_legacy_permissive_mode);
+    assert!(r2.rotated_ipc_secret);
+    assert!(!secret.exists());
+
+    // 测试 daemon launchd 日志 8 MiB（测试用 32B）原地截断轮转与 symlink 拒绝。
+    let daemon_log = stage.join("daemon.stderr.log");
+    std::fs::write(&daemon_log, b"0123456789abcdef0123456789abcdef-extra").unwrap();
+    assert!(permissions::rotate_launchd_log_if_oversized(
+        &daemon_log,
+        32
+    ));
+    assert_eq!(std::fs::metadata(&daemon_log).unwrap().len(), 0);
+    let backup = stage.join("daemon.stderr.log.1");
+    assert_eq!(std::fs::read(&backup).unwrap().len(), 32);
+    assert_eq!(
+        std::fs::symlink_metadata(&backup)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o600
+    );
+
+    // 指向外部受害文件的 symlink 日志必须被拒绝轮转与截断。
+    let sym_log = stage.join("daemon.stdout.log");
+    std::fs::write(&victim, b"0123456789abcdef0123456789abcdef-long-data").unwrap();
+    std::os::unix::fs::symlink(&victim, &sym_log).unwrap();
+    assert!(!permissions::rotate_launchd_log_if_oversized(&sym_log, 16));
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "0123456789abcdef0123456789abcdef-long-data"
+    );
+
+    let _ = std::fs::remove_dir_all(&stage);
 }

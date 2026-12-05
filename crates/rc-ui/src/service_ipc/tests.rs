@@ -694,3 +694,83 @@ fn agent_snapshot_active_controllers_defaults_empty_and_roundtrips() {
     let decoded: AgentSnapshot = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.active_controllers, vec![ctrl]);
 }
+
+#[test]
+fn peer_uid_authorization_enforces_strict_isolation() {
+    // 独立/用户态模式：仅放行相同 UID。
+    assert!(is_peer_uid_authorized(501, 501, false, None));
+    assert!(!is_peer_uid_authorized(502, 501, false, None));
+    assert!(!is_peer_uid_authorized(0, 501, false, None));
+
+    // 系统托管模式：仅放行 root (0) 与绑定的唯一桌面用户 U，拒绝其他同机用户 V。
+    assert!(is_peer_uid_authorized(0, 0, true, Some(501)));
+    assert!(is_peer_uid_authorized(501, 0, true, Some(501)));
+    assert!(is_peer_uid_authorized(0, 501, true, Some(501)));
+    assert!(is_peer_uid_authorized(501, 501, true, Some(501)));
+    assert!(!is_peer_uid_authorized(502, 0, true, Some(501)));
+    assert!(!is_peer_uid_authorized(502, 501, true, Some(501)));
+
+    // 绑定用户未知或非法（0）时 fail-closed，仅放行 root。
+    assert!(is_peer_uid_authorized(0, 0, true, None));
+    assert!(!is_peer_uid_authorized(501, 0, true, None));
+    assert!(!is_peer_uid_authorized(501, 0, true, Some(0)));
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_secret_and_socket_enforce_0600_0700_and_refuse_symlink_secret() {
+    use rand::rngs::OsRng;
+    use rand::RngCore;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut b = [0u8; 8];
+    OsRng.fill_bytes(&mut b);
+    let root = std::env::temp_dir().join(format!("rc-ui-ipc-sec-{}", encode_hex_lower(&b)));
+    let run_dir = root.join("run");
+    let secret_path = run_dir.join("ipc.secret");
+    let sock_path = run_dir.join("agent.sock");
+
+    let secret = read_or_create_ipc_secret(&secret_path).unwrap();
+    let dir_mode = std::fs::symlink_metadata(&run_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    let secret_mode = std::fs::symlink_metadata(&secret_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(secret_mode, 0o600);
+
+    let mut srv = IpcServer::bind(sock_path.clone(), secret.clone(), |_| ServiceResponse::Ok)
+        .expect("atomic bind must succeed");
+    let sock_mode = std::fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(sock_mode, 0o600);
+    let resp = IpcClient::call(
+        &sock_path,
+        &secret_path,
+        ServiceRequest::Ping,
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(resp, ServiceResponse::Ok);
+    srv.stop();
+
+    // 将 ipc.secret 替换为指向外部文件的符号链接：read_ipc_secret 必须拒绝读取。
+    let fake_target = root.join("external-secret.txt");
+    std::fs::write(&fake_target, format!("{secret}\n")).unwrap();
+    std::fs::remove_file(&secret_path).unwrap();
+    std::os::unix::fs::symlink(&fake_target, &secret_path).unwrap();
+    assert!(
+        read_ipc_secret(&secret_path).is_err(),
+        "read_ipc_secret 必须拒绝符号链接"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

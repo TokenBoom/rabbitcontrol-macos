@@ -481,10 +481,11 @@ pub(crate) fn perform_quit_all(
     stop_flag: &Arc<AtomicBool>,
     secret: &str,
 ) {
-    if let Err(err) =
-        config_paths::write_private_file(&config_paths::manual_stop_path(), b"manual-stop\n")
-    {
+    let stop_path = config_paths::manual_stop_path();
+    if let Err(err) = config_paths::write_private_file(&stop_path, b"manual-stop\n") {
         eprintln!("[rc-host-agent] 写入 manual-stop 失败: {err}");
+    } else {
+        rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&stop_path);
     }
     let _ = IpcClient::call_with_secret(
         &config_paths::daemon_socket_path(),

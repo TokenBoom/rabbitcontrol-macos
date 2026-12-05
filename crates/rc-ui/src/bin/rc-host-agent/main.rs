@@ -97,10 +97,8 @@ fn detect_session_type() -> ServiceSessionType {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("id").arg("-u").output() {
-            if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "0" {
-                return ServiceSessionType::LoginWindow;
-            }
+        if rc_platform_macos::current_effective_uid() == Some(0) {
+            return ServiceSessionType::LoginWindow;
         }
         ServiceSessionType::Aqua
     }
@@ -110,9 +108,41 @@ fn detect_session_type() -> ServiceSessionType {
     }
 }
 
+fn is_unauthorized_non_owner_agent_user() -> Option<(u32, u32)> {
+    #[cfg(target_os = "macos")]
+    {
+        let euid = rc_platform_macos::current_effective_uid()?;
+        if euid == 0 {
+            return None;
+        }
+        let owner_uid =
+            std::env::var_os(rc_ui::service_manager::permissions::ENV_SERVICE_OWNER_UID)
+                .and_then(|v| v.to_string_lossy().trim().parse::<u32>().ok())
+                .filter(|&uid| uid > 0)?;
+        if euid != owner_uid {
+            return Some((euid, owner_uid));
+        }
+    }
+    None
+}
+
 fn main() {
     rc_platform_macos::register_all();
     rc_ui::updater_macos::register_macos_update_hooks();
+
+    // 快速用户切换防护：非系统服务绑定用户会话拉起 LaunchAgent 时，绝不触碰原绑定用户共享目录，
+    // 也不以非零退出码触发 launchd 每 10 秒重启风暴，仅静默驻留等待 SIGTERM。
+    if let Some((euid, owner_uid)) = is_unauthorized_non_owner_agent_user() {
+        eprintln!(
+            "[rc-host-agent] 当前会话用户 uid={euid} 非系统后台服务绑定用户 uid={owner_uid}，静默待机不接管共享目录"
+        );
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let _ = metal_attach::register_sigterm_flag(Arc::clone(&stop_flag));
+        while !stop_flag.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        return;
+    }
 
     if !should_run_at_startup() {
         return;

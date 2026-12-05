@@ -648,3 +648,15 @@ fn macos_mdns_provider_registers_and_discovers_via_system_bonjour() {
     client.stop();
     host.stop();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unix_stream_peer_uid_matches_current_effective_uid() {
+    use std::os::unix::net::UnixStream;
+
+    let my_uid = current_effective_uid().expect("macOS must return effective UID");
+    let _my_gid = current_effective_gid().expect("macOS must return effective GID");
+    let (a, b) = UnixStream::pair().expect("UnixStream::pair must succeed");
+    assert_eq!(unix_stream_peer_uid(&a).unwrap(), my_uid);
+    assert_eq!(unix_stream_peer_uid(&b).unwrap(), my_uid);
+}

@@ -30,6 +30,11 @@ use rc_types::{Resolution, Result};
 
 mod mdns_macos;
 mod net_iface_macos;
+mod unix_cred;
+
+#[cfg(unix)]
+pub use unix_cred::unix_stream_peer_uid;
+pub use unix_cred::{current_effective_gid, current_effective_uid};
 
 struct MacosMediaProvider;
 

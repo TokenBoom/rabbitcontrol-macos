@@ -11,9 +11,10 @@
 #![deny(unsafe_code)]
 
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_ui::app_prefs;
 use rc_ui::auth_client::{AuthClientError, AuthMaintainerHandle, AuthSessionManager};
@@ -25,6 +26,11 @@ use rc_ui::server_config;
 use rc_ui::service_ipc::{
     current_exe_sha256, read_or_create_ipc_secret, IpcClient, IpcServer, ServiceRequest,
     ServiceResponse, ServiceSessionType,
+};
+use rc_ui::service_manager::permissions::{
+    harden_config_tree_at, resolve_service_owner_uid, rotate_daemon_launchd_logs_in,
+    tighten_dir_tree_shallow, tighten_path_mode_and_owner, MACOS_SYSTEM_LOG_DIR,
+    MAX_DAEMON_LAUNCHD_LOG_BYTES,
 };
 
 fn current_os_boot_id() -> Option<String> {
@@ -57,7 +63,12 @@ fn current_os_boot_id() -> Option<String> {
     }
 }
 
-fn ensure_boot_state_and_should_run() -> bool {
+struct BootCheckOutcome {
+    should_run: bool,
+    cold_boot: bool,
+}
+
+fn ensure_boot_state_and_should_run() -> BootCheckOutcome {
     let stop_path = config_paths::manual_stop_path();
     let boot_path = config_paths::boot_marker_path();
 
@@ -71,15 +82,27 @@ fn ensure_boot_state_and_should_run() -> bool {
                 let _ = fs::remove_file(&stop_path);
             }
             if let Some(parent) = boot_path.parent() {
-                let _ = fs::create_dir_all(parent);
+                let _ = rc_ui::service_manager::permissions::ensure_private_dir(parent);
             }
             let _ =
                 config_paths::write_private_file(&boot_path, format!("{cur_boot}\n").as_bytes());
-            return true;
+            tighten_path_mode_and_owner(&boot_path);
+            return BootCheckOutcome {
+                should_run: true,
+                cold_boot: true,
+            };
         }
     }
 
-    !stop_path.exists()
+    BootCheckOutcome {
+        should_run: !stop_path.exists(),
+        cold_boot: false,
+    }
+}
+
+fn tighten_daemon_auth_and_certs() {
+    tighten_path_mode_and_owner(&rc_ui::auth_client::default_auth_path());
+    tighten_dir_tree_shallow(&rc_ui::cert_manager::default_certs_dir());
 }
 
 struct DaemonRuntime {
@@ -99,11 +122,13 @@ impl DaemonRuntime {
     {
         let cfg = server_config::load_from_path(&server_config::default_config_path());
         self.auth.update_server_config(cfg);
-        if ensure_cert {
+        let res = if ensure_cert {
             self.auth.reload_from_disk()
         } else {
             self.auth.reload_session_from_disk_without_cert_check()
-        }
+        };
+        tighten_daemon_auth_and_certs();
+        res
     }
 
     fn notify_agent_refresh_async(&self) {
@@ -135,6 +160,7 @@ impl DaemonRuntime {
                 cfg.cached_device_id
             },
             move || {
+                tighten_daemon_auth_and_certs();
                 let _ = IpcClient::call_with_secret(
                     &agent_sock,
                     &secret,
@@ -184,8 +210,35 @@ impl DaemonRuntime {
 fn main() {
     rc_platform_macos::register_all();
 
-    if !ensure_boot_state_and_should_run() {
+    let daemon_log_dir = Path::new(MACOS_SYSTEM_LOG_DIR);
+    rotate_daemon_launchd_logs_in(daemon_log_dir, MAX_DAEMON_LAUNCHD_LOG_BYTES);
+
+    let boot = ensure_boot_state_and_should_run();
+    if !boot.should_run {
         return;
+    }
+
+    // 启动期无符号链接递归自愈系统配置目录（收敛至 U:wheel 0700/0600）；
+    // 仅在刚开机冷启动且检测到旧版宽松权限位时一并轮换 ipc.secret，避免桌面热升级撕裂在途 Agent。
+    let mut rotated_previous_secret: Option<String> = None;
+    if config_paths::is_service_managed() {
+        let cfg_root = config_paths::config_dir();
+        let owner_uid = resolve_service_owner_uid();
+        let report = harden_config_tree_at(&cfg_root, owner_uid, boot.cold_boot);
+        if report.hardened_dirs > 0
+            || report.hardened_files > 0
+            || report.removed_symlinks > 0
+            || report.rotated_ipc_secret
+        {
+            eprintln!(
+                "[rc-daemon] 启动期权限自愈完成: dirs={}, files={}, removed_symlinks={}, rotated_secret={}",
+                report.hardened_dirs,
+                report.hardened_files,
+                report.removed_symlinks,
+                report.rotated_ipc_secret
+            );
+        }
+        rotated_previous_secret = report.rotated_previous_secret;
     }
 
     let initial_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
@@ -201,6 +254,19 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // 若冷启动期间刚轮换了暴露过的旧 ipc.secret，且 LoginWindow Agent 恰好抢跑读入了旧密钥，
+    // 立即以旧密钥通知其优雅重启以重新加载新密钥（若 Agent 尚未绑定 socket 则毫秒级 ECONNREFUSED 返回）。
+    if let Some(prev_secret) = rotated_previous_secret {
+        let agent_sock = config_paths::agent_socket_path();
+        if agent_sock.exists() {
+            let _ = IpcClient::call_with_secret(
+                &agent_sock,
+                &prev_secret,
+                ServiceRequest::RestartForUpgrade,
+                Duration::from_millis(500),
+            );
+        }
+    }
 
     let cfg_path = server_config::default_config_path();
     let cfg = server_config::load_from_path(&cfg_path);
@@ -215,6 +281,7 @@ fn main() {
     let auth_path = rc_ui::auth_client::default_auth_path();
     let auth = Arc::new(AuthSessionManager::new(cfg, auth_path, cert_mgr));
     let _ = auth.restore_on_startup();
+    tighten_daemon_auth_and_certs();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _ = metal_attach::register_sigterm_flag(Arc::clone(&stop_flag));
@@ -294,6 +361,7 @@ fn main() {
                     Some(tok) if !tok.is_empty() => rt_ipc.auth.refresh_after_unauthorized(tok),
                     _ => rt_ipc.auth.ensure_valid_access_token(),
                 };
+                tighten_daemon_auth_and_certs();
                 match res {
                     Ok(_) => match rt_ipc.auth.current_session() {
                         Some(sess) => ServiceResponse::AuthSession(Box::new(sess)),
@@ -317,17 +385,7 @@ fn main() {
                     {
                         eprintln!("[rc-daemon] 写入 manual-stop 失败: {err}");
                     } else {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let mode = config_paths::file_mode_for(&stop_path);
-                            if let Err(err) = std::fs::set_permissions(
-                                &stop_path,
-                                std::fs::Permissions::from_mode(mode),
-                            ) {
-                                eprintln!("[rc-daemon] 设置 manual-stop 权限失败: {err}");
-                            }
-                        }
+                        tighten_path_mode_and_owner(&stop_path);
                     }
                 }
                 rt_ipc.stop_flag.store(true, Ordering::Release);
@@ -373,10 +431,15 @@ fn main() {
         }
     };
 
+    let mut last_log_rotate = Instant::now();
     while !stop_flag.load(Ordering::Acquire) {
         if config_paths::manual_stop_path().exists() {
             stop_flag.store(true, Ordering::Release);
             break;
+        }
+        if last_log_rotate.elapsed() >= Duration::from_secs(600) {
+            rotate_daemon_launchd_logs_in(daemon_log_dir, MAX_DAEMON_LAUNCHD_LOG_BYTES);
+            last_log_rotate = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(250));
     }
