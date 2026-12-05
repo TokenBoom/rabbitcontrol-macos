@@ -488,6 +488,7 @@ pub async fn set_session_watch_only(
         }
         active.watch_only = enabled;
         active.handle.set_watch_only(enabled);
+        state.dock_proxies.set_watch_only(enabled);
         state.set_active_input_watch_only(active.id, enabled);
         let tools_to_detach = enabled.then(|| active.handle.tools());
         let restore_req = if !enabled && active.meta.connected && !active.portmaps_restored {
@@ -1076,6 +1077,7 @@ pub fn session_command(
                 .lock_on_exit;
             match prepare_disconnect_command(&state, lock_on_exit) {
                 DisconnectCommandOutcome::EmptySlot => {
+                    crate::window_mode::on_session_ended_terminal(&app, &state);
                     let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
                     let _ = app.emit(
                         "session://update",

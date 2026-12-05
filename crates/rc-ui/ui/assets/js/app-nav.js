@@ -368,6 +368,9 @@
     }
     if (ctx.state.deviceId !== id) {
       ctx.runtime.p1ControllersExpanded = false;
+      if (typeof ns.resetAppWindowPicker === "function") {
+        ns.resetAppWindowPicker(ctx);
+      }
     }
     ctx.state.deviceId = id;
     /* 侧栏无该设备行时保留原选中项（避免主窗出现「无任何高亮」的破态） */
@@ -407,6 +410,9 @@
         return d.id === ctx.state.deviceId && ns.canShowInSidebar(d);
       });
       if (!curExists) {
+        if (typeof ns.resetAppWindowPicker === "function") {
+          ns.resetAppWindowPicker(ctx);
+        }
         var preferred = ns.findPreferredSidebarDevice(ctx);
         if (preferred) {
           ctx.state.deviceId = preferred.id;

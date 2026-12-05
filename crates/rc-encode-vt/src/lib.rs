@@ -62,6 +62,8 @@ use rc_encode::{BitstreamFormat, EncoderCaps, EncoderConfig};
 use rc_types::Resolution;
 
 #[cfg(target_os = "macos")]
+use std::collections::VecDeque;
+#[cfg(target_os = "macos")]
 use std::fmt;
 #[cfg(target_os = "macos")]
 use std::sync::{Mutex, OnceLock};
@@ -140,6 +142,15 @@ pub fn new_encoder(config: EncoderConfig) -> Result<VtEncoder> {
     VtEncoder::new(config)
 }
 
+/// 工厂：按配置创建面向动态单应用窗口流的 VideoToolbox 编码器（[`VtEncoder::new_for_window`] 的别名入口）。
+///
+/// 同 `(codec, high_profile, llrc, speed_over_quality)` 已完成过 E6 自检时跳过重复 30–70ms 解码自检，
+/// 且绝不向全屏分辨率缓存写入动态窗口宽高（红队 M-P1-1）。
+#[cfg(target_os = "macos")]
+pub fn new_window_encoder(config: EncoderConfig) -> Result<VtEncoder> {
+    VtEncoder::new_for_window(config)
+}
+
 /// VideoToolbox 硬件视频编码器（H.264 High / HEVC Main，实现 [`Encoder`](rc_encode::Encoder)）。
 ///
 /// - 只接受 [`FrameTexture::CVPixelBuffer`](rc_capture::FrameTexture::CVPixelBuffer)
@@ -166,6 +177,10 @@ pub struct VtEncoder {
     /// 首个正式帧强制 IDR：E6 自检帧的输出不进管线（被丢弃），解码端
     /// 仍需要一个带 SPS/PPS 的 IDR 开场。
     first_frame_pending: bool,
+    /// 是否允许动态窗口分辨率自适应重建（仅 [`VtEncoder::new_for_window`] 为 `true`，全屏路径恒为 `false`）。
+    dynamic_window_resolution: bool,
+    /// 动态窗口分辨率切换前从旧会话排空/取消的在途输出，优先于新会话经 [`Encoder::recv_encoded`] 归还管线。
+    drained_before_reconfig: VecDeque<(u64, Result<EncodedFrame>)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -213,6 +228,24 @@ const MAX_E6_CACHE_ENTRIES: usize = 64;
 #[cfg(target_os = "macos")]
 static E6_VERIFIED_KEYS: OnceLock<Mutex<Vec<E6CacheKey>>> = OnceLock::new();
 
+/// 动态窗口 E6 自检配置档键：仅按 `(codec, high_profile, llrc, speed_over_quality)` 去重，
+/// 不含动态宽高，避免拖拽缩放每 75ms 触发一次 30–70ms 解码自检，同时与全屏缓存
+/// [`E6_VERIFIED_KEYS`] 严格隔离，绝不挤出全屏常用分辨率槽位（红队 M-P1-1）。
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct E6ProfileKey {
+    codec: rc_encode::Codec,
+    high_profile: bool,
+    llrc: bool,
+    speed_over_quality: bool,
+}
+
+#[cfg(target_os = "macos")]
+const MAX_E6_WINDOW_PROFILE_ENTRIES: usize = 32;
+
+#[cfg(target_os = "macos")]
+static E6_VERIFIED_WINDOW_PROFILES: OnceLock<Mutex<Vec<E6ProfileKey>>> = OnceLock::new();
+
 #[cfg(target_os = "macos")]
 fn e6_cache_key(cfg: &EncoderConfig) -> E6CacheKey {
     let high_profile = cfg.codec == rc_encode::Codec::H264;
@@ -227,6 +260,17 @@ fn e6_cache_key(cfg: &EncoderConfig) -> E6CacheKey {
         speed_over_quality: speed_over_quality_for(cfg),
         width: cfg.resolution.width,
         height: cfg.resolution.height,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn e6_profile_key(cfg: &EncoderConfig) -> E6ProfileKey {
+    let full = e6_cache_key(cfg);
+    E6ProfileKey {
+        codec: full.codec,
+        high_profile: full.high_profile,
+        llrc: full.llrc,
+        speed_over_quality: full.speed_over_quality,
     }
 }
 
@@ -248,6 +292,46 @@ fn e6_cache_insert(key: E6CacheKey) {
             guard.remove(0);
         }
         guard.push(key);
+    }
+}
+
+/// 查询动态窗口配置档 `(codec, high_profile, llrc, speed_over_quality)` 是否已通过 E6 自检。
+///
+/// 先查独立窗口配置档缓存，未命中再只读检查全屏 [`E6_VERIFIED_KEYS`] 是否已有同配置档验证记录；
+/// 两把锁绝不同时持有，无死锁风险，且不修改全屏缓存。
+#[cfg(target_os = "macos")]
+fn e6_window_profile_verified(profile: E6ProfileKey) -> bool {
+    let window_cache = E6_VERIFIED_WINDOW_PROFILES.get_or_init(|| Mutex::new(Vec::new()));
+    if window_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&profile)
+    {
+        return true;
+    }
+    let fullscreen_cache = E6_VERIFIED_KEYS.get_or_init(|| Mutex::new(Vec::new()));
+    fullscreen_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|k| {
+            k.codec == profile.codec
+                && k.high_profile == profile.high_profile
+                && k.llrc == profile.llrc
+                && k.speed_over_quality == profile.speed_over_quality
+        })
+}
+
+/// 将已通过 E6 自检的动态窗口配置档写入独立缓存，**绝不写入**全局全屏 [`E6_VERIFIED_KEYS`]。
+#[cfg(target_os = "macos")]
+fn e6_window_profile_insert(profile: E6ProfileKey) {
+    let cache = E6_VERIFIED_WINDOW_PROFILES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains(&profile) {
+        if guard.len() >= MAX_E6_WINDOW_PROFILE_ENTRIES {
+            guard.remove(0);
+        }
+        guard.push(profile);
     }
 }
 
@@ -416,11 +500,47 @@ impl VtEncoder {
             completed_frames: 0,
             idr_requested: false,
             first_frame_pending: true,
+            dynamic_window_resolution: false,
+            drained_before_reconfig: VecDeque::new(),
         };
         let cache_key = e6_cache_key(&cfg);
         if !e6_cache_contains(cache_key) {
             encoder.self_check()?;
             e6_cache_insert(cache_key);
+        }
+        Ok(encoder)
+    }
+
+    /// 创建面向动态单应用窗口流的编码器（红队 M-P1-1 / P0-2）：
+    ///
+    /// 当同 `(codec, high_profile, llrc, speed_over_quality)` 已在当前进程完成过至少一次标准 E6
+    /// 解码自检（全屏缓存或窗口配置档缓存命中均可）时，跳过动态窗口任意偶分辨率（拖拽每 75ms 变化）
+    /// 的 30–70ms 重复解码自检；若该配置档尚未验证过，则执行一次完整 E6 自检并仅写入独立
+    /// `E6_VERIFIED_WINDOW_PROFILES` 缓存，**严禁将动态窗口分辨率写入全屏 `E6_VERIFIED_KEYS`**。
+    /// 开启 `dynamic_window_resolution = true`，收到合法偶分辨率新尺寸 `CVPixelBuffer` 时自动排空并
+    /// 重建硬件会话，避免动态 Resize / 阴影裁剪 / `<128×128` 弹窗触发 `InvalidFrame` 永久断流。
+    pub fn new_for_window(cfg: EncoderConfig) -> Result<Self> {
+        validate_supported(&cfg)?;
+        let session = Self::create_session_from_cfg(&cfg)?;
+        let rate_ctrl = ContentAdaptiveRateController::new(&cfg);
+        let motion_qp = MotionAdaptiveQpController::new(&cfg);
+        let mut encoder = Self {
+            cfg,
+            session,
+            rate_ctrl,
+            motion_qp,
+            pending_bitrate_update: None,
+            deferred_attack_frames: 0,
+            completed_frames: 0,
+            idr_requested: false,
+            first_frame_pending: true,
+            dynamic_window_resolution: true,
+            drained_before_reconfig: VecDeque::new(),
+        };
+        let profile_key = e6_profile_key(&cfg);
+        if !e6_window_profile_verified(profile_key) {
+            encoder.self_check()?;
+            e6_window_profile_insert(profile_key);
         }
         Ok(encoder)
     }
@@ -435,13 +555,20 @@ impl VtEncoder {
     /// 对但内容解不回来」（参数集与 slice 不匹配、码流损坏）——花屏类
     /// 问题因此在构造期报 `Err`，而不是上线后由远端用户看到。
     fn self_check(&mut self) -> Result<()> {
-        let buffer = ffi::make_pixel_buffer(self.cfg.resolution.width, self.cfg.resolution.height)
-            .map_err(Error::Encoder)?;
-        let output = self
-            .session
+        Self::self_check_session(self.cfg.codec, self.cfg.resolution, &mut self.session)
+    }
+
+    fn self_check_session(
+        codec: rc_encode::Codec,
+        resolution: Resolution,
+        session: &mut ffi::CompressionSession,
+    ) -> Result<()> {
+        let buffer =
+            ffi::make_pixel_buffer(resolution.width, resolution.height).map_err(Error::Encoder)?;
+        let output = session
             .encode(0, buffer.as_opaque_ptr(), true, Duration::from_millis(500))
             .map_err(|e| Error::Encoder(format!("E6 启动自检（编码一帧假数据）失败: {e}")))?;
-        let is_hevc = match self.cfg.codec {
+        let is_hevc = match codec {
             rc_encode::Codec::Hevc => true,
             rc_encode::Codec::H264 => false,
             rc_encode::Codec::Av1 => {
@@ -457,15 +584,15 @@ impl VtEncoder {
         {
             return Err(Error::Encoder(format!(
                 "E6 启动自检失败（{:?}）：输出（{} 字节）不是带参数集的 Annex-B IDR",
-                self.cfg.codec,
+                codec,
                 output.data.len()
             )));
         }
         ffi::decode_verify_annexb_for(
-            self.cfg.codec,
+            codec,
             &output.data,
-            self.cfg.resolution.width,
-            self.cfg.resolution.height,
+            resolution.width,
+            resolution.height,
             Duration::from_secs(2),
         )
         .map_err(|e| Error::Encoder(format!("E6 启动自检（解码验证）失败: {e}")))?;
@@ -505,8 +632,9 @@ fn validate_supported(cfg: &EncoderConfig) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 impl VtEncoder {
-    /// 校验输入帧携带有效的 `CVPixelBuffer` 且尺寸与配置匹配（M9 防线）。
-    fn validate_cv_pixel_buffer(&self, frame: &CapturedFrame) -> Result<*mut std::ffi::c_void> {
+    /// 校验输入帧携带有效的 `CVPixelBuffer`；全屏路径严格校验与 `cfg.resolution` 一致（M9），
+    /// 动态窗口路径（`dynamic_window_resolution == true`）遇到合法新偶分辨率时自动排空并重建会话（P0-2）。
+    fn prepare_cv_pixel_buffer(&mut self, frame: &CapturedFrame) -> Result<*mut std::ffi::c_void> {
         let buffer = match &frame.texture {
             FrameTexture::CVPixelBuffer(ptr) => *ptr,
             _ => {
@@ -521,12 +649,156 @@ impl VtEncoder {
         }
         let (width, height) = ffi::pixel_buffer_dimensions(buffer);
         if width != self.cfg.resolution.width || height != self.cfg.resolution.height {
-            return Err(Error::InvalidFrame(format!(
-                "CVPixelBuffer {}x{} != 编码配置 {}x{}（M9：Retina 应先下采样到逻辑分辨率）",
-                width, height, self.cfg.resolution.width, self.cfg.resolution.height
-            )));
+            if !self.dynamic_window_resolution {
+                return Err(Error::InvalidFrame(format!(
+                    "CVPixelBuffer {}x{} != 编码配置 {}x{}（M9：Retina 应先下采样到逻辑分辨率）",
+                    width, height, self.cfg.resolution.width, self.cfg.resolution.height
+                )));
+            }
+            let new_res = Resolution::new(width, height);
+            let max = caps_for(&self.cfg).max_resolution;
+            if width == 0
+                || height == 0
+                || !new_res.is_even()
+                || width > max.width
+                || height > max.height
+            {
+                return Err(Error::InvalidFrame(format!(
+                    "动态窗口 CVPixelBuffer {}x{} 非法（须为非零偶数且 <= {}x{}）",
+                    width, height, max.width, max.height
+                )));
+            }
+            self.reconfigure_window_resolution(new_res)?;
         }
         Ok(buffer)
+    }
+
+    /// 动态窗口分辨率变更时安全排空旧会话在途帧并重建 `CompressionSession`（P0-2）。
+    fn reconfigure_window_resolution(&mut self, new_res: Resolution) -> Result<()> {
+        let mut next_cfg = self.cfg;
+        next_cfg.resolution = new_res;
+        let pending = self.pending_bitrate_update;
+        if let Some(p) = pending {
+            next_cfg.bitrate_bps = p.bps;
+        }
+        let mut fresh = Self::create_session_from_cfg(&next_cfg)?;
+        let profile_key = e6_profile_key(&next_cfg);
+        if !e6_window_profile_verified(profile_key) {
+            Self::self_check_session(next_cfg.codec, next_cfg.resolution, &mut fresh)?;
+            e6_window_profile_insert(profile_key);
+        }
+
+        // 有界排空旧会话已就绪在途帧（上限 15ms），剩余未完成 token 记为 Dropped 归还管线防止槽位泄漏。
+        let drain_deadline = Instant::now() + Duration::from_millis(15);
+        while self.session.in_flight_count() > 0 {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match self.poll_session_encoded(rem.min(Duration::from_millis(5))) {
+                Some(item) => self.drained_before_reconfig.push_back(item),
+                None => break,
+            }
+        }
+        for stale_token in self.session.drain_remaining_tokens() {
+            self.drained_before_reconfig.push_back((
+                stale_token,
+                Err(Error::EncoderDroppedFrame {
+                    msg: "动态窗口分辨率切换，丢弃旧尺寸在途帧".to_string(),
+                }),
+            ));
+        }
+
+        let (ceiling_bps, avg_bps, target_qp) = if let Some(p) = pending {
+            if p.manual {
+                (p.bps, p.bps, ffi::min_allowed_frame_qp_for_ceiling(p.bps))
+            } else {
+                let (next_active, _) = self.rate_ctrl.plan_ceiling_change(p.bps);
+                let qp = self.motion_qp.preview_target_qp_for_ceiling(p.bps);
+                (p.bps, next_active, qp)
+            }
+        } else {
+            let c = self.rate_ctrl.ceiling_bps();
+            (
+                c,
+                self.rate_ctrl.active_bps(),
+                self.motion_qp.preview_target_qp_for_ceiling(c),
+            )
+        };
+        let default_qp = ffi::min_allowed_frame_qp_for_ceiling(ceiling_bps);
+        if ceiling_bps != next_cfg.bitrate_bps || avg_bps != ceiling_bps || target_qp != default_qp
+        {
+            let _ = fresh.set_bitrate_with_ceiling_and_qp(avg_bps, ceiling_bps, target_qp);
+        }
+        if let Some(p) = pending {
+            self.pending_bitrate_update = None;
+            if p.manual {
+                self.rate_ctrl.reset_manual_ceiling(p.bps);
+                self.motion_qp.reset_for_ceiling(p.bps);
+            } else {
+                self.rate_ctrl.commit_ceiling_change(p.bps, avg_bps);
+                self.motion_qp.sync_ceiling(p.bps);
+            }
+        }
+
+        self.cfg = next_cfg;
+        self.session = fresh;
+        self.first_frame_pending = true;
+        self.idr_requested = true;
+        Ok(())
+    }
+
+    fn poll_session_encoded(&mut self, timeout: Duration) -> Option<(u64, Result<EncodedFrame>)> {
+        let out = self.session.recv_encoded(timeout)?;
+        self.completed_frames = self.completed_frames.saturating_add(1);
+        let token = out.token;
+        let frame_res = match out.result {
+            Ok(encoded) => {
+                if out.requested_idr && !encoded.keyframe {
+                    self.idr_requested = true;
+                }
+                let elapsed_us =
+                    u32::try_from(out.started.elapsed().as_micros()).unwrap_or(u32::MAX);
+                Ok(EncodedFrame {
+                    data: encoded.data,
+                    kind: if encoded.keyframe {
+                        FrameKind::Idr
+                    } else {
+                        FrameKind::P
+                    },
+                    is_keyframe: encoded.keyframe,
+                    encode_done_ts: Timestamp(out.frame_ts.saturating_add(elapsed_us)),
+                })
+            }
+            Err(ffi::EncodeError::Dropped) => {
+                if out.requested_idr {
+                    self.idr_requested = true;
+                }
+                Err(Error::EncoderDroppedFrame {
+                    msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
+                })
+            }
+            Err(ffi::EncodeError::ReferenceBroken) => {
+                if out.requested_idr {
+                    self.idr_requested = true;
+                }
+                Err(Error::EncoderDroppedFrame {
+                    msg: "VideoToolbox 拦截了前驱已超时的带毒在途帧，等待 IDR 重建参考链"
+                        .to_string(),
+                })
+            }
+            Err(ffi::EncodeError::Failed(msg)) => {
+                if out.requested_idr {
+                    self.idr_requested = true;
+                }
+                Err(Error::Encoder(msg))
+            }
+            Err(ffi::EncodeError::Timeout) => {
+                self.idr_requested = true;
+                Err(Error::Timeout(out.started.elapsed()))
+            }
+        };
+        Some((token, frame_res))
     }
 
     /// 先规划内容自适应码率与 Opt B1 运动自适应 QP 变更，仅在 FFI 写入成功后提交控制器状态。
@@ -615,7 +887,7 @@ impl Encoder for VtEncoder {
         deadline_ts: Timestamp,
     ) -> Result<EncodedFrame> {
         // 零拷贝路径：只接受 CVPixelBuffer 句柄（SCK 交付形态）。
-        let buffer = self.validate_cv_pixel_buffer(frame)?;
+        let buffer = self.prepare_cv_pixel_buffer(frame)?;
 
         // E5：预算 = deadline_ts - 帧时间戳（同一注入时间域），从进入本函数
         // 起算。帧时间戳是内容变化时刻，早于调用时刻的部分计入预算，因此
@@ -784,7 +1056,7 @@ impl Encoder for VtEncoder {
         force_idr: bool,
         deadline_ts: Timestamp,
     ) -> Result<()> {
-        let buffer = self.validate_cv_pixel_buffer(frame)?;
+        let buffer = self.prepare_cv_pixel_buffer(frame)?;
         let budget_us = deadline_ts.0.saturating_sub(frame.timestamp.0);
         if budget_us == 0 {
             return Err(Error::Timeout(Duration::ZERO));
@@ -830,69 +1102,20 @@ impl Encoder for VtEncoder {
     }
 
     fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
-        let Some(out) = self.session.recv_encoded(timeout) else {
+        if let Some(drained) = self.drained_before_reconfig.pop_front() {
+            return Ok(Some(drained));
+        }
+        let Some(item) = self.poll_session_encoded(timeout) else {
             self.maybe_apply_pending_bitrate(false, false);
             return Ok(None);
         };
-        self.completed_frames = self.completed_frames.saturating_add(1);
         // 仅当刚收完一帧后在途彻底归零时落盘延迟的 `set_bitrate`（禁止在 `in_flight > 0` 时强刷拖慢已完成帧交付）。
         self.maybe_apply_pending_bitrate(false, false);
-        let token = out.token;
-        let frame_res = match out.result {
-            Ok(encoded) => {
-                // 若提交时要求强插 IDR 但编码器产出的不是关键帧，保留 IDR 请求由下一帧补足。
-                if out.requested_idr && !encoded.keyframe {
-                    self.idr_requested = true;
-                }
-                let elapsed_us =
-                    u32::try_from(out.started.elapsed().as_micros()).unwrap_or(u32::MAX);
-                Ok(EncodedFrame {
-                    data: encoded.data,
-                    kind: if encoded.keyframe {
-                        FrameKind::Idr
-                    } else {
-                        FrameKind::P
-                    },
-                    is_keyframe: encoded.keyframe,
-                    encode_done_ts: Timestamp(out.frame_ts.saturating_add(elapsed_us)),
-                })
-            }
-            // RealTime 过载丢帧：普通 P 帧不置 idr_requested 避免无谓插关键帧；
-            // 但若被丢弃的恰好是一张请求强制 IDR 的帧，必须补回 idr_requested 防止恢复/开场丢失 IDR。
-            Err(ffi::EncodeError::Dropped) => {
-                if out.requested_idr {
-                    self.idr_requested = true;
-                }
-                Err(Error::EncoderDroppedFrame {
-                    msg: "VideoToolbox 丢弃了本帧（RealTime 过载）".to_string(),
-                })
-            }
-            // 上游看门狗超时丢弃前驱帧后，屏蔽已在途的带毒非关键帧，不发往对端解码器。
-            Err(ffi::EncodeError::ReferenceBroken) => {
-                if out.requested_idr {
-                    self.idr_requested = true;
-                }
-                Err(Error::EncoderDroppedFrame {
-                    msg: "VideoToolbox 拦截了前驱已超时的带毒在途帧，等待 IDR 重建参考链"
-                        .to_string(),
-                })
-            }
-            Err(ffi::EncodeError::Failed(msg)) => {
-                if out.requested_idr {
-                    self.idr_requested = true;
-                }
-                Err(Error::Encoder(msg))
-            }
-            Err(ffi::EncodeError::Timeout) => {
-                self.idr_requested = true;
-                Err(Error::Timeout(out.started.elapsed()))
-            }
-        };
-        Ok(Some((token, frame_res)))
+        Ok(Some(item))
     }
 
     fn in_flight_count(&self) -> usize {
-        self.session.in_flight_count()
+        self.session.in_flight_count() + self.drained_before_reconfig.len()
     }
 
     fn wants_idle_drain_for_pending_update(&self) -> bool {
@@ -908,3 +1131,5 @@ impl Encoder for VtEncoder {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_e6_tests;

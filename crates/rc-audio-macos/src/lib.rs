@@ -7,6 +7,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "macos")]
+pub mod app_capture;
+#[cfg(target_os = "macos")]
 mod macos_capture;
 #[cfg(target_os = "macos")]
 mod macos_host_mute;
@@ -15,7 +17,10 @@ mod macos_playback;
 
 use std::sync::Arc;
 
-use rc_audio::{AudioBackendProvider, AudioCapture, AudioPlayer};
+use rc_audio::{AppAudioFilter, AudioBackendProvider, AudioCapture, AudioPlayer};
+
+#[cfg(target_os = "macos")]
+pub use app_capture::MacOsAppAudioCapture;
 
 struct MacosAudioProvider;
 
@@ -46,6 +51,22 @@ impl AudioBackendProvider for MacosAudioProvider {
         {
             let _ = (sample_rate, channels);
             Err("macOS audio playback is only supported on macOS".to_string())
+        }
+    }
+
+    fn create_app_audio_capture(
+        &self,
+        filter: &AppAudioFilter,
+    ) -> Result<Box<dyn AudioCapture>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let capture = app_capture::MacOsAppAudioCapture::new(filter)?;
+            Ok(Box::new(capture))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = filter;
+            Err("macOS app audio capture is only supported on macOS".to_string())
         }
     }
 }

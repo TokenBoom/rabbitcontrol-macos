@@ -62,11 +62,16 @@ pub(crate) mod rm_lock {
 pub mod ffi;
 #[cfg(target_os = "macos")]
 pub mod injector;
+#[cfg(target_os = "macos")]
+pub mod window_router;
 
 pub use error::InputError;
 pub use event::{InputEvent, PointerButtonKind};
 pub use keymap::Key;
-pub use plan::{EventPoster, PlannedEvent, PlannedMouseKind, ScreenBounds};
+pub use plan::{
+    split_utf16_chunks, EventPoster, PlannedEvent, PlannedMouseKind, ScreenBounds,
+    MAX_CG_UNICODE_UTF16_UNITS,
+};
 pub use scancode::{key_from_set1, set1_scancode};
 
 #[cfg(target_os = "macos")]
@@ -77,3 +82,8 @@ pub use capture::CgCapture;
 pub use ffi::{normalize_shortcut_id, CgPoster, InterceptedShortcutEvent, SystemShortcutTap};
 #[cfg(target_os = "macos")]
 pub use injector::Injector;
+#[cfg(target_os = "macos")]
+pub use window_router::{
+    map_window_normalized_point, MacosDragOutMonitor, MacosWindowInputRouter, WindowContentInset,
+    WindowDragOutFile, WindowRect, WindowTargetInfo,
+};

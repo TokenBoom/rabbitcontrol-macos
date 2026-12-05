@@ -631,6 +631,21 @@ impl EventPoster for CgPoster {
         Ok(())
     }
 
+    fn post_unicode_utf16_chunk(&mut self, utf16_chunk: &[u16]) -> Result<(), InputError> {
+        if utf16_chunk.is_empty() {
+            return Ok(());
+        }
+        let down = CGEvent::new_keyboard_event(self.source.clone(), 0, true)
+            .map_err(|_| InputError::EventCreateFailed("unicode_key_down"))?;
+        let up = CGEvent::new_keyboard_event(self.source.clone(), 0, false)
+            .map_err(|_| InputError::EventCreateFailed("unicode_key_up"))?;
+        down.set_string_from_utf16_unchecked(utf16_chunk);
+        up.set_string_from_utf16_unchecked(utf16_chunk);
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
     fn current_cursor_position(&self) -> Option<(f64, f64)> {
         // 必须使用 CombinedSessionState（而非本机的 Private 事件源）读取真实系统光标位置。
         let src = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;

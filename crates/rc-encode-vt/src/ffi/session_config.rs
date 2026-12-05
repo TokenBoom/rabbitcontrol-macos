@@ -144,6 +144,19 @@ impl PipelinedTracker {
         Some(meta)
     }
 
+    /// 弹出全部尚未收割的在途 token（用于动态窗口分辨率切换重建会话时向管线归还旧在途槽位）。
+    ///
+    /// 对应 `CVPixelBuffer` 守卫移入 `orphaned` 保活，直至旧 `CompressionSession::drop` 完成 `Invalidate`。
+    pub(super) fn drain_remaining_tokens(&mut self) -> Vec<u64> {
+        let mut tokens = Vec::with_capacity(self.in_flight.len());
+        while let Some(mut meta) = self.in_flight.pop_front() {
+            let guard = meta._resource_guard.take();
+            self.orphaned.push_back((meta.submit_id, guard));
+            tokens.push(meta.token);
+        }
+        tokens
+    }
+
     /// 输出参考链闸门：屏障开启时仅放行关键帧（并解除屏障），拦截一切带毒 P 帧。
     pub(super) fn gate_output(
         &mut self,

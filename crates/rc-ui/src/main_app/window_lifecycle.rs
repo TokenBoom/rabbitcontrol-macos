@@ -44,13 +44,25 @@ pub(crate) fn decide_main_window_close_action(
         } else {
             MainWindowCloseAction::QuitForeground
         }
+    } else if ctx.has_active_session_or_tools {
+        // 独立模式下只要仍有活跃远控会话、辅助子窗口或单应用 Dock 代理运行，关闭主窗仅隐藏主窗保 Dock，
+        // 防止 `close_to_tray=false` 时销毁最后一个 WebView 触发 `ExitRequested` 误杀代理窗。
+        MainWindowCloseAction::HideOnlyKeepDock
     } else if !ctx.close_to_tray {
         MainWindowCloseAction::NormalClose
-    } else if ctx.has_active_session_or_tools {
-        MainWindowCloseAction::HideOnlyKeepDock
     } else {
         MainWindowCloseAction::HideAndAccessory
     }
+}
+
+/// 纯逻辑决策：当 Tauri 触发 `RunEvent::ExitRequested` 时，是否因仍有活跃单应用代理而阻止进程隐式退出。
+#[must_use]
+pub(crate) fn should_prevent_exit_for_active_proxies(
+    code: Option<i32>,
+    is_quitting: bool,
+    has_active_proxies: bool,
+) -> bool {
+    code.is_none() && !is_quitting && has_active_proxies
 }
 
 /// 辅助子窗口（`session` / `terminal` / `transfer` / `portmap` / `settings`）销毁后的收口上下文。

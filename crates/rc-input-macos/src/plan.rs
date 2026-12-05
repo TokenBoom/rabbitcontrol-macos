@@ -105,6 +105,43 @@ pub enum PlannedEvent {
     },
 }
 
+/// 单次 `CGEventKeyboardSetUnicodeString` 注入的最大 UTF-16 code units 数量（macOS 稳定上限）。
+///
+/// 参考 OpenUU (`InputInjector.swift`, MIT, Copyright (c) 2026 onekb)，并在实现中严格保证
+/// 按完整 Unicode 标量边界切分，绝不将 4 字节 Emoji 的 UTF-16 surrogate pair 劈裂到两个事件。
+pub const MAX_CG_UNICODE_UTF16_UNITS: usize = 16;
+
+/// 将 UTF-8 字符串按最多 `max_units` 个 UTF-16 code units 切分为多段。
+///
+/// 严格在完整 Unicode 标量值（`char`）边界处切分：即使第 `max_units` 个槽位仅剩 1 个
+/// code unit 而下一个字符是占 2 个 code units 的补充平面字符（如 4 字节 Emoji 的
+/// high/low surrogate pair），也会把该完整代理对推入下一片，绝不产生孤立代理码元。
+///
+/// 若 `max_units < 2`，自动提升为 `2` 以保证任意合法 Unicode 标量都能完整容纳。
+pub fn split_utf16_chunks(text: &str, max_units: usize) -> Vec<Vec<u16>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_units.max(2);
+    let mut chunks = Vec::new();
+    let mut current = Vec::with_capacity(limit);
+    let mut buf = [0u16; 2];
+
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if !current.is_empty() && current.len() + encoded.len() > limit {
+            chunks.push(current);
+            current = Vec::with_capacity(limit);
+        }
+        current.extend_from_slice(encoded);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// 把 [`PlannedEvent`] 真正投递进系统的注入缝。
 ///
 /// 生产实现 [`CgPoster`](crate::ffi::CgPoster) 构造 `CGEvent` 并
@@ -113,6 +150,14 @@ pub enum PlannedEvent {
 pub trait EventPoster {
     /// 投递一条计划事件。
     fn post(&mut self, planned: &PlannedEvent) -> Result<(), InputError>;
+
+    /// 投递一段已按有效 Unicode 码点边界切分好的 UTF-16 分片（长度 `<= 16`）。
+    ///
+    /// 生产实现构造 `virtualKey = 0` 的 keyDown + keyUp 并通过
+    /// `CGEventKeyboardSetUnicodeString` 注入；默认空实现供离线键鼠测试假投递器沿用。
+    fn post_unicode_utf16_chunk(&mut self, _utf16_chunk: &[u16]) -> Result<(), InputError> {
+        Ok(())
+    }
 
     /// 可选查询系统当前真实光标全局坐标（逻辑点）；无先导鼠标移动时供 [`InputBridge`](crate::bridge::InputBridge)
     /// 避免将点击错误落到屏幕中心。默认返回 `None`（供离线测试假投递器沿用确定性回退）。

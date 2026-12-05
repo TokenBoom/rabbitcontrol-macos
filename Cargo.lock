@@ -2578,11 +2578,13 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-quartz-core",
+ "objc2-uniform-type-identifiers",
 ]
 
 [[package]]
@@ -2848,6 +2850,8 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e"
 dependencies = [
+ "bitflags 2.13.2",
+ "block2",
  "objc2",
  "objc2-foundation",
 ]
@@ -3444,18 +3448,19 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-audio"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-audio-macos"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "block2",
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-media",
@@ -3466,15 +3471,15 @@ dependencies = [
 
 [[package]]
 name = "rc-capture"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-capture-macos"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "block2",
  "core-graphics 0.24.0",
@@ -3486,13 +3491,14 @@ dependencies = [
  "objc2-foundation",
  "objc2-screen-capture-kit",
  "rc-capture",
+ "rc-pipeline",
  "rc-types",
  "tracing",
 ]
 
 [[package]]
 name = "rc-cli"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -3528,8 +3534,8 @@ dependencies = [
 
 [[package]]
 name = "rc-client-core"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "base64 0.22.1",
  "rand 0.8.8",
@@ -3558,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "rc-clipboard-macos"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "core-foundation",
  "rc-capture",
@@ -3575,8 +3581,8 @@ dependencies = [
 
 [[package]]
 name = "rc-decode"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -3584,8 +3590,8 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-vt"
-version = "0.2.52"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-apple-media.git?tag=v0.2.52#197d70bd9c319f042436eef4104f43041554282f"
+version = "0.2.53"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-apple-media.git?tag=v0.2.53#62257e01939b3a71c378eb19bdaca55ed0b9cf81"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-media",
@@ -3598,16 +3604,50 @@ dependencies = [
 
 [[package]]
 name = "rc-diff"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
+name = "rc-dock-proxy-macos"
+version = "0.2.47"
+dependencies = [
+ "base64 0.22.1",
+ "block2",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "objc2-uniform-type-identifiers",
+ "objc2-user-notifications",
+ "png",
+ "rc-capture",
+ "rc-client-core",
+ "rc-decode",
+ "rc-decode-vt",
+ "rc-encode",
+ "rc-input",
+ "rc-proto",
+ "rc-render",
+ "rc-render-macos",
+ "rc-session",
+ "rc-tools",
+ "rc-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "rc-encode"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -3616,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-vt"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-media",
@@ -3628,15 +3668,15 @@ dependencies = [
 
 [[package]]
 name = "rc-fec"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-host-macos"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -3646,8 +3686,8 @@ dependencies = [
 
 [[package]]
 name = "rc-input"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-net",
  "rc-types",
@@ -3655,12 +3695,13 @@ dependencies = [
 
 [[package]]
 name = "rc-input-macos"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "core-foundation",
  "core-foundation-sys",
  "core-graphics 0.24.0",
  "foreign-types",
+ "libc",
  "rc-input",
  "rc-net",
  "rc-types",
@@ -3669,8 +3710,8 @@ dependencies = [
 
 [[package]]
 name = "rc-loopback"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rand 0.8.8",
  "rc-capture",
@@ -3684,8 +3725,8 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "bytes",
  "quinn",
@@ -3702,8 +3743,8 @@ dependencies = [
 
 [[package]]
 name = "rc-pipeline"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -3721,11 +3762,17 @@ dependencies = [
 
 [[package]]
 name = "rc-platform-macos"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
+ "base64 0.22.1",
+ "block2",
  "libc",
+ "objc2",
  "objc2-core-foundation",
  "objc2-core-video",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "png",
  "rc-audio",
  "rc-audio-macos",
  "rc-capture",
@@ -3743,13 +3790,16 @@ dependencies = [
  "rc-render-macos",
  "rc-session",
  "rc-types",
+ "regex",
  "serde_json",
+ "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]
 name = "rc-proto"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-encode",
  "rc-types",
@@ -3757,8 +3807,8 @@ dependencies = [
 
 [[package]]
 name = "rc-render"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -3767,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "rc-render-macos"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "block2",
  "objc2",
@@ -3786,8 +3836,8 @@ dependencies = [
 
 [[package]]
 name = "rc-sched"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-types",
  "thiserror 1.0.69",
@@ -3795,8 +3845,8 @@ dependencies = [
 
 [[package]]
 name = "rc-session"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rand 0.8.8",
  "rc-capture",
@@ -3813,8 +3863,8 @@ dependencies = [
 
 [[package]]
 name = "rc-tools"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -3825,23 +3875,23 @@ dependencies = [
 
 [[package]]
 name = "rc-trace"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-types"
-version = "0.2.58"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.58#faf64811f14bdb075510189e9af4b9ae608e0205"
+version = "0.2.59"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.59#dd6dfdf73fd9db4471d38bf4a979e58267b3a24a"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "rc-ui"
-version = "0.2.46"
+version = "0.2.47"
 dependencies = [
  "base64 0.22.1",
  "objc2",
@@ -3853,6 +3903,7 @@ dependencies = [
  "rc-capture-macos",
  "rc-client-core",
  "rc-decode",
+ "rc-dock-proxy-macos",
  "rc-encode",
  "rc-input",
  "rc-input-macos",
@@ -5231,7 +5282,19 @@ checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
  "log",
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

@@ -23,6 +23,7 @@ rc-trace = { workspace = true }
 rc-audio = { workspace = true }
 rc-tools = { workspace = true }
 rc-platform-macos = { path = "../rc-platform-macos" }
+rc-dock-proxy-macos = { path = "../rc-dock-proxy-macos" }
 rand = "0.8"
 socket2 = { version = "0.6.5", features = ["all"] }
 serde = { version = "1", features = ["derive"] }

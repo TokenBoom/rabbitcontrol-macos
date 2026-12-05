@@ -1,0 +1,429 @@
+//! `rc-platform-macos::window_mode` 外置单测：四态拓扑状态机、纯 Rust 动态图标 BFS 去背与
+//! `128×128` 归一化、通知横幅正则时间戳清洗/边沿去重/DND 兜底及平台钩子注册。
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+
+use rc_client_core::display_ctrl::{WindowKind, WindowTopologyState};
+use rc_client_core::window_platform::{window_platform_hooks, WindowPlatformHooks};
+use rc_platform_macos::window_mode::ax_lookup::AxRect;
+use rc_platform_macos::window_mode::live_icon::{
+    compute_visible_icon_square, match_dock_tile, strip_dock_backdrop_and_normalize_rgba,
+    strip_dock_backdrop_to_png, DockTileInfo,
+};
+use rc_platform_macos::window_mode::notif_badge::{
+    badge_increased, is_timestamp_text, parse_badge_count, parse_banner_fields,
+    NotifBadgeStateMachine, RawBannerWindow, BANNER_FINGERPRINT_EXPIRY,
+};
+use rc_platform_macos::window_mode::topology::{
+    ObservedWindow, PollCadenceScheduler, TopologyEngine, NORMAL_POLL_INTERVAL,
+};
+use rc_platform_macos::{register_all, MacosWindowPlatformHooks};
+
+fn make_observed(wid: u32, bundle: &str, layer: i32, frame: AxRect) -> ObservedWindow {
+    ObservedWindow {
+        window_id: wid,
+        pid: 1000,
+        raw_bundle_id: bundle.to_string(),
+        canonical_bundle_id: bundle.to_string(),
+        app_name: "微信".to_string(),
+        title: if wid == 1 {
+            "微信".to_string()
+        } else {
+            format!("Win {wid}")
+        },
+        frame,
+        layer,
+        z_rank: wid as i32,
+        scale_factor: 200,
+        resizable: layer == 0,
+        is_standard_ax: layer == 0,
+        is_sheet_ax: false,
+        is_minimized: false,
+        is_off_space: false,
+        memory_usage: 65_536,
+        is_focused_or_main: false,
+    }
+}
+
+#[test]
+fn poll_cadence_scheduler_750ms_and_three_stage_interaction_burst() {
+    let mut sched = PollCadenceScheduler::new();
+    let t0 = Instant::now();
+    assert!(sched.should_poll(t0));
+    assert!(!sched.should_poll(t0 + Duration::from_millis(300)));
+    assert!(sched.should_poll(t0 + NORMAL_POLL_INTERVAL));
+
+    let t1 = t0 + NORMAL_POLL_INTERVAL + Duration::from_millis(10);
+    sched.on_user_interaction(t1);
+    assert!(!sched.should_poll(t1 + Duration::from_millis(20)));
+    assert!(sched.should_poll(t1 + Duration::from_millis(45)));
+    assert!(!sched.should_poll(t1 + Duration::from_millis(100)));
+    assert!(sched.should_poll(t1 + Duration::from_millis(140)));
+    assert!(!sched.should_poll(t1 + Duration::from_millis(200)));
+    assert!(sched.should_poll(t1 + Duration::from_millis(260)));
+    assert!(!sched.should_poll(t1 + Duration::from_millis(400)));
+}
+
+#[test]
+fn topology_engine_classifies_windows_overlay_preview_and_four_states() {
+    let mut engine = TopologyEngine::new();
+    let bundle = "com.tencent.xinWeChat";
+    engine.set_tracked_apps(&[bundle.to_string()]);
+
+    let main_w = make_observed(1, bundle, 0, AxRect::new(100.0, 100.0, 900.0, 700.0));
+    let mut secondary_w = make_observed(2, bundle, 0, AxRect::new(200.0, 140.0, 500.0, 420.0));
+    secondary_w.title = "图片查看器".to_string();
+    let big_popover = make_observed(3, bundle, 3, AxRect::new(300.0, 300.0, 320.0, 260.0));
+    let hover_preview = make_observed(4, bundle, 3, AxRect::new(420.0, 340.0, 120.0, 120.0));
+    let ctx_menu = make_observed(5, bundle, 101, AxRect::new(260.0, 260.0, 120.0, 180.0));
+    let mut off_space_w = make_observed(6, bundle, 0, AxRect::new(0.0, 0.0, 700.0, 520.0));
+    off_space_w.is_off_space = true;
+
+    let out = engine.step(
+        &[
+            main_w.clone(),
+            secondary_w.clone(),
+            big_popover,
+            hover_preview,
+            ctx_menu,
+            off_space_w,
+        ],
+        true,
+    );
+    let snap = out.snapshot.expect("initial topology must publish");
+    let by_id: HashMap<u32, _> = snap.windows.iter().map(|w| (w.window_id, w)).collect();
+
+    assert_eq!(by_id[&1].kind, WindowKind::Main);
+    assert_eq!(by_id[&1].state, WindowTopologyState::Normal);
+    assert_eq!(by_id[&2].kind, WindowKind::Secondary);
+    assert_eq!(by_id[&3].kind, WindowKind::Popover);
+    assert!(!by_id[&3].is_overlay_preview);
+    assert_eq!(by_id[&4].kind, WindowKind::Popover);
+    assert!(
+        by_id[&4].is_overlay_preview,
+        "smaller sibling popover on same parent must be flagged as overlay preview"
+    );
+    assert_eq!(by_id[&5].kind, WindowKind::Menu);
+    assert!(!by_id[&5].is_overlay_preview);
+    assert_eq!(by_id[&6].state, WindowTopologyState::OffSpace);
+
+    // 测试最小化单例预览窗在内容区点击后自动触发 unminimize
+    let mut min_preview = secondary_w.clone();
+    min_preview.is_minimized = true;
+    let out_min1 = engine.step(&[main_w.clone(), min_preview.clone()], false);
+    assert!(out_min1.windows_to_unminimize.is_empty());
+    let snap_min = out_min1.snapshot.expect("minimized transition publishes");
+    assert_eq!(
+        snap_min
+            .windows
+            .iter()
+            .find(|w| w.window_id == 2)
+            .unwrap()
+            .state,
+        WindowTopologyState::Minimized
+    );
+
+    engine.record_content_area_click(bundle);
+    let out_min2 = engine.step(&[main_w.clone(), min_preview], false);
+    assert_eq!(out_min2.windows_to_unminimize, vec![2]);
+
+    // 测试本地停流压制与 Z-order 复现自动解除压制
+    engine.suppress_window(2, bundle, secondary_w.frame, &secondary_w.title, 65_536);
+    let mut main_front = main_w.clone();
+    main_front.z_rank = 1;
+    let mut sec_behind = secondary_w.clone();
+    sec_behind.z_rank = 5;
+    let out_sup = engine.step(&[main_front.clone(), sec_behind], false);
+    let snap_sup = out_sup.snapshot.expect("suppressed state publishes");
+    assert_eq!(
+        snap_sup
+            .windows
+            .iter()
+            .find(|w| w.window_id == 2)
+            .unwrap()
+            .state,
+        WindowTopologyState::Suppressed
+    );
+
+    // Z-order 提到主窗之前 -> 自动解除压制恢复 Normal
+    let mut sec_front = secondary_w;
+    sec_front.z_rank = 0;
+    let out_unsup = engine.step(&[main_front, sec_front], false);
+    let snap_unsup = out_unsup.snapshot.expect("unsuppress publishes");
+    assert_eq!(
+        snap_unsup
+            .windows
+            .iter()
+            .find(|w| w.window_id == 2)
+            .unwrap()
+            .state,
+        WindowTopologyState::Normal
+    );
+}
+
+#[test]
+fn live_icon_bfs_strips_translucent_dock_shelf_and_normalizes_128_png() {
+    let w = 160u32;
+    let h = 160u32;
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+
+    // 填充半透明玻璃托盘背景（unpremul RGB=(210, 215, 225), alpha=150 -> premul）
+    let shelf_a: u8 = 150;
+    let shelf_r = ((210u16 * u16::from(shelf_a)) / 255) as u8;
+    let shelf_g = ((215u16 * u16::from(shelf_a)) / 255) as u8;
+    let shelf_b = ((225u16 * u16::from(shelf_a)) / 255) as u8;
+    for px in buf.chunks_exact_mut(4) {
+        px[0] = shelf_r;
+        px[1] = shelf_g;
+        px[2] = shelf_b;
+        px[3] = shelf_a;
+    }
+
+    // 在中心绘制 96×96 不透明渐变图标（覆盖面积 > 10% 且亮度差 >= 8）
+    for y in 32..128 {
+        for x in 32..128 {
+            let idx = ((y * w + x) * 4) as usize;
+            buf[idx] = ((x - 32) * 2).min(255) as u8;
+            buf[idx + 1] = 180;
+            buf[idx + 2] = 60;
+            buf[idx + 3] = 255;
+        }
+    }
+
+    let rgba128 = strip_dock_backdrop_and_normalize_rgba(&buf, w, h, 128)
+        .expect("valid icon silhouette must strip and normalize");
+    assert_eq!(rgba128.len(), 128 * 128 * 4);
+
+    // 四个角必须是完全透明的（82% 居中留边 + 玻璃托盘已剥离）
+    for (cx, cy) in [(0usize, 0usize), (127, 0), (0, 127), (127, 127)] {
+        assert_eq!(
+            rgba128[(cy * 128 + cx) * 4 + 3],
+            0,
+            "corner ({cx},{cy}) must be transparent"
+        );
+    }
+    // 画布正中心必须保留不透明图标主体
+    assert_eq!(rgba128[(64 * 128 + 64) * 4 + 3], 255);
+
+    // 校验 PNG 编码与解码闭环
+    let png_bytes =
+        strip_dock_backdrop_to_png(&buf, w, h, 128).expect("normalized icon must encode PNG");
+    let decoder = png::Decoder::new(Cursor::new(&png_bytes));
+    let reader = decoder.read_info().expect("must be valid PNG");
+    assert_eq!(reader.info().width, 128);
+    assert_eq!(reader.info().height, 128);
+
+    // 纯空白/单色托盘必须被合理性检查拦截返回 None
+    let blank = vec![0u8; (64 * 64 * 4) as usize];
+    assert!(strip_dock_backdrop_and_normalize_rgba(&blank, 64, 64, 128).is_none());
+}
+
+#[test]
+fn dock_tile_geometry_and_four_tier_matching() {
+    let disp = AxRect::new(0.0, 0.0, 1440.0, 900.0);
+    // 底部 Dock
+    let bottom_sq =
+        compute_visible_icon_square(AxRect::new(400.0, 830.0, 60.0, 68.0), disp).unwrap();
+    assert_eq!(bottom_sq, AxRect::new(400.0, 830.0, 60.0, 60.0));
+    // 自动隐藏到屏幕外的 Dock 拒绝截取
+    assert!(compute_visible_icon_square(AxRect::new(400.0, 895.0, 60.0, 68.0), disp).is_none());
+
+    let tiles = vec![
+        DockTileInfo {
+            title: "微信".to_string(),
+            bundle_path: Some("/Applications/WeChat.app".to_string()),
+            frame: AxRect::new(200.0, 830.0, 60.0, 68.0),
+        },
+        DockTileInfo {
+            title: "京东购物".to_string(),
+            bundle_path: Some("/Applications/WeChat.app/Contents/WeChatAppEx.app".to_string()),
+            frame: AxRect::new(270.0, 830.0, 60.0, 68.0),
+        },
+    ];
+    let hit = match_dock_tile(
+        &tiles,
+        "京东购物",
+        "WeChatAppEx",
+        "WeChatAppEx",
+        Some("/Applications/WeChat.app/Contents/WeChatAppEx.app"),
+        "微信",
+        Some("/Applications/WeChat.app"),
+    )
+    .expect("should match helper tile");
+    assert_eq!(hit.title, "京东购物");
+}
+
+#[test]
+fn notif_badge_timestamp_regex_edge_dedup_and_dnd_fallback() {
+    for ts in [
+        "now",
+        "现在",
+        "刚刚",
+        "昨天",
+        "yesterday",
+        "1分钟前",
+        "12 分钟前",
+        "2小时前",
+        "3天前",
+        "5m ago",
+        "2h",
+        "10:38",
+        "上午10:38",
+        "下午 3:05",
+        "10:38 AM",
+    ] {
+        assert!(is_timestamp_text(ts), "expected timestamp: {ts}");
+    }
+    for msg in ["下午茶点什么", "验证码 1234", "项目进度更新"] {
+        assert!(!is_timestamp_text(msg), "should not be timestamp: {msg}");
+    }
+
+    assert_eq!(parse_badge_count("99+"), Some(99));
+    assert!(badge_increased("", "1"));
+    assert!(badge_increased("2", "5"));
+    assert!(!badge_increased("5", "5"));
+    assert!(!badge_increased("5", ""));
+
+    let (title, sub, body) = parse_banner_fields(
+        "微信",
+        &[
+            "微信".to_string(),
+            "张三".to_string(),
+            "刚刚".to_string(),
+            "晚上一起吃饭吗".to_string(),
+        ],
+        "",
+    );
+    assert_eq!(title, "张三");
+    assert_eq!(sub, "");
+    assert_eq!(body, "晚上一起吃饭吗");
+
+    let mut sm = NotifBadgeStateMachine::new();
+    sm.set_watched_apps(HashMap::from([(
+        "com.tencent.xinWeChat".to_string(),
+        vec!["微信".to_string(), "WeChat".to_string()],
+    )]));
+
+    let t0 = Instant::now();
+    let stale_banner = RawBannerWindow {
+        subrole: "AXNotificationCenterBanner".to_string(),
+        height: 84.0,
+        description: "微信".to_string(),
+        texts: vec![
+            "张三".to_string(),
+            "旧消息".to_string(),
+            "1分钟前".to_string(),
+        ],
+    };
+    let sidebar = RawBannerWindow {
+        subrole: "AXNotificationCenter".to_string(),
+        height: 900.0,
+        description: "微信".to_string(),
+        texts: vec!["侧边栏".to_string()],
+    };
+
+    // 首扫建基线：不转发陈旧横幅，并过滤侧边栏
+    assert!(sm
+        .process_banners(&[stale_banner, sidebar], t0, 1000)
+        .is_empty());
+
+    // 新横幅到达 -> 立即触发一次
+    let live_banner = RawBannerWindow {
+        subrole: "AXNotificationCenterBanner".to_string(),
+        height: 88.0,
+        description: "微信".to_string(),
+        texts: vec![
+            "李四".to_string(),
+            "新消息来了".to_string(),
+            "现在".to_string(),
+        ],
+    };
+    let first = sm.process_banners(
+        std::slice::from_ref(&live_banner),
+        t0 + Duration::from_secs(2),
+        3000,
+    );
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].title, "李四");
+    assert_eq!(first[0].body, "新消息来了");
+
+    // 同一横幅时间戳跳动为 "1分钟前" 且仍在屏 -> 续期去重不重发
+    let mut ticking = live_banner.clone();
+    ticking.texts[2] = "1分钟前".to_string();
+    assert!(sm
+        .process_banners(&[ticking], t0 + Duration::from_secs(40), 41_000)
+        .is_empty());
+
+    // 离屏 10s 内再现 -> 仍在 30s 窗口内不重发
+    assert!(sm
+        .process_banners(&[], t0 + Duration::from_secs(42), 43_000)
+        .is_empty());
+    assert!(sm
+        .process_banners(
+            std::slice::from_ref(&live_banner),
+            t0 + Duration::from_secs(50),
+            51_000
+        )
+        .is_empty());
+
+    // 离屏满 30s 后过期 -> 同文案再次弹出可正常触发
+    assert!(sm
+        .process_banners(&[], t0 + Duration::from_secs(52), 53_000)
+        .is_empty());
+    let after_expiry = sm.process_banners(
+        &[live_banner],
+        t0 + Duration::from_secs(52) + BANNER_FINGERPRINT_EXPIRY,
+        90_000,
+    );
+    assert_eq!(after_expiry.len(), 1);
+
+    // DND 角标增长兜底：首次建立基线不发兜底通知，后续增长且距上次横幅 > 2.5s 触发兜底通知
+    let t_badge = t0 + Duration::from_secs(100);
+    let (b1, n1) = sm.process_dock_badges(
+        &HashMap::from([("com.tencent.xinWeChat".to_string(), "1".to_string())]),
+        t_badge,
+        101_000,
+    );
+    assert_eq!(b1.len(), 1);
+    assert_eq!(b1[0].count, Some(1));
+    assert!(n1.is_empty());
+
+    let (b2, n2) = sm.process_dock_badges(
+        &HashMap::from([("com.tencent.xinWeChat".to_string(), "3".to_string())]),
+        t_badge + Duration::from_secs(5),
+        106_000,
+    );
+    assert_eq!(b2.len(), 1);
+    assert_eq!(b2[0].count, Some(3));
+    assert_eq!(n2.len(), 1);
+}
+
+#[test]
+fn register_all_exposes_window_platform_hooks_and_wave2b_slots() {
+    register_all();
+    let hooks = window_platform_hooks().expect("register_all must register WindowPlatformHooks");
+    assert_eq!(hooks.max_window_streams(), 8);
+    assert!(hooks.supports_unicode_text_input());
+    assert!(hooks.supports_app_audio());
+    assert!(hooks.supports_window_notifications());
+    assert!(hooks.supports_window_file_drop());
+
+    let direct = MacosWindowPlatformHooks::new();
+    assert!(direct.create_topology_monitor().is_some());
+    #[cfg(target_os = "macos")]
+    {
+        // P0-4：独立拖出监听器工厂固定返回 None，拖出检测唯一收口至输入路由器防重复传输与隐私外泄。
+        assert!(direct.create_drag_out_monitor().is_none());
+        let router = direct.create_window_input_router();
+        if rc_platform_macos::window_mode::ax_lookup::ax_is_process_trusted() {
+            assert!(router.is_some());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(direct.create_window_input_router().is_none());
+        assert!(direct.create_drag_out_monitor().is_none());
+    }
+}

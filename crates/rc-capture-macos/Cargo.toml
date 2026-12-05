@@ -12,6 +12,7 @@ default = []
 bench-metrics = []
 
 [dependencies]
+rc-pipeline = { workspace = true }
 rc-types = { workspace = true }
 
 # 平台依赖全部 gate 在 macOS 上：crate 主体在非 macOS 目标上编译为空壳，

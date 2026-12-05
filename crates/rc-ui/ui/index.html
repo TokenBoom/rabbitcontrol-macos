@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="assets/css/components/local-controlled.css" />
   <link rel="stylesheet" href="assets/css/pages/overlay.css" />
   <link rel="stylesheet" href="assets/css/pages/main.css" />
+  <link rel="stylesheet" href="assets/css/app-window-picker.css" />
 </head>
 <body>
   <!-- ────────────────────────────────────────────────────────────────
@@ -376,8 +377,14 @@
               </div>
             </div>
 
-            <!-- 底部工具条：紧贴预览卡、高 56、五组等宽均分 -->
+            <!-- 底部工具条：紧贴预览卡、高 56、六组等宽均分 -->
             <div class="p1__toolbar" role="toolbar" aria-label="设备工具">
+              <div class="p1__toolcell">
+                <button type="button" class="p1__tool" data-tool="app-windows" id="btnP1AppWindows">
+                  <svg class="ic ic--20" aria-hidden="true" focusable="false"><use href="#i-app-window"></use></svg>
+                  <span class="p1__tool-label">应用窗口</span>
+                </button>
+              </div>
               <div class="p1__toolcell">
                 <button type="button" class="p1__tool" data-tool="transfer">
                   <svg class="ic ic--20" aria-hidden="true" focusable="false"><use href="#i-folder-symlink"></use></svg>
@@ -408,6 +415,9 @@
                 </button>
               </div>
             </div>
+
+            <!-- 单应用无缝窗口选择器（纯 DOM 渲染，按需展开） -->
+            <section class="app-picker" id="p1AppPicker" aria-label="远端应用窗口选择器" hidden></section>
           </div>
         </section>
 
@@ -696,6 +706,7 @@
   <script src="assets/js/app-remote-update.js"></script>
   <script src="assets/js/app-permissions.js"></script>
   <script src="assets/js/app-gate.js"></script>
+  <script src="assets/js/app-window-picker.js"></script>
   <script src="assets/js/app.js"></script>
 </body>
 </html>

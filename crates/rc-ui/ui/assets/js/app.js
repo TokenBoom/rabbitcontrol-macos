@@ -24,12 +24,20 @@
 
     if (typeof Bridge.onGateStatus === "function") {
       Bridge.onGateStatus(function (snap) {
+        if (!snap || snap.gate !== "authenticated") {
+          if (typeof ns.resetAppWindowPicker === "function") {
+            ns.resetAppWindowPicker(ctx);
+          }
+        }
         ns.applyGateStatus(ctx, snap);
       });
     }
 
     if (Overlay && typeof Overlay.applyClientLockStatus === "function") {
       var syncLockControlledBanner = function (st) {
+        if (st && st.locked && typeof ns.resetAppWindowPicker === "function") {
+          ns.resetAppWindowPicker(ctx);
+        }
         if (!window.RCLocalControlled) return;
         if (st && st.locked) window.RCLocalControlled.clear();
         else if (state.gateStatus && state.gateStatus.gate === "authenticated") {
@@ -88,6 +96,9 @@
     if (typeof Bridge.onActiveSessionState === "function") {
       Bridge.onActiveSessionState(function (raw) {
         ns.applyActiveSessionState(ctx, raw);
+        if (typeof ns.handleAppWindowSessionState === "function") {
+          ns.handleAppWindowSessionState(ctx, raw);
+        }
       });
     }
     if (typeof Bridge.onUpdateRestartRequired === "function") {
@@ -195,6 +206,9 @@
     }
     if (typeof Bridge.onAuthKicked === "function") {
       Bridge.onAuthKicked(function (payload) {
+        if (typeof ns.resetAppWindowPicker === "function") {
+          ns.resetAppWindowPicker(ctx);
+        }
         var kickedUi = (payload && (payload.uiError || payload.ui_error)) || null;
         var reason = (payload && payload.reason) || "请重新登录";
         if (window.RCErrorDisplay && kickedUi) {
@@ -243,6 +257,9 @@
           displayName: name || undefined
         });
       });
+    }
+    if (typeof ns.wireAppWindowPicker === "function") {
+      ns.wireAppWindowPicker(ctx);
     }
   }
 

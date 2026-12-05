@@ -242,7 +242,7 @@ pub(super) fn with_sample_attachment_dict<T>(
 }
 
 /// 从样本附件字典读取帧状态（`SCStreamFrameInfoStatus`）。
-fn frame_status_from_dict(dict: &CFDictionary) -> Option<SCFrameStatus> {
+pub(super) fn frame_status_from_dict(dict: &CFDictionary) -> Option<SCFrameStatus> {
     // SAFETY: SCStreamFrameInfoStatus 是 ScreenCaptureKit 导出的 &'static NSString，
     // NSString 与 CFString toll-free bridged，指针可直接作为 CFDictionary 的键。
     let key: *const c_void = unsafe { std::ptr::addr_of!(*SCStreamFrameInfoStatus) }.cast();
@@ -277,7 +277,7 @@ fn cmtime_to_us(t: CMTime) -> Option<u64> {
 }
 
 /// PTS 换算成微秒。无效时间（flags 无 Valid 或 timescale 为 0）返回 None。
-fn pts_us(sb: &CMSampleBuffer) -> Option<u64> {
+pub(super) fn pts_us(sb: &CMSampleBuffer) -> Option<u64> {
     // SAFETY: 纯 getter，无副作用。
     cmtime_to_us(unsafe { sb.presentation_time_stamp() })
 }
@@ -311,7 +311,7 @@ pub(crate) fn minimum_frame_interval_us(fps: u32) -> i64 {
 }
 
 /// 取出 sample buffer 里的像素缓冲（retain +1，交给 [`PixelBufferHandle`]）。
-fn image_buffer(sb: &CMSampleBuffer) -> Option<PixelBufferHandle> {
+pub(super) fn image_buffer(sb: &CMSampleBuffer) -> Option<PixelBufferHandle> {
     // SAFETY: 纯 getter；返回的 CVImageBuffer 已被绑定层 retain。
     let buffer = unsafe { sb.image_buffer() }?;
     Some(PixelBufferHandle(buffer))

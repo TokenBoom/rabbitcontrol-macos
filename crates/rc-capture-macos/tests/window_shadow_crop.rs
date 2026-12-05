@@ -1,0 +1,355 @@
+//! 单应用窗口采集纯算法外部集成测试：幽灵壳检测、透明阴影裁剪、毛玻璃热切、
+//! 偶对齐与最小 `128×128` 弹窗缩放、Resize 阈值、代际过滤、QoS/queueDepth 与定时状态机。
+
+use std::time::Duration;
+
+use rc_capture_macos::window_sck::shadow_crop::{
+    analyze_bgra_shadow_margin, classify_window_capture_kind, compute_window_encode_resolution,
+    crop_and_scale_bgra_into, ensure_minimum_encode_dimensions, has_visible_bgra_pixels,
+    resolve_effective_window_layer, select_window_dispatch_qos, should_accept_window_frame,
+    should_trigger_window_resize, AlphaTrimDecision, IdleRefineState, PixelCropRect,
+    ScreenshotFallbackState, WindowCaptureKind, WindowDispatchQos, NORMAL_WINDOW_QUEUE_DEPTH,
+    POPOVER_MIN_ENCODE_DIM, POPOVER_WINDOW_QUEUE_DEPTH,
+};
+use rc_types::Resolution;
+
+fn make_bgra_canvas(width: usize, height: usize, stride: usize, fill: [u8; 4]) -> Vec<u8> {
+    assert!(stride >= width * 4);
+    let mut buf = vec![0u8; stride * height];
+    for y in 0..height {
+        for x in 0..width {
+            let off = y * stride + x * 4;
+            buf[off..off + 4].copy_from_slice(&fill);
+        }
+    }
+    buf
+}
+
+#[test]
+fn window_capture_kind_and_qos_isolation_match_red_team_mp1_2() {
+    let normal = classify_window_capture_kind(false, 0);
+    assert_eq!(normal, WindowCaptureKind::Normal);
+    assert!(!normal.is_floating_popover());
+    assert!(!normal.uses_bgra_alpha_probe());
+    assert!(normal.initial_should_be_opaque());
+    assert_eq!(normal.queue_depth(), NORMAL_WINDOW_QUEUE_DEPTH);
+    assert_eq!(normal.queue_depth(), 4);
+
+    // 0 < layer < 100：自定义弹窗走 32BGRA + shouldBeOpaque=false + queueDepth=3
+    let custom_popover = classify_window_capture_kind(true, 3);
+    assert_eq!(custom_popover, WindowCaptureKind::CustomPopover);
+    assert!(custom_popover.is_floating_popover());
+    assert!(custom_popover.uses_bgra_alpha_probe());
+    assert!(!custom_popover.initial_should_be_opaque());
+    assert_eq!(custom_popover.queue_depth(), POPOVER_WINDOW_QUEUE_DEPTH);
+    assert_eq!(custom_popover.queue_depth(), 3);
+
+    // layer >= 100（如 NSMenu layer=101）：直接 shouldBeOpaque=true + '420v' 零拷贝 + queueDepth=3
+    let native_menu = classify_window_capture_kind(true, 101);
+    assert_eq!(native_menu, WindowCaptureKind::NativeMenu);
+    assert!(native_menu.is_floating_popover());
+    assert!(!native_menu.uses_bgra_alpha_probe());
+    assert!(native_menu.initial_should_be_opaque());
+    assert_eq!(native_menu.queue_depth(), 3);
+
+    // 非焦点窗与所有弹窗均降档 UserInitiated，仅焦点普通窗允许 UserInteractive
+    assert_eq!(
+        select_window_dispatch_qos(false, false),
+        WindowDispatchQos::UserInitiated
+    );
+    assert_eq!(
+        select_window_dispatch_qos(true, true),
+        WindowDispatchQos::UserInitiated
+    );
+    assert_eq!(
+        select_window_dispatch_qos(true, false),
+        WindowDispatchQos::UserInitiated
+    );
+    assert_eq!(
+        select_window_dispatch_qos(false, true),
+        WindowDispatchQos::UserInteractive
+    );
+}
+
+#[test]
+fn ghost_shell_detection_filters_transparent_and_accepts_visible_pixels() {
+    let w = 160;
+    let h = 120;
+    let stride = w * 4 + 16; // 故意带行对齐 padding
+
+    // 全部 alpha = 0（或 alpha = 15 < 16）判定为幽灵壳
+    let zero_alpha = make_bgra_canvas(w, h, stride, [10, 20, 30, 0]);
+    assert!(!has_visible_bgra_pixels(&zero_alpha, w, h, stride));
+
+    let faint_alpha = make_bgra_canvas(w, h, stride, [255, 255, 255, 15]);
+    assert!(!has_visible_bgra_pixels(&faint_alpha, w, h, stride));
+
+    // 在网格采样点放入 alpha = 16 即视为可见
+    let mut visible = faint_alpha;
+    let sample_x = (w / 16) / 2;
+    let sample_y = (h / 12) / 2;
+    visible[sample_y * stride + sample_x * 4 + 3] = 16;
+    assert!(has_visible_bgra_pixels(&visible, w, h, stride));
+
+    // 畸形输入防御：不 panic 返回 false
+    assert!(!has_visible_bgra_pixels(&[], 0, 0, 0));
+    assert!(!has_visible_bgra_pixels(&[255; 16], 10, 10, 40));
+}
+
+#[test]
+fn shadow_margin_trim_computes_exact_pixel_crop_and_logical_content_inset() {
+    // 模拟 2x Retina 下逻辑 200x150（物理 400x300）弹窗，四周带透明柔和阴影（alpha=30）
+    let w = 400usize;
+    let h = 300usize;
+    let stride = w * 4 + 32;
+    let mut buf = make_bgra_canvas(w, h, stride, [0, 0, 0, 30]);
+
+    // 内部真实内容区域：left=20, right=20, top=16, bottom=24 → 360x260（均为偶数）
+    for y in 16..(h - 24) {
+        for x in 20..(w - 20) {
+            let off = y * stride + x * 4;
+            buf[off..off + 4].copy_from_slice(&[240, 240, 240, 255]);
+        }
+    }
+
+    let decision = analyze_bgra_shadow_margin(&buf, w, h, stride, 200.0, 150.0, 2.0);
+    match decision {
+        AlphaTrimDecision::Crop {
+            pixel_crop,
+            content_inset,
+        } => {
+            assert_eq!(
+                pixel_crop,
+                PixelCropRect {
+                    x: 20,
+                    y: 16,
+                    width: 360,
+                    height: 260,
+                }
+            );
+            assert!((content_inset.x - 10.0).abs() < 1e-3);
+            assert!((content_inset.y - 8.0).abs() < 1e-3);
+            assert!((content_inset.width - 180.0).abs() < 1e-3);
+            assert!((content_inset.height - 130.0).abs() < 1e-3);
+        }
+        other => panic!("期望检测到阴影裁剪，实际 {other:?}"),
+    }
+
+    // 1x 外接屏同像素（logical == 400x300）时 content_inset 按 1x 比例输出
+    let decision_1x = analyze_bgra_shadow_margin(&buf, w, h, stride, 400.0, 300.0, 1.0);
+    match decision_1x {
+        AlphaTrimDecision::Crop { content_inset, .. } => {
+            assert!((content_inset.x - 20.0).abs() < 1e-3);
+            assert!((content_inset.y - 16.0).abs() < 1e-3);
+            assert!((content_inset.width - 360.0).abs() < 1e-3);
+            assert!((content_inset.height - 260.0).abs() < 1e-3);
+        }
+        other => panic!("期望 1x 裁剪决策，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn vibrancy_translucent_popover_switches_to_opaque_when_margin_under_4px() {
+    let w = 240usize;
+    let h = 180usize;
+    let stride = w * 4;
+    // 无透明外框（边缘即 alpha = 210 >= 64），且中心毛玻璃半透明（alpha = 210 < 245）
+    let vibrancy = make_bgra_canvas(w, h, stride, [200, 200, 200, 210]);
+    assert_eq!(
+        analyze_bgra_shadow_margin(&vibrancy, w, h, stride, 120.0, 90.0, 2.0),
+        AlphaTrimDecision::SwitchToOpaque
+    );
+
+    // 无透明外框且中心完全不透明（alpha = 255 >= 245）→ NoTrim
+    let solid = make_bgra_canvas(w, h, stride, [200, 200, 200, 255]);
+    assert_eq!(
+        analyze_bgra_shadow_margin(&solid, w, h, stride, 120.0, 90.0, 2.0),
+        AlphaTrimDecision::NoTrim
+    );
+}
+
+#[test]
+fn minimum_encode_dimensions_enforces_even_and_popover_128_upscale() {
+    // 奇数正常窗向下偶对齐
+    let normal = ensure_minimum_encode_dimensions(843, 611, false);
+    assert_eq!(normal, Resolution::new(842, 610));
+    assert!(normal.is_even());
+
+    // 极小正常窗不强制 128，但至少 2x2 偶数
+    assert_eq!(
+        ensure_minimum_encode_dimensions(1, 1, false),
+        Resolution::new(2, 2)
+    );
+
+    // 小弹窗（60x30）等比放大至短边 >= 128 且保持 2:1 宽高比与偶数
+    let small_pop = ensure_minimum_encode_dimensions(60, 30, true);
+    assert!(small_pop.is_even());
+    assert!(small_pop.width >= POPOVER_MIN_ENCODE_DIM);
+    assert!(small_pop.height >= POPOVER_MIN_ENCODE_DIM);
+    assert_eq!(small_pop, Resolution::new(256, 128));
+
+    // 单边偏小的弹窗（300x50）等比放大并保持偶数
+    let wide_pop = ensure_minimum_encode_dimensions(300, 50, true);
+    assert!(wide_pop.is_even());
+    assert!(wide_pop.height >= 128);
+    assert!(wide_pop.width >= 768);
+
+    // `compute_window_encode_resolution` 验证 1x / 2x 与 max_long_edge 夹紧
+    let retina_capped = compute_window_encode_resolution(1800.0, 1200.0, 2.0, 2560, false);
+    assert!(retina_capped.is_even());
+    assert!(retina_capped.width <= 2560 && retina_capped.height <= 2560);
+    assert_eq!(retina_capped, Resolution::new(2560, 1706));
+
+    let ext_1x = compute_window_encode_resolution(1201.0, 801.0, 1.0, 2560, false);
+    assert_eq!(ext_1x, Resolution::new(1200, 800));
+}
+
+#[test]
+fn resize_threshold_and_generation_filter_reject_stale_or_mismatched_frames() {
+    assert!(!should_trigger_window_resize(
+        (800.0, 600.0),
+        (802.0, 601.5),
+        false
+    ));
+    assert!(should_trigger_window_resize(
+        (800.0, 600.0),
+        (802.5, 600.0),
+        false
+    ));
+    assert!(!should_trigger_window_resize(
+        (800.0, 600.0),
+        (30.0, 30.0),
+        false
+    ));
+    assert!(should_trigger_window_resize(
+        (100.0, 40.0),
+        (44.0, 24.0),
+        true
+    ));
+
+    let expected = Resolution::new(1024, 768);
+    assert!(should_accept_window_frame(5, 5, 1024, 768, expected));
+    // 旧代际残帧必须丢弃
+    assert!(!should_accept_window_frame(4, 5, 1024, 768, expected));
+    // 同代际但尺寸失配的残帧必须丢弃
+    assert!(!should_accept_window_frame(5, 5, 800, 600, expected));
+}
+
+#[test]
+fn crop_and_scale_bgra_copies_exact_and_upscales_small_popovers() {
+    // 1) 1:1 裁剪拷贝验证
+    let src_w = 10usize;
+    let src_h = 8usize;
+    let src_bpr = src_w * 4 + 8;
+    let mut src = vec![0u8; src_bpr * src_h];
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let off = y * src_bpr + x * 4;
+            src[off] = x as u8;
+            src[off + 1] = y as u8;
+            src[off + 2] = 0xAA;
+            src[off + 3] = 0xFF;
+        }
+    }
+    let crop = PixelCropRect {
+        x: 2,
+        y: 1,
+        width: 4,
+        height: 4,
+    };
+    let mut dst = vec![0u8; 4 * 4 * 4];
+    assert!(crop_and_scale_bgra_into(
+        &src, src_w, src_h, src_bpr, crop, &mut dst, 4, 4, 16
+    ));
+    assert_eq!(&dst[0..4], &[2, 1, 0xAA, 0xFF]);
+    assert_eq!(
+        &dst[(3 * 4 + 3) * 4..(3 * 4 + 3) * 4 + 4],
+        &[5, 4, 0xAA, 0xFF]
+    );
+
+    // 2) 2x 放大（模拟极小裁剪区放大至 >= 128）
+    let mut dst_up = vec![0u8; 8 * 8 * 4];
+    assert!(crop_and_scale_bgra_into(
+        &src,
+        src_w,
+        src_h,
+        src_bpr,
+        crop,
+        &mut dst_up,
+        8,
+        8,
+        32
+    ));
+    assert_eq!(&dst_up[0..4], &[2, 1, 0xAA, 0xFF]);
+    assert_eq!(
+        &dst_up[(7 * 8 + 7) * 4..(7 * 8 + 7) * 4 + 4],
+        &[5, 4, 0xAA, 0xFF]
+    );
+}
+
+#[test]
+fn screenshot_fallback_and_idle_refine_state_machines_are_deterministic() {
+    // 140ms / 450ms 首帧截图兜底
+    let mut shot = ScreenshotFallbackState::new();
+    assert!(!shot.poll_due(Duration::from_millis(139)));
+    assert_eq!(
+        shot.time_until_next(Duration::from_millis(100)),
+        Some(Duration::from_millis(40))
+    );
+    assert!(shot.poll_due(Duration::from_millis(140)));
+    assert!(!shot.poll_due(Duration::from_millis(449)));
+    assert!(shot.poll_due(Duration::from_millis(450)));
+    assert!(!shot.poll_due(Duration::from_millis(1000)));
+    assert_eq!(shot.time_until_next(Duration::from_millis(1000)), None);
+
+    // 首帧提前到达后立即取消后续截图兜底
+    let mut shot2 = ScreenshotFallbackState::new();
+    shot2.mark_frame_delivered();
+    assert!(!shot2.poll_due(Duration::from_millis(500)));
+    assert_eq!(shot2.time_until_next(Duration::from_millis(0)), None);
+
+    // 非弹窗停动 180ms 单次锐化；弹窗禁用
+    let mut refine = IdleRefineState::new(false);
+    refine.on_real_frame(100);
+    assert!(!refine.poll_due(279));
+    assert_eq!(refine.time_until_due(250), Some(Duration::from_millis(30)));
+    assert!(refine.poll_due(280));
+    // 单次消费后绝不重复触发
+    assert!(!refine.poll_due(500));
+
+    let mut popover_refine = IdleRefineState::new(true);
+    popover_refine.on_real_frame(100);
+    assert!(!popover_refine.poll_due(1000));
+}
+
+#[test]
+fn effective_window_layer_prefers_sc_layer_and_ignores_negative_z_order() {
+    // P0-3 回归：拓扑层传入负 z_order（如 -2）绝不得覆盖真实 SCWindow::windowLayer()（如 3），
+    // 确保自定义浮动弹窗正确进入 CustomPopover（32BGRA 幽灵壳过滤 + 透明阴影裁剪）。
+    let wechat_popover = resolve_effective_window_layer(3, -2);
+    assert_eq!(wechat_popover, 3);
+    assert_eq!(
+        classify_window_capture_kind(true, wechat_popover),
+        WindowCaptureKind::CustomPopover
+    );
+    assert!(classify_window_capture_kind(true, wechat_popover).uses_bgra_alpha_probe());
+
+    // 原生 NSMenu (layer = 101) 即使 cfg 为负值仍保持 NativeMenu
+    let native_menu = resolve_effective_window_layer(101, -1);
+    assert_eq!(native_menu, 101);
+    assert_eq!(
+        classify_window_capture_kind(true, native_menu),
+        WindowCaptureKind::NativeMenu
+    );
+
+    // sc_layer == 0 且 cfg 为负值时归一化为 0（普通窗口），不误用负数
+    assert_eq!(resolve_effective_window_layer(0, -5), 0);
+    assert_eq!(
+        classify_window_capture_kind(false, resolve_effective_window_layer(0, -5)),
+        WindowCaptureKind::Normal
+    );
+
+    // 仅当 sc_layer <= 0 且 cfg > 0 时回退 cfg
+    assert_eq!(resolve_effective_window_layer(0, 8), 8);
+    assert_eq!(resolve_effective_window_layer(-1, 8), 8);
+}

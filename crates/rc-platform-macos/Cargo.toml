@@ -7,6 +7,8 @@ license.workspace = true
 description = "RabbitControl macOS 平台能力总成：向核心层注入采集/编解码/渲染/音频/剪贴板与客户端硬件钩子。"
 
 [dependencies]
+base64 = "0.22"
+png = "0.18"
 rc-audio = { workspace = true }
 rc-capture = { workspace = true }
 rc-client-core = { workspace = true }
@@ -17,12 +19,20 @@ rc-pipeline = { workspace = true }
 rc-render = { workspace = true }
 rc-session = { workspace = true }
 rc-types = { workspace = true }
+regex = "1"
 serde_json = "1"
+sha2 = "0.10"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 rc-audio-macos = { path = "../rc-audio-macos" }
 rc-clipboard-macos = { path = "../rc-clipboard-macos" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 libc = "0.2"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", features = ["CFArray", "CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
 rc-capture-macos = { path = "../rc-capture-macos" }
 rc-decode-vt = { workspace = true }
 rc-encode-vt = { path = "../rc-encode-vt" }

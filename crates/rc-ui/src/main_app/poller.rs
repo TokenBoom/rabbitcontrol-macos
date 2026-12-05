@@ -30,6 +30,9 @@ const POLLER_INTERVAL: Duration = Duration::from_millis(20);
 /// 跳过纯控制元数据与低频诊断帧（如 `DisplayConfig`、`NetworkDiagnostics`），
 /// 防止其覆盖 `Connecting` / `Negotiated` / `Hud` 导致晚挂载 S1 窗口误判连接态。
 pub(crate) fn is_cacheable_session_snapshot(upd: &SessionUpdate) -> bool {
+    if crate::window_mode::is_window_mode_update(upd) {
+        return false;
+    }
     !matches!(
         upd,
         SessionUpdate::DisplayConfig { .. }
@@ -449,7 +452,8 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                         && !active.disconnecting
                                         && !st.is_quitting()
                                         && st.gate_state() == AppGateState::Authenticated
-                                        && commands::has_any_session_or_tool_window(&app);
+                                        && (commands::has_any_session_or_tool_window(&app)
+                                            || st.dock_proxies.has_active_proxies());
                                     if should_auto_reconnect {
                                         let cur_epoch = st
                                             .session_open_epoch
@@ -561,6 +565,9 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                     if should_emit {
                         let client_supports_av1 = local_client_supports_hardware_av1_decode();
                         for upd in updates {
+                            let _ = crate::window_mode::handle_window_session_update(
+                                &app, &st, sid, &upd,
+                            );
                             if let Some(payload) =
                                 serialize_session_update_for_ui(&upd, client_supports_av1)
                             {
@@ -568,6 +575,9 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                             } else {
                                 let _ = app.emit("session://update", &upd);
                             }
+                        }
+                        if polled_saw_ended && auto_reconnect_req.is_none() {
+                            crate::window_mode::on_session_ended_terminal(&app, &st);
                         }
                         for ev in file_events {
                             let _ = app.emit("file://event", &ev);

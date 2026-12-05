@@ -738,6 +738,82 @@
     },
     restartAppForUpdate: function () {
       return invoke("restart_app_for_update");
+    },
+    windowModeGetState: function () {
+      return invoke("window_mode_get_state");
+    },
+    windowModeListApps: function () {
+      return invoke("window_mode_list_apps");
+    },
+    windowModeGetAppIcons: function (appIds) {
+      return invoke("window_mode_get_app_icons", {
+        appIds: Array.isArray(appIds) ? appIds.map(String) : []
+      });
+    },
+    windowModeOpenApp: function (appId, displayScheme) {
+      return invoke("window_mode_open_app", {
+        appId: String(appId || ""),
+        displayScheme: displayScheme ? String(displayScheme) : null
+      });
+    },
+    windowModeCloseApp: function (appId, quitApp) {
+      return invoke("window_mode_close_app", {
+        appId: String(appId || ""),
+        quitApp: typeof quitApp === "boolean" ? quitApp : false
+      });
+    },
+    windowModeFocusApp: function (appId, windowId) {
+      return invoke("window_mode_focus_app", {
+        appId: String(appId || ""),
+        windowId: typeof windowId === "number" ? windowId : null
+      });
+    },
+    windowModeSetAudio: function (enabled, muteHost, mode) {
+      return invoke("window_mode_set_audio", {
+        enabled: Boolean(enabled),
+        muteHost: Boolean(muteHost),
+        mode: mode ? String(mode) : null
+      });
+    },
+    windowModeSetDisplayScheme: function (scheme, rescueToMain) {
+      return invoke("window_mode_set_display_scheme", {
+        scheme: String(scheme || "physical_screen"),
+        rescueToMain: Boolean(rescueToMain)
+      });
+    },
+    windowModeRescueWindows: function () {
+      return invoke("window_mode_rescue_windows");
+    },
+    windowModeCloseAll: function () {
+      return invoke("window_mode_close_all");
+    },
+    onWindowModeState: function (cb) {
+      return listen("window-mode://state", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeAppIcons: function (cb) {
+      return listen("window-mode://app-icons", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeOpenResult: function (cb) {
+      return listen("window-mode://open-result", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeError: function (cb) {
+      return listen("window-mode://error", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
     }
   };
 })(window);

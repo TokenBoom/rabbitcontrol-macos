@@ -217,6 +217,11 @@ impl CompressionSession {
         self.tracker.has_orphaned()
     }
 
+    /// 弹出本会话全部尚未收割的在途 token（资源守卫保留至旧会话 `Invalidate` 完毕）。
+    pub(crate) fn drain_remaining_tokens(&mut self) -> Vec<u64> {
+        self.tracker.drain_remaining_tokens()
+    }
+
     /// 本会话累计帧数是否已逼近 `3 × ExpectedFrameRate` 高时钟窗口上限，应在空闲边界重建会话刷新窗口。
     pub(crate) fn needs_boost_refresh(&self) -> bool {
         self.boost_refresh_frame_limit

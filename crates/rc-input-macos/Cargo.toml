@@ -31,6 +31,7 @@ core-foundation = "0.10"
 core-foundation-sys = "0.8"
 # core-graphics 0.24 依赖的 ForeignType trait，用于安全获取 CGEventSourceRef 裸指针设置 0.0 抑制间隔。
 foreign-types = "0.5"
+libc = "0.2"
 
 # 真机回环测试（capture_inject_loopback_real_machine）需要 rc-net 的
 # Transport trait 做回环 mock。

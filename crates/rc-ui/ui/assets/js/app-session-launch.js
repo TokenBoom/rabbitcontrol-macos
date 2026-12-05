@@ -177,6 +177,12 @@
       return;
     }
     if (tool === "watch") return openSession(ctx, true, targetDevice);
+    if (tool === "app-windows") {
+      if (typeof ns.openAppWindowPicker === "function") {
+        return ns.openAppWindowPicker(ctx, targetDevice);
+      }
+      return;
+    }
     if (tool === "transfer" || tool === "terminal" || tool === "portmap") {
       if (!ctx.IS_TAURI) return ns.openWindow(ctx, tool);
       var active = ctx.state.activeSession;
@@ -269,7 +275,13 @@
     return ctx.Bridge.openSession(cfg)
       .then(function () {
         if (myLaunchSeq === ctx.runtime.sessionLaunchSeq && extraMeta && extraMeta.openToolKind) {
-          ns.openWindow(ctx, extraMeta.openToolKind);
+          if (extraMeta.openToolKind === "app-windows") {
+            if (typeof ns.onAppWindowSessionReady === "function") {
+              ns.onAppWindowSessionReady(ctx);
+            }
+          } else {
+            ns.openWindow(ctx, extraMeta.openToolKind);
+          }
         }
       })
       .catch(function (err) {

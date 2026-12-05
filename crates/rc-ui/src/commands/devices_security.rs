@@ -703,6 +703,8 @@ pub async fn lock_client(
                 false
             }
         };
+        // 释放 `prefs_io_lock` 与文件锁后再通知 Dock 代理门禁（`set_client_locked(true)` 内部会触发一次 `shutdown_all()`）。
+        state.dock_proxies.set_client_locked(true);
         if already_locked {
             return Ok(build_client_lock_status(&state));
         }
@@ -746,6 +748,7 @@ pub async fn unlock_client(password: String, app: AppHandle) -> Result<ClientLoc
             if !next.client_lock_enabled {
                 *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
                 state.client_locked.store(false, Ordering::Release);
+                state.dock_proxies.set_client_locked(false);
                 true
             } else {
                 if !next.verify_client_lock_password(&password) {
@@ -755,6 +758,7 @@ pub async fn unlock_client(password: String, app: AppHandle) -> Result<ClientLoc
                 app_prefs::save_to_path(&prefs_path, &next)?;
                 *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
                 state.client_locked.store(false, Ordering::Release);
+                state.dock_proxies.set_client_locked(false);
                 false
             }
         };

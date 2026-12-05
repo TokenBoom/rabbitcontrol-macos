@@ -16,6 +16,7 @@ mod commands;
 mod main_app;
 mod state;
 mod window;
+mod window_mode;
 
 pub(crate) use main_app::*;
 #[cfg(test)]
@@ -40,6 +41,10 @@ use crate::state::{AppGateState, AppState};
 ///
 /// 本机被控端服务默认关闭，仅在用户手动开启「允许他人远程协助」并通过系统权限预检后启动。
 fn main() {
+    if let Some(code) = rc_dock_proxy_macos::try_run_dock_proxy_from_args() {
+        std::process::exit(code);
+    }
+
     // 进程启动第一时间采样并固定自身 SHA-256 指纹与版本信息，防止运行中被热替换后错读磁盘新版。
     let my_sha = rc_ui::service_ipc::current_exe_sha256();
     let _ = rc_ui::updater_macos::resolve_current_app_version();
@@ -67,6 +72,7 @@ fn main() {
             let app_for_standalone_upd = app.handle().clone();
             rc_ui::updater_macos::register_standalone_pre_restart_hook(Arc::new(move || {
                 let st = app_for_standalone_upd.state::<AppState>();
+                st.dock_proxies.shutdown_all();
                 let handle_opt = {
                     let mut host = st.host.lock().unwrap_or_else(|e| e.into_inner());
                     host.handle.take()
@@ -75,6 +81,12 @@ fn main() {
                     handle.stop_with_reason(rc_session::proto::ByeReason::SessionSwitching);
                 }
             }));
+            {
+                let st_wm = app.state::<AppState>();
+                st_wm
+                    .window_mode
+                    .bind_app_handle(app.handle().clone(), Arc::clone(&st_wm.dock_proxies));
+            }
 
             // 0) 检测是否已安装并运行 macOS 系统后台服务：若已退出过则先唤醒，并探测 agent.sock 进入代理模式。
             let mut detected_proxy = false;
@@ -310,19 +322,23 @@ fn main() {
                     let st = ah.state::<AppState>();
                     commands::stop_shortcut_tap_runtime(&st);
                     st.clear_terminal_error();
+                    let has_active_proxies = st.dock_proxies.has_active_proxies();
                     let has_open_tools = ah.get_webview_window("terminal").is_some()
                         || ah.get_webview_window("transfer").is_some()
-                        || ah.get_webview_window("portmap").is_some();
+                        || ah.get_webview_window("portmap").is_some()
+                        || has_active_proxies;
                     if has_open_tools {
-                        // 仍有终端/文件传输/端口映射窗口在使用同一会话：降级回纯工具无头模式（摘除 Metal 图层、静音并暂停远端视频推流），不断开底层连接。
+                        // 仍有终端/文件传输/端口映射/单应用窗口在使用同一会话：降级回无头模式（摘除 Metal 图层并暂停全屏视频推流），不断开底层连接。
                         let (detach_lease, emitted_info) = {
                             let mut slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(active) = slot.as_mut() {
-                                active.handle.send(
-                                    rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
-                                        muted: true,
-                                    },
-                                );
+                                if !has_active_proxies {
+                                    active.handle.send(
+                                        rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
+                                            muted: true,
+                                        },
+                                    );
+                                }
                                 active.handle.send(
                                     rc_client_core::session_bridge::SessionCommand::SetMediaPaused {
                                         paused: true,
@@ -410,9 +426,11 @@ fn main() {
                 }
                 "main" => {
                     let st = win.app_handle().state::<AppState>();
-                    let keep_bg = !st.is_quitting() && st.is_service_proxy();
+                    let keep_bg = !st.is_quitting()
+                        && (st.is_service_proxy() || st.dock_proxies.has_active_proxies());
                     if !keep_bg {
                         st.mark_quitting();
+                        st.dock_proxies.shutdown_all();
                         commands::stop_gui_ipc(&st);
                         commands::shutdown_host_and_lan(win.app_handle());
                         metal_attach::remove_status_bar();
@@ -568,13 +586,31 @@ fn main() {
             commands::tools_portmap::portmap_add,
             commands::tools_portmap::portmap_toggle,
             commands::tools_portmap::portmap_delete,
+            window_mode::commands::window_mode_get_state,
+            window_mode::commands::window_mode_list_apps,
+            window_mode::commands::window_mode_get_app_icons,
+            window_mode::commands::window_mode_open_app,
+            window_mode::commands::window_mode_close_app,
+            window_mode::commands::window_mode_focus_app,
+            window_mode::commands::window_mode_set_audio,
+            window_mode::commands::window_mode_set_display_scheme,
+            window_mode::commands::window_mode_rescue_windows,
+            window_mode::commands::window_mode_close_all,
         ])
         .build(tauri::generate_context!())
         .expect("RabbitControl 主窗口启动失败");
 
     app.run(|app_handle, event| match event {
-        RunEvent::ExitRequested { .. } => {
+        RunEvent::ExitRequested { api, code, .. } => {
             let st = app_handle.state::<AppState>();
+            if main_app::should_prevent_exit_for_active_proxies(
+                code,
+                st.is_quitting(),
+                st.dock_proxies.has_active_proxies(),
+            ) {
+                api.prevent_exit();
+                return;
+            }
             st.mark_quitting();
             commands::stop_gui_ipc(&st);
         }
@@ -583,6 +619,9 @@ fn main() {
             has_visible_windows,
             ..
         } => {
+            if rc_dock_proxy_macos::is_notification_reopen_suppressed() {
+                return;
+            }
             commands::trigger_background_service_wake_if_needed(app_handle);
             let st = app_handle.state::<AppState>();
             let main_win = app_handle.get_webview_window("main");
@@ -603,6 +642,7 @@ fn main() {
         }
         RunEvent::Exit => {
             let st = app_handle.state::<AppState>();
+            st.dock_proxies.shutdown_all();
             commands::stop_gui_ipc(&st);
             commands::shutdown_host_and_lan(app_handle);
             metal_attach::remove_status_bar();

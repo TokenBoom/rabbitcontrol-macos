@@ -7,7 +7,10 @@ use rc_encode::Encoder;
 use rc_encode::{BitstreamFormat, Codec};
 #[cfg(target_os = "macos")]
 use rc_pipeline::{ChromaSubsampling, LatencyTier};
-use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability};
+use rc_pipeline::{
+    CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability,
+    WindowCaptureConfig,
+};
 use rc_render::Renderer;
 #[cfg(target_os = "macos")]
 use rc_types::Resolution;
@@ -57,13 +60,32 @@ impl PlatformMediaProvider for MacosMediaProvider {
         }
     }
 
+    fn create_window_capture(
+        &self,
+        window_id: u32,
+        cfg: &WindowCaptureConfig,
+    ) -> Result<Box<dyn CaptureBackend>> {
+        #[cfg(target_os = "macos")]
+        {
+            let backend = rc_capture_macos::create_window_sck_backend(window_id, cfg)?;
+            Ok(Box::new(backend))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window_id, cfg);
+            Err(rc_types::Error::InvalidConfig(
+                "SCK window capture is only supported on macOS".into(),
+            ))
+        }
+    }
+
     fn create_encoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
         #[cfg(target_os = "macos")]
         {
             match cfg.codec {
                 Codec::H264 | Codec::Hevc => {
-                    let enc =
-                        rc_encode_vt::VtEncoder::new(rc_pipeline::default_encoder_config(cfg))?;
+                    let enc_cfg = rc_pipeline::default_encoder_config(cfg);
+                    let enc = rc_encode_vt::VtEncoder::new(enc_cfg)?;
                     Ok((Box::new(enc), "videotoolbox"))
                 }
                 Codec::Av1 => Err(rc_types::Error::InvalidConfig(
@@ -76,6 +98,32 @@ impl PlatformMediaProvider for MacosMediaProvider {
             let _ = cfg;
             Err(rc_types::Error::InvalidConfig(
                 "VideoToolbox encoder is only supported on macOS".into(),
+            ))
+        }
+    }
+
+    fn create_window_encoder(
+        &self,
+        cfg: &PipelineConfig,
+    ) -> Result<(Box<dyn Encoder>, &'static str)> {
+        #[cfg(target_os = "macos")]
+        {
+            match cfg.codec {
+                Codec::H264 | Codec::Hevc => {
+                    let enc_cfg = rc_pipeline::default_encoder_config(cfg);
+                    let enc = rc_encode_vt::new_window_encoder(enc_cfg)?;
+                    Ok((Box::new(enc), "videotoolbox-window"))
+                }
+                Codec::Av1 => Err(rc_types::Error::InvalidConfig(
+                    "macOS VideoToolbox 不支持 AV1 硬件编码（仅支持 H.264 与 HEVC/H.265）".into(),
+                )),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cfg;
+            Err(rc_types::Error::InvalidConfig(
+                "VideoToolbox window encoder is only supported on macOS".into(),
             ))
         }
     }

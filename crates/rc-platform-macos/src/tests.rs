@@ -672,3 +672,10 @@ fn unix_stream_peer_uid_matches_current_effective_uid() {
     assert_eq!(unix_stream_peer_uid(&a).unwrap(), my_uid);
     assert_eq!(unix_stream_peer_uid(&b).unwrap(), my_uid);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sck_cache_owned_cg_image_releases_on_closed_channel_and_locks_are_split() {
+    window_mode::sck_cache::verify_owned_cg_image_drop_and_lock_split()
+        .expect("P1-9: OwnedCgImage 超时后发送失败必须立即 CGImageRelease 且截屏锁不得阻塞缓存锁");
+}

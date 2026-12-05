@@ -29,8 +29,8 @@ pub(crate) use window_lifecycle::{
     decide_child_window_destroyed_action, ChildWindowDestroyedAction, ChildWindowDestroyedContext,
 };
 pub(crate) use window_lifecycle::{
-    decide_main_window_close_action, finalize_after_child_window_destroyed, MainWindowCloseAction,
-    MainWindowCloseContext,
+    decide_main_window_close_action, finalize_after_child_window_destroyed,
+    should_prevent_exit_for_active_proxies, MainWindowCloseAction, MainWindowCloseContext,
 };
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use window_lifecycle::{decide_reopen_action, ReopenAction, ReopenContext};

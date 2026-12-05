@@ -1,0 +1,412 @@
+//! 原生 IME 交互视图逻辑、键码归一化与防卡键追踪器（`NSTextInputClient` + `Cmd+W` 拦截）。
+//!
+//! 设计参考自 MIT 协议项目 OpenUU (`ProxyWindowController.swift`, `Copyright (c) 2026 onekb`)：
+//! - 快捷键（`Cmd`/`Ctrl`）与非拼写控制键直发硬件 Set 1 扫描码，普通输入走系统 `NSTextInputClient` → `UnicodeText`；
+//! - `firstRectForCharacterRange` 跟随上次点击坐标，`preferredTextAccessoryPlacement -> .invisible` 隐藏 macOS 14+ 悬浮胶囊；
+//! - `performKeyEquivalent` 拦截 `Cmd+W` / `Shift+Cmd+W` 走远端安全关窗，防止误关本地代理窗；
+//! - [`PressedInputTracker`] 独立追踪每窗按下的键鼠集合，在失焦 / `Cmd+Tab` / `watch_only` / 退出时补发配对抬起杜绝卡键。
+
+use std::collections::{HashMap, HashSet};
+
+use rc_input::batch::modifier_bits;
+
+use crate::ipc::ProxyInputPayload;
+
+/// 逻辑矩形（AppKit 左下角原点坐标系，单位：点）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect2D {
+    /// 左边缘 X。
+    pub x: f64,
+    /// 底边缘 Y。
+    pub y: f64,
+    /// 宽度。
+    pub width: f64,
+    /// 高度。
+    pub height: f64,
+}
+
+impl Rect2D {
+    /// 构造矩形。
+    #[must_use]
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// 右边缘 X (`x + width`)。
+    #[must_use]
+    pub fn max_x(&self) -> f64 {
+        self.x + self.width
+    }
+
+    /// 顶边缘 Y (`y + height`)。
+    #[must_use]
+    pub fn max_y(&self) -> f64 {
+        self.y + self.height
+    }
+
+    /// 中心 X。
+    #[must_use]
+    pub fn mid_x(&self) -> f64 {
+        self.x + self.width * 0.5
+    }
+
+    /// 中心 Y。
+    #[must_use]
+    pub fn mid_y(&self) -> f64 {
+        self.y + self.height * 0.5
+    }
+
+    /// 判断两个矩形是否相交（非空重叠区域）。
+    #[must_use]
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.x < other.max_x()
+            && self.max_x() > other.x
+            && self.y < other.max_y()
+            && self.max_y() > other.y
+    }
+}
+
+/// 将 macOS 修饰键布尔标志转换为核心 `rc_input::batch::modifier_bits` 掩码。
+#[must_use]
+pub const fn macos_modifiers_to_rc_bits(shift: bool, ctrl: bool, opt: bool, cmd: bool) -> u8 {
+    let mut mask = 0u8;
+    if ctrl {
+        mask |= modifier_bits::LEFT_CTRL;
+    }
+    if shift {
+        mask |= modifier_bits::LEFT_SHIFT;
+    }
+    if opt {
+        mask |= modifier_bits::LEFT_ALT;
+    }
+    if cmd {
+        mask |= modifier_bits::LEFT_GUI;
+    }
+    mask
+}
+
+/// 判断给定按键与修饰键组合是否为需要拦截转发给远端安全关窗的 `Cmd+W` / `Shift+Cmd+W`。
+#[must_use]
+pub const fn is_cmd_w_shortcut(vk: u16, modifiers: u8) -> bool {
+    const KVK_ANSI_W: u16 = 13;
+    if vk != KVK_ANSI_W {
+        return false;
+    }
+    let has_cmd = (modifiers & (modifier_bits::LEFT_GUI | modifier_bits::RIGHT_GUI)) != 0;
+    let has_ctrl_or_alt = (modifiers
+        & (modifier_bits::LEFT_CTRL
+            | modifier_bits::RIGHT_CTRL
+            | modifier_bits::LEFT_ALT
+            | modifier_bits::RIGHT_ALT))
+        != 0;
+    has_cmd && !has_ctrl_or_alt
+}
+
+/// 判断是否为不经 IME 拼写的非文本控制键（Enter/Tab/Backspace/Esc/方向键/导航键/F1..F19）。
+#[must_use]
+pub const fn is_non_text_control_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        36  // Return
+        | 76  // Keypad Enter
+        | 71  // Keypad Clear / NumLock
+        | 48  // Tab
+        | 51  // Backspace
+        | 117 // Forward Delete
+        | 53  // Escape
+        | 123 | 124 | 125 | 126 // Arrow Left/Right/Down/Up
+        | 115 | 119 | 116 | 121 // Home/End/PageUp/PageDown
+        | 122 | 120 | 99 | 118 | 96 | 97 | 98 | 100 | 101 | 109 | 103 | 111 // F1..F12
+        | 105 | 107 | 113 | 106 | 64 | 79 | 80 // F13..F19
+    )
+}
+
+/// 判断 `keyDown` 是否应绕过系统 IME 直接发送硬件扫描码。
+#[must_use]
+pub const fn should_bypass_ime(vk: u16, has_cmd_or_ctrl: bool, has_marked_text: bool) -> bool {
+    has_cmd_or_ctrl || (is_non_text_control_vk(vk) && !has_marked_text)
+}
+
+/// 将 macOS 硬件虚拟键码归一化并映射为核心协议使用的 Windows Set 1 扫描码。
+///
+/// - 小键盘 Enter (`76`) 归一化为 Return (`36` -> `0x1C`)；
+/// - 当持有快捷键修饰符（`Cmd`/`Ctrl`）时，小键盘数字与 `+`/`-`/`/`/`.` 归一化为主键盘对应键，
+///   确保 `Cmd+`/`Cmd-`/`Cmd0` 缩放与 `Cmd1..9` 切页签生效。
+#[must_use]
+pub fn macos_vk_to_set1_scancode(raw_vk: u16, is_shortcut: bool) -> Option<u16> {
+    let normalized_vk = if raw_vk == 76 {
+        36
+    } else if is_shortcut {
+        match raw_vk {
+            69 | 81 => 24, // Keypad + / = -> = (+)
+            78 => 27,      // Keypad - -> -
+            75 => 44,      // Keypad / -> /
+            65 => 47,      // Keypad . -> .
+            82 => 29,      // Keypad 0 -> 0
+            83 => 18,      // Keypad 1 -> 1
+            84 => 19,      // Keypad 2 -> 2
+            85 => 20,      // Keypad 3 -> 3
+            86 => 21,      // Keypad 4 -> 4
+            87 => 23,      // Keypad 5 -> 5
+            88 => 22,      // Keypad 6 -> 6
+            89 => 26,      // Keypad 7 -> 7
+            91 => 28,      // Keypad 8 -> 8
+            92 => 25,      // Keypad 9 -> 9
+            other => other,
+        }
+    } else {
+        raw_vk
+    };
+    macos_vk_table_to_set1(normalized_vk)
+}
+
+/// macOS `HIToolbox` 虚拟键码 (`kVK_*`) → Windows Set 1 扫描码对照表（与 `rc-input-macos` 一致）。
+const fn macos_vk_table_to_set1(vk: u16) -> Option<u16> {
+    match vk {
+        // 字母 A–Z
+        0x00 => Some(0x1E), // A
+        0x01 => Some(0x1F), // S
+        0x02 => Some(0x20), // D
+        0x03 => Some(0x21), // F
+        0x04 => Some(0x23), // H
+        0x05 => Some(0x22), // G
+        0x06 => Some(0x2C), // Z
+        0x07 => Some(0x2D), // X
+        0x08 => Some(0x2E), // C
+        0x09 => Some(0x2F), // V
+        0x0B => Some(0x30), // B
+        0x0C => Some(0x10), // Q
+        0x0D => Some(0x11), // W
+        0x0E => Some(0x12), // E
+        0x0F => Some(0x13), // R
+        0x10 => Some(0x15), // Y
+        0x11 => Some(0x14), // T
+        0x1F => Some(0x18), // O
+        0x20 => Some(0x16), // U
+        0x22 => Some(0x17), // I
+        0x23 => Some(0x19), // P
+        0x25 => Some(0x26), // L
+        0x26 => Some(0x24), // J
+        0x28 => Some(0x25), // K
+        0x2D => Some(0x31), // N
+        0x2E => Some(0x32), // M
+        // 主键盘数字 0–9
+        0x12 => Some(0x02), // 1
+        0x13 => Some(0x03), // 2
+        0x14 => Some(0x04), // 3
+        0x15 => Some(0x05), // 4
+        0x17 => Some(0x06), // 5
+        0x16 => Some(0x07), // 6
+        0x1A => Some(0x08), // 7
+        0x1C => Some(0x09), // 8
+        0x19 => Some(0x0A), // 9
+        0x1D => Some(0x0B), // 0
+        // 标点
+        0x1B => Some(0x0C), // -
+        0x18 => Some(0x0D), // =
+        0x1E => Some(0x1B), // ]
+        0x21 => Some(0x1A), // [
+        0x27 => Some(0x28), // '
+        0x29 => Some(0x27), // ;
+        0x2A => Some(0x2B), // \
+        0x2B => Some(0x33), // ,
+        0x2C => Some(0x35), // /
+        0x2F => Some(0x34), // .
+        0x32 => Some(0x29), // `
+        // 控制键
+        0x24 => Some(0x1C),   // Return
+        0x30 => Some(0x0F),   // Tab
+        0x31 => Some(0x39),   // Space
+        0x33 => Some(0x0E),   // Backspace
+        0x35 => Some(0x01),   // Escape
+        0x39 => Some(0x3A),   // CapsLock
+        0x75 => Some(0xE053), // ForwardDelete
+        // 导航
+        0x73 => Some(0xE047), // Home
+        0x77 => Some(0xE04F), // End
+        0x74 => Some(0xE049), // PageUp
+        0x79 => Some(0xE051), // PageDown
+        0x7E => Some(0xE048), // ArrowUp
+        0x7D => Some(0xE050), // ArrowDown
+        0x7B => Some(0xE04B), // ArrowLeft
+        0x7C => Some(0xE04D), // ArrowRight
+        // 修饰键
+        0x37 => Some(0xE05B), // LeftCommand
+        0x38 => Some(0x2A),   // LeftShift
+        0x3A => Some(0x38),   // LeftOption
+        0x3B => Some(0x1D),   // LeftControl
+        0x36 => Some(0xE05C), // RightCommand
+        0x3C => Some(0x36),   // RightShift
+        0x3D => Some(0xE038), // RightOption
+        0x3E => Some(0xE01D), // RightControl
+        // F1–F12
+        0x7A => Some(0x3B), // F1
+        0x78 => Some(0x3C), // F2
+        0x63 => Some(0x3D), // F3
+        0x76 => Some(0x3E), // F4
+        0x60 => Some(0x3F), // F5
+        0x61 => Some(0x40), // F6
+        0x62 => Some(0x41), // F7
+        0x64 => Some(0x42), // F8
+        0x65 => Some(0x43), // F9
+        0x6D => Some(0x44), // F10
+        0x67 => Some(0x57), // F11
+        0x6F => Some(0x58), // F12
+        // 小键盘
+        0x41 => Some(0x53),   // KeypadDecimal
+        0x43 => Some(0x37),   // KeypadMultiply
+        0x45 => Some(0x4E),   // KeypadAdd
+        0x47 => Some(0x45),   // KeypadClear
+        0x4B => Some(0xE035), // KeypadDivide
+        0x4C => Some(0xE01C), // KeypadEnter
+        0x4E => Some(0x4A),   // KeypadSubtract
+        0x52 => Some(0x52),   // Keypad0
+        0x53 => Some(0x4F),   // Keypad1
+        0x54 => Some(0x50),   // Keypad2
+        0x55 => Some(0x51),   // Keypad3
+        0x56 => Some(0x4B),   // Keypad4
+        0x57 => Some(0x4C),   // Keypad5
+        0x58 => Some(0x4D),   // Keypad6
+        0x59 => Some(0x47),   // Keypad7
+        0x5B => Some(0x48),   // Keypad8
+        0x5C => Some(0x49),   // Keypad9
+        _ => None,
+    }
+}
+
+/// 将 AppKit 视图局部坐标（左下角原点）换算为 `rc-input` 归一化坐标（左上角原点，`0..=65535`）。
+#[must_use]
+pub fn normalize_view_point_to_u16(
+    local_x: f64,
+    local_y: f64,
+    width: f64,
+    height: f64,
+) -> (u16, u16) {
+    if width <= 0.0 || height <= 0.0 {
+        return (0, 0);
+    }
+    let norm_x = (local_x / width).clamp(0.0, 1.0);
+    let norm_y = (1.0 - (local_y / height)).clamp(0.0, 1.0);
+    (
+        (norm_x * 65535.0).round() as u16,
+        (norm_y * 65535.0).round() as u16,
+    )
+}
+
+/// 计算 `NSTextInputClient::firstRectForCharacterRange` 候选框锚点矩形（优先跟随上次点击坐标）。
+#[must_use]
+pub fn compute_ime_candidate_rect(
+    window_frame: Rect2D,
+    last_click_screen: Option<(f64, f64)>,
+    mouse_screen: (f64, f64),
+) -> Rect2D {
+    if let Some((cx, cy)) = last_click_screen {
+        let rect = Rect2D::new(cx, (window_frame.y + 8.0).max(cy - 18.0), 1.0, 18.0);
+        if rect.intersects(&window_frame) {
+            return rect;
+        }
+    }
+    let mouse_rect = Rect2D::new(mouse_screen.0, mouse_screen.1, 1.0, 18.0);
+    if mouse_rect.intersects(&window_frame) {
+        mouse_rect
+    } else {
+        Rect2D::new(window_frame.mid_x(), window_frame.y + 40.0, 1.0, 18.0)
+    }
+}
+
+/// 单窗独立按压键鼠追踪器：在失焦 / `Cmd+Tab` / `watch_only` / 退出时补发全部配对抬起事件，彻底杜绝卡键。
+#[derive(Debug, Default)]
+pub struct PressedInputTracker {
+    pressed_keys: HashSet<u16>,
+    /// 记录原始 macOS 硬件虚拟键码 (`raw_vk`) 在 `keyDown` 时实际下发的 Set 1 扫描码，
+    /// 防止 `Cmd+Keypad` 先松 `Cmd` 后松小键盘键时因 `is_shortcut` 变化导致 `keyUp` 扫描码不匹配卡键。
+    vk_to_scancode: HashMap<u16, u16>,
+    pressed_buttons: HashSet<u8>,
+    modifiers: u8,
+}
+
+impl PressedInputTracker {
+    /// 新建空追踪器。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记录键盘按键按下或抬起状态。
+    pub fn record_key(&mut self, scancode: u16, pressed: bool, modifiers: u8) {
+        self.modifiers = modifiers;
+        if pressed {
+            self.pressed_keys.insert(scancode);
+        } else {
+            self.pressed_keys.remove(&scancode);
+            self.vk_to_scancode.retain(|_, sc| *sc != scancode);
+        }
+    }
+
+    /// 按原始硬件虚拟键码记录 `keyDown` 对应的实际扫描码。
+    pub fn record_vk_down(&mut self, raw_vk: u16, scancode: u16, modifiers: u8) {
+        self.modifiers = modifiers;
+        self.vk_to_scancode.insert(raw_vk, scancode);
+        self.pressed_keys.insert(scancode);
+    }
+
+    /// 按原始硬件虚拟键码取出并释放 `keyDown` 时记录的扫描码（匹配则立即清除并返回该扫描码）。
+    pub fn release_vk_up(&mut self, raw_vk: u16, modifiers: u8) -> Option<u16> {
+        self.modifiers = modifiers;
+        let sc = self.vk_to_scancode.remove(&raw_vk)?;
+        self.pressed_keys.remove(&sc);
+        Some(sc)
+    }
+
+    /// 记录鼠标按键按下或抬起状态。
+    pub fn record_mouse_button(&mut self, button: u8, pressed: bool) {
+        if pressed {
+            self.pressed_buttons.insert(button);
+        } else {
+            self.pressed_buttons.remove(&button);
+        }
+    }
+
+    /// 判断某扫描码当前是否处于按下状态。
+    #[must_use]
+    pub fn is_key_pressed(&self, scancode: u16) -> bool {
+        self.pressed_keys.contains(&scancode)
+    }
+
+    /// 当前是否有任意键鼠处于按住未释放状态。
+    #[must_use]
+    pub fn has_any_pressed(&self) -> bool {
+        !self.pressed_keys.is_empty() || !self.pressed_buttons.is_empty() || self.modifiers != 0
+    }
+
+    /// 生成全部已按键鼠的配对抬起事件并清空内部状态（按按钮序号与扫描码确定性排序）。
+    #[must_use]
+    pub fn release_all(&mut self) -> Vec<ProxyInputPayload> {
+        let mut events = Vec::with_capacity(self.pressed_buttons.len() + self.pressed_keys.len());
+        let mut buttons: Vec<u8> = self.pressed_buttons.drain().collect();
+        buttons.sort_unstable();
+        for button in buttons {
+            events.push(ProxyInputPayload::MouseButton {
+                button,
+                pressed: false,
+            });
+        }
+        let mut keys: Vec<u16> = self.pressed_keys.drain().collect();
+        keys.sort_unstable();
+        for scancode in keys {
+            events.push(ProxyInputPayload::Key {
+                scancode,
+                pressed: false,
+                modifiers: 0,
+            });
+        }
+        self.vk_to_scancode.clear();
+        self.modifiers = 0;
+        events
+    }
+}

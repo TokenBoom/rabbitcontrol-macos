@@ -153,6 +153,10 @@ pub struct AppState {
     pub keychain: rc_ui::keychain::KeychainWorker,
     /// 防系统休眠（caffeinate）进程句柄管理器。
     pub keep_awake: rc_ui::power::KeepAwakeManager,
+    /// 单应用无缝窗口模式独立 Dock 代理总协调器。
+    pub dock_proxies: Arc<rc_dock_proxy_macos::DockProxyCoordinator>,
+    /// 单应用无缝窗口模式状态缓存与重连重放运行时。
+    pub window_mode: crate::window_mode::WindowModeRuntime,
     /// 单调递增会话代际号分配器（从 1 开始）。
     next_session_id: AtomicU64,
     /// §6.0 mock 设备表（侧栏 3 台）。
@@ -197,6 +201,7 @@ impl Drop for AppState {
         {
             handle.stop();
         }
+        self.dock_proxies.shutdown_all();
         self.keep_awake.stop();
         if let Some(ref dir) = self.test_temp_dir {
             let _ = std::fs::remove_dir_all(dir);
@@ -257,6 +262,11 @@ impl AppState {
             cert_mgr,
         ));
         let initial_locked = initial_prefs.client_lock_enabled;
+        let (window_mode, dock_proxies) =
+            crate::window_mode::WindowModeRuntime::new_with_coordinator(
+                initial_locked,
+                test_temp_dir.as_deref(),
+            );
         let initial_gate_ok = initial_server_cfg.is_configured()
             && auth
                 .current_session()
@@ -307,6 +317,8 @@ impl AppState {
             host_version: Mutex::new(None),
             keychain: rc_ui::keychain::KeychainWorker::new(),
             keep_awake: rc_ui::power::KeepAwakeManager::new(),
+            dock_proxies,
+            window_mode,
             next_session_id: AtomicU64::new(1),
             devices: default_mock_devices(),
             dropped_unmapped_keys: AtomicU64::new(0),
@@ -328,6 +340,11 @@ impl AppState {
     /// 切换后台系统服务代理模式标志。
     pub fn set_service_proxy(&self, active: bool) {
         self.service_proxy_active.store(active, Ordering::Release);
+    }
+
+    /// 判断客户端当前是否处于「安全锁定」状态（无锁原子读取）。
+    pub fn is_client_locked(&self) -> bool {
+        self.client_locked.load(Ordering::Acquire)
     }
 
     /// 判断是否已触发完全退出（关闭窗口不应再隐藏到菜单栏）。
@@ -357,7 +374,10 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        has_session || self.is_connecting_current_epoch() || self.is_auto_reconnect_active()
+        has_session
+            || self.is_connecting_current_epoch()
+            || self.is_auto_reconnect_active()
+            || self.dock_proxies.has_active_proxies()
     }
 
     /// 切换用户态/系统托管模式后，同步将认证存储、证书目录、服务器配置与偏好切换至当前激活目录。
@@ -397,6 +417,7 @@ impl AppState {
             let locked = loaded_prefs.client_lock_enabled;
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded_prefs;
             self.client_locked.store(locked, Ordering::Release);
+            self.dock_proxies.set_client_locked(locked);
             let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
             if host.handle.is_none() {
                 host.allow_remote_assist = allow_assist;
@@ -459,6 +480,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .client_lock_enabled;
         self.client_locked.store(locked, Ordering::Release);
+        self.dock_proxies.set_client_locked(locked);
         let authed = self.gate_state() == AppGateState::Authenticated;
         self.input_gate_ok.store(authed, Ordering::Release);
     }

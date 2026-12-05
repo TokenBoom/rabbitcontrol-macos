@@ -313,6 +313,7 @@ impl AgentInner {
             host.set_allow_owner_control(self.allow_owner_control);
             host.set_allow_remote_assist(allow_remote_assist);
             host.set_allow_assist_file_transfer(self.prefs.allow_assist_file_transfer);
+            host.set_window_mode_allowed(self.session_type != ServiceSessionType::LoginWindow);
             host.set_owner_verifier(owner_verifier);
             host.set_mtls_config(mtls_bundle, accept_mtls_lan);
             host.set_file_transfer_dir(file_transfer_dir);
@@ -352,6 +353,8 @@ impl AgentInner {
 
         match HostHandle::spawn(cfg) {
             Ok(handle) => {
+                handle
+                    .set_window_mode_allowed(self.session_type != ServiceSessionType::LoginWindow);
                 let actual = handle.listen_addr();
                 self.listen_addr = Some(actual.to_string());
                 self.display_addr = Some(format_display_addr(actual));

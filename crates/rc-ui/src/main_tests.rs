@@ -144,19 +144,45 @@ fn main_window_close_action_standalone_mode_branches() {
         MainWindowCloseAction::HideOnlyKeepDock
     );
 
-    // 独立模式 + close_to_tray=false -> 无论是否有会话，正常放行关闭。
-    for has_active in [false, true] {
-        assert_eq!(
-            decide_main_window_close_action(MainWindowCloseContext {
-                is_macos: true,
-                is_quitting: false,
-                is_service_proxy: false,
-                close_to_tray: false,
-                has_active_session_or_tools: has_active,
-            }),
-            MainWindowCloseAction::NormalClose
-        );
-    }
+    // 独立模式 + close_to_tray=false + 无活跃会话/工具/单应用代理 -> 正常放行关闭。
+    assert_eq!(
+        decide_main_window_close_action(MainWindowCloseContext {
+            is_macos: true,
+            is_quitting: false,
+            is_service_proxy: false,
+            close_to_tray: false,
+            has_active_session_or_tools: false,
+        }),
+        MainWindowCloseAction::NormalClose
+    );
+
+    // 独立模式 + close_to_tray=false + 仍有活跃会话/工具/单应用代理 -> 隐藏主窗保 Dock，防止误退杀代理窗！
+    assert_eq!(
+        decide_main_window_close_action(MainWindowCloseContext {
+            is_macos: true,
+            is_quitting: false,
+            is_service_proxy: false,
+            close_to_tray: false,
+            has_active_session_or_tools: true,
+        }),
+        MainWindowCloseAction::HideOnlyKeepDock
+    );
+
+    // RunEvent::ExitRequested 在非主动退出且仍有活跃单应用代理时必须阻止退出。
+    assert!(main_app::should_prevent_exit_for_active_proxies(
+        None, false, true
+    ));
+    assert!(!main_app::should_prevent_exit_for_active_proxies(
+        None, true, true
+    ));
+    assert!(!main_app::should_prevent_exit_for_active_proxies(
+        Some(0),
+        false,
+        true
+    ));
+    assert!(!main_app::should_prevent_exit_for_active_proxies(
+        None, false, false
+    ));
 }
 
 #[test]

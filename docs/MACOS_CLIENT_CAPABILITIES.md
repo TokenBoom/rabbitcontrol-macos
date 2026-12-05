@@ -8,10 +8,10 @@
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | `main`（基于 `v0.2.46`，正式锁定 `core v0.2.58` 与 `apple-media v0.2.52`；本轮落地 `core#9` R4 网络诊断透出：`poller.rs` 将 `SessionUpdate::NetworkDiagnostics` 排除出 `last_session_update` 顶层快照并独立缓存/重连清空，`session_sync.rs` / `session_modes.rs` 补齐晚挂载 S1 窗口主先辅后重放，前端 `session.html` / `session-state.js` / `session-net-popover.js` / `session-lifecycle.js` 在 4 段式网络详情浮层新增本端 NAT（含顺序对称步长与过滤行为）、对端 NAT 与直连诊断（失败原因摘要 + 完整 `title` / 最近阶段耗时），严格守卫浮层隐藏零 DOM 写入与零 `.innerHTML`；承接 `macos#10` 输入与终端全链路加固） | Tauri GUI（`rc-ui`）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，50ms 事件泵 + plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.58`（`faf6481`，闭环 `core#9` R1–R5：双端随机对称 NAT 改为受限 Phase 1 直探 `DirectOnly` + 全路径 `<= 25 pkts / 60 pps / 0 aux` + `350ms`/`700ms` 分级短窗、`has_symmetric_fast_direct` 与双端对称自适应 `Relay-first` 延迟 `100ms`/`400ms`、每 40s 副口保活与多出口按 `Ipv4Addr` 去重 `interleave_per_base` 交错、`NatFiltering` 与异步单飞 `RCSP v3` 两步法过滤探测、`SessionUpdate::NetworkDiagnostics` 独立低频诊断推送及凭据脱敏） | 18 个纯跨平台 Rust crate（协议、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.47`（正式锁定 `core v0.2.59` 与 `apple-media v0.2.53`；本轮落地**单应用无缝窗口模式（Single-App Window Mode）**：新增 `rc-dock-proxy-macos` 独立原生 `--dock-proxy` 进程与 Dock/Cmd+Tab 融合、P1 纯 DOM「应用窗口」选择器、单窗 `ScreenCaptureKit` 透明阴影裁剪与弹窗幽灵壳过滤、动态尺寸 `VideoToolbox` 单窗编码、静默光标保存/恢复与无阻塞输入路由、CoreAudio Process Tap + SCK 双后端单应用音频、原生 `NSTextInputClient` 中文 IME、未读红点与系统通知直达、双向文件拖放含 0ms `NSFilePromiseProvider` 流式拖出、物理屏/虚拟屏隔离与全部安全门禁及红队并发加固；纳入 `THIRD_PARTY_NOTICES.md` OpenUU MIT 致谢） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，50ms 事件泵 + plist FD 上限 `4096/8192` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.59`（`dd6dfdf`，单应用无缝窗口模式跨平台协议与多流引擎：`rc-proto`/`rc-net` `stream_id` 多视频流复用与 Stream B 扩展、`rc-pipeline` 单窗管线与 `PlatformMediaProvider::create_window_capture` / `create_window_encoder`、`rc-session` 多流编解码与路由、`rc-client-core` `WindowModeManager` / `WindowDropWorker` / `WindowPlatformHooks`、按 `user_id`/权限门禁与全部红队加固） | 18 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | `main` (`cad253c`，基于 `v0.1.14`：多出口 IPv4 候选 Memory/Redis 原子留存与副口 `:21119` 鉴权持久化、主 IP 漂移 `<= 60s` 降级与重连 `200ms` 有界清旧 + `conn_id` 防回写、`RCSP v3` 39B 前置强鉴权零放大跨端口过滤探测与 RAII 副口守卫、`nat_filtering`/`peer_nat_filtering` 全链透传） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.52` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` + `SIOCGIFMEDIA`/`SIOCGIFAFLAG_IN6` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json`、iOS 编译期强制 `passive_only` 零多播局域网发现模式与 `rc_lan_upsert_external_peer` / `rc_lan_remove_external_peer` / `rc_lan_clear_and_refresh` / `rc_lan_lookup_addrs_json` Bonjour 外部注入 C ABI（对齐 `core v0.2.58`） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.53` | Apple VideoToolbox AV1/HEVC/H.264 硬件解码、Apple `getifaddrs` + `SIOCGIFMEDIA`/`SIOCGIFAFLAG_IN6` 网卡发现与 C ABI `rc_net_iface_set_snapshot_json`、iOS 编译期强制 `passive_only` 零多播局域网发现模式与 `rc_lan_upsert_external_peer` / `rc_lan_remove_external_peer` / `rc_lan_clear_and_refresh` / `rc_lan_lookup_addrs_json` Bonjour 外部注入 C ABI（对齐 `core v0.2.59`） |
 | `rabbitcontrol-spec` | Tag `v1.0.1`（`3a845c9`） | 统一错误目录（**118 个规范错误码、130 个线协议别名**，含 `signal.target_in_session` 与 `session.preempted`，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -22,17 +22,17 @@
 
 所有跨平台客户端均禁止在 `rabbitcontrol-core` 内引入 OS/UI 依赖，必须通过以下 4 个入口由宿主平台注入原生能力（macOS 集中在 `crates/rc-platform-macos/src/lib.rs::register_all()`）：
 
-1. `rc_pipeline::register_platform_provider(...)`（`PlatformMediaProvider`）：采集、编码、解码、硬件渲染器、主机单调时钟、线程 QoS、编解码与静帧细化能力上报；
-2. `rc_audio::register_audio_provider(...)`（`AudioBackendProvider`）：系统音频采集与静音播控；
+1. `rc_pipeline::register_platform_provider(...)`（`PlatformMediaProvider`）：采集、编码、解码、硬件渲染器、主机单调时钟、线程 QoS、编解码与静帧细化能力上报，以及单应用无缝窗口模式专用的 `create_window_capture`（单窗 `ScreenCaptureKit`）与显式隔离的 `create_window_encoder`（动态单窗 `VideoToolbox`，绝不触碰全屏 `VtEncoder::new` 热路径）；
+2. `rc_audio::register_audio_provider(...)`（`AudioBackendProvider`）：系统音频采集、单应用音频采集（CoreAudio Process Tap + SCK 双后端）与静音播控；
 3. `rc_session::register_clipboard_provider(...)`：剪贴板读写与变更监听；
 4. `rc_client_core::platform::register_platform_hooks(...)`（`ClientPlatformHooks`）：显示分辨率枚举/切换/恢复、面板原生像素分辨率查询（`display_native_resolution(display_id: Option<u32>)`，macOS 基于 `CGDisplayModeGetIOFlags & kDisplayModeNativeFlag` 同步零 AppKit/零 TCC 尽力判定并显式拦截 `display_id==0`、离线屏与 `CGDisplayIsInMirrorSet` 镜像组，90°/270° 竖屏按 `CGDisplayRotation` 对齐朝向，用于区分真 Retina 与 2K/4K 超采样帧缓冲；离线/镜像/虚拟屏/EDID 覆写下回退 `None`）、物理显示器真实最大刷新率查询（`display_max_refresh_hz`，macOS 5 级同步零 AppKit/零 TCC 回退链：`CGDisplayCopyDisplayMode` → `HeldVirtualDisplay` → `CVDisplayLink` → `CGDisplayCopyAllDisplayModes` → `Some(60)`，显式拦截 `display_id==0` 与离线屏 CoreVideo 静默回退主屏）、屏保壁纸抓图、锁屏/熄屏检测与唤醒、系统账号口令校验、防窥幕布、被控静音快照/恢复、多屏/虚拟屏、被控端光标可见性与形状探测（`poll_host_cursor_shape`，优先读取 `NSCursor.currentSystemCursor` 提取 BGRA8 与 `shape_id`，避免已弃用 `CGCursorIsVisible()` 误报导致有效非透明光标被隐藏）、系统代理检测（`resolve_system_proxy`）、主网卡 MAC 获取（`primary_mac_address`）、设备静态硬件与系统版本采集（`device_hardware_info`，进程内 `OnceLock` 缓存 `cpu_model` / `mac_address` / `total_memory_mb` / `os_version` / `gpu_model`）、QoS 活动声明等；
-   另支持两个独立可选网络钩子：`rc_client_core::platform::register_interface_discoverer(...)`（macOS 已在 `rc-platform-macos/src/net_iface_macos.rs` 通过原生 POSIX `getifaddrs` + `if_nametoindex` + `SIOCGIFAFLAG_IN6` 零子进程适配，接纳 GUA + ULA `fc00::/7`、跳过 `TENTATIVE|DUPLICATED|DETACHED|DEPRECATED|CLAT46` 并按稳定地址 < `TEMPORARY` < `OPTIMISTIC` 排序）与 `rc_client_core::platform::register_outbound_interface_binder(...)`。
+   另支持三个独立可选平台钩子：`rc_client_core::platform::register_interface_discoverer(...)`（macOS 已在 `rc-platform-macos/src/net_iface_macos.rs` 通过原生 POSIX `getifaddrs` + `if_nametoindex` + `SIOCGIFAFLAG_IN6` 零子进程适配，接纳 GUA + ULA `fc00::/7`、跳过 `TENTATIVE|DUPLICATED|DETACHED|DEPRECATED|CLAT46` 并按稳定地址 < `TEMPORARY` < `OPTIMISTIC` 排序）、`rc_client_core::platform::register_outbound_interface_binder(...)` 与单应用窗口模式专用 `rc_client_core::window_mode::register_window_platform_hooks(...)`（`WindowPlatformHooks`，承载应用枚举、AX 窗口拓扑与操作、单应用输入路由、虚拟屏隔离迁移、实时图标、红点/通知轮询及双向文件投递）。
 
 ### 1.2 进程与可执行文件角色（前后台分离 + 独立被控托盘 + 诊断 CLI）
 
 | 组件 | 形态与职责 | 跨端借鉴重点 |
 |---|---|---|
-| `rc-ui`（前台 GUI） | 按需开合的桌面主界面、远控渲染窗与工具窗；经 Unix Domain Socket 与后台服务通信；代理模式下在 GUI 启动入口注册 `ExternalUdpPortHoldHook`（`AcquireP2pUdpPort` / `RenewP2pUdpPort` / `ReleaseP2pUdpPort`）向 `rc-host-agent` 协调复用 `local_udp_port`；未安装系统服务时平滑回退为**单进程嵌入式托管模式** | Windows 对标 Electron/WinUI/Tauri 主进程 + Windows Service IPC；移动端走单进程嵌入式 |
+| `rc-ui`（前台 GUI + `--dock-proxy` 独立代理进程） | 按需开合的桌面主界面、远控渲染窗与工具窗；启动首行拦截 `--dock-proxy` 进入 `rc-dock-proxy-macos` 独立原生 AppKit 单应用代理进程（独立 Dock 图标、`Cmd+Tab` 切换、原生 `NSTextInputClient` 中文 IME、独立 VideoToolbox 硬解与 Metal 帧呈现、5 字节 UDS 视频快路径与 `kqueue` 父进程存活守卫）；代理模式下在 GUI 启动入口注册 `ExternalUdpPortHoldHook`（`AcquireP2pUdpPort` / `RenewP2pUdpPort` / `ReleaseP2pUdpPort`）向 `rc-host-agent` 协调复用 `local_udp_port`；未安装系统服务时平滑回退为**单进程嵌入式托管模式** | Windows 对标 Electron/WinUI/Tauri 主进程 + Windows Service IPC + 无边框独立应用窗口；移动端走单进程嵌入式 |
 | `rc-daemon`（系统级守护） | 随系统开机常驻：**单点串行刷新 Refresh Token**（防止多进程/多开重放吊销整族会话）、设备证书自动续签、独立复核升级包 SHA-256 与签名后原子替换 `.app`、`boot-marker` 与 `manual-stop` 防误重启标记；启动入口强制执行 CLI 参数拦截（`--version`/`--help`/未知参数即退）与系统共享目录身份护栏（仅允许 `RC_DAEMON_MODE=1` 且 macOS `euid == 0` 接管生产目录）、通过 `IpcServer::bind_exclusive` 非抢占绑定 `daemon.sock`（拒绝覆盖存活监听者，允许接管残留死 socket）并在主循环每 `5s` 巡检 `daemon.sock` `(dev, ino)` 完整性以自动原地重绑自愈或向新实例优雅退场；共享配置目录 `/Library/Application Support/RabbitControl` 严格按单绑定用户 `U:wheel` + `0700/0600` 隔离（root 写盘前 `lchown(U, 0)` 归属同步，零 `staff`/零 `2770/660`），启动期自动无 symlink 递归自愈旧宽松权限（冷启动按需轮换 `ipc.secret`）；`LaunchDaemon` plist 注入 `RC_SERVICE_OWNER_UID`、配置 `SoftResourceLimits.NumberOfFiles = 4096` / `HardResourceLimits.NumberOfFiles = 8192`，stdout/stderr 日志独立隔离至 `root:wheel 0700` 的 `/Library/Logs/RabbitControl/` 并内置 `8 MiB` `O_NOFOLLOW` 启动/周期截断轮转 | Windows 对应 System Windows Service 负责开机在线与提权升级；移动端无独立 daemon |
 | `rc-host-agent`（双会话被控代理） | 同时覆盖 `LoginWindow`（重启未输密码登录界面，只放行同账号 `OwnerTicket` Ed25519 自控或固定自定义密码，严禁无密码与随机临时码）与 `Aqua`（登录后桌面上下文，经 `ByeReason::SessionSwitching` 无缝交接并接管顶部状态栏）；`Aqua` 状态栏（`status_bar.rs`）实时展示当前活跃控制端数量与摘要（`format_controller_menu_label`）并提供**「断开所有远控」**（`StatusBarAction::DisconnectAllControllers`），后台无前台主窗时仍可直接管理与踢出远控；IPC 同时执行 **256-bit `ipc.secret` 常量时间校验 + macOS `getpeereid` 内核级对端 UID 鉴权**（系统态仅放行 `root` 与绑定用户 `U`）及原子 `0600` Socket 发布；`LaunchAgent` plist 注入 `RC_SERVICE_OWNER_UID` 与 FD 上限 `4096/8192` 且不再将双会话 stdout/stderr 指向共享可写目录，非绑定桌面用户会话拉起时静默待机避免 launchd 重启风暴；通过 `UiHostConfig` / `HostHandle::set_signal_client` 实时同步最新 `SignalClientHandle`，并在 IPC 层管理跨进程 P2P UDP 端口租约（上限 `16`、TTL `5s..=60s`、`pump_events` 与停机自动回收） | Windows 对应 Session 0 / Winlogon 桌面前置接管，保证重启/锁屏/UAC 界面均可控 |
 | `rc-host-macos`（托盘与审批弹窗） | 状态栏（`NSStatusItem`）：展示当前状态、**「断开当前会话」**（仅会话中启用）、**「退出」**；非阻塞模态连接审批弹窗（支持拒绝/放行与超时自动撤窗） | Windows 托盘与来电审批气泡/弹窗须提供对等控制权 |
@@ -40,7 +40,7 @@
 
 ### 1.3 六大 UI 窗口与前端 IPC 契约
 
-macOS 桌面端（`crates/rc-ui`）共暴露 **135 个 IPC 命令**（`#[tauri::command]`，新增 `wake_system_services` / `set_session_codec_pref` / `save_codec_selection_pref` / `save_connection_mode`）与 **18 个实时推送事件**，支撑 6 个独立 HTML 视图：
+macOS 桌面端（`crates/rc-ui`）共暴露 **148 个 IPC 命令**（`#[tauri::command]`，本轮新增 10 个 `window_mode_*` 命令：`window_mode_get_state` / `window_mode_list_apps` / `window_mode_get_app_icons` / `window_mode_open_app` / `window_mode_close_app` / `window_mode_focus_app` / `window_mode_set_audio` / `window_mode_set_display_scheme` / `window_mode_rescue_windows` / `window_mode_close_all`，首行强制 `require_unlocked()` + `require_authenticated()`，写控制命令额外强检 `!watch_only`）与 **30 个实时推送事件**（18 个既有通道 + 12 个 `window-mode://*` 通道），支撑 6 个独立 HTML 视图与无限扩展的原生 `--dock-proxy` 单应用代理窗：
 
 | 窗口 / 视图 | 文件路径 | 核心用途 |
 |---|---|---|
@@ -51,10 +51,11 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **135 个 IPC 命令**（`#[tauri::
 | 端口映射窗口（W4） | `portmap.html` | 本地 TCP 端口转发规则列表与启停/增删弹窗 |
 | 设置窗口（W1） | `settings.html` | 「常规 / 安全 / 键盘 / 网络」四栏配置中心 |
 
-**18 个核心实时事件通道**：
+**30 个核心实时事件通道**：
 - 门禁与设备：`gate://status`、`server://status`、`service://status`、`client://lock-changed`、`device://status-changed`、`device://snapshots`、`device://wol-changed`、`signal://device-control-state`、`tray://open-permissions`
 - 会话与被控：`session://active-state`、`session://update`、`host://update`、`host://controllers-changed`
 - 工具与更新：`file://event`、`terminal://event`、`portmap://update`、`updater://progress`、`app://update-restart-required`
+- 单应用无缝窗口模式（12 通道）：`window-mode://state`、`window-mode://capabilities`、`window-mode://apps-list`、`window-mode://app-icons`、`window-mode://live-icon`、`window-mode://open-result`、`window-mode://error`、`window-mode://topology`、`window-mode://notification`、`window-mode://badge`、`window-mode://drop-event`、`window-mode://active-apps`
 
 ---
 
@@ -89,7 +90,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **135 个 IPC 命令**（`#[tauri::
   - 展示设备最近会话抓取并缓存的**桌面壁纸快照**（`get_device_snapshots` / `device://snapshots`）；
   - **纯工具在途态**（仅打开 W2/W3/W4 未开桌面）：保留壁纸预览 + 侧栏 `[1]` 活跃角标 + 顶部蓝色连接横幅，主按钮为**「进入桌面 →」**（支持原地热升级出画面）；
   - **桌面控制态**：叠加磨砂半透明遮罩与「本机正在控制此电脑」，主按钮为**「显示远控窗口」**与**「断开远控」**；
-  - **快捷工具栏**：在设备页即可秒开「文件传输 / 观看模式 / 终端 / 端口映射」，无需先开桌面视频窗口；
+  - **快捷工具栏**：在设备页即可秒开「**应用窗口（单应用无缝模式）** / 文件传输 / 观看模式 / 终端 / 端口映射」，无需先开桌面视频窗口；点击「应用窗口」展开 P1 纯 DOM 应用选择器（`app-window-picker.js` / `app-window-picker.css`，100% 复用主题 token、零禁用 DOM 注入、搜索框局部刷新保焦点与 IME、切设备/锁屏/登出/被踢/断连全路径自动 `resetAppWindowPicker` 清理）；
   - **离线远程开机（#7 WoL）**：设备离线且 `wol_capable == true`（由信令快照 + `MyDeviceInfo` REST 兜底实时同步 `device://wol-changed`）时展示**「远程开机」**按钮。
 - **多控制端「被控中」全端同步、远程断开与弹窗接管（`#8`）**：
   - **全端实时同步**：`MyDeviceEntry.activeControllers`（映射自 `MyDeviceInfo.active_controllers`）与独立/代理双模式实时事件 `signal://device-control-state`（轮询排空 `signal_client.drain_control_state_events()`，代理模式下经 `ServiceRequest::DrainControlStateEvents` 转发）共同驱动主界面状态更新；在线且 `activeControllers.length > 0` 的设备在侧栏行最右侧展示淡蓝描边胶囊徽标 `[📺 N]`（离线自动清零隐藏）；
@@ -190,6 +191,30 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **135 个 IPC 命令**（`#[tauri::
    - 顶部工具栏会话计时器左侧提供 **3 格动态变色信号图标（`#btn-net-signal`）**（按 RTT/丢包实时切绿 3 格 / 黄 2 格 / 红 1 格 / 断连灰态），点击展开 **4 段式网络与媒体详情浮层（`#net-detail-popover`）**：头部展示网络延时，第 1 组展示帧延时 / 帧率 / 带宽占用 / 丢包率，第 2 组展示加密通道（`UDP 局域网直连` / `UDP P2P 直连` / `TCP P2P` / `mTLS 中继`）、被控端 IP、控制端 IP、**本端 NAT（`#net-detail-self-nat`，映射类型 + 顺序对称步长 `Δ±N` + 过滤行为）**、**对端 NAT（`#net-detail-peer-nat`）**、**直连诊断（`#net-detail-direct-diag`，中继回退或直连失败时展示脱敏失败原因摘要并经 `title` 悬停展示完整原因，直连成功时展示最近已完成阶段耗时如 `UDP P2P 180ms` / `TCP P2P 420ms` / `LAN 12ms`）**、客户端版本与系统，第 3 组展示编解码器（`硬编/硬解` 等）、编码模式（`H265`/`H264`/`AV1`）与采集方式（`SCK`）；全量纯 `textContent`（零 `.innerHTML`），浮层隐藏时零内部 DOM 写入，断连/重连自动复位为 `--`；
    - 实时性能 HUD 展示传输通道、实时 FPS、实时码率、RTT、帧耗时、丢包率与当前分辨率/编码档位，可由「更多 → 显示网络状态」切换；HiDPI 逻辑与物理流不一致时拆分为两行（`1512×982 HiDPI` 与 `3024×1964 · HEVC`），非 HiDPI 保持单行（`1920×1080 · HEVC`）；
    - 安全盾按钮弹出：当前加密状态（`mTLS` 是否激活与对端证书 SHA-256 指纹）、防窥状态、静音与自动锁屏状态摘要。
+
+### 5.7 单应用无缝窗口模式（Single-App Window Mode，`v0.2.47` 新增）
+
+将远端 macOS 上的单个应用以**本地原生独立窗口与 Dock 图标**形态无缝融入本机桌面（参考致谢 [OpenUU](https://github.com/onekb/OpenUU) MIT License，详见 `THIRD_PARTY_NOTICES.md`）：
+
+1. **P1 应用选择器与跨端多流控制面（`rc-ui/src/window_mode/` + `app-window-picker.js`）**
+   - 在 P1 设备页工具栏提供「应用窗口」入口（`#p1AppPicker`）：展示被控端运行中与已安装应用（含多进程/Helper 归属聚合与按批 `<= 8` 图标拉取）、实时未读红点、已打开状态标记、搜索过滤、音频模式切换（仅共享应用 / 系统混音 / 静音）、显示隔离方案切换（物理屏 / 虚拟屏隔离）与「恢复屏外窗口 / 关闭全部应用窗口」；
+   - 10 个前端 IPC 命令全部首行强检 `require_unlocked()?` + `require_authenticated()?`，写操作与 `mute_host: true` 额外强检 `!watch_only`；网络闪断自动重连后自动重放已开应用与音频/显示偏好；
+   - `rc-ui` 保持 `#![deny(unsafe_code)]`，并落地 7 处安全与生命周期联动钩子：客户端锁屏/登出/被踢/切设备/会后清理/自更新重启动作自动回收全部代理进程；独立模式且 `close_to_tray = false` 时存在活跃代理窗口闭主窗仅隐藏不误退（`RunEvent::ExitRequested` + `decide_main_window_close_action` 守卫）。
+2. **`--dock-proxy` 独立原生多进程代理与 Dock / `Cmd+Tab` 融合（`rc-dock-proxy-macos`）**
+   - 每个远端应用动态生成有界槽位 `.app` 包装并由 `rc-ui --dock-proxy` 拉起独立原生 AppKit 进程，拥有独立 Dock 图标（合成右下角远控角标与动态未读红点、`8-corner + 4-neighbor BFS` 实时去背景图标）、原生 `Cmd+Tab` 窗口切换与 `kqueue` 父进程存活守卫；
+   - 经 5 字节 UDS 视频快路径接收多流视频帧，采用高优先控制帧队列 + 按 `window_id` 隔离有界视频队列（每窗上限 12 帧，满时 IDR 清旧积压、非 IDR 丢弃，绝不阻塞 `ClientSession` 接收线程），由每窗独立 `WindowVideoPipeline`（VideoToolbox 硬解 + Metal 呈现，`NeedKeyframe`/出错节流上发 `RequestIdr`）直出画面；
+   - 支持窗口 Resize 节流与纵横比吸附保护、子窗/浮动 Popover 坐标钳制与 `spec.resizable` 动态样式、`RefCell` 重入零 Panic、`setReleasedWhenClosed(false)` + 关窗前置 `setDelegate(None)` 零 Double-Free 与正常 `app.stop(None)` + `applicationWillTerminate:` 幂等收口。
+3. **被控端单窗硬件采集、动态单窗编码与静默输入路由（`rc-capture-macos` / `rc-encode-vt` / `rc-input-macos` / `rc-platform-macos`）**
+   - **单窗 SCK 采集**：基于 `SCContentFilter(desktopIndependentWindow:)` 独立采集各共享窗口，自动识别 `SCWindow::windowLayer() > 0` 自定义浮动弹窗并过滤 `32BGRA` 幽灵壳、精准裁剪透明阴影边距（`content_inset`），支持 `SCScreenshotManager` 静帧首帧兜底（macOS 13 选择器守卫 + RAII `OwnedCgImage` 零泄漏 + 分离截屏与列表锁）；
+   - **动态单窗硬编**：经 `PlatformMediaProvider::create_window_encoder` 显式调用 `VtEncoder::new_for_window`（`dynamic_window_resolution = true`，走独立 `E6_VERIFIED_WINDOW_PROFILES`，全屏 `VtEncoder::new` 零触碰），收到窗口动态 Resize 或阴影裁剪产生的新尺寸 `CVPixelBuffer` 时有界排空旧在途 token、重建 `CompressionSession` 并强插 IDR；
+   - **静默输入路由与原生中文 IME**：控制端代理视图实现原生 `NSTextInputClient`，中文/日文/韩文候选题窗跟随本机焦点输入并按 UTF-16 分块注入；被控端 `MacosWindowInputRouter` 经独立有序后台线程 `rc-win-input-dispatch` 派发（调用线程零 `sleep`、16ms 延迟 `mouseUp` FIFO 队列）、`CursorRestoreWorker` 单一真源保存/归还宿主光标（Popover 延迟归还、拖拽禁 warp），且按原始 `vk` 追踪防 `Cmd+Keypad` 先松 `Cmd` 卡键；粘贴快捷键前经 `BeforePasteShortcut` 即时唤醒剪贴板同步；
+   - **4 态拓扑引擎与物理屏/虚拟屏隔离**：基于 `AXUIElement` 严格四维窗口匹配（不回退 `windows[0]`/`kAXMainWindow`）维护 `Normal` / `Minimized` / `Suppressed` / `OffSpace` 4 态；`topology_monitor` 缓存 `pid_map`、`close_window_safely` / 屏外救窗 / 实时图标抓取全部异步卸载至单并发后台线程零阻塞媒体主循环；支持物理屏就地共享或虚拟屏隔离迁移（断连自动将窗口安全救回主屏）；`rc-host-agent` 在 `LoginWindow` 显式调用 `host.set_window_mode_allowed(false)` 强禁窗口模式，仅在 `Aqua` 桌面启用。
+4. **CoreAudio Process Tap + SCK 双后端单应用音频（`rc-audio-macos/src/app_capture/`）**
+   - macOS 14.2+ 优先启用 CoreAudio Process Tap 精准捕获被共享应用音频进程（实时 `io_block` 严格零 CoreAudio HAL 调用、零阻塞锁 Seqlock `AtomicAsbdSnapshot` + 仅 `try_lock` 固定容量环形缓冲零堆分配，`ActiveTap::drop` 严格按先停 IOProc → 毁 AggregateDevice → 毁 ProcessTap 顺序防 ABBA 死锁）；
+   - `AllZeroFallbackSentinel` 仅在从未收到非零音频且连续静音超时触发，并经 `AsyncFallbackSlot` 由后台线程 `rc-audio-sck-fallback` 异步平滑回退至 SCK 应用音频捕获（绝不阻塞媒体主循环，也绝不擅自调用 `macos_host_mute`）。
+5. **未读红点、系统通知直达与双向文件拖放（含 0ms 流式拖出）**
+   - 被控端经 Accessibility 异步轮询 Dock 未读角标与通知中心横幅推送至控制端：代理进程实时合成 Dock 红点并通过 `UNUserNotificationCenter` 投递本地通知，点击通知直接激活并聚焦对应远端应用窗口；
+   - **双向文件拖放**：本地拖入代理窗由被控端 `deliver_dropped_file_to_window` 校验源与接收目录非符号链接、以 `OpenOptions::create_new(true)` + `O_NOFOLLOW` 原子复制落盘（绝不静默覆盖）并经 `/usr/bin/open -b <bid> --` 投递；远端窗口拖出仅在远端左键拖拽受控窗口时读取拖放板（严防宿主机本地拖拽隐私外泄），经控制端 `NSFilePromiseProvider` 实现 0ms 占位即放与后台流式落盘（全入口 `sanitize_drop_filename` 阻断路径穿越，配备非激活悬浮进度 HUD 及取消/失败安全清理）。
 
 ---
 
@@ -327,6 +352,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **135 个 IPC 命令**（`#[tauri::
 | **被控端「本机被控中」状态提示与托盘管理（`#7` 演进）** | ✅ 已落地（主窗 `#localControlledBanner` + 菜单栏状态/断开所有远控） | ⬜ 待对齐（主窗全局横幅 + 托盘断开） | 🟡 平台不适用（仅协助被控时展示状态通知/横幅） | 🟡 协助被控时前台通知栏/悬浮条提示与一键断开 |
 | **多控制端「被控中」全端同步、远程断开与弹窗接管（`#8`）** | ✅ 已落地（侧栏徽标 + P1 横幅/下拉断开 + 接管弹窗 + S1 被踢提示） | ⬜ 待对齐 | ⬜ 待对齐 | ⬜ 待对齐 |
 | **网络与 NAT 诊断浮层透出（`core#9` R4：`SessionUpdate::NetworkDiagnostics`）** | ✅ 已落地（本端/对端 NAT 含步长与过滤 + 直连诊断失败原因/阶段耗时 + 晚挂载重放 + 隐藏零 DOM 写入） | ⬜ 待升级 `core` 并对齐网络详情浮层诊断行 | ⬜ 待升级 `core` 并对齐会话详情页 NAT/直连诊断 | ⬜ 待升级 `core` 并对齐会话详情页 NAT/直连诊断 |
+| **单应用无缝窗口模式（Single-App Window Mode，`core v0.2.59` / `macos v0.2.47`）** | ✅ 已落地（P1 选择器 + `--dock-proxy` 独立进程/Dock/`Cmd+Tab` + 单窗 SCK/动态 VT + CoreAudio Process Tap/SCK 单应用音频 + 原生 IME + 红点/通知 + 双向拖放含 0ms 流式拖出 + 物理/虚拟屏隔离 + `LoginWindow`/`watch_only` 强门禁） | ⬜ 待升级 `core v0.2.59` 后按 Windows WGC / 任务栏窗口与 WASAPI Process Loopback 对标落地（已提 `win#26`） | 🔵 平台不适用（移动沙盒不提供独立桌面窗口/Dock；`ios#21` 跟踪 `core v0.2.59` 基础升级） | 🔵 平台不适用（移动端无桌面独立窗口管理器；`android#47` 跟踪 `core v0.2.59` 基础升级） |
 
 ---
 

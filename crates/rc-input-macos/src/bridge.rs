@@ -207,6 +207,12 @@ impl<P: EventPoster + Send> InputInjector for InputBridge<P> {
         self.injector
             .set_screen_bounds(ScreenBounds::new(origin_x, origin_y, wf, hf));
     }
+
+    fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
+        self.injector
+            .inject_unicode_text(text)
+            .map_err(|e| Error::InvalidConfig(format!("macOS unicode inject failed: {e}")))
+    }
 }
 
 #[cfg(test)]

@@ -179,6 +179,8 @@ pub(crate) fn disconnect_active_session_with_lock(
         teardown_session(app, session);
     }
     let state = app.state::<AppState>();
+    state.dock_proxies.shutdown_all();
+    state.window_mode.clear_session_runtime();
     stop_shortcut_tap_runtime(&state);
     let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
     new_epoch
@@ -315,6 +317,7 @@ pub(super) fn activate_session_with_cfg(
             ui_cfg,
             preallocated_layer.map(metal_attach::MainThreadMetalLayer::into_render_surface),
         );
+        crate::window_mode::on_session_attached(state, &handle, watch_only);
         if let Some(cmd) = still_refine_cmd {
             handle.send(cmd);
         }
@@ -538,6 +541,7 @@ pub async fn open_session(
                         active.watch_only = cfg.watch_only;
                         active.handle.set_watch_only(cfg.watch_only);
                         state.set_active_input_watch_only(active.id, cfg.watch_only);
+                        state.dock_proxies.set_watch_only(cfg.watch_only);
                     }
                     let tools_to_detach = cfg.watch_only.then(|| active.handle.tools());
                     if let Some(cmd) = still_refine_cmd {
@@ -661,6 +665,8 @@ pub async fn open_session(
         *state.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
         slot.take()
     };
+    // 切设备或新建会话前彻底清理旧设备的单应用代理与缓存，杜绝旧代理残留与跨设备错重放 `desired_open_apps`。
+    crate::window_mode::on_session_ended_terminal(&app, &state);
     if let Some(old) = previous {
         let _ = old.handle.tools().detach_all_terminals();
         let _ = app.emit("portmap://update", &Vec::<PortMapRuleSnapshot>::new());

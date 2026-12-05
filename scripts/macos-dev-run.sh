@@ -84,6 +84,10 @@ print(tauri_ver)
     <string>${dev_version}</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>RabbitControl 需要屏幕录制权限以在被控端采集本机画面与系统音频。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>RabbitControl 需要系统音频采集权限以将本机音频传输给控制端。</string>
 </dict>
 </plist>
 EOF

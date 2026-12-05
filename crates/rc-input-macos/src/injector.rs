@@ -93,6 +93,18 @@ impl<P: EventPoster> Injector<P> {
         let planned = plan::plan(&event, self.screen)?;
         self.poster.post(&planned)
     }
+
+    /// 直接注入 UTF-8 Unicode 文本（供控制端本地 IME 直打）。
+    ///
+    /// 按最多 16 个 UTF-16 code units 且严守有效码点边界分片（绝不劈开 4 字节 Emoji 的
+    /// surrogate pair），每片构造 `virtualKey = 0` 的 keyDown + keyUp 并通过
+    /// `CGEventKeyboardSetUnicodeString` 投递。
+    pub fn inject_unicode_text(&mut self, text: &str) -> Result<(), InputError> {
+        for chunk in plan::split_utf16_chunks(text, plan::MAX_CG_UNICODE_UTF16_UNITS) {
+            self.poster.post_unicode_utf16_chunk(&chunk)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

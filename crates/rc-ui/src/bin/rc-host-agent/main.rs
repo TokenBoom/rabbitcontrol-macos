@@ -344,10 +344,14 @@ fn main() {
     } else {
         ByeReason::Normal
     };
-    // 停机前先停止网络监测器，避免退出清理期间触发重连；并在主线程显式清理物理隐私幕布窗口。
+    // 停机前先停止网络监测器，避免退出清理期间触发重连；在主线程显式清理物理隐私幕布窗口，
+    // 并通知全局主线程派发器进入停机态，确保后台线程中的 `run_on_main_thread_bounded` 立即
+    // 返回而非白等 500ms 超时（P1-10）。
     net_monitor.stop();
     #[cfg(target_os = "macos")]
     rc_capture_macos::clear_privacy_curtain();
+    #[cfg(target_os = "macos")]
+    rc_platform_macos::window_mode::main_thread::signal_global_main_thread_shutdown();
     let retired = agent
         .lock()
         .unwrap_or_else(|e| e.into_inner())

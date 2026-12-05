@@ -16,6 +16,8 @@ mod net_iface_macos;
 mod platform_hooks;
 mod sys_info;
 mod unix_cred;
+/// 单应用无缝窗口模式 macOS 宿主发现、拓扑、AX 操控、动态图标与通知/角标模块。
+pub mod window_mode;
 
 #[cfg(all(test, target_os = "macos"))]
 use input_activity::InputActivityInjector;
@@ -31,6 +33,7 @@ pub use sys_info::{
 #[cfg(unix)]
 pub use unix_cred::unix_stream_peer_uid;
 pub use unix_cred::{current_effective_gid, current_effective_uid};
+pub use window_mode::MacosWindowPlatformHooks;
 
 /// 幂等注册全部 macOS 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。
 pub fn register_all() {
@@ -38,6 +41,9 @@ pub fn register_all() {
     let _ = rc_audio_macos::register();
     let _ = rc_clipboard_macos::register();
     let _ = rc_client_core::platform::register_platform_hooks(Arc::new(MacosClientPlatformHooks));
+    let _ = rc_client_core::window_platform::register_window_platform_hooks(Arc::new(
+        MacosWindowPlatformHooks::new(),
+    ));
     net_iface_macos::register();
     mdns_macos::register();
 }

@@ -22,6 +22,8 @@ pub(crate) mod privacy_and_virtual;
 pub(crate) mod still_snapshot;
 mod stream_handler;
 pub(crate) mod system_auth;
+pub(crate) mod window_bgra;
+pub(crate) mod window_stream;
 
 pub(crate) use cursor_probe::poll_host_cursor_shape;
 #[cfg(test)]
@@ -287,7 +289,7 @@ pub(crate) fn iohid_check_input_monitoring() -> bool {
 ///
 /// 这是 [`rc_capture::FrameTexture::CVPixelBuffer`] 背后的真身：
 /// 抽象层拿到的 `*mut c_void` 指向这里持有的对象。
-pub(crate) struct PixelBufferHandle(CFRetained<CVPixelBuffer>);
+pub(crate) struct PixelBufferHandle(pub(crate) CFRetained<CVPixelBuffer>);
 
 // SAFETY: CVPixelBuffer 是 CoreVideo 的线程安全对象（文档只要求访问 base
 // address 时加锁，我们从不锁着读 CPU 数据——零拷贝路径不碰像素）。
@@ -441,7 +443,9 @@ pub(crate) fn enumerate_displays() -> Result<Vec<DisplaySnapshot>, String> {
 }
 
 /// 异步获取 `SCShareableContent`，转成同步等待（带超时）。
-fn fetch_shareable_content(timeout: Duration) -> Result<Retained<SCShareableContent>, String> {
+pub(super) fn fetch_shareable_content(
+    timeout: Duration,
+) -> Result<Retained<SCShareableContent>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let block = block2::RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {

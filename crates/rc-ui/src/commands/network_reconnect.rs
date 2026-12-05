@@ -724,6 +724,7 @@ pub(crate) fn spawn_auto_reconnect_task(
             st.auto_reconnect_attempts.store(0, Ordering::Release);
             st.record_terminal_error_with_ui_if_epoch(expected_epoch, reason, ui_err);
             drop(guard);
+            crate::window_mode::on_session_ended_terminal(&app_bg, &st);
             let _ = app_bg.emit("session://active-state", &ActiveSessionInfo::inactive());
             let _ = app_bg.emit("session://update", &ended);
         }

@@ -432,6 +432,9 @@ fn post_auth_ready_with_reload(app: &AppHandle, state: &AppState, reload_proxy: 
         let _ = app.emit("gate://status", &state.gate_status_snapshot());
         return;
     }
+    state
+        .dock_proxies
+        .set_client_locked(state.is_client_locked());
     if state.is_service_proxy() {
         if reload_proxy {
             notify_background_services_reload_sync(state, true);
@@ -915,6 +918,9 @@ pub(super) fn cleanup_unauthenticated_runtime(app: &AppHandle, state: &AppState)
 
 fn perform_logout_cleanup(app: &AppHandle, notify_remote: bool) -> GateStatusSnapshot {
     let state = app.state::<AppState>();
+    state.dock_proxies.set_client_locked(true);
+    state.dock_proxies.shutdown_all();
+    state.window_mode.clear_session_runtime();
     let device_id = local_device_id_snapshot(&state);
     *state
         .last_session_params

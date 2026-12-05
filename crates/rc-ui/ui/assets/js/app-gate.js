@@ -188,6 +188,7 @@
 
     ctx.runtime.gateAuthedInitialized = false;
     if (window.RCLocalControlled) window.RCLocalControlled.clear();
+    if (typeof ns.resetAppWindowPicker === "function") ns.resetAppWindowPicker(ctx);
     ns.closeModal(ctx);
     ns.closeDeviceContextMenu(ctx);
     if (ctx.Overlay && typeof ctx.Overlay.closeAll === "function") ctx.Overlay.closeAll();

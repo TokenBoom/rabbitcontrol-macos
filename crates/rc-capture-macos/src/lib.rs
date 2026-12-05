@@ -43,6 +43,7 @@ pub mod permission;
 pub mod refresh_rate;
 #[cfg(target_os = "macos")]
 pub mod sck;
+pub mod window_sck;
 
 pub use native_panel::{
     apply_display_rotation, select_native_panel_resolution, DisplayModeNativeCandidate,
@@ -60,6 +61,8 @@ pub use refresh_rate::{
 pub use sck::CaptureFrameTiming;
 #[cfg(target_os = "macos")]
 pub use sck::{SckBackend, SckConfig};
+#[cfg(target_os = "macos")]
+pub use window_sck::{create_window_sck_backend, WindowSckBackend};
 
 /// 工厂：按配置创建 ScreenCaptureKit 采集后端。
 ///

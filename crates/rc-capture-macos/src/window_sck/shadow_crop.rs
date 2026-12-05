@@ -1,0 +1,616 @@
+//! 单应用窗口采集的纯 Rust 算法模块：透明阴影裁剪、幽灵壳过滤、偶对齐与最小尺寸缩放、
+//! 动态 Resize 代际过滤、QoS/队列深度策略与首帧/停动锐化计时状态机。
+//!
+//! 部分算法设计借鉴自 OpenUU（MIT License, Copyright (c) 2026 onekb）。
+//! 本模块保持 100% 跨平台纯安全 Rust（零 `unsafe`、零平台框架依赖），便于在任意平台上进行确定性单元测试。
+
+use std::time::Duration;
+
+use rc_pipeline::RectF;
+use rc_types::Resolution;
+
+/// 普通窗口 SCK `queueDepth`（红队 M-P1-2：收紧显存池容量，杜绝多窗 IOSurface 暴涨）。
+pub const NORMAL_WINDOW_QUEUE_DEPTH: isize = 4;
+
+/// 浮动弹窗 / 菜单 SCK `queueDepth`（红队 M-P1-2）。
+pub const POPOVER_WINDOW_QUEUE_DEPTH: isize = 3;
+
+/// 浮动弹窗 / 菜单硬件 H.264/HEVC 编解码最低宽高（像素，偶数）。
+pub const POPOVER_MIN_ENCODE_DIM: u32 = 128;
+
+/// 原生系统弹窗菜单层级阈值（`NSMenu` / `kCGPopUpMenuWindowLevel == 101`）。
+pub const NATIVE_MENU_WINDOW_LAYER: i32 = 100;
+
+/// 幽灵壳 16×12 网格可见性判定 Alpha 阈值（全部采样 `< 16` 视为全透明幽灵壳丢弃）。
+pub const ALPHA_VISIBLE_THRESHOLD: u8 = 16;
+
+/// 自定义弹窗透明阴影外框向内扫描的 Alpha 阈值（首个 `>= 64` 视为真实内容边界）。
+pub const ALPHA_SHADOW_TRIM_THRESHOLD: u8 = 64;
+
+/// 无阴影外框（`< 4px`）时判定中心半透明毛玻璃材质的 Alpha 阈值（`< 245` 触发热切 `shouldBeOpaque = true`）。
+pub const ALPHA_VIBRANCY_CENTER_THRESHOLD: u8 = 245;
+
+/// 触发透明阴影裁剪所需的最小四边透明外框厚度（像素）。
+pub const SHADOW_TRIM_MIN_MARGIN_PX: usize = 4;
+
+/// 透明阴影裁剪后允许保留的最小内容像素宽度。
+pub const SHADOW_TRIM_MIN_CROP_W: usize = 40;
+
+/// 透明阴影裁剪后允许保留的最小内容像素高度。
+pub const SHADOW_TRIM_MIN_CROP_H: usize = 24;
+
+/// 触发 `SCStream::updateConfiguration` 动态缩放的逻辑尺寸变化阈值（点）。
+pub const RESIZE_DELTA_THRESHOLD_PT: f64 = 2.0;
+
+/// 建流零帧时触发 `SCScreenshotManager` 首帧兜底的两档延迟（毫秒）。
+pub const INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS: [u64; 2] = [140, 450];
+
+/// 非弹窗停动后重发最新帧触发单次锐化编码的延迟（毫秒）。
+pub const IDLE_REFINE_DELAY_MS: u64 = 180;
+
+/// 单窗采集分类，决定像素格式（`'420v'` vs `32BGRA`）、`shouldBeOpaque` 与阴影裁剪行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCaptureKind {
+    /// 普通应用窗口（`layer <= 0` 且非弹窗）：直接 `'420v'` + `shouldBeOpaque = true`，`queueDepth = 4`。
+    Normal,
+    /// 自定义浮动弹窗（`0 < layer < 100`）：首帧 `32BGRA` + `shouldBeOpaque = false`，启用幽灵壳过滤与透明阴影裁剪，`queueDepth = 3`。
+    CustomPopover,
+    /// 原生 `NSMenu` / 系统菜单弹窗（`layer >= 100`）或未带自定义层级的普通弹窗：直接 `'420v'` + `shouldBeOpaque = true`，`queueDepth = 3`。
+    NativeMenu,
+}
+
+impl WindowCaptureKind {
+    /// 是否属于浮动弹窗 / 菜单类别（用于 `queueDepth`、最小 `128×128` 放大、停动锐化与 QoS 判定）。
+    #[must_use]
+    pub const fn is_floating_popover(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    /// 是否需要首帧 `32BGRA` + `shouldBeOpaque = false` 执行幽灵壳过滤与透明阴影裁剪。
+    #[must_use]
+    pub const fn uses_bgra_alpha_probe(self) -> bool {
+        matches!(self, Self::CustomPopover)
+    }
+
+    /// 初始 `SCStreamConfiguration::shouldBeOpaque` 取值。
+    #[must_use]
+    pub const fn initial_should_be_opaque(self) -> bool {
+        !self.uses_bgra_alpha_probe()
+    }
+
+    /// 对应的 SCK `queueDepth`（正常窗 `4`，弹窗/菜单 `3`）。
+    #[must_use]
+    pub const fn queue_depth(self) -> isize {
+        if self.is_floating_popover() {
+            POPOVER_WINDOW_QUEUE_DEPTH
+        } else {
+            NORMAL_WINDOW_QUEUE_DEPTH
+        }
+    }
+}
+
+/// 合成有效窗口层级：优先采用 ScreenCaptureKit 实测的 `SCWindow::windowLayer()`（当 `> 0`），
+/// 其次仅在配置传入正层级时回退至 `cfg_window_layer`，防止拓扑层负 `z_order`（如 `-2`）
+/// 覆盖真实浮动弹窗层级（如微信 `layer = 3`）导致 `32BGRA` 幽灵壳过滤与阴影裁剪失效（P0-3）。
+#[must_use]
+pub const fn resolve_effective_window_layer(sc_layer: i32, cfg_window_layer: i32) -> i32 {
+    if sc_layer > 0 {
+        sc_layer
+    } else if cfg_window_layer > 0 {
+        cfg_window_layer
+    } else {
+        0
+    }
+}
+
+/// 根据调用方弹窗标志与窗口层级对单窗采集模式分类。
+///
+/// - `0 < window_layer < 100`：[`WindowCaptureKind::CustomPopover`]（走 `32BGRA` 透明阴影裁剪与幽灵壳过滤）；
+/// - `window_layer >= 100`：[`WindowCaptureKind::NativeMenu`]（原生 `NSMenu` 走 `'420v'` + `shouldBeOpaque = true`）；
+/// - 其余当 `is_floating_popover == true` 时归为 [`WindowCaptureKind::NativeMenu`]（保持 `queueDepth = 3` 与弹窗最小尺寸保护）；
+/// - 否则为 [`WindowCaptureKind::Normal`]。
+#[must_use]
+pub const fn classify_window_capture_kind(
+    is_floating_popover: bool,
+    window_layer: i32,
+) -> WindowCaptureKind {
+    if window_layer > 0 && window_layer < NATIVE_MENU_WINDOW_LAYER {
+        WindowCaptureKind::CustomPopover
+    } else if window_layer >= NATIVE_MENU_WINDOW_LAYER || is_floating_popover {
+        WindowCaptureKind::NativeMenu
+    } else {
+        WindowCaptureKind::Normal
+    }
+}
+
+/// 单窗 SCK 回调调度队列 QoS 等级（红队 M-P1-2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowDispatchQos {
+    /// 焦点普通窗口：允许使用与全屏同级的 `UserInteractive`。
+    UserInteractive,
+    /// 非焦点窗口及所有浮动弹窗/菜单：降档至 `UserInitiated`，避免抢占全屏与焦点窗帧节拍。
+    UserInitiated,
+}
+
+/// 根据弹窗状态与焦点状态选择 SCK 回调队列与采集线程 QoS（红队 M-P1-2）。
+#[must_use]
+pub const fn select_window_dispatch_qos(
+    is_floating_popover: bool,
+    is_focused: bool,
+) -> WindowDispatchQos {
+    if !is_floating_popover && is_focused {
+        WindowDispatchQos::UserInteractive
+    } else {
+        WindowDispatchQos::UserInitiated
+    }
+}
+
+/// 保证编码分辨率严格为偶整数（`>= 2`），且小浮动弹窗等比放大至 `>= 128×128`。
+///
+/// 避免 Apple Silicon / 移动端硬件 H.264/HEVC 编解码器遇到极小弹窗尺寸时报错或花屏。
+#[must_use]
+pub fn ensure_minimum_encode_dimensions(
+    width: u32,
+    height: u32,
+    is_floating_popover: bool,
+) -> Resolution {
+    let mut w = (width & !1).max(2);
+    let mut h = (height & !1).max(2);
+    if is_floating_popover && (w < POPOVER_MIN_ENCODE_DIM || h < POPOVER_MIN_ENCODE_DIM) {
+        let min_dim = f64::from(POPOVER_MIN_ENCODE_DIM);
+        let scale = (min_dim / f64::from(w)).max(min_dim / f64::from(h));
+        let scaled_w = (f64::from(w) * scale).ceil().max(min_dim) as u32;
+        let scaled_h = (f64::from(h) * scale).ceil().max(min_dim) as u32;
+        // 向上对齐至偶数并保底 >= 128，确保短边绝不因向下取偶跌回 126。
+        w = ((scaled_w + 1) & !1).max(POPOVER_MIN_ENCODE_DIM);
+        h = ((scaled_h + 1) & !1).max(POPOVER_MIN_ENCODE_DIM);
+    }
+    Resolution::new(w, h)
+}
+
+/// 根据窗口逻辑点尺寸、`SCContentFilter::pointPixelScale`、`max_long_edge` 与弹窗标志计算目标采集/编码像素分辨率。
+///
+/// 输出保证：
+/// - 严格偶数（`res.is_even()`）；
+/// - 正常窗按 `max_long_edge`（`> 0` 时）等比限高/限宽；
+/// - 浮动弹窗经 [`ensure_minimum_encode_dimensions`] 保障 `>= 128×128`。
+#[must_use]
+pub fn compute_window_encode_resolution(
+    logical_width: f64,
+    logical_height: f64,
+    point_pixel_scale: f32,
+    max_long_edge: u32,
+    is_floating_popover: bool,
+) -> Resolution {
+    let safe_w = if logical_width.is_finite() {
+        logical_width.max(2.0)
+    } else {
+        2.0
+    };
+    let safe_h = if logical_height.is_finite() {
+        logical_height.max(2.0)
+    } else {
+        2.0
+    };
+    let scale = if point_pixel_scale.is_finite() {
+        f64::from(point_pixel_scale.max(1.0))
+    } else {
+        1.0
+    };
+    let native_w = (safe_w * scale).max(2.0);
+    let native_h = (safe_h * scale).max(2.0);
+
+    let (raw_w, raw_h) = if max_long_edge > 0 {
+        let cap = f64::from(max_long_edge.max(2));
+        let max_edge = native_w.max(native_h);
+        if max_edge > cap {
+            let ratio = cap / max_edge;
+            (
+                (native_w * ratio).round().max(2.0) as u32,
+                (native_h * ratio).round().max(2.0) as u32,
+            )
+        } else {
+            (
+                native_w.round().max(2.0) as u32,
+                native_h.round().max(2.0) as u32,
+            )
+        }
+    } else {
+        (
+            native_w.round().max(2.0) as u32,
+            native_h.round().max(2.0) as u32,
+        )
+    };
+
+    ensure_minimum_encode_dimensions(raw_w, raw_h, is_floating_popover)
+}
+
+/// 判定逻辑尺寸变化是否达到触发动态 `SCStream::updateConfiguration` 的门槛（变化 `> 2pt` 且新尺寸合法）。
+#[must_use]
+pub fn should_trigger_window_resize(
+    prev_logical: (f64, f64),
+    next_logical: (f64, f64),
+    is_floating_popover: bool,
+) -> bool {
+    let (next_w, next_h) = next_logical;
+    if !next_w.is_finite() || !next_h.is_finite() {
+        return false;
+    }
+    let (min_w, min_h) = if is_floating_popover {
+        (40.0, 22.0)
+    } else {
+        (60.0, 60.0)
+    };
+    if next_w < min_w || next_h < min_h {
+        return false;
+    }
+    let (prev_w, prev_h) = prev_logical;
+    (next_w - prev_w).abs() > RESIZE_DELTA_THRESHOLD_PT
+        || (next_h - prev_h).abs() > RESIZE_DELTA_THRESHOLD_PT
+}
+
+/// 校验回调队列到达的帧是否与当前配置代际号及期望分辨率严格一致（红队 M-P1-1）。
+///
+/// 在 `SCStream::updateConfiguration` 过渡窗口内，任何旧代际或尺寸不匹配的残余帧都必须静默丢弃，
+/// 绝不可送入下游 `VtEncoder::validate_cv_pixel_buffer` 引发 `Error::InvalidFrame`。
+#[must_use]
+pub const fn should_accept_window_frame(
+    frame_generation: u64,
+    active_generation: u64,
+    frame_width: u32,
+    frame_height: u32,
+    expected_resolution: Resolution,
+) -> bool {
+    frame_generation == active_generation
+        && frame_width == expected_resolution.width
+        && frame_height == expected_resolution.height
+}
+
+/// 16×12 均匀网格采样检测 `32BGRA` 缓冲是否包含可见像素（存在任一样本 `alpha >= 16`）。
+///
+/// 全部采样 `alpha < 16` 时返回 `false`，用于丢弃如微信 `layer = 3` 空透明占位幽灵壳。
+#[must_use]
+pub fn has_visible_bgra_pixels(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(min_bpr) = width.checked_mul(4) else {
+        return false;
+    };
+    if bytes_per_row < min_bpr {
+        return false;
+    }
+    let Some(required_len) = bytes_per_row.checked_mul(height) else {
+        return false;
+    };
+    if bgra.len() < required_len {
+        return false;
+    }
+
+    let step_x = (width / 16).max(1);
+    let step_y = (height / 12).max(1);
+    let mut y = step_y / 2;
+    while y < height {
+        let row = y * bytes_per_row;
+        let mut x = step_x / 2;
+        while x < width {
+            if bgra[row + x * 4 + 3] >= ALPHA_VISIBLE_THRESHOLD {
+                return true;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    false
+}
+
+/// 像素空间裁剪矩形（位于 `32BGRA` 采集缓冲坐标系内，宽高保证偶数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelCropRect {
+    /// 裁剪起点 X（像素）。
+    pub x: usize,
+    /// 裁剪起点 Y（像素）。
+    pub y: usize,
+    /// 裁剪宽度（像素，偶数）。
+    pub width: usize,
+    /// 裁剪高度（像素，偶数）。
+    pub height: usize,
+}
+
+/// 自定义浮动弹窗首帧 `32BGRA` 透明阴影分析决策。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlphaTrimDecision {
+    /// 无需裁剪且无需切换不透明标志（实心自定义弹窗）。
+    NoTrim,
+    /// 四边透明外框均 `< 4px` 且中心像素半透明（`alpha < 245`）：属系统毛玻璃材质，应热切 `shouldBeOpaque = true`。
+    SwitchToOpaque,
+    /// 检测到透明阴影外框，应按 `pixel_crop` 裁剪并触发 `on_content_inset` 回调。
+    Crop {
+        /// 源缓冲像素空间裁剪矩形。
+        pixel_crop: PixelCropRect,
+        /// 逻辑点空间内容区域（`x/y` 为左上角逻辑 inset，`width/height` 为裁剪后逻辑宽高）。
+        content_inset: RectF,
+    },
+}
+
+/// 沿中线四边向内扫描 `32BGRA` 像素的 Alpha 通道，判定自定义弹窗透明阴影裁剪或毛玻璃热切不透明策略。
+///
+/// 规则对齐 OpenUU `detectAndTrimTransparentShadowMargin`：
+/// 1. 仅对 `width > 40 && height > 28` 的有效 `32BGRA` 帧生效；
+/// 2. 沿 `mid_y = height / 2` 与 `mid_x = width / 2` 从四边最多向内扫描 `1/3` 寻找首个 `alpha >= 64` 像素；
+/// 3. 若四边边距最大值 `< 4px`：中心点 `alpha < 245` 返回 [`AlphaTrimDecision::SwitchToOpaque`]，否则返回 [`AlphaTrimDecision::NoTrim`]；
+/// 4. 否则将裁剪宽高向下对齐偶数，满足 `crop_w >= 40 && crop_h >= 24` 时按真实 `buffer / logical` 比例计算逻辑 `content_inset`。
+#[must_use]
+pub fn analyze_bgra_shadow_margin(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    logical_width: f32,
+    logical_height: f32,
+    fallback_scale: f32,
+) -> AlphaTrimDecision {
+    if width <= 40 || height <= 28 {
+        return AlphaTrimDecision::NoTrim;
+    }
+    let Some(min_bpr) = width.checked_mul(4) else {
+        return AlphaTrimDecision::NoTrim;
+    };
+    if bytes_per_row < min_bpr {
+        return AlphaTrimDecision::NoTrim;
+    }
+    let Some(required_len) = bytes_per_row.checked_mul(height) else {
+        return AlphaTrimDecision::NoTrim;
+    };
+    if bgra.len() < required_len {
+        return AlphaTrimDecision::NoTrim;
+    }
+
+    let alpha_at = |x: usize, y: usize| -> u8 { bgra[y * bytes_per_row + x * 4 + 3] };
+    let mid_x = width / 2;
+    let mid_y = height / 2;
+    let max_scan_x = width / 3;
+    let max_scan_y = height / 3;
+
+    let mut left_px = 0usize;
+    while left_px < max_scan_x && alpha_at(left_px, mid_y) < ALPHA_SHADOW_TRIM_THRESHOLD {
+        left_px += 1;
+    }
+    let mut right_px = 0usize;
+    while right_px < max_scan_x
+        && alpha_at(width - 1 - right_px, mid_y) < ALPHA_SHADOW_TRIM_THRESHOLD
+    {
+        right_px += 1;
+    }
+    let mut top_px = 0usize;
+    while top_px < max_scan_y && alpha_at(mid_x, top_px) < ALPHA_SHADOW_TRIM_THRESHOLD {
+        top_px += 1;
+    }
+    let mut bottom_px = 0usize;
+    while bottom_px < max_scan_y
+        && alpha_at(mid_x, height - 1 - bottom_px) < ALPHA_SHADOW_TRIM_THRESHOLD
+    {
+        bottom_px += 1;
+    }
+
+    let max_margin = left_px.max(right_px).max(top_px).max(bottom_px);
+    if max_margin < SHADOW_TRIM_MIN_MARGIN_PX {
+        if alpha_at(mid_x, mid_y) < ALPHA_VIBRANCY_CENTER_THRESHOLD {
+            return AlphaTrimDecision::SwitchToOpaque;
+        }
+        return AlphaTrimDecision::NoTrim;
+    }
+
+    let crop_w = width.saturating_sub(left_px.saturating_add(right_px)) & !1;
+    let crop_h = height.saturating_sub(top_px.saturating_add(bottom_px)) & !1;
+    if crop_w < SHADOW_TRIM_MIN_CROP_W || crop_h < SHADOW_TRIM_MIN_CROP_H {
+        return AlphaTrimDecision::NoTrim;
+    }
+
+    let base_scale = if fallback_scale.is_finite() {
+        fallback_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let scale_x = if logical_width.is_finite() && logical_width > 1.0 {
+        (width as f32 / logical_width).max(1.0)
+    } else {
+        base_scale
+    };
+    let scale_y = if logical_height.is_finite() && logical_height > 1.0 {
+        (height as f32 / logical_height).max(1.0)
+    } else {
+        base_scale
+    };
+
+    AlphaTrimDecision::Crop {
+        pixel_crop: PixelCropRect {
+            x: left_px,
+            y: top_px,
+            width: crop_w,
+            height: crop_h,
+        },
+        content_inset: RectF {
+            x: left_px as f32 / scale_x,
+            y: top_px as f32 / scale_y,
+            width: crop_w as f32 / scale_x,
+            height: crop_h as f32 / scale_y,
+        },
+    }
+}
+
+/// 将 `32BGRA` 源缓冲按 `crop` 区域裁剪并写入目标缓冲（目标尺寸与裁剪尺寸相同时直接按行拷贝，
+/// 若因小弹窗 `>= 128×128` 规则放大则执行确定性最近邻等比缩放）。
+///
+/// 全部索引均做严格边界校验，输入不合法时返回 `false` 且不 panic。
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn crop_and_scale_bgra_into(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_bpr: usize,
+    crop: PixelCropRect,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    dst_bpr: usize,
+) -> bool {
+    if crop.width == 0 || crop.height == 0 || dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    let Some(crop_right) = crop.x.checked_add(crop.width) else {
+        return false;
+    };
+    let Some(crop_bottom) = crop.y.checked_add(crop.height) else {
+        return false;
+    };
+    if crop_right > src_w || crop_bottom > src_h {
+        return false;
+    }
+    let (Some(min_src_bpr), Some(min_dst_bpr)) = (src_w.checked_mul(4), dst_w.checked_mul(4))
+    else {
+        return false;
+    };
+    if src_bpr < min_src_bpr || dst_bpr < min_dst_bpr {
+        return false;
+    }
+    let (Some(src_req), Some(dst_req)) = (src_bpr.checked_mul(src_h), dst_bpr.checked_mul(dst_h))
+    else {
+        return false;
+    };
+    if src.len() < src_req || dst.len() < dst_req {
+        return false;
+    }
+
+    if dst_w == crop.width && dst_h == crop.height {
+        let row_bytes = crop.width * 4;
+        for row in 0..crop.height {
+            let s_off = (crop.y + row) * src_bpr + crop.x * 4;
+            let d_off = row * dst_bpr;
+            dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+        }
+        return true;
+    }
+
+    for dy in 0..dst_h {
+        let sy = crop.y + (dy * crop.height) / dst_h;
+        let s_row = sy * src_bpr;
+        let d_row = dy * dst_bpr;
+        for dx in 0..dst_w {
+            let sx = crop.x + (dx * crop.width) / dst_w;
+            let s_off = s_row + sx * 4;
+            let d_off = d_row + dx * 4;
+            dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+        }
+    }
+    true
+}
+
+/// 建流首帧 `140ms` / `450ms` `SCScreenshotManager` 兜底状态机（纯时间推进，无墙钟耦合）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenshotFallbackState {
+    next_stage: usize,
+    got_first_frame: bool,
+}
+
+impl ScreenshotFallbackState {
+    /// 创建新流的初始兜底状态（等待 `140ms` 与 `450ms` 两档检查）。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next_stage: 0,
+            got_first_frame: false,
+        }
+    }
+
+    /// 重置状态（建流或重建时调用）。
+    pub fn reset(&mut self) {
+        self.next_stage = 0;
+        self.got_first_frame = false;
+    }
+
+    /// 标记本流已成功产出首帧，取消后续所有截图兜底。
+    pub fn mark_frame_delivered(&mut self) {
+        self.got_first_frame = true;
+    }
+
+    /// 返回距离下一次截图兜底触发还需等待的时长；若已拿到首帧或两档均已执行则返回 `None`。
+    #[must_use]
+    pub fn time_until_next(&self, elapsed_since_start: Duration) -> Option<Duration> {
+        if self.got_first_frame || self.next_stage >= INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS.len() {
+            return None;
+        }
+        let target = Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[self.next_stage]);
+        Some(target.saturating_sub(elapsed_since_start))
+    }
+
+    /// 若当前已到达下一档兜底触发时刻，消费该档并返回 `true`（调用方立即执行一次 `SCScreenshotManager` 补帧）。
+    pub fn poll_due(&mut self, elapsed_since_start: Duration) -> bool {
+        if self.got_first_frame || self.next_stage >= INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS.len() {
+            return false;
+        }
+        let target = Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[self.next_stage]);
+        if elapsed_since_start >= target {
+            self.next_stage += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 非弹窗停动 `180ms` 单次锐化帧调度状态机（纯时间推进，无墙钟耦合）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleRefineState {
+    enabled: bool,
+    due_at_ms: Option<u64>,
+}
+
+impl IdleRefineState {
+    /// 构造状态机（仅非弹窗启用）。
+    #[must_use]
+    pub const fn new(is_floating_popover: bool) -> Self {
+        Self {
+            enabled: !is_floating_popover,
+            due_at_ms: None,
+        }
+    }
+
+    /// 记录在 `now_ms` 收到一帧真实内容，重排 `180ms` 后的单次锐化触发时刻。
+    pub fn on_real_frame(&mut self, now_ms: u64) {
+        if self.enabled {
+            self.due_at_ms = Some(now_ms.saturating_add(IDLE_REFINE_DELAY_MS));
+        }
+    }
+
+    /// 取消待触发锐化（最小化、Resize、失效或重建时调用）。
+    pub fn cancel(&mut self) {
+        self.due_at_ms = None;
+    }
+
+    /// 查询距离锐化帧触发的剩余等待时长。
+    #[must_use]
+    pub fn time_until_due(&self, now_ms: u64) -> Option<Duration> {
+        let due = self.due_at_ms?;
+        Some(Duration::from_millis(due.saturating_sub(now_ms)))
+    }
+
+    /// 若已到达 `180ms` 静默门槛则一次性消费并返回 `true`（随后清零，绝不重复触发）。
+    pub fn poll_due(&mut self, now_ms: u64) -> bool {
+        let Some(due) = self.due_at_ms else {
+            return false;
+        };
+        if now_ms >= due {
+            self.due_at_ms = None;
+            true
+        } else {
+            false
+        }
+    }
+}

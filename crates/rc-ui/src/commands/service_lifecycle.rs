@@ -310,6 +310,7 @@ pub(crate) fn quit_app_completely_inner(app: &AppHandle) {
         .name("rc-quit-all".to_string())
         .spawn(move || {
             let st_worker = app_worker.state::<AppState>();
+            st_worker.dock_proxies.shutdown_all();
             stop_gui_ipc(&st_worker);
             if is_proxy {
                 let secret_path = config_paths::ipc_secret_path();
@@ -350,6 +351,7 @@ pub(crate) fn quit_frontend_for_background_quit_all(app: &AppHandle) {
         .spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             let st_worker = app_worker.state::<AppState>();
+            st_worker.dock_proxies.shutdown_all();
             stop_gui_ipc(&st_worker);
             shutdown_host_and_lan(&app_worker);
             let app_ui = app_worker.clone();
@@ -650,19 +652,21 @@ fn has_matching_window(app: &AppHandle, labels: &[&str], excluding_label: &str) 
         .any(|&label| label != excluding_label && app.get_webview_window(label).is_some())
 }
 
-/// 判断除 `excluding_label` 外是否仍有 S1 远控窗口或 W2/W3/W4 工具窗口打开（用于 `Destroyed` 回调防竞态与会话断连判定）。
+/// 判断除 `excluding_label` 外是否仍有 S1 远控窗口、W2/W3/W4 工具窗口或单应用 Dock 代理打开（用于 `Destroyed` 回调防竞态与会话断连判定）。
 pub(crate) fn has_other_session_or_tool_windows(app: &AppHandle, excluding_label: &str) -> bool {
     has_matching_window(app, &SESSION_AND_TOOL_LABELS, excluding_label)
+        || app.state::<AppState>().dock_proxies.has_active_proxies()
 }
 
-/// 判断当前是否仍有 S1 远控窗口或任一 W2/W3/W4 工具窗口打开。
+/// 判断当前是否仍有 S1 远控窗口、任一 W2/W3/W4 工具窗口或单应用 Dock 代理打开。
 pub(crate) fn has_any_session_or_tool_window(app: &AppHandle) -> bool {
     has_other_session_or_tool_windows(app, "")
 }
 
-/// 判断除 `excluding_label` 外是否仍有任意辅助子窗口打开（含 W1 `"settings"`、S1 与 W2–W4）。
+/// 判断除 `excluding_label` 外是否仍有任意辅助子窗口或单应用 Dock 代理打开（含 W1 `"settings"`、S1 与 W2–W4）。
 pub(crate) fn has_other_auxiliary_windows(app: &AppHandle, excluding_label: &str) -> bool {
     has_matching_window(app, &AUXILIARY_WINDOW_LABELS, excluding_label)
+        || app.state::<AppState>().dock_proxies.has_active_proxies()
 }
 
 /// 判断当前是否仍有任意辅助子窗口打开（含 W1 `"settings"`、S1 与 W2–W4）。
@@ -717,6 +721,7 @@ pub(crate) fn restart_gui_for_upgrade_inner(app: &AppHandle, relaunch: bool) {
         .name("rc-gui-upgrade-restart".to_string())
         .spawn(move || {
             let st_worker = app_worker.state::<AppState>();
+            st_worker.dock_proxies.shutdown_all();
             stop_gui_ipc(&st_worker);
             if !st_worker.is_service_proxy() {
                 let handle_opt = {
@@ -855,7 +860,9 @@ struct TauriGuiIpcActions<'a> {
 
 impl GuiIpcActions for TauriGuiIpcActions<'_> {
     fn is_busy(&mut self) -> bool {
-        self.state.has_outbound_session_activity() || has_any_session_or_tool_window(self.app)
+        self.state.has_outbound_session_activity()
+            || has_any_session_or_tool_window(self.app)
+            || self.state.dock_proxies.has_active_proxies()
     }
 
     fn is_main_visible(&mut self) -> bool {
