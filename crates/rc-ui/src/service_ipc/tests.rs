@@ -774,3 +774,80 @@ fn ipc_secret_and_socket_enforce_0600_0700_and_refuse_symlink_secret() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn bind_exclusive_rejects_live_listener_takes_over_stale_socket_and_tracks_inode() {
+    use rand::rngs::OsRng;
+    use rand::RngCore;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let mut b = [0u8; 8];
+    OsRng.fill_bytes(&mut b);
+    let root = std::env::temp_dir().join(format!("rc-ui-ipc-excl-{}", encode_hex_lower(&b)));
+    let run_dir = root.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let secret_path = run_dir.join("ipc.secret");
+    let sock_path = run_dir.join("daemon.sock");
+    let secret = read_or_create_ipc_secret(&secret_path).unwrap();
+
+    // 1) 无人监听的残留死 socket（模拟异常强杀遗留）：is_unix_socket_listening 为 false，bind_exclusive 须成功接管。
+    {
+        let dead_listener = UnixListener::bind(&sock_path).unwrap();
+        drop(dead_listener);
+    }
+    assert!(sock_path.exists());
+    assert!(!is_unix_socket_listening(&sock_path));
+
+    let mut primary = IpcServer::bind_exclusive(sock_path.clone(), secret.clone(), |_| {
+        ServiceResponse::Pong {
+            pid: 101,
+            session_type: ServiceSessionType::Standalone,
+            binary_sha256: None,
+            app_version: None,
+        }
+    })
+    .expect("bind_exclusive must take over stale socket");
+    assert!(is_unix_socket_listening(&sock_path));
+    assert!(primary.is_socket_inode_intact());
+
+    // 2) 符号链接指向存活 socket：is_unix_socket_listening 绝不跟随符号链接。
+    let link_sock = run_dir.join("link.sock");
+    std::os::unix::fs::symlink(&sock_path, &link_sock).unwrap();
+    assert!(!is_unix_socket_listening(&link_sock));
+
+    // 3) 已有存活监听者时，二次 bind_exclusive 必须拒绝覆盖，且原监听者保持完好响应。
+    let err = IpcServer::bind_exclusive(sock_path.clone(), secret.clone(), |_| ServiceResponse::Ok)
+        .err()
+        .expect("bind_exclusive must reject overwriting a live listener");
+    assert!(
+        err.contains("已有活跃的本地服务正在监听"),
+        "unexpected error: {err}"
+    );
+    assert!(primary.is_socket_inode_intact());
+    let pong = IpcClient::call(
+        &sock_path,
+        &secret_path,
+        ServiceRequest::Ping,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(
+        pong,
+        ServiceResponse::Pong {
+            pid: 101,
+            session_type: ServiceSessionType::Standalone,
+            binary_sha256: None,
+            app_version: None,
+        }
+    );
+
+    // 4) 当磁盘 socket 被外部覆盖为其他文件或删除时，is_socket_inode_intact 必须感知为 false。
+    std::fs::remove_file(&sock_path).unwrap();
+    assert!(!primary.is_socket_inode_intact());
+    assert!(!is_unix_socket_listening(&sock_path));
+
+    primary.stop();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -127,6 +127,14 @@ fn is_unauthorized_non_owner_agent_user() -> Option<(u32, u32)> {
 }
 
 fn main() {
+    let cli_version = rc_ui::updater_macos::resolve_current_app_version();
+    if let Some(code) = rc_ui::service_manager::daemon_guard::handle_helper_cli_args_from_env(
+        "rc-host-agent",
+        &cli_version,
+    ) {
+        std::process::exit(code);
+    }
+
     rc_platform_macos::register_all();
     rc_ui::updater_macos::register_macos_update_hooks();
 

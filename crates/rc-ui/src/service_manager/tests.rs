@@ -730,3 +730,46 @@ fn harden_config_tree_and_daemon_log_rotation_enforce_security_invariants() {
 
     let _ = std::fs::remove_dir_all(&stage);
 }
+
+#[test]
+fn helper_cli_args_and_daemon_launch_guard_enforce_isolation() {
+    use daemon_guard::{parse_helper_cli_args, validate_daemon_launch_guard, HelperCliAction};
+
+    assert_eq!(parse_helper_cli_args([""; 0]), HelperCliAction::Run);
+    assert_eq!(
+        parse_helper_cli_args(["--version"]),
+        HelperCliAction::PrintVersion
+    );
+    assert_eq!(parse_helper_cli_args(["-V"]), HelperCliAction::PrintVersion);
+    assert_eq!(
+        parse_helper_cli_args(["--help"]),
+        HelperCliAction::PrintHelp
+    );
+    assert_eq!(parse_helper_cli_args(["-h"]), HelperCliAction::PrintHelp);
+    assert_eq!(
+        parse_helper_cli_args(["--unknown"]),
+        HelperCliAction::RejectUnknownArg("--unknown".to_string())
+    );
+    assert_eq!(
+        parse_helper_cli_args(["--version", "extra"]),
+        HelperCliAction::RejectUnknownArg("--version".to_string())
+    );
+
+    // 独立隔离目录（例如设置了 RC_CONFIG_DIR）始终放行本地调试与测试。
+    assert!(validate_daemon_launch_guard(false, false, Some(501), true).is_ok());
+
+    // 系统共享目录缺少 RC_DAEMON_MODE 必须拒绝。
+    let err_env = validate_daemon_launch_guard(true, false, Some(0), true).unwrap_err();
+    assert!(err_env.contains("RC_DAEMON_MODE"));
+
+    // macOS 系统共享目录非 root（如普通桌面用户 uid=501 误启动）必须拒绝。
+    let err_uid = validate_daemon_launch_guard(true, true, Some(501), true).unwrap_err();
+    assert!(err_uid.contains("非 root"));
+    assert!(validate_daemon_launch_guard(true, true, None, true).is_err());
+
+    // 合法 launchd LaunchDaemon（root + RC_DAEMON_MODE=1）放行。
+    assert!(validate_daemon_launch_guard(true, true, Some(0), true).is_ok());
+
+    // 非 macOS 平台若无需 root 校验，仅要求 RC_DAEMON_MODE=1。
+    assert!(validate_daemon_launch_guard(true, true, Some(501), false).is_ok());
+}

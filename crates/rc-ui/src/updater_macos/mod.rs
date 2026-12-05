@@ -51,10 +51,10 @@ pub use dmg_and_mount::{
     validate_daemon_dmg_path, validate_daemon_target_app_path, validate_target_app_path,
 };
 pub use install_and_verify::{
-    build_codesign_requirement, check_version_monotonicity, compiled_app_version,
-    install_verified_dmg_direct, install_verified_dmg_from_daemon, install_verified_update,
-    notify_gui_restart_if_outdated, resolve_gui_binary_in_bundle, resolve_installed_version_floor,
-    spawn_detached_relaunch,
+    build_codesign_requirement, check_daemon_update_readiness, check_version_monotonicity,
+    compiled_app_version, format_daemon_update_ipc_error, install_verified_dmg_direct,
+    install_verified_dmg_from_daemon, install_verified_update, notify_gui_restart_if_outdated,
+    resolve_gui_binary_in_bundle, resolve_installed_version_floor, spawn_detached_relaunch,
 };
 
 /// GitHub 最新 Release API 地址。

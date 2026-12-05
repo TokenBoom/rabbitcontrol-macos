@@ -585,16 +585,68 @@ pub(crate) fn is_peer_uid_authorized(
 #[cfg(unix)]
 mod imp {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const MAX_INFLIGHT_IPC: usize = 16;
+    const EXCLUSIVE_BIND_RETRY_WINDOW: Duration = Duration::from_millis(500);
+    const EXCLUSIVE_BIND_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SocketProbeState {
+        AbsentOrStale,
+        Live,
+        AccessError,
+    }
+
+    fn probe_socket_state(socket_path: &Path) -> Result<SocketProbeState, String> {
+        let meta = match std::fs::symlink_metadata(socket_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(SocketProbeState::AbsentOrStale)
+            }
+            Err(e) => {
+                return Err(format!(
+                    "检查既有 Unix Socket 失败 {}: {e}",
+                    socket_path.display()
+                ));
+            }
+        };
+        if meta.file_type().is_dir() {
+            return Err(format!(
+                "socket 路径被目录占用，拒绝绑定: {}",
+                socket_path.display()
+            ));
+        }
+        // 不跟随符号链接探测，避免指向外部 socket；后续原子 rename 将直接覆盖链接本身。
+        if !meta.file_type().is_socket() {
+            return Ok(SocketProbeState::AbsentOrStale);
+        }
+        match UnixStream::connect(socket_path) {
+            Ok(stream) => {
+                drop(stream);
+                Ok(SocketProbeState::Live)
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                Ok(SocketProbeState::AbsentOrStale)
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Ok(SocketProbeState::Live)
+            }
+            Err(_) => Ok(SocketProbeState::AccessError),
+        }
+    }
+
+    /// 探测指定 Unix Domain Socket 路径当前是否存在存活监听者（不跟随符号链接）。
+    pub fn is_unix_socket_listening(socket_path: &Path) -> bool {
+        matches!(probe_socket_state(socket_path), Ok(SocketProbeState::Live))
+    }
 
     struct InflightGuard(Arc<AtomicUsize>);
     impl Drop for InflightGuard {
@@ -618,6 +670,31 @@ mod imp {
         where
             F: Fn(ServiceRequest) -> ServiceResponse + Send + Sync + 'static,
         {
+            Self::bind_internal(socket_path, secret, handler, false)
+        }
+
+        /// 以非抢占模式绑定 IPC 服务端：若目标路径当前已有存活监听者（经短重试窗口仍在线），
+        /// 拒绝覆盖并返回错误，防止误启动或重复进程顶掉运行中的系统守护进程。
+        pub fn bind_exclusive<F>(
+            socket_path: PathBuf,
+            secret: String,
+            handler: F,
+        ) -> Result<Self, String>
+        where
+            F: Fn(ServiceRequest) -> ServiceResponse + Send + Sync + 'static,
+        {
+            Self::bind_internal(socket_path, secret, handler, true)
+        }
+
+        fn bind_internal<F>(
+            socket_path: PathBuf,
+            secret: String,
+            handler: F,
+            reject_live_peer: bool,
+        ) -> Result<Self, String>
+        where
+            F: Fn(ServiceRequest) -> ServiceResponse + Send + Sync + 'static,
+        {
             use rand::rngs::OsRng;
             use rand::RngCore;
 
@@ -633,6 +710,30 @@ mod imp {
                         "socket 路径被目录占用，拒绝绑定: {}",
                         socket_path.display()
                     ));
+                }
+            }
+
+            if reject_live_peer {
+                let deadline = Instant::now() + EXCLUSIVE_BIND_RETRY_WINDOW;
+                loop {
+                    match probe_socket_state(&socket_path)? {
+                        SocketProbeState::AbsentOrStale => break,
+                        SocketProbeState::Live => {
+                            if Instant::now() >= deadline {
+                                return Err(format!(
+                                    "已有活跃的本地服务正在监听 {}，拒绝覆盖",
+                                    socket_path.display()
+                                ));
+                            }
+                            thread::sleep(EXCLUSIVE_BIND_RETRY_INTERVAL);
+                        }
+                        SocketProbeState::AccessError => {
+                            return Err(format!(
+                                "无法探测既有 Unix Socket {} 的存活状态，已拒绝覆盖",
+                                socket_path.display()
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -783,6 +884,17 @@ mod imp {
                 inflight,
                 join: Some(join),
             })
+        }
+
+        /// 检查磁盘上 `socket_path` 当前的 `(dev, ino)` 是否仍与本实例绑定时一致。
+        pub fn is_socket_inode_intact(&self) -> bool {
+            let Some(expected_id) = self.sock_id else {
+                return false;
+            };
+            std::fs::symlink_metadata(&self.socket_path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+                == Some(expected_id)
         }
 
         /// 主动停止监听线程、短暂等待在途响应写回并清理 socket 文件（仅当 inode 仍属于本实例时才删除）。
@@ -966,6 +1078,11 @@ mod imp {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    /// 探测指定 Unix Domain Socket 路径当前是否存在存活监听者（非 Unix 平台恒返回 `false`）。
+    pub fn is_unix_socket_listening(_socket_path: &Path) -> bool {
+        false
+    }
+
     /// 非 Unix 平台 IPC 服务端占位桩。
     pub struct IpcServer;
 
@@ -976,6 +1093,23 @@ mod imp {
             F: Fn(ServiceRequest) -> ServiceResponse + Send + Sync + 'static,
         {
             Err("当前平台暂不支持本地后台服务 Unix Socket IPC".to_string())
+        }
+
+        /// 非 Unix 平台暂不支持 Unix Domain Socket IPC。
+        pub fn bind_exclusive<F>(
+            _socket_path: PathBuf,
+            _secret: String,
+            _handler: F,
+        ) -> Result<Self, String>
+        where
+            F: Fn(ServiceRequest) -> ServiceResponse + Send + Sync + 'static,
+        {
+            Err("当前平台暂不支持本地后台服务 Unix Socket IPC".to_string())
+        }
+
+        /// 非 Unix 平台占位 inode 校验。
+        pub fn is_socket_inode_intact(&self) -> bool {
+            true
         }
 
         /// 占位停止方法。
@@ -1008,7 +1142,7 @@ mod imp {
     }
 }
 
-pub use imp::{IpcClient, IpcServer};
+pub use imp::{is_unix_socket_listening, IpcClient, IpcServer};
 
 #[cfg(test)]
 mod tests;

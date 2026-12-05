@@ -484,6 +484,65 @@ pub async fn start_self_update(app: AppHandle) -> Result<(), String> {
             };
 
             let target_ver = release.version.clone();
+
+            // 下载安装包前先做后台守护服务体检（已安装系统服务时需确认 rc-daemon 在线；短重试 1.5s 仅发轻量 Ping
+            // 兼容启动唤醒窗口，避免重复哈希大二进制或白白下载完整 DMG 后在安装阶段才发现 daemon.sock 无响应）。
+            let svc_preflight = service_manager::query_service_status();
+            let mut daemon_ready = !svc_preflight.installed || svc_preflight.daemon_running;
+            if !daemon_ready {
+                let daemon_sock = config_paths::daemon_socket_path();
+                let secret_path = config_paths::ipc_secret_path();
+                let deadline = std::time::Instant::now() + Duration::from_millis(1_500);
+                while !cancel_flag.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if daemon_sock.exists()
+                        && matches!(
+                            rc_ui::service_ipc::IpcClient::call(
+                                &daemon_sock,
+                                &secret_path,
+                                rc_ui::service_ipc::ServiceRequest::Ping,
+                                Duration::from_millis(250),
+                            ),
+                            Ok(rc_ui::service_ipc::ServiceResponse::Pong { .. })
+                        )
+                    {
+                        daemon_ready = true;
+                        break;
+                    }
+                }
+            }
+            if cancel_flag.load(Ordering::Acquire) {
+                let err = "已取消更新下载".to_string();
+                emit_progress(rc_ui::updater::UpdateProgress {
+                    stage: rc_ui::updater::UpdateStage::Failed,
+                    progress_pct: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: asset.size,
+                    target_version: target_ver,
+                    message: err.clone(),
+                    need_controller_relay: false,
+                    error: Some(err),
+                });
+                return;
+            }
+            if let Err(err) = rc_ui::updater_macos::check_daemon_update_readiness(
+                svc_preflight.installed,
+                daemon_ready,
+                config_paths::daemon_socket_path().exists(),
+            ) {
+                emit_progress(rc_ui::updater::UpdateProgress {
+                    stage: rc_ui::updater::UpdateStage::Failed,
+                    progress_pct: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: asset.size,
+                    target_version: target_ver,
+                    message: err.clone(),
+                    need_controller_relay: false,
+                    error: Some(err),
+                });
+                return;
+            }
+
             emit_progress(rc_ui::updater::UpdateProgress {
                 stage: rc_ui::updater::UpdateStage::Downloading,
                 progress_pct: 0,

@@ -24,8 +24,11 @@ use rc_ui::metal_attach;
 use rc_ui::proxy;
 use rc_ui::server_config;
 use rc_ui::service_ipc::{
-    current_exe_sha256, read_or_create_ipc_secret, IpcClient, IpcServer, ServiceRequest,
-    ServiceResponse, ServiceSessionType,
+    current_exe_sha256, is_unix_socket_listening, read_or_create_ipc_secret, IpcClient, IpcServer,
+    ServiceRequest, ServiceResponse, ServiceSessionType,
+};
+use rc_ui::service_manager::daemon_guard::{
+    check_daemon_launch_guard_for_current_process, handle_helper_cli_args_from_env,
 };
 use rc_ui::service_manager::permissions::{
     harden_config_tree_at, resolve_service_owner_uid, rotate_daemon_launchd_logs_in,
@@ -207,99 +210,16 @@ impl DaemonRuntime {
     }
 }
 
-fn main() {
-    rc_platform_macos::register_all();
-
-    let daemon_log_dir = Path::new(MACOS_SYSTEM_LOG_DIR);
-    rotate_daemon_launchd_logs_in(daemon_log_dir, MAX_DAEMON_LAUNCHD_LOG_BYTES);
-
-    let boot = ensure_boot_state_and_should_run();
-    if !boot.should_run {
-        return;
-    }
-
-    // 启动期无符号链接递归自愈系统配置目录（收敛至 U:wheel 0700/0600）；
-    // 仅在刚开机冷启动且检测到旧版宽松权限位时一并轮换 ipc.secret，避免桌面热升级撕裂在途 Agent。
-    let mut rotated_previous_secret: Option<String> = None;
-    if config_paths::is_service_managed() {
-        let cfg_root = config_paths::config_dir();
-        let owner_uid = resolve_service_owner_uid();
-        let report = harden_config_tree_at(&cfg_root, owner_uid, boot.cold_boot);
-        if report.hardened_dirs > 0
-            || report.hardened_files > 0
-            || report.removed_symlinks > 0
-            || report.rotated_ipc_secret
-        {
-            eprintln!(
-                "[rc-daemon] 启动期权限自愈完成: dirs={}, files={}, removed_symlinks={}, rotated_secret={}",
-                report.hardened_dirs,
-                report.hardened_files,
-                report.removed_symlinks,
-                report.rotated_ipc_secret
-            );
-        }
-        rotated_previous_secret = report.rotated_previous_secret;
-    }
-
-    let initial_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
-    proxy::set_global_proxy_config(initial_prefs.proxy);
-
-    let binary_sha256 = current_exe_sha256();
-    let app_version = Some(rc_ui::updater_macos::resolve_current_app_version());
-    let secret_path = config_paths::ipc_secret_path();
-    let ipc_secret = match read_or_create_ipc_secret(&secret_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[rc-daemon] 初始化 IPC 密钥失败: {e}");
-            std::process::exit(1);
-        }
-    };
-    // 若冷启动期间刚轮换了暴露过的旧 ipc.secret，且 LoginWindow Agent 恰好抢跑读入了旧密钥，
-    // 立即以旧密钥通知其优雅重启以重新加载新密钥（若 Agent 尚未绑定 socket 则毫秒级 ECONNREFUSED 返回）。
-    if let Some(prev_secret) = rotated_previous_secret {
-        let agent_sock = config_paths::agent_socket_path();
-        if agent_sock.exists() {
-            let _ = IpcClient::call_with_secret(
-                &agent_sock,
-                &prev_secret,
-                ServiceRequest::RestartForUpgrade,
-                Duration::from_millis(500),
-            );
-        }
-    }
-
-    let cfg_path = server_config::default_config_path();
-    let cfg = server_config::load_from_path(&cfg_path);
-    let certs_dir = rc_ui::cert_manager::default_certs_dir();
-    let cert_mgr = match CertManager::load_or_init(certs_dir) {
-        Ok(mgr) => Arc::new(mgr),
-        Err(e) => {
-            eprintln!("[rc-daemon] 初始化设备证书管理器失败: {e}");
-            std::process::exit(1);
-        }
-    };
-    let auth_path = rc_ui::auth_client::default_auth_path();
-    let auth = Arc::new(AuthSessionManager::new(cfg, auth_path, cert_mgr));
-    let _ = auth.restore_on_startup();
-    tighten_daemon_auth_and_certs();
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let _ = metal_attach::register_sigterm_flag(Arc::clone(&stop_flag));
-
-    let rt = Arc::new(DaemonRuntime {
-        auth,
-        maintainer: Mutex::new(None),
-        auth_sync_lock: Mutex::new(()),
-        install_lock: Mutex::new(()),
-        ipc_secret: ipc_secret.clone(),
-        stop_flag: Arc::clone(&stop_flag),
-    });
-    rt.restart_maintainer();
-
-    let rt_ipc = Arc::clone(&rt);
-    let binary_sha_ipc = binary_sha256.clone();
-    let app_ver_ipc = app_version.clone();
-    let mut ipc_server = match IpcServer::bind(
+fn bind_daemon_ipc_server(
+    rt: Arc<DaemonRuntime>,
+    binary_sha256: Option<String>,
+    app_version: Option<String>,
+    ipc_secret: String,
+) -> Result<IpcServer, String> {
+    let rt_ipc = rt;
+    let binary_sha_ipc = binary_sha256;
+    let app_ver_ipc = app_version;
+    IpcServer::bind_exclusive(
         config_paths::daemon_socket_path(),
         ipc_secret,
         move |req| match req {
@@ -422,8 +342,116 @@ fn main() {
             }
             _ => ServiceResponse::Ok,
         },
+    )
+}
+
+fn main() {
+    let cli_version = rc_ui::updater_macos::resolve_current_app_version();
+    if let Some(code) = handle_helper_cli_args_from_env("rc-daemon", &cli_version) {
+        std::process::exit(code);
+    }
+
+    let daemon_sock = config_paths::daemon_socket_path();
+    if let Err(err) = check_daemon_launch_guard_for_current_process(&daemon_sock) {
+        eprintln!("[rc-daemon] {err}");
+        std::process::exit(1);
+    }
+
+    rc_platform_macos::register_all();
+
+    let daemon_log_dir = Path::new(MACOS_SYSTEM_LOG_DIR);
+    rotate_daemon_launchd_logs_in(daemon_log_dir, MAX_DAEMON_LAUNCHD_LOG_BYTES);
+
+    let boot = ensure_boot_state_and_should_run();
+    if !boot.should_run {
+        return;
+    }
+
+    // 启动期无符号链接递归自愈系统配置目录（收敛至 U:wheel 0700/0600）；
+    // 仅在刚开机冷启动且检测到旧版宽松权限位时一并轮换 ipc.secret，避免桌面热升级撕裂在途 Agent。
+    let mut rotated_previous_secret: Option<String> = None;
+    if config_paths::is_service_managed() {
+        let cfg_root = config_paths::config_dir();
+        let owner_uid = resolve_service_owner_uid();
+        let report = harden_config_tree_at(&cfg_root, owner_uid, boot.cold_boot);
+        if report.hardened_dirs > 0
+            || report.hardened_files > 0
+            || report.removed_symlinks > 0
+            || report.rotated_ipc_secret
+        {
+            eprintln!(
+                "[rc-daemon] 启动期权限自愈完成: dirs={}, files={}, removed_symlinks={}, rotated_secret={}",
+                report.hardened_dirs,
+                report.hardened_files,
+                report.removed_symlinks,
+                report.rotated_ipc_secret
+            );
+        }
+        rotated_previous_secret = report.rotated_previous_secret;
+    }
+
+    let initial_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
+    proxy::set_global_proxy_config(initial_prefs.proxy);
+
+    let binary_sha256 = current_exe_sha256();
+    let app_version = Some(rc_ui::updater_macos::resolve_current_app_version());
+    let secret_path = config_paths::ipc_secret_path();
+    let ipc_secret = match read_or_create_ipc_secret(&secret_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[rc-daemon] 初始化 IPC 密钥失败: {e}");
+            std::process::exit(1);
+        }
+    };
+    // 若冷启动期间刚轮换了暴露过的旧 ipc.secret，且 LoginWindow Agent 恰好抢跑读入了旧密钥，
+    // 立即以旧密钥通知其优雅重启以重新加载新密钥（若 Agent 尚未绑定 socket 则毫秒级 ECONNREFUSED 返回）。
+    if let Some(prev_secret) = rotated_previous_secret {
+        let agent_sock = config_paths::agent_socket_path();
+        if agent_sock.exists() {
+            let _ = IpcClient::call_with_secret(
+                &agent_sock,
+                &prev_secret,
+                ServiceRequest::RestartForUpgrade,
+                Duration::from_millis(500),
+            );
+        }
+    }
+
+    let cfg_path = server_config::default_config_path();
+    let cfg = server_config::load_from_path(&cfg_path);
+    let certs_dir = rc_ui::cert_manager::default_certs_dir();
+    let cert_mgr = match CertManager::load_or_init(certs_dir) {
+        Ok(mgr) => Arc::new(mgr),
+        Err(e) => {
+            eprintln!("[rc-daemon] 初始化设备证书管理器失败: {e}");
+            std::process::exit(1);
+        }
+    };
+    let auth_path = rc_ui::auth_client::default_auth_path();
+    let auth = Arc::new(AuthSessionManager::new(cfg, auth_path, cert_mgr));
+    let _ = auth.restore_on_startup();
+    tighten_daemon_auth_and_certs();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let _ = metal_attach::register_sigterm_flag(Arc::clone(&stop_flag));
+
+    let rt = Arc::new(DaemonRuntime {
+        auth,
+        maintainer: Mutex::new(None),
+        auth_sync_lock: Mutex::new(()),
+        install_lock: Mutex::new(()),
+        ipc_secret: ipc_secret.clone(),
+        stop_flag: Arc::clone(&stop_flag),
+    });
+    rt.restart_maintainer();
+
+    let mut ipc_server = match bind_daemon_ipc_server(
+        Arc::clone(&rt),
+        binary_sha256.clone(),
+        app_version.clone(),
+        ipc_secret.clone(),
     ) {
-        Ok(srv) => srv,
+        Ok(srv) => Some(srv),
         Err(e) => {
             eprintln!("[rc-daemon] 绑定 daemon.sock 失败: {e}");
             rt.stop_maintainer();
@@ -431,7 +459,9 @@ fn main() {
         }
     };
 
+    const SOCKET_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
     let mut last_log_rotate = Instant::now();
+    let mut last_sock_check = Instant::now();
     while !stop_flag.load(Ordering::Acquire) {
         if config_paths::manual_stop_path().exists() {
             stop_flag.store(true, Ordering::Release);
@@ -441,10 +471,62 @@ fn main() {
             rotate_daemon_launchd_logs_in(daemon_log_dir, MAX_DAEMON_LAUNCHD_LOG_BYTES);
             last_log_rotate = Instant::now();
         }
+        if last_sock_check.elapsed() >= SOCKET_WATCHDOG_INTERVAL {
+            last_sock_check = Instant::now();
+            let intact = ipc_server
+                .as_ref()
+                .is_some_and(IpcServer::is_socket_inode_intact);
+            if !intact {
+                let sock_path = config_paths::daemon_socket_path();
+                if is_unix_socket_listening(&sock_path) {
+                    eprintln!(
+                        "[rc-daemon] 检测到 {} 已被其他活跃实例接管，当前旧实例优雅退出",
+                        sock_path.display()
+                    );
+                    stop_flag.store(true, Ordering::Release);
+                    break;
+                }
+                eprintln!(
+                    "[rc-daemon] 检测到 {} 缺失或变为无监听孤儿 socket，尝试原地重绑自愈",
+                    sock_path.display()
+                );
+                if let Some(mut old_srv) = ipc_server.take() {
+                    old_srv.stop();
+                }
+                if stop_flag.load(Ordering::Acquire) || config_paths::manual_stop_path().exists() {
+                    stop_flag.store(true, Ordering::Release);
+                    break;
+                }
+                match bind_daemon_ipc_server(
+                    Arc::clone(&rt),
+                    binary_sha256.clone(),
+                    app_version.clone(),
+                    ipc_secret.clone(),
+                ) {
+                    Ok(new_srv) => {
+                        ipc_server = Some(new_srv);
+                        eprintln!(
+                            "[rc-daemon] 已成功重绑 {} 并恢复本地 IPC 服务",
+                            sock_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[rc-daemon] 重绑 {} 失败（{err}），优雅退出交由 launchd 拉起新实例",
+                            sock_path.display()
+                        );
+                        stop_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    ipc_server.stop();
+    if let Some(mut srv) = ipc_server.take() {
+        srv.stop();
+    }
     // 持有 install_lock 直到进程退出：先排空任何已进入执行中的 InstallVerifiedUpdate，
     // 同时阻止在 stop_maintainer() 等待期间由迟到 IPC worker 启动新的安装。
     let _install_drain = rt.install_lock.lock().unwrap_or_else(|e| e.into_inner());

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::service_ipc::ServiceSessionType;
 
+pub mod daemon_guard;
 pub mod permissions;
 mod plist;
 
@@ -461,6 +462,11 @@ mod macos_imp {
             } else if daemon_outdated || agent_outdated {
                 Some(
                     "检测到后台服务仍为旧版本进程，重启电脑或点击「重新安装服务」即可切换至最新版本"
+                        .to_string(),
+                )
+            } else if !daemon_running || !agent_running {
+                Some(
+                    "检测到系统后台服务进程未响应，请点击「修复并重载服务」以恢复自动更新与后台托管"
                         .to_string(),
                 )
             } else {

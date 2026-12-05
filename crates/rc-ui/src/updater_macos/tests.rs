@@ -263,3 +263,32 @@ fn notify_gui_restart_if_outdated_checks_fingerprint_and_skips_when_absent_or_up
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn daemon_update_readiness_and_ipc_error_formatting_enforce_fail_closed_guidance() {
+    // 独立模式或 daemon 正常运行均放行。
+    assert!(check_daemon_update_readiness(false, false, false).is_ok());
+    assert!(check_daemon_update_readiness(false, false, true).is_ok());
+    assert!(check_daemon_update_readiness(true, true, true).is_ok());
+
+    // 已安装系统服务但 socket 不存在：fail-closed 并提示修复服务。
+    let err_missing = check_daemon_update_readiness(true, false, false).unwrap_err();
+    assert!(err_missing.contains("未运行"));
+    assert!(err_missing.contains("修复并重载服务"));
+
+    // 已安装系统服务、磁盘存在孤儿死 socket 但 daemon 未响应：必须 fail-closed，不能穿透报裸 os error 61。
+    let err_stale = check_daemon_update_readiness(true, false, true).unwrap_err();
+    assert!(err_stale.contains("socket 无响应"));
+    assert!(err_stale.contains("修复并重载服务"));
+
+    // IPC 连接竞态错误包装：保留底层摘要同时提供明确恢复指引。
+    let wrapped = format_daemon_update_ipc_error(
+        "连接本地服务失败 /Library/Application Support/RabbitControl/run/daemon.sock: Connection refused (os error 61)",
+    );
+    assert!(wrapped.contains("修复并重载服务"));
+    assert!(wrapped.contains("Connection refused"));
+
+    // 业务类错误原样透传。
+    let biz = format_daemon_update_ipc_error("已有更新安装任务正在执行，请稍候");
+    assert_eq!(biz, "已有更新安装任务正在执行，请稍候");
+}

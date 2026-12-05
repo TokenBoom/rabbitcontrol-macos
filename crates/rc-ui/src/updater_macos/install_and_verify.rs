@@ -683,6 +683,40 @@ pub fn spawn_detached_relaunch(target_app_path: &Path) {
     }
 }
 
+/// 校验已安装系统服务模式下的 `rc-daemon` 更新就绪状态（fail-closed，绝不降权回退）。
+pub fn check_daemon_update_readiness(
+    installed: bool,
+    daemon_running: bool,
+    daemon_sock_exists: bool,
+) -> Result<(), String> {
+    if !installed || daemon_running {
+        return Ok(());
+    }
+    if !daemon_sock_exists {
+        return Err(
+            "系统级后台守护服务（rc-daemon）当前未运行，已拒绝降权替换应用；请先在「设置 → 常规」点击「修复并重载服务」恢复后台服务后再试"
+                .to_string(),
+        );
+    }
+    Err(
+        "系统级后台守护服务（rc-daemon）通信异常（本地 socket 无响应），已拒绝降权替换应用；请先在「设置 → 常规」点击「修复并重载服务」恢复后台服务后再试"
+            .to_string(),
+    )
+}
+
+/// 将 `rc-daemon` 更新 IPC 连接错误转换为包含明确恢复指引的可读提示。
+pub fn format_daemon_update_ipc_error(err: &str) -> String {
+    if err.contains("Connection refused")
+        || err.contains("No such file")
+        || err.contains("连接本地服务失败")
+    {
+        return format!(
+            "系统级后台守护服务（rc-daemon）连接失败，已拒绝降权替换应用；请先在「设置 → 常规」点击「修复并重载服务」恢复后台服务后再试（详情: {err}）"
+        );
+    }
+    err.to_string()
+}
+
 /// 统一执行已校验安装包的安装与可选重启。
 pub fn install_verified_update(
     package_path: &Path,
@@ -697,12 +731,11 @@ pub fn install_verified_update(
 
     // 路径 A：已安装系统级后台服务 → 严格仅允许交由 root rc-daemon 复核并维持 root:wheel 归属，daemon 离线时 fail-closed，严禁降权回退。
     if svc_status.installed {
-        if !daemon_sock.exists() {
-            return Err(
-                "系统级后台守护服务（rc-daemon）当前未运行，已拒绝降权替换应用；请先在设置中重启系统后台服务后再试"
-                    .to_string(),
-            );
-        }
+        check_daemon_update_readiness(
+            svc_status.installed,
+            svc_status.daemon_running,
+            daemon_sock.exists(),
+        )?;
         let resp = IpcClient::call(
             &daemon_sock,
             &secret_path,
@@ -712,7 +745,8 @@ pub fn install_verified_update(
                 target_app_path: target_app.to_string_lossy().to_string(),
             },
             Duration::from_secs(120),
-        )?;
+        )
+        .map_err(|e| format_daemon_update_ipc_error(&e))?;
         match resp {
             ServiceResponse::Ok => {
                 if restart_after {
