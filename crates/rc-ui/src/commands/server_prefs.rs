@@ -66,10 +66,21 @@ pub(super) fn collect_local_lan_addrs(state: &AppState) -> Vec<String> {
         .unwrap_or_else(|e| e.into_inner())
         .display_addr
         .clone();
+    let mut port = host_bridge::DEFAULT_HOST_PORT;
     if let Some(addr) = display.as_deref().and_then(filter_usable_display_lan_addr) {
+        if let Ok(parsed) = addr.parse::<SocketAddr>() {
+            if parsed.port() != 0 {
+                port = parsed.port();
+            }
+        }
         out.push(addr);
-    } else if let Some(ip) = lan_discovery::detect_local_lan_ipv4() {
-        out.push(format!("{ip}:{}", host_bridge::DEFAULT_HOST_PORT));
+    }
+    for raw in host_bridge::collect_host_lan_addrs(port) {
+        if let Some(usable) = filter_usable_display_lan_addr(&raw) {
+            if !out.contains(&usable) {
+                out.push(usable);
+            }
+        }
     }
     out
 }

@@ -21,7 +21,7 @@ mod imp {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::ptr;
 
-    use rc_client_core::nat::is_global_unicast_ipv6;
+    use rc_client_core::nat::{is_global_unicast_ipv6, is_ula_ipv6};
     use rc_client_core::net_iface::RawNetworkInterface;
 
     const SIOCGIFMEDIA: libc::c_ulong = 0xc02c_6938;
@@ -29,12 +29,18 @@ mod imp {
     const IFM_ACTIVE: libc::c_int = 0x0000_0002;
 
     const SIOCGIFAFLAG_IN6: libc::c_ulong = 0xc120_6949;
-    const IN6_IFF_TENTATIVE: libc::c_int = 0x0002;
-    const IN6_IFF_DUPLICATED: libc::c_int = 0x0004;
-    const IN6_IFF_DETACHED: libc::c_int = 0x0008;
-    const IN6_IFF_DEPRECATED: libc::c_int = 0x0010;
-    const IN6_IFF_SKIP_MASK: libc::c_int =
-        IN6_IFF_TENTATIVE | IN6_IFF_DUPLICATED | IN6_IFF_DETACHED | IN6_IFF_DEPRECATED;
+    pub(super) const IN6_IFF_TENTATIVE: libc::c_int = 0x0002;
+    pub(super) const IN6_IFF_DUPLICATED: libc::c_int = 0x0004;
+    pub(super) const IN6_IFF_DETACHED: libc::c_int = 0x0008;
+    pub(super) const IN6_IFF_DEPRECATED: libc::c_int = 0x0010;
+    pub(super) const IN6_IFF_TEMPORARY: libc::c_int = 0x0080;
+    pub(super) const IN6_IFF_OPTIMISTIC: libc::c_int = 0x0200;
+    pub(super) const IN6_IFF_CLAT46: libc::c_int = 0x1000;
+    const IN6_IFF_SKIP_MASK: libc::c_int = IN6_IFF_TENTATIVE
+        | IN6_IFF_DUPLICATED
+        | IN6_IFF_DETACHED
+        | IN6_IFF_DEPRECATED
+        | IN6_IFF_CLAT46;
 
     #[repr(C, packed(4))]
     struct IfMediaReq {
@@ -131,10 +137,48 @@ mod imp {
         (status & IFM_AVALID) != 0 && (status & IFM_ACTIVE) == 0
     }
 
-    fn is_ipv6_addr_unusable(fd6: libc::c_int, name: &str, sin6: libc::sockaddr_in6) -> bool {
-        let Some(ifr_name) = copy_ifname(name) else {
-            return false;
+    /// 根据 Darwin `SIOCGIFAFLAG_IN6` 标志位评估 IPv6 地址可用性与优先级：
+    /// - 返回 `None`：丢弃（`tentative`/`duplicated`/`detached`/`deprecated`/`clat46`）；
+    /// - `Some(0)`：稳定地址（非 `temporary` 且非 `optimistic`，优先作为候选与展示地址）；
+    /// - `Some(1)`：RFC 4941 临时隐私地址（`IN6_IFF_TEMPORARY`），排在稳定地址之后；
+    /// - `Some(2)`：`optimistic` 地址或 `ioctl` 查询失败时的保守降权档位。
+    pub(super) fn classify_darwin_ipv6_flags(flags6: Option<libc::c_int>) -> Option<u8> {
+        let Some(flags) = flags6 else {
+            return Some(2);
         };
+        if (flags & IN6_IFF_SKIP_MASK) != 0 {
+            return None;
+        }
+        if (flags & IN6_IFF_OPTIMISTIC) != 0 {
+            return Some(2);
+        }
+        if (flags & IN6_IFF_TEMPORARY) != 0 {
+            return Some(1);
+        }
+        Some(0)
+    }
+
+    pub(super) fn sort_and_dedup_ranked_v6s(candidates: &[(u8, Ipv6Addr)]) -> Vec<Ipv6Addr> {
+        let mut best: Vec<(u8, Ipv6Addr)> = Vec::with_capacity(candidates.len());
+        for &(rank, ip) in candidates {
+            if let Some(existing) = best.iter_mut().find(|(_, existing_ip)| *existing_ip == ip) {
+                if rank < existing.0 {
+                    existing.0 = rank;
+                }
+            } else {
+                best.push((rank, ip));
+            }
+        }
+        best.sort_by_key(|(rank, _)| *rank);
+        best.into_iter().map(|(_, ip)| ip).collect()
+    }
+
+    fn query_ipv6_addr_flags(
+        fd6: libc::c_int,
+        name: &str,
+        sin6: libc::sockaddr_in6,
+    ) -> Option<libc::c_int> {
+        let ifr_name = copy_ifname(name)?;
         let mut req = In6IfReq {
             ifr_name,
             ifr_ifru: In6IfReqU { ifru_addr: sin6 },
@@ -142,11 +186,10 @@ mod imp {
         // SAFETY: `fd6` 为有效 `AF_INET6` 套接字，`req` 精确匹配 Darwin `struct in6_ifreq` 布局。
         let rc = unsafe { libc::ioctl(fd6, SIOCGIFAFLAG_IN6, &mut req) };
         if rc != 0 {
-            return false;
+            return None;
         }
         // SAFETY: `SIOCGIFAFLAG_IN6` 成功返回时内核向 `ifr_ifru.ifru_flags6` 写入标志位。
-        let flags6 = unsafe { req.ifr_ifru.ifru_flags6 };
-        (flags6 & IN6_IFF_SKIP_MASK) != 0
+        Some(unsafe { req.ifr_ifru.ifru_flags6 })
     }
 
     pub(super) fn discover_macos_interfaces() -> Vec<RawNetworkInterface> {
@@ -168,6 +211,7 @@ mod imp {
         let fd6 = fd6_guard.as_ref().map(|g| g.0);
 
         let mut out: Vec<RawNetworkInterface> = Vec::new();
+        let mut ranked_v6s: Vec<Vec<(u8, Ipv6Addr)>> = Vec::new();
         let mut idx_by_name: HashMap<String, usize> = HashMap::new();
         let mut inactive_cache: HashMap<String, bool> = HashMap::new();
         let mut cur = head;
@@ -210,7 +254,7 @@ mod imp {
             let family = i32::from(sa.sa_family);
             let sa_len = usize::from(sa.sa_len);
             let mut v4_opt: Option<Ipv4Addr> = None;
-            let mut v6_opt: Option<Ipv6Addr> = None;
+            let mut v6_opt: Option<(u8, Ipv6Addr)> = None;
 
             if family == libc::AF_INET {
                 if sa_len < mem::size_of::<libc::sockaddr_in>() {
@@ -227,15 +271,14 @@ mod imp {
                 let sin6 =
                     unsafe { ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
                 let v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                if !is_global_unicast_ipv6(v6) {
+                if !is_global_unicast_ipv6(v6) && !is_ula_ipv6(v6) {
                     continue;
                 }
-                if let Some(s6) = fd6 {
-                    if is_ipv6_addr_unusable(s6, name, sin6) {
-                        continue;
-                    }
-                }
-                v6_opt = Some(v6);
+                let flags6 = fd6.and_then(|s6| query_ipv6_addr_flags(s6, name, sin6));
+                let Some(rank) = classify_darwin_ipv6_flags(flags6) else {
+                    continue;
+                };
+                v6_opt = Some((rank, v6));
             } else {
                 continue;
             }
@@ -257,6 +300,7 @@ mod imp {
                     global_ipv6s: Vec::new(),
                     kind_hint: None,
                 });
+                ranked_v6s.push(Vec::new());
                 idx_by_name.insert(name.to_string(), p);
                 p
             };
@@ -270,11 +314,13 @@ mod imp {
                     entry.ipv4s.push(v4);
                 }
             }
-            if let Some(v6) = v6_opt {
-                if !entry.global_ipv6s.contains(&v6) {
-                    entry.global_ipv6s.push(v6);
-                }
+            if let Some(ranked_v6) = v6_opt {
+                ranked_v6s[pos].push(ranked_v6);
             }
+        }
+
+        for (entry, v6_list) in out.iter_mut().zip(ranked_v6s.iter()) {
+            entry.global_ipv6s = sort_and_dedup_ranked_v6s(v6_list);
         }
 
         out

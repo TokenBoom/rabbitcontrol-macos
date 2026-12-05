@@ -1,7 +1,6 @@
 //! 我的设备管理、安全偏好、设备证书续签与客户端锁屏 IPC 命令。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -514,8 +513,7 @@ pub async fn save_security_prefs(
                 if host_missing {
                     let perms = permissions::check_permissions();
                     if permissions::ensure_host_ready(&perms).is_ok() {
-                        let default_addr =
-                            SocketAddr::from(([0, 0, 0, 0], host_bridge::DEFAULT_HOST_PORT));
+                        let default_addr = host_bridge::default_host_listen_addr();
                         let _ = start_host_service_with_policy(
                             &state,
                             default_addr,

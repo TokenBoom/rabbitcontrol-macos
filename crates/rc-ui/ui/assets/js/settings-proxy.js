@@ -60,7 +60,12 @@
       return "当前跟随 macOS 系统代理设置（无系统代理时自动回退环境变量）。";
     }
     var proto = String(view.protocol || "socks5").toUpperCase();
-    var endpoint = view.host && view.port ? proto + " · " + view.host + ":" + view.port : proto;
+    var rawHost = String(view.host || "").trim();
+    var displayHost =
+      rawHost && rawHost.indexOf(":") !== -1 && rawHost.charAt(0) !== "["
+        ? "[" + rawHost + "]"
+        : rawHost;
+    var endpoint = displayHost && view.port ? proto + " · " + displayHost + ":" + view.port : proto;
     return "当前使用手动代理：" + endpoint + (view.hasPassword ? "（已保存密码）" : "");
   }
 

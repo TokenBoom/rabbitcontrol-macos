@@ -112,3 +112,97 @@ fn monitor_emits_change_events_and_drop_exits_immediately() {
         started.elapsed()
     );
 }
+
+#[test]
+fn ipv6_outbound_filter_rejects_link_local_and_slash64_suppresses_rfc4941_rotation() {
+    assert!(!is_usable_outbound_ip("fe80::1".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("febf::abcd".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("::1".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("::".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("ff02::1".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("fec0::1".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("64:ff9b::1.2.3.4".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("::ffff:127.0.0.1".parse().unwrap()));
+    assert!(!is_usable_outbound_ip("::ffff:198.18.0.1".parse().unwrap()));
+
+    let v4_mapped_lan: IpAddr = "::ffff:192.168.1.10".parse().unwrap();
+    assert!(is_usable_outbound_ip(v4_mapped_lan));
+    assert_eq!(format_fingerprint_ip(v4_mapped_lan), "192.168.1.10");
+
+    let gua_a: IpAddr = "240e:3b0:2a1:100::a1b2:c3d4".parse().unwrap();
+    let gua_b: IpAddr = "240e:3b0:2a1:100::9988:7766".parse().unwrap();
+    let gua_other_net: IpAddr = "240e:3b0:2a1:200::1".parse().unwrap();
+    let ula: IpAddr = "fd12:3456:789a:1::42".parse().unwrap();
+    assert!(is_usable_outbound_ip(gua_a));
+    assert!(is_usable_outbound_ip(ula));
+
+    // 同 /64 内 RFC 4941 隐私接口标识轮换产生完全一致的指纹（零重连风暴）。
+    let fp1 = NetworkFingerprint::from_addrs([
+        format_fingerprint_ip("192.168.1.10".parse().unwrap()),
+        format_fingerprint_ip(gua_a),
+    ]);
+    let fp2 = NetworkFingerprint::from_addrs([
+        format_fingerprint_ip("192.168.1.10".parse().unwrap()),
+        format_fingerprint_ip(gua_b),
+    ]);
+    assert_eq!(fp1, fp2);
+    assert!(diff_fingerprint(&fp1, &fp2).is_none());
+    assert_eq!(format_fingerprint_ip(gua_a), "240e:3b0:2a1:100::/64");
+    assert_eq!(format_fingerprint_ip(ula), "fd12:3456:789a:1::/64");
+
+    // 真实切换至不同 /64 前缀或 IPv6 下线时必须触发变更事件。
+    let fp_other = NetworkFingerprint::from_addrs([
+        format_fingerprint_ip("192.168.1.10".parse().unwrap()),
+        format_fingerprint_ip(gua_other_net),
+    ]);
+    assert!(diff_fingerprint(&fp1, &fp_other).is_some());
+
+    let fp_v4_only =
+        NetworkFingerprint::from_addrs([format_fingerprint_ip("192.168.1.10".parse().unwrap())]);
+    assert!(diff_fingerprint(&fp1, &fp_v4_only).is_some());
+}
+
+#[test]
+fn isolated_v6_fallback_ignores_overlay_vpn_when_physical_offline() {
+    use rc_client_core::net_iface::{InterfaceKind, InterfaceSnapshot, NetworkInterface};
+
+    // 仅剩 Tailscale/WireGuard OverlayVpn utun（带 ULA 与 GUA）而无活跃物理网卡时，
+    // 兜底指纹必须为空以准确回报 online -> offline，绝不误触发离线重连。
+    let vpn_only_snap = InterfaceSnapshot {
+        interfaces: vec![
+            NetworkInterface {
+                name: "utun5".to_string(),
+                index: Some(12),
+                kind: InterfaceKind::OverlayVpn,
+                ipv4s: vec![Ipv4Addr::new(100, 64, 0, 2)],
+                global_ipv6s: vec!["240e:3b0:999::2".parse().unwrap()],
+                ula_ipv6s: vec!["fd7a:115c:a1e0:ab12::5".parse().unwrap()],
+            },
+            NetworkInterface {
+                name: "bridge0".to_string(),
+                index: Some(13),
+                kind: InterfaceKind::ContainerBridge,
+                ipv4s: Vec::new(),
+                global_ipv6s: Vec::new(),
+                ula_ipv6s: vec!["fd00:dead:beef::1".parse().unwrap()],
+            },
+        ],
+        ..InterfaceSnapshot::default()
+    };
+    assert!(extract_isolated_physical_v6_fingerprints(&vpn_only_snap).is_empty());
+
+    // 物理网卡携带 ULA 时（隔离纯 IPv6 局域网），准确提取 /64 物理指纹。
+    let mut with_phys = vpn_only_snap;
+    with_phys.interfaces.push(NetworkInterface {
+        name: "en0".to_string(),
+        index: Some(4),
+        kind: InterfaceKind::Physical,
+        ipv4s: Vec::new(),
+        global_ipv6s: Vec::new(),
+        ula_ipv6s: vec!["fd12:3456:789a:1::42".parse().unwrap()],
+    });
+    assert_eq!(
+        extract_isolated_physical_v6_fingerprints(&with_phys),
+        vec!["fd12:3456:789a:1::/64".to_string()]
+    );
+}

@@ -24,13 +24,22 @@ const DEFAULT_EXTERNAL_PROBE_TARGETS: [SocketAddr; 3] = [
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53)),
 ];
 
-/// 纯 IPv6 网络兜底路由探测目标（仅当全部 IPv4 探测均无结果时使用，避免双栈隐私地址轮换误报）。
-const DEFAULT_IPV6_FALLBACK_TARGET: SocketAddr = SocketAddr::V6(SocketAddrV6::new(
-    Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
-    53,
-    0,
-    0,
-));
+/// IPv6 外网路由探测目标集合（仅 UDP `connect` 查内核路由表，发送 0 个报文；
+/// 结果按 `/64` 前缀规范化写入指纹，双栈主机上既能感知 IPv6 上下线与前缀变更，又免疫 RFC 4941 隐私后缀轮换）。
+const DEFAULT_IPV6_PROBE_TARGETS: [SocketAddr; 2] = [
+    SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+        53,
+        0,
+        0,
+    )),
+    SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+        53,
+        0,
+        0,
+    )),
+];
 
 /// 本机网络指纹（排序去重后的本地出站/局域网地址集合）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,9 +126,25 @@ pub fn diff_fingerprint(
 }
 
 fn is_usable_outbound_ip(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => rc_client_core::lan_discovery::is_usable_lan_ipv4(v4),
-        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
+        IpAddr::V6(v6) => {
+            rc_client_core::nat::is_global_unicast_ipv6(v6) || rc_client_core::nat::is_ula_ipv6(v6)
+        }
+    }
+}
+
+/// 将本机出站 IP 规范化为指纹条目：
+/// - IPv4 保留完整地址；
+/// - IPv6 归并为 `/64` 网络前缀，屏蔽 RFC 4941 临时隐私地址接口标识（后 64 位）轮换导致的重连风暴。
+fn format_fingerprint_ip(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let prefix = Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+            format!("{prefix}/64")
+        }
     }
 }
 
@@ -135,7 +160,35 @@ fn probe_outbound_local_ip(target: SocketAddr) -> Option<IpAddr> {
     is_usable_outbound_ip(ip).then_some(ip)
 }
 
-/// 采集当前本机网络指纹（局域网候选 IPv4 + 外网默认出站本地地址，排序去重）。
+/// 从网卡快照中仅提取 `InterfaceKind::Physical` 物理网卡的 GUA/ULA IPv6 `/64` 指纹条目。
+///
+/// 严格排除 `OverlayVpn`（如 Tailscale/WireGuard `utun` 在关闭 Wi-Fi 后仍保持 `IFF_UP | IFF_RUNNING`
+/// 与 ULA `fd7a:115c:a1e0::/48`）、`ProxyFakeTun` 与 `ContainerBridge`，避免断网时被虚拟网卡遮蔽
+/// `online -> offline` 迁移并误触离线重连。
+fn extract_isolated_physical_v6_fingerprints(
+    snapshot: &rc_client_core::net_iface::InterfaceSnapshot,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for iface in snapshot
+        .interfaces
+        .iter()
+        .filter(|i| i.kind == rc_client_core::net_iface::InterfaceKind::Physical)
+    {
+        for &v6 in iface.global_ipv6s.iter().chain(iface.ula_ipv6s.iter()) {
+            let ip = IpAddr::V6(v6);
+            if is_usable_outbound_ip(ip) {
+                out.push(format_fingerprint_ip(ip));
+            }
+        }
+    }
+    out
+}
+
+/// 采集当前本机双栈网络指纹（局域网候选 IPv4 + IPv4/IPv6 默认出站路由地址，IPv6 归并至 `/64` 前缀；
+/// 若无公网默认路由则仅从活跃物理网卡兜底采样 GUA/ULA `/64` 以支持隔离 IPv6 局域网）。
+///
+/// 注：macOS 生产入口已通过 `rc_platform_macos::register_all()` 注册进程内 `getifaddrs` 发现器，
+/// 离线兜底路径零子进程开销。
 pub fn capture_network_fingerprint() -> NetworkFingerprint {
     let mut addrs: Vec<String> =
         rc_client_core::lan_discovery::discover_local_lan_ipv4s(&DEFAULT_EXTERNAL_PROBE_TARGETS)
@@ -145,14 +198,19 @@ pub fn capture_network_fingerprint() -> NetworkFingerprint {
 
     for target in DEFAULT_EXTERNAL_PROBE_TARGETS {
         if let Some(ip) = probe_outbound_local_ip(target) {
-            addrs.push(ip.to_string());
+            addrs.push(format_fingerprint_ip(ip));
+        }
+    }
+
+    for target in DEFAULT_IPV6_PROBE_TARGETS {
+        if let Some(ip) = probe_outbound_local_ip(target) {
+            addrs.push(format_fingerprint_ip(ip));
         }
     }
 
     if addrs.is_empty() {
-        if let Some(ip) = probe_outbound_local_ip(DEFAULT_IPV6_FALLBACK_TARGET) {
-            addrs.push(ip.to_string());
-        }
+        let snapshot = rc_client_core::net_iface::discover_interfaces();
+        addrs.extend(extract_isolated_physical_v6_fingerprints(&snapshot));
     }
 
     NetworkFingerprint::from_addrs(addrs)

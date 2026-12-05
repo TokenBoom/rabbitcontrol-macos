@@ -60,12 +60,45 @@ mod imp {
 
     const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
     const ADDR_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-    const IPV4_GRACE_AFTER_IPV6: Duration = Duration::from_millis(350);
+    pub(super) const IPV4_GRACE_AFTER_IPV6: Duration = Duration::from_millis(350);
+    pub(super) const IPV6_GRACE_AFTER_IPV4: Duration = Duration::from_millis(150);
     const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
     const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
     const POLL_TIMEOUT_MS: c_int = 250;
     const MAX_ACTIVE_QUERIES: usize = 64;
     const MAX_KNOWN_PEERS: usize = 256;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum AddrQueryFinishAction {
+        KeepWaiting,
+        StartGrace(Duration),
+        FinishNow,
+    }
+
+    /// 根据当前已收集地址与 `more_coming` 决定地址查询是立即结束还是启动异族短宽限窗口：
+    /// - IPv4 与 IPv6 均已凑齐且 `!more_coming`：立即结束查询；
+    /// - 仅收到单族且尚未启动宽限窗：立即对外可用（上层已 reconcile），并启动短宽限窗等待另一地址族补齐
+    ///   （仅 IPv4 保留 150ms 等 AAAA；仅 IPv6 保留 350ms 等 A）。
+    pub(super) fn decide_addr_query_finish(
+        addrs: &[SocketAddr],
+        more_coming: bool,
+        grace_already_set: bool,
+    ) -> AddrQueryFinishAction {
+        if more_coming || addrs.is_empty() {
+            return AddrQueryFinishAction::KeepWaiting;
+        }
+        let has_v4 = addrs.iter().any(|a| a.is_ipv4());
+        let has_v6 = addrs.iter().any(|a| a.is_ipv6());
+        if has_v4 && has_v6 {
+            AddrQueryFinishAction::FinishNow
+        } else if grace_already_set {
+            AddrQueryFinishAction::KeepWaiting
+        } else if has_v4 {
+            AddrQueryFinishAction::StartGrace(IPV6_GRACE_AFTER_IPV4)
+        } else {
+            AddrQueryFinishAction::StartGrace(IPV4_GRACE_AFTER_IPV6)
+        }
+    }
 
     #[derive(Default, Clone)]
     struct LiveInterfacePeer {
@@ -599,15 +632,18 @@ mod imp {
                                     live.updated_at = Some(Instant::now());
                                     reconcile_iid = Some(q.txt.instance_id);
                                 }
-                                if !more_coming && !q.addrs.is_empty() {
-                                    let has_v4 = q.addrs.iter().any(|a| a.is_ipv4());
-                                    if has_v4 {
+                                match decide_addr_query_finish(
+                                    &q.addrs,
+                                    more_coming,
+                                    q.grace_deadline.is_some(),
+                                ) {
+                                    AddrQueryFinishAction::FinishNow => {
                                         finish_query = true;
-                                    } else if q.grace_deadline.is_none() {
-                                        // 仅收到 IPv6 时先立即可用，并保留 350ms 短窗口待 IPv4 补齐。
-                                        q.grace_deadline =
-                                            Some(Instant::now() + IPV4_GRACE_AFTER_IPV6);
                                     }
+                                    AddrQueryFinishAction::StartGrace(grace) => {
+                                        q.grace_deadline = Some(Instant::now() + grace);
+                                    }
+                                    AddrQueryFinishAction::KeepWaiting => {}
                                 }
                             } else {
                                 finish_query = true;
@@ -642,11 +678,16 @@ mod imp {
                     if !q.addrs.is_empty() {
                         let iid = q.txt.instance_id;
                         let updated = if let Some(live) = self.live_services.get_mut(&q.key) {
-                            live.instance_id = Some(iid);
-                            live.txt = Some(q.txt);
-                            live.addrs = q.addrs;
-                            live.updated_at = Some(now);
-                            true
+                            let needs_sync = live.instance_id != Some(iid)
+                                || live.txt.as_ref() != Some(&q.txt)
+                                || live.addrs != q.addrs;
+                            if needs_sync {
+                                live.instance_id = Some(iid);
+                                live.txt = Some(q.txt);
+                                live.addrs = q.addrs;
+                                live.updated_at = Some(now);
+                            }
+                            needs_sync
                         } else {
                             false
                         };
@@ -730,12 +771,25 @@ mod imp {
                     }
                 }
 
+                let now = Instant::now();
+                let mut poll_timeout_ms = POLL_TIMEOUT_MS;
+                for q in self.addr_queries.values() {
+                    if let Some(deadline) = q.grace_deadline {
+                        let rem_ms = deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(10, POLL_TIMEOUT_MS as u128)
+                            as c_int;
+                        poll_timeout_ms = poll_timeout_ms.min(rem_ms);
+                    }
+                }
+
                 // SAFETY: `pfds` 为有效连续数组，长度为 `pfds.len()`。
                 let ready = unsafe {
                     libc::poll(
                         pfds.as_mut_ptr(),
                         pfds.len() as libc::nfds_t,
-                        POLL_TIMEOUT_MS,
+                        poll_timeout_ms,
                     )
                 };
                 if ready == 0 {
@@ -941,3 +995,7 @@ mod imp {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "mdns_macos_tests.rs"]
+mod tests;

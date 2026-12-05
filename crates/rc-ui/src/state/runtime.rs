@@ -1,10 +1,9 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rc_ui::host_bridge::{
     self, ActiveControllerSession, HostApprovalPrompt, HostHandle, HostUpdate,
 };
-use rc_ui::lan_discovery;
 use rc_ui::server_config::{ServerConfig, ServerStatusSnapshot};
 use rc_ui::service_ipc::AgentSnapshot;
 use rc_ui::signal_client::SignalClientHandle;
@@ -15,9 +14,9 @@ use rc_ui::signal_client::SignalClientHandle;
 pub struct HostStatusSnapshot {
     /// 被控端服务是否已启用并处于监听/服务中。
     pub enabled: bool,
-    /// 实际绑定的监听地址（如 `"0.0.0.0:9901"`）。
+    /// 实际绑定的监听地址（如 `"[::]:9901"` 或 `"0.0.0.0:9901"`）。
     pub listen_addr: Option<String>,
-    /// 展示给对端的连接地址（`0.0.0.0` 已替换为探测到的局域网 IPv4）。
+    /// 展示给对端的连接地址（未指定地址已替换为探测到的局域网 IPv4 / 全球单播或 ULA IPv6）。
     pub display_addr: Option<String>,
     /// 当前生效的访问密码（临时验证码或自定义密码；空串表示无密码）。
     pub password: String,
@@ -105,14 +104,10 @@ impl HostRuntime {
         }
     }
 
-    /// 将实际监听地址格式化为对端可直连的展示地址（`0.0.0.0` 替换为本机局域网 IPv4）。
+    /// 将实际监听地址格式化为对端可直连的展示地址（委托 `host_bridge::format_display_addr`：
+    /// 未指定地址按「局域网 IPv4 → GUA/ULA IPv6 → 回环」回退，并自动解包 `::ffff:`）。
     pub fn format_display_addr(actual: SocketAddr) -> String {
-        if actual.ip().is_unspecified() {
-            let ip = lan_discovery::detect_local_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-            format!("{ip}:{}", actual.port())
-        } else {
-            actual.to_string()
-        }
+        host_bridge::format_display_addr(actual)
     }
 
     /// 将后台轮询到的 [`HostUpdate`] 折算入运行时状态；返回 `true` 表示收到了 `Stopped`。

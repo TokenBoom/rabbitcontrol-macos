@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -186,12 +186,7 @@ fn load_reloaded_context() -> ReloadedContext {
 }
 
 pub(crate) fn format_display_addr(actual: SocketAddr) -> String {
-    if actual.ip().is_unspecified() {
-        let ip = lan_discovery::detect_local_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        SocketAddr::new(IpAddr::V4(ip), actual.port()).to_string()
-    } else {
-        actual.to_string()
-    }
+    host_bridge::format_display_addr(actual)
 }
 
 pub(crate) fn launch_main_gui() {
@@ -348,10 +343,7 @@ impl AgentInner {
             dynamic_lan_discovery: true,
             upnp_enabled: self.prefs.upnp_enabled,
         };
-        let mut lan_addrs = Vec::new();
-        if let Some(ip) = lan_discovery::detect_local_lan_ipv4() {
-            lan_addrs.push(ip.to_string());
-        }
+        let lan_addrs = host_bridge::collect_host_lan_addrs(host_bridge::DEFAULT_HOST_PORT);
         let handle = SignalClientHandle::spawn_with_options(
             self.server_cfg.clone(),
             lan_discovery::local_hostname(),

@@ -344,9 +344,24 @@ fn collect_local_lan_addrs_filters_loopback_and_unusable_display_addrs() {
         let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
         host.display_addr = Some("192.168.1.50:9901".to_string());
     }
+    let collected = collect_local_lan_addrs(&state);
     assert_eq!(
-        collect_local_lan_addrs(&state),
-        vec!["192.168.1.50:9901".to_string()]
+        collected.first().map(String::as_str),
+        Some("192.168.1.50:9901")
+    );
+    assert!(
+        collected
+            .iter()
+            .all(|a| filter_usable_display_lan_addr(a).is_some()),
+        "all collected static lan_addrs must pass usability filter: {collected:?}"
+    );
+    assert_eq!(
+        HostRuntime::format_display_addr("[::ffff:192.168.1.42]:9901".parse().unwrap()),
+        "192.168.1.42:9901"
+    );
+    assert_eq!(
+        HostRuntime::format_display_addr("[2001:db8::9]:9901".parse().unwrap()),
+        "[2001:db8::9]:9901"
     );
 
     for rejected in ["127.0.0.1:9901", "[::1]:9901"] {

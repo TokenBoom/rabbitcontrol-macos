@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
@@ -322,7 +321,7 @@ impl AgentInner {
             return Ok(None);
         }
 
-        let listen_addr = SocketAddr::from(([0, 0, 0, 0], host_bridge::DEFAULT_HOST_PORT));
+        let listen_addr = host_bridge::default_host_listen_addr();
         let require_approval = self.session_type != ServiceSessionType::LoginWindow;
         let pw_opt = if self.password.is_empty() {
             None

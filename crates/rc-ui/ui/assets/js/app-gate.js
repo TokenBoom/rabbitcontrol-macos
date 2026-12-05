@@ -222,8 +222,12 @@
     // Unauthenticated
     if (dom.gateServerSummary) {
       var scheme = snap.useHttps ? "https://" : "http://";
+      var rawHost = String(snap.serverHost || "").trim();
+      var displayHost = rawHost
+        ? (rawHost.indexOf(":") !== -1 && rawHost.charAt(0) !== "[" ? "[" + rawHost + "]" : rawHost)
+        : "--";
       dom.gateServerSummary.textContent =
-        "服务器：" + scheme + (snap.serverHost || "--") + ":" + (snap.apiPort || 21118);
+        "服务器：" + scheme + displayHost + ":" + (snap.apiPort || 21118);
     }
     syncRegistrationVisibility(ctx, snap.allowRegistration);
     showGateStep(ctx, "auth");

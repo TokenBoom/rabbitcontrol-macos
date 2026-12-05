@@ -536,7 +536,7 @@ pub(crate) fn auto_start_host_if_permitted(state: &AppState) {
         .allow_remote_assist;
     let perms = permissions::check_permissions();
     if permissions::ensure_host_ready(&perms).is_ok() {
-        let default_addr = SocketAddr::from(([0, 0, 0, 0], host_bridge::DEFAULT_HOST_PORT));
+        let default_addr = host_bridge::default_host_listen_addr();
         let _ = start_host_service_with_policy(state, default_addr, true, allow_assist);
     }
 }
@@ -618,8 +618,7 @@ pub async fn set_host_enabled(
                         .map_err(UiCommandError::from_host_error)?;
                     *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next_prefs;
 
-                    let default_addr =
-                        SocketAddr::from(([0, 0, 0, 0], host_bridge::DEFAULT_HOST_PORT));
+                    let default_addr = host_bridge::default_host_listen_addr();
                     match start_host_service_with_policy(&state, default_addr, true, true) {
                         Ok(snap) => snap,
                         Err(err) => {
