@@ -408,68 +408,89 @@ pub(super) fn disconnect_active_controllers_inner(
     Ok(handle.disconnect_controller(session_id))
 }
 
-/// IPC 命令：获取当前本机被控端状态快照。
+/// IPC 命令：获取当前本机被控端状态快照（在阻塞线程池执行代理 IPC，避免阻塞 WebKit 主线程）。
 #[tauri::command]
-pub fn get_host_status(state: State<'_, AppState>) -> Result<HostStatusSnapshot, String> {
-    state.require_authenticated()?;
-    if state.is_service_proxy() {
-        if let Ok(ServiceResponse::Snapshot(snap)) =
-            call_agent_ipc(ServiceRequest::GetSnapshot, Duration::from_millis(500))
+pub async fn get_host_status(app: AppHandle) -> Result<HostStatusSnapshot, String> {
+    app.state::<AppState>().require_authenticated()?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        if state.is_service_proxy() {
+            if let Ok(ServiceResponse::Snapshot(snap)) =
+                call_agent_ipc(ServiceRequest::GetSnapshot, Duration::from_millis(500))
+            {
+                return Ok(HostStatusSnapshot::from_agent_snapshot(*snap));
+            }
+        }
+        let snap = state
+            .host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("获取被控端状态任务异常：{e}"))?
+}
+
+/// IPC 命令：检测当前系统权限状态（代理模式下优先探测后台 `rc-host-agent` 进程真实权限；在阻塞线程池执行避免冻结主线程）。
+#[tauri::command]
+pub async fn check_permissions(app: AppHandle) -> Result<PermissionSnapshot, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        if state.is_service_proxy() {
+            if let Ok(ServiceResponse::Snapshot(snap)) = call_agent_ipc(
+                ServiceRequest::TriggerPermissionCheck,
+                Duration::from_secs(2),
+            ) {
+                return snap.permissions;
+            }
+        }
+        let perms = permissions::check_permissions();
+        if !state.is_service_proxy()
+            && state.gate_state() == AppGateState::Authenticated
+            && permissions::ensure_host_ready(&perms).is_ok()
+            && state
+                .host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle
+                .is_none()
         {
-            return Ok(HostStatusSnapshot::from_agent_snapshot(*snap));
+            auto_start_host_if_permitted(&state);
         }
-    }
-    Ok(state
-        .host
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .snapshot())
+        perms
+    })
+    .await
+    .map_err(|e| format!("检测系统权限任务异常：{e}"))
 }
 
-/// IPC 命令：检测当前系统权限状态（代理模式下优先探测后台 `rc-host-agent` 进程真实权限；非 macOS 返回全放行占位快照）。
+/// IPC 命令：请求 macOS 屏幕录制权限并返回最新系统权限快照（在阻塞线程池执行，避免 XPC 与自动启动被控端阻塞主线程）。
 #[tauri::command]
-pub fn check_permissions(state: State<'_, AppState>) -> PermissionSnapshot {
-    if state.is_service_proxy() {
-        if let Ok(ServiceResponse::Snapshot(snap)) = call_agent_ipc(
-            ServiceRequest::TriggerPermissionCheck,
-            Duration::from_secs(2),
-        ) {
-            return snap.permissions;
+pub async fn request_screen_recording_permission(
+    app: AppHandle,
+) -> Result<PermissionSnapshot, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let perms = permissions::request_screen_recording();
+        if !state.is_service_proxy()
+            && state.gate_state() == AppGateState::Authenticated
+            && permissions::ensure_host_ready(&perms).is_ok()
+            && state
+                .host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle
+                .is_none()
+        {
+            auto_start_host_if_permitted(&state);
         }
-    }
-    let perms = permissions::check_permissions();
-    if !state.is_service_proxy()
-        && state.gate_state() == AppGateState::Authenticated
-        && permissions::ensure_host_ready(&perms).is_ok()
-        && state
-            .host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .handle
-            .is_none()
-    {
-        auto_start_host_if_permitted(&state);
-    }
-    perms
-}
-
-/// IPC 命令：请求 macOS 屏幕录制权限并返回最新系统权限快照。
-#[tauri::command]
-pub fn request_screen_recording_permission(state: State<'_, AppState>) -> PermissionSnapshot {
-    let perms = permissions::request_screen_recording();
-    if !state.is_service_proxy()
-        && state.gate_state() == AppGateState::Authenticated
-        && permissions::ensure_host_ready(&perms).is_ok()
-        && state
-            .host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .handle
-            .is_none()
-    {
-        auto_start_host_if_permitted(&state);
-    }
-    perms
+        perms
+    })
+    .await
+    .map_err(|e| format!("请求屏幕录制权限任务异常：{e}"))
 }
 
 /// IPC 命令：打开指定权限对应的系统设置隐私面板（`"screen_recording"` / `"accessibility"` / `"input_monitoring"`）。
@@ -491,15 +512,19 @@ pub(super) fn persist_prefs_mutation(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _file_lock = config_paths::acquire_file_lock(path, Duration::from_secs(3));
-    let next = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && path.exists() {
-            *prefs = app_prefs::load_from_path(path);
-        }
-        mutate(&mut prefs);
-        prefs.clone()
+    let mut next = if state.is_service_proxy() && path.exists() {
+        app_prefs::load_from_path(path)
+    } else {
+        state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     };
-    app_prefs::save_to_path(path, &next)
+    mutate(&mut next);
+    app_prefs::save_to_path(path, &next)?;
+    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -541,240 +566,296 @@ pub(crate) fn auto_start_host_if_permitted(state: &AppState) {
 /// 开启前在 macOS 校验必需系统权限；关闭时始终保留仅本人免密自控通道监听并拒绝外来协助；
 /// 同步更新局域网信标、信令服务器在线状态与持久化偏好，关闭时取消在途外来审批弹窗 U-M5）。
 #[tauri::command]
-pub fn set_host_enabled(
+pub async fn set_host_enabled(
     enabled: bool,
     app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<HostStatusSnapshot, UiCommandError> {
-    state
-        .require_unlocked()
-        .map_err(UiCommandError::from_auth_gate_error)?;
-    state
-        .require_authenticated()
-        .map_err(UiCommandError::from_auth_gate_error)?;
-    if enabled {
-        let prefs_path = app_prefs::default_prefs_path();
-        let snapshot = {
-            if state.is_service_proxy() {
-                let snap = match call_agent_ipc(
-                    ServiceRequest::SetRemoteAssist { enabled: true },
-                    Duration::from_secs(3),
-                )
-                .map_err(UiCommandError::from_host_error)?
-                {
-                    ServiceResponse::Snapshot(s) => HostStatusSnapshot::from_agent_snapshot(*s),
-                    ServiceResponse::Error { message } => {
-                        return Err(UiCommandError::from_host_error(message));
-                    }
-                    other => {
-                        return Err(UiCommandError::from_host_error(format!(
-                            "后台开启远程协助返回异常: {other:?}"
-                        )));
-                    }
-                };
-                let _io = state
-                    .prefs_io_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let _file_lock =
-                    config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                let loaded = app_prefs::load_from_path(&prefs_path);
-                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
-                snap
-            } else {
-                let perms = permissions::check_permissions();
-                if let Err(ui_err) = permissions::ensure_host_ready_ui_error(&perms) {
-                    let msg = permissions::ensure_host_ready(&perms)
-                        .err()
-                        .unwrap_or_else(|| ui_err.message.clone());
-                    return Err(UiCommandError::from_ui_error_with_message(msg, *ui_err));
-                }
-
-                let _io = state
-                    .prefs_io_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let _file_lock =
-                    config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                let prev_allow = {
-                    let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-                    let prev = prefs.allow_remote_assist;
-                    prefs.allow_remote_assist = true;
-                    let snapshot_prefs = prefs.clone();
-                    drop(prefs);
-                    app_prefs::save_to_path(&prefs_path, &snapshot_prefs).map_err(|err| {
-                        let mut revert = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-                        revert.allow_remote_assist = prev;
-                        UiCommandError::from_host_error(err)
-                    })?;
-                    prev
-                };
-                let default_addr = SocketAddr::from(([0, 0, 0, 0], host_bridge::DEFAULT_HOST_PORT));
-                match start_host_service_with_policy(&state, default_addr, true, true) {
-                    Ok(snap) => snap,
-                    Err(err) => {
-                        let reverted = {
-                            let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-                            prefs.allow_remote_assist = prev_allow;
-                            prefs.clone()
-                        };
-                        let _ = app_prefs::save_to_path(&prefs_path, &reverted);
-                        return Err(UiCommandError::from_host_error(err));
-                    }
-                }
-            }
-        };
-        sync_assist_state_to_server(&app, &state, true);
-        Ok(snapshot)
-    } else {
-        let prefs_path = app_prefs::default_prefs_path();
-        let (snapshot, cancelled_gen) = {
-            if state.is_service_proxy() {
-                let snap = match call_agent_ipc(
-                    ServiceRequest::SetRemoteAssist { enabled: false },
-                    Duration::from_secs(3),
-                )
-                .map_err(UiCommandError::from_host_error)?
-                {
-                    ServiceResponse::Snapshot(s) => HostStatusSnapshot::from_agent_snapshot(*s),
-                    ServiceResponse::Error { message } => {
-                        return Err(UiCommandError::from_host_error(message));
-                    }
-                    other => {
-                        return Err(UiCommandError::from_host_error(format!(
-                            "后台关闭远程协助返回异常: {other:?}"
-                        )));
-                    }
-                };
-                {
-                    let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
-                    host.allow_remote_assist = false;
-                }
-                let _io = state
-                    .prefs_io_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let _file_lock =
-                    config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                let loaded = app_prefs::load_from_path(&prefs_path);
-                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
-                (snap, None)
-            } else {
-                let _io = state
-                    .prefs_io_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let _file_lock =
-                    config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                let _prev_allow = {
-                    let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-                    let prev = prefs.allow_remote_assist;
-                    prefs.allow_remote_assist = false;
-                    let snapshot_prefs = prefs.clone();
-                    drop(prefs);
-                    app_prefs::save_to_path(&prefs_path, &snapshot_prefs).map_err(|err| {
-                        let mut revert = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-                        revert.allow_remote_assist = prev;
-                        UiCommandError::from_host_error(err)
-                    })?;
-                    prev
-                };
-                let (snapshot, cancelled_gen) = {
-                    let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
-                    host.allow_remote_assist = false;
-                    let cancelled = host.pending_approval.take().map(|p| p.generation);
-                    if let Some(handle) = host.handle.as_ref() {
-                        if let Some(gen) = cancelled {
-                            let _ = handle.respond_approval(gen, false);
-                        }
-                        handle.set_allow_remote_assist(false);
-                    }
-                    sync_lan_advertising_locked(&state, &host);
-                    (host.snapshot(), cancelled)
-                };
-                (snapshot, cancelled_gen)
-            }
-        };
-        refresh_host_security_runtime(&state);
-        sync_assist_state_to_server(&app, &state, false);
-        if let Some(generation) = cancelled_gen {
-            let _ = app.emit(
-                "host://update",
-                &HostUpdate::ApprovalCancelled { generation },
-            );
-        }
-        Ok(snapshot)
+    {
+        let state = app.state::<AppState>();
+        state
+            .require_unlocked()
+            .map_err(UiCommandError::from_auth_gate_error)?;
+        state
+            .require_authenticated()
+            .map_err(UiCommandError::from_auth_gate_error)?;
     }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let _host_mut = state
+            .host_mutation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            let prefs_path = app_prefs::default_prefs_path();
+            let snapshot = {
+                if state.is_service_proxy() {
+                    let snap = match call_agent_ipc(
+                        ServiceRequest::SetRemoteAssist { enabled: true },
+                        Duration::from_secs(3),
+                    )
+                    .map_err(UiCommandError::from_host_error)?
+                    {
+                        ServiceResponse::Snapshot(s) => HostStatusSnapshot::from_agent_snapshot(*s),
+                        ServiceResponse::Error { message } => {
+                            return Err(UiCommandError::from_host_error(message));
+                        }
+                        other => {
+                            return Err(UiCommandError::from_host_error(format!(
+                                "后台开启远程协助返回异常: {other:?}"
+                            )));
+                        }
+                    };
+                    let _io = state
+                        .prefs_io_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _file_lock =
+                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                    let loaded = app_prefs::load_from_path(&prefs_path);
+                    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                    snap
+                } else {
+                    let perms = permissions::check_permissions();
+                    if let Err(ui_err) = permissions::ensure_host_ready_ui_error(&perms) {
+                        let msg = permissions::ensure_host_ready(&perms)
+                            .err()
+                            .unwrap_or_else(|| ui_err.message.clone());
+                        return Err(UiCommandError::from_ui_error_with_message(msg, *ui_err));
+                    }
+
+                    let _io = state
+                        .prefs_io_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _file_lock =
+                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                    let (prev_allow, mut next_prefs) = {
+                        let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+                        (prefs.allow_remote_assist, prefs.clone())
+                    };
+                    next_prefs.allow_remote_assist = true;
+                    app_prefs::save_to_path(&prefs_path, &next_prefs)
+                        .map_err(UiCommandError::from_host_error)?;
+                    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next_prefs;
+
+                    let default_addr =
+                        SocketAddr::from(([0, 0, 0, 0], host_bridge::DEFAULT_HOST_PORT));
+                    match start_host_service_with_policy(&state, default_addr, true, true) {
+                        Ok(snap) => snap,
+                        Err(err) => {
+                            let mut reverted = state
+                                .prefs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            reverted.allow_remote_assist = prev_allow;
+                            let _ = app_prefs::save_to_path(&prefs_path, &reverted);
+                            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = reverted;
+                            return Err(UiCommandError::from_host_error(err));
+                        }
+                    }
+                }
+            };
+            drop(_host_mut);
+            sync_assist_state_to_server(&app_bg, &state, true);
+            Ok(snapshot)
+        } else {
+            let prefs_path = app_prefs::default_prefs_path();
+            let (snapshot, cancelled_gen) = {
+                if state.is_service_proxy() {
+                    let snap = match call_agent_ipc(
+                        ServiceRequest::SetRemoteAssist { enabled: false },
+                        Duration::from_secs(3),
+                    )
+                    .map_err(UiCommandError::from_host_error)?
+                    {
+                        ServiceResponse::Snapshot(s) => HostStatusSnapshot::from_agent_snapshot(*s),
+                        ServiceResponse::Error { message } => {
+                            return Err(UiCommandError::from_host_error(message));
+                        }
+                        other => {
+                            return Err(UiCommandError::from_host_error(format!(
+                                "后台关闭远程协助返回异常: {other:?}"
+                            )));
+                        }
+                    };
+                    {
+                        let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
+                        host.allow_remote_assist = false;
+                    }
+                    let _io = state
+                        .prefs_io_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _file_lock =
+                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                    let loaded = app_prefs::load_from_path(&prefs_path);
+                    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                    (snap, None)
+                } else {
+                    let _io = state
+                        .prefs_io_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _file_lock =
+                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                    let mut next_prefs = state
+                        .prefs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    next_prefs.allow_remote_assist = false;
+                    app_prefs::save_to_path(&prefs_path, &next_prefs)
+                        .map_err(UiCommandError::from_host_error)?;
+                    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next_prefs;
+                    let (snapshot, cancelled_gen) = {
+                        let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
+                        host.allow_remote_assist = false;
+                        let cancelled = host.pending_approval.take().map(|p| p.generation);
+                        if let Some(handle) = host.handle.as_ref() {
+                            if let Some(gen) = cancelled {
+                                let _ = handle.respond_approval(gen, false);
+                            }
+                            handle.set_allow_remote_assist(false);
+                        }
+                        sync_lan_advertising_locked(&state, &host);
+                        (host.snapshot(), cancelled)
+                    };
+                    (snapshot, cancelled_gen)
+                }
+            };
+            refresh_host_security_runtime(&state);
+            drop(_host_mut);
+            sync_assist_state_to_server(&app_bg, &state, false);
+            if let Some(generation) = cancelled_gen {
+                let _ = app_bg.emit(
+                    "host://update",
+                    &HostUpdate::ApprovalCancelled { generation },
+                );
+            }
+            Ok(snapshot)
+        }
+    })
+    .await
+    .map_err(|e| UiCommandError::from_host_error(format!("切换远程协助服务任务异常：{e}")))?
 }
 
 /// IPC 命令：设置自定义访问密码或重新生成临时验证码，并立即同步至活动被控端及持久化偏好。
 #[tauri::command]
-pub fn set_host_password(
+pub async fn set_host_password(
     password: Option<String>,
     regenerate: bool,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<HostStatusSnapshot, String> {
-    state.require_unlocked()?;
-    state.require_authenticated()?;
-    let snap = set_host_password_inner(&state, password, regenerate)?;
-    if state.is_service_proxy() {
-        let _io = state
-            .prefs_io_lock
+    {
+        let state = app.state::<AppState>();
+        state.require_unlocked()?;
+        state.require_authenticated()?;
+    }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let _host_mut = state
+            .host_mutation_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let loaded = app_prefs::load_from_path(&app_prefs::default_prefs_path());
-        *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
-        return Ok(snap);
-    }
-    let persisted_pw = if regenerate {
-        None
-    } else {
-        Some(snap.password.clone())
-    };
-    if let Err(err) =
-        persist_custom_host_password_to_path(&state, persisted_pw, &app_prefs::default_prefs_path())
-    {
-        eprintln!("[rc-ui] 持久化 custom_host_password 失败：{err}");
-    }
-    sync_standalone_status_bar(&state);
-    Ok(snap)
+        let snap = set_host_password_inner(&state, password, regenerate)?;
+        if state.is_service_proxy() {
+            let prefs_path = app_prefs::default_prefs_path();
+            let _io = state
+                .prefs_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let loaded = app_prefs::load_from_path(&prefs_path);
+            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+            return Ok(snap);
+        }
+        let persisted_pw = if regenerate {
+            None
+        } else {
+            Some(snap.password.clone())
+        };
+        if let Err(err) = persist_custom_host_password_to_path(
+            &state,
+            persisted_pw,
+            &app_prefs::default_prefs_path(),
+        ) {
+            eprintln!("[rc-ui] 持久化 custom_host_password 失败：{err}");
+        }
+        sync_standalone_status_bar(&state);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("更新被控端密码任务异常：{e}"))?
 }
 
 /// IPC 命令：回写机主连接审批弹窗的同意/拒绝裁决。
 #[tauri::command]
-pub fn respond_approval(
+pub async fn respond_approval(
     generation: u64,
     accepted: bool,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<(), String> {
-    state.require_unlocked()?;
-    state.require_authenticated()?;
-    respond_approval_inner(&state, generation, accepted)
+    {
+        let state = app.state::<AppState>();
+        state.require_unlocked()?;
+        state.require_authenticated()?;
+    }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        respond_approval_inner(&state, generation, accepted)
+    })
+    .await
+    .map_err(|e| format!("回写连接审批任务异常：{e}"))?
 }
 
 /// IPC 命令：主动断开当前接入本机的控制端会话（被控端继续监听新连接）。
 #[tauri::command]
-pub fn disconnect_host_client(state: State<'_, AppState>) -> Result<(), String> {
-    state.require_unlocked()?;
-    state.require_authenticated()?;
-    disconnect_host_client_inner(&state)
+pub async fn disconnect_host_client(app: AppHandle) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        state.require_unlocked()?;
+        state.require_authenticated()?;
+    }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        disconnect_host_client_inner(&state)
+    })
+    .await
+    .map_err(|e| format!("断开控制端会话任务异常：{e}"))?
 }
 
 /// IPC 命令：获取当前正在控制本机的活跃控制端会话列表（兼容代理模式与独立模式）。
 #[tauri::command]
-pub fn get_active_controllers(
-    state: State<'_, AppState>,
+pub async fn get_active_controllers(
+    app: AppHandle,
 ) -> Result<Vec<rc_client_core::host_bridge::ActiveControllerSession>, String> {
-    get_active_controllers_inner(&state)
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        get_active_controllers_inner(&state)
+    })
+    .await
+    .map_err(|e| format!("查询活跃控制端列表任务异常：{e}"))?
 }
 
 /// IPC 命令：主动断开指定或全部正在控制本机的活跃控制端连接。
 #[tauri::command]
-pub fn disconnect_active_controllers(
+pub async fn disconnect_active_controllers(
     session_id: Option<String>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<bool, String> {
-    disconnect_active_controllers_inner(&state, session_id)
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        disconnect_active_controllers_inner(&state, session_id)
+    })
+    .await
+    .map_err(|e| format!("断开活跃控制端连接任务异常：{e}"))?
 }
 
 pub(super) async fn force_disconnect_remote_device_inner(
@@ -886,17 +967,24 @@ pub(super) fn sync_prefs_from_disk_if_proxy(state: &AppState) -> AppPrefs {
 
 /// IPC 命令：返回当前局域网发现的在线被控端设备列表快照（仅当启用 `show_lan_devices` 时返回，默认隐藏不暴露）。
 #[tauri::command]
-pub fn list_lan_devices(state: State<'_, AppState>) -> Result<Vec<LanPeer>, String> {
-    state.require_authenticated()?;
-    let show_lan = sync_prefs_from_disk_if_proxy(&state).show_lan_devices;
-    if !show_lan {
-        return Ok(Vec::new());
-    }
-    Ok(state
-        .lan
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|lan| lan.peers())
-        .unwrap_or_default())
+pub async fn list_lan_devices(app: AppHandle) -> Result<Vec<LanPeer>, String> {
+    app.state::<AppState>().require_authenticated()?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let show_lan = sync_prefs_from_disk_if_proxy(&state).show_lan_devices;
+        if !show_lan {
+            return Ok(Vec::new());
+        }
+        let peers = state
+            .lan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|lan| lan.peers())
+            .unwrap_or_default();
+        Ok(peers)
+    })
+    .await
+    .map_err(|e| format!("读取局域网设备列表任务异常：{e}"))?
 }

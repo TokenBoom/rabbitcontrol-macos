@@ -10,7 +10,7 @@ use rc_ui::lan_discovery::{self};
 use rc_ui::server_config::{self, ServerConfig};
 use rc_ui::service_ipc::{IpcClient, ServiceRequest, ServiceResponse};
 use rc_ui::ui_error::{self, codes, ErrorPlatform, IntoUiError, UiError};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::{AppGateState, AppState, GateStatusSnapshot};
 use crate::window;
@@ -623,10 +623,16 @@ pub(super) fn probe_and_save_server_to_path(
     probe_and_save_server_to_path_ui(state, req, path).map_err(|e| e.message)
 }
 
-/// IPC 命令：查询首次启动双阶门禁状态、服务器配置、当前登录用户与设备证书状态。
+/// IPC 命令：查询首次启动双阶门禁状态、服务器配置、当前登录用户与设备证书状态（在阻塞线程池读取并解析证书）。
 #[tauri::command]
-pub fn get_gate_status(state: State<'_, AppState>) -> GateStatusSnapshot {
-    state.gate_status_snapshot()
+pub async fn get_gate_status(app: AppHandle) -> Result<GateStatusSnapshot, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        state.gate_status_snapshot()
+    })
+    .await
+    .map_err(|e| format!("查询门禁状态任务异常：{e}"))
 }
 
 /// IPC 命令：探测服务器 `/api/v1/health` 与 `/api/v1/pki/ca`，校验并保存 CA 指纹与服务器配置。

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rc_ui::app_prefs::{self, AppPrefs};
 use rc_ui::config_paths;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::state::AppState;
 
@@ -194,12 +194,14 @@ pub(super) fn save_general_prefs_to_path(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _file_lock = config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
-    let mut next = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && prefs_path.exists() {
-            *prefs = app_prefs::load_from_path(prefs_path);
-        }
-        prefs.clone()
+    let mut next = if state.is_service_proxy() && prefs_path.exists() {
+        app_prefs::load_from_path(prefs_path)
+    } else {
+        state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     };
 
     if let Some(close_to_tray) = patch.close_to_tray {
@@ -259,48 +261,46 @@ pub(super) fn save_general_prefs_to_path(
     Ok(general_prefs_snapshot_from_prefs(&next))
 }
 
-/// IPC 命令：读取常规偏好（关闭窗口行为、文件传输存储路径等）。
+/// IPC 命令：读取常规偏好（关闭窗口行为、文件传输存储路径等；在阻塞线程池执行代理同步读盘）。
 #[tauri::command]
-pub fn get_general_prefs(state: State<'_, AppState>) -> GeneralPrefsSnapshot {
-    let prefs = sync_prefs_from_disk_if_proxy(&state);
-    general_prefs_snapshot_from_prefs(&prefs)
+pub async fn get_general_prefs(app: AppHandle) -> Result<GeneralPrefsSnapshot, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs = sync_prefs_from_disk_if_proxy(&state);
+        general_prefs_snapshot_from_prefs(&prefs)
+    })
+    .await
+    .map_err(|e| format!("读取常规偏好任务异常：{e}"))
 }
 
-/// IPC 命令：保存常规偏好至 `prefs.json` 并应用系统侧副作用（开机自启 / 防休眠）。
+/// IPC 命令：保存常规偏好至 `prefs.json` 并应用系统侧副作用（开机自启 / 防休眠；在阻塞线程池串行执行）。
 #[tauri::command]
-pub fn save_general_prefs(
+pub async fn save_general_prefs(
     patch: GeneralPrefsPatch,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<GeneralPrefsSnapshot, String> {
-    state.require_unlocked()?;
-    let prefs_path = app_prefs::default_prefs_path();
-    let prev = sync_prefs_from_disk_if_proxy(&state);
-    let autostart_patch = patch.autostart;
-    let awake_patch = patch.keep_awake_mode.clone();
+    app.state::<AppState>().require_unlocked()?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let _apply_guard = state
+            .general_prefs_apply_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prefs_path = app_prefs::default_prefs_path();
+        let prev = sync_prefs_from_disk_if_proxy(&state);
+        let autostart_patch = patch.autostart;
+        let awake_patch = patch.keep_awake_mode.clone();
 
-    let snap = save_general_prefs_to_path(&state, patch, &prefs_path)?;
+        let snap = save_general_prefs_to_path(&state, patch, &prefs_path)?;
 
-    if let Some(enabled) = autostart_patch {
-        if let Err(err) = rc_ui::power::apply_autostart(enabled) {
-            let _ = save_general_prefs_to_path(
-                &state,
-                GeneralPrefsPatch {
-                    autostart: Some(prev.autostart),
-                    ..Default::default()
-                },
-                &prefs_path,
-            );
-            return Err(err);
-        }
-    }
-
-    if let Some(ref mode) = awake_patch {
-        if !state.is_service_proxy() {
-            if let Err(err) = state.keep_awake.apply_mode(mode) {
+        if let Some(enabled) = autostart_patch {
+            if let Err(err) = rc_ui::power::apply_autostart(enabled) {
                 let _ = save_general_prefs_to_path(
                     &state,
                     GeneralPrefsPatch {
-                        keep_awake_mode: Some(prev.keep_awake_mode),
+                        autostart: Some(prev.autostart),
                         ..Default::default()
                     },
                     &prefs_path,
@@ -308,10 +308,29 @@ pub fn save_general_prefs(
                 return Err(err);
             }
         }
-    }
 
-    notify_background_services_reload(&state, false);
-    Ok(snap)
+        if let Some(ref mode) = awake_patch {
+            if !state.is_service_proxy() {
+                if let Err(err) = state.keep_awake.apply_mode(mode) {
+                    let _ = save_general_prefs_to_path(
+                        &state,
+                        GeneralPrefsPatch {
+                            keep_awake_mode: Some(prev.keep_awake_mode),
+                            ..Default::default()
+                        },
+                        &prefs_path,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        drop(_apply_guard);
+        notify_background_services_reload(&state, false);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("保存常规偏好任务异常：{e}"))?
 }
 
 fn pick_transfer_storage_dir_blocking(current_dir: &Path) -> Result<Option<String>, String> {
@@ -367,14 +386,16 @@ end run"#;
 
 /// IPC 命令：弹出系统原生文件夹选择框选择 W2 传输文件存储路径；取消时返回 `Ok(None)`。
 #[tauri::command]
-pub async fn pick_transfer_storage_dir(
-    state: State<'_, AppState>,
-) -> Result<Option<String>, String> {
-    state.require_unlocked()?;
-    let current_dir = sync_prefs_from_disk_if_proxy(&state).resolved_file_transfer_dir();
-    tauri::async_runtime::spawn_blocking(move || pick_transfer_storage_dir_blocking(&current_dir))
-        .await
-        .map_err(|e| format!("打开文件夹选择器任务异常：{e}"))?
+pub async fn pick_transfer_storage_dir(app: AppHandle) -> Result<Option<String>, String> {
+    app.state::<AppState>().require_unlocked()?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let current_dir = sync_prefs_from_disk_if_proxy(&state).resolved_file_transfer_dir();
+        pick_transfer_storage_dir_blocking(&current_dir)
+    })
+    .await
+    .map_err(|e| format!("打开文件夹选择器任务异常：{e}"))?
 }
 
 pub(super) fn open_transfer_storage_dir_blocking(
@@ -430,12 +451,14 @@ pub(super) fn open_transfer_storage_dir_blocking(
 
 /// IPC 命令：在访达中打开当前生效的 W2 传输文件存储目录（默认目录不存在时自动创建，自定义目录缺失时返回可读错误）。
 #[tauri::command]
-pub async fn open_transfer_storage_dir(state: State<'_, AppState>) -> Result<(), String> {
-    state.require_unlocked()?;
-    let prefs = sync_prefs_from_disk_if_proxy(&state);
-    let dir = prefs.resolved_file_transfer_dir();
-    let is_default = prefs.is_default_file_transfer_dir();
+pub async fn open_transfer_storage_dir(app: AppHandle) -> Result<(), String> {
+    app.state::<AppState>().require_unlocked()?;
+    let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs = sync_prefs_from_disk_if_proxy(&state);
+        let dir = prefs.resolved_file_transfer_dir();
+        let is_default = prefs.is_default_file_transfer_dir();
         open_transfer_storage_dir_blocking(&dir, is_default)
     })
     .await

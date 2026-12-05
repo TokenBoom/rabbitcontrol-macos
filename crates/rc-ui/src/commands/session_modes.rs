@@ -462,14 +462,14 @@ pub async fn set_session_relay_mode(
 
 /// IPC 命令：在当前活动会话中动态切换观看模式（只读禁止本地输入注入），并向主窗推送状态快照。
 #[tauri::command]
-pub fn set_session_watch_only(
+pub async fn set_session_watch_only(
     enabled: bool,
     app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<ActiveSessionInfo, String> {
-    state.require_unlocked()?;
-    state.require_authenticated()?;
     let (info, tools_to_detach, restore_req) = {
+        let state = app.state::<AppState>();
+        state.require_unlocked()?;
+        state.require_authenticated()?;
         let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = slot.as_mut().filter(|a| !a.disconnecting) else {
             return Err("当前无活动远控会话".to_string());
@@ -507,7 +507,12 @@ pub fn set_session_watch_only(
                 restore_saved_portmaps_for_active_session(&st, sid, &restore_key);
             });
     }
-    let _ = sync_shortcut_tap_runtime(&app, &state);
+    let app_tap = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_tap.state::<AppState>();
+        let _ = sync_shortcut_tap_runtime(&app_tap, &st);
+    })
+    .await;
     let _ = app.emit("session://active-state", &info);
     Ok(info)
 }
@@ -551,11 +556,21 @@ pub async fn set_session_mtls_mode(
         parsed
     };
 
-    // 若开启 mTLS 但本机证书或 Root CA 缺失，在断开旧会话之前提前拦截（零静默降级）。
-    if enabled && build_session_mtls_bundle(&state, meta.relay_target_id.clone(), None).is_none() {
-        return Err(
-            "已开启加密连接 (mTLS)，但本机设备证书或服务器 Root CA 未就绪，请先在「设置 → 安全」续签设备证书".to_string(),
-        );
+    // 若开启 mTLS 但本机证书或 Root CA 缺失，在断开旧会话之前提前拦截（零静默降级；在阻塞池读取证书避免阻塞 Tokio 工作线程）。
+    if enabled {
+        let app_mtls = app.clone();
+        let relay_target_for_check = meta.relay_target_id.clone();
+        let has_mtls = tauri::async_runtime::spawn_blocking(move || {
+            let st_mtls = app_mtls.state::<AppState>();
+            build_session_mtls_bundle(&st_mtls, relay_target_for_check, None).is_some()
+        })
+        .await
+        .map_err(|e| format!("校验设备证书任务异常：{e}"))?;
+        if !has_mtls {
+            return Err(
+                "已开启加密连接 (mTLS)，但本机设备证书或服务器 Root CA 未就绪，请先在「设置 → 安全」续签设备证书".to_string(),
+            );
+        }
     }
 
     let my_epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
@@ -631,13 +646,24 @@ pub async fn set_session_mtls_mode(
         return Err("会话状态已变更，请重试".to_string());
     }
 
-    let security = match prepare_session_security(
-        &state,
-        meta.relay_target_id.as_deref(),
-        relay_grant.as_ref(),
-        meta.force_relay,
-        enabled,
-    ) {
+    let relay_target_for_sec = meta.relay_target_id.clone();
+    let grant_for_sec = relay_grant.clone();
+    let force_relay_for_sec = meta.force_relay;
+    let app_sec = app.clone();
+    let sec_res = tauri::async_runtime::spawn_blocking(move || {
+        let st_sec = app_sec.state::<AppState>();
+        prepare_session_security(
+            &st_sec,
+            relay_target_for_sec.as_deref(),
+            grant_for_sec.as_ref(),
+            force_relay_for_sec,
+            enabled,
+        )
+    })
+    .await
+    .map_err(|e| format!("准备会话安全配置异常：{e}"))
+    .and_then(|res| res);
+    let security = match sec_res {
         Ok(sec) => sec,
         Err(err) => {
             state.clear_connecting_epoch(my_epoch);

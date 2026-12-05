@@ -7,7 +7,7 @@ use rc_tools::PortMapRuleSnapshot;
 use rc_ui::app_prefs::{self, SavedPortMapRule};
 use rc_ui::config_paths;
 use rc_ui::model::{self};
-use tauri::State;
+use tauri::{AppHandle, Manager};
 
 use crate::state::AppState;
 
@@ -51,15 +51,18 @@ fn persist_portmaps_locked(
             enabled: r.enabled,
         })
         .collect();
-    let next = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && path.exists() {
-            *prefs = app_prefs::load_from_path(path);
-        }
-        prefs.set_device_portmaps(clean_key, saved);
-        prefs.clone()
+    let mut next = if state.is_service_proxy() && path.exists() {
+        app_prefs::load_from_path(path)
+    } else {
+        state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     };
+    next.set_device_portmaps(clean_key, saved);
     let _ = app_prefs::save_to_path(path, &next);
+    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
     notify_background_services_reload(state, false);
 }
 
@@ -139,87 +142,111 @@ pub(crate) fn restore_saved_portmaps_for_active_session(
     }
 }
 
-/// IPC 命令：列出当前全部 TCP 端口映射规则（无活动会话或处于观看模式时返回空表）。
+/// IPC 命令：列出当前全部 TCP 端口映射规则（无活动会话或处于观看模式时返回空表；在阻塞线程池读取避免 `hub` 锁争抢）。
 #[tauri::command]
-pub fn portmap_list(state: State<'_, AppState>) -> Vec<PortMapRuleSnapshot> {
-    match active_session_tools(&state) {
-        Ok(tools) => tools.portmap_list(),
-        Err(_) => Vec::new(),
-    }
+pub async fn portmap_list(app: AppHandle) -> Result<Vec<PortMapRuleSnapshot>, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        match active_session_tools(&state) {
+            Ok(tools) => tools.portmap_list(),
+            Err(_) => Vec::new(),
+        }
+    })
+    .await
+    .map_err(|e| format!("读取端口映射列表任务异常：{e}"))
 }
 
-/// IPC 命令：添加一条 TCP 端口映射规则并持久化到设备偏好（M10：校验名称/端口，快照由 `portmap_latest` 经轮询器单点串行发射）。
+/// IPC 命令：添加一条 TCP 端口映射规则并持久化到设备偏好（M10：校验名称/端口；在阻塞线程池执行绑定与写盘）。
 #[tauri::command]
-pub fn portmap_add(
+pub async fn portmap_add(
     name: String,
     local_port: u16,
     target_addr: String,
     target_port: u16,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<PortMapRuleSnapshot, String> {
     let name = name.trim().to_string();
     let target_addr = target_addr.trim().to_string();
     validate_portmap_add(&name, local_port, &target_addr, target_port)?;
-    let (tools, device_key) = active_session_tools_with_portmap_key(&state)?;
-    let io_guard = state
-        .prefs_io_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (rule, all) = tools.portmap_add(name, local_port, target_addr, target_port)?;
-    if let Some(ref key) = device_key {
-        persist_portmaps_locked(
-            &state,
-            &io_guard,
-            key,
-            &all,
-            &app_prefs::default_prefs_path(),
-        );
-    }
-    Ok(rule)
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let (tools, device_key) = active_session_tools_with_portmap_key(&state)?;
+        let io_guard = state
+            .prefs_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (rule, all) = tools.portmap_add(name, local_port, target_addr, target_port)?;
+        if let Some(ref key) = device_key {
+            persist_portmaps_locked(
+                &state,
+                &io_guard,
+                key,
+                &all,
+                &app_prefs::default_prefs_path(),
+            );
+        }
+        Ok(rule)
+    })
+    .await
+    .map_err(|e| format!("添加端口映射任务异常：{e}"))?
 }
 
-/// IPC 命令：启用或暂停指定 TCP 端口映射规则并同步持久化（快照由 `portmap_latest` 经轮询器单点串行发射）。
+/// IPC 命令：启用或暂停指定 TCP 端口映射规则并同步持久化（在阻塞线程池执行）。
 #[tauri::command]
-pub fn portmap_toggle(
+pub async fn portmap_toggle(
     id: u64,
     enabled: bool,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<PortMapRuleSnapshot, String> {
-    let (tools, device_key) = active_session_tools_with_portmap_key(&state)?;
-    let io_guard = state
-        .prefs_io_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (rule, all) = tools.portmap_toggle(id, enabled)?;
-    if let Some(ref key) = device_key {
-        persist_portmaps_locked(
-            &state,
-            &io_guard,
-            key,
-            &all,
-            &app_prefs::default_prefs_path(),
-        );
-    }
-    Ok(rule)
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let (tools, device_key) = active_session_tools_with_portmap_key(&state)?;
+        let io_guard = state
+            .prefs_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (rule, all) = tools.portmap_toggle(id, enabled)?;
+        if let Some(ref key) = device_key {
+            persist_portmaps_locked(
+                &state,
+                &io_guard,
+                key,
+                &all,
+                &app_prefs::default_prefs_path(),
+            );
+        }
+        Ok(rule)
+    })
+    .await
+    .map_err(|e| format!("切换端口映射状态任务异常：{e}"))?
 }
 
-/// IPC 命令：删除指定 TCP 端口映射规则并同步持久化（快照由 `portmap_latest` 经轮询器单点串行发射）。
+/// IPC 命令：删除指定 TCP 端口映射规则并同步持久化（在阻塞线程池执行）。
 #[tauri::command]
-pub fn portmap_delete(id: u64, state: State<'_, AppState>) -> Result<(), String> {
-    let (tools, device_key) = active_session_tools_with_portmap_key(&state)?;
-    let io_guard = state
-        .prefs_io_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let all = tools.portmap_delete(id)?;
-    if let Some(ref key) = device_key {
-        persist_portmaps_locked(
-            &state,
-            &io_guard,
-            key,
-            &all,
-            &app_prefs::default_prefs_path(),
-        );
-    }
-    Ok(())
+pub async fn portmap_delete(id: u64, app: AppHandle) -> Result<(), String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let (tools, device_key) = active_session_tools_with_portmap_key(&state)?;
+        let io_guard = state
+            .prefs_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let all = tools.portmap_delete(id)?;
+        if let Some(ref key) = device_key {
+            persist_portmaps_locked(
+                &state,
+                &io_guard,
+                key,
+                &all,
+                &app_prefs::default_prefs_path(),
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("删除端口映射任务异常：{e}"))?
 }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rc_tools::{FileEntry, TransferItem};
 use rc_ui::session_bridge::ToolClientHandle;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::state::AppState;
 
@@ -96,14 +96,19 @@ pub(super) fn file_mkdir_local_inner(parent: String, name: String) -> Result<Str
 #[tauri::command]
 pub async fn file_list_local(
     path: Option<String>,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<LocalDirSnapshot, String> {
-    state.require_unlocked()?;
-    state.require_authenticated()?;
-    let prefs = sync_prefs_from_disk_if_proxy(&state);
-    let transfer_dir = prefs.resolved_file_transfer_dir();
-    let is_default = prefs.is_default_file_transfer_dir();
+    {
+        let state = app.state::<AppState>();
+        state.require_unlocked()?;
+        state.require_authenticated()?;
+    }
+    let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs = sync_prefs_from_disk_if_proxy(&state);
+        let transfer_dir = prefs.resolved_file_transfer_dir();
+        let is_default = prefs.is_default_file_transfer_dir();
         file_list_local_inner(path, Some((&transfer_dir, is_default)))
     })
     .await
@@ -273,21 +278,27 @@ pub async fn file_upload(
 pub async fn file_download(
     remote_path: String,
     local_dir: String,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<u64, UiCommandError> {
-    let allow_ft = active_session_file_transfer_allowed(&state);
-    let tools = active_session_tools(&state)
-        .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
-    let fallback_dir = if local_dir.trim().is_empty() {
-        let prefs = sync_prefs_from_disk_if_proxy(&state);
-        Some((
-            prefs.resolved_file_transfer_dir(),
-            prefs.is_default_file_transfer_dir(),
-        ))
-    } else {
-        None
+    let (allow_ft, tools) = {
+        let state = app.state::<AppState>();
+        let allow_ft = active_session_file_transfer_allowed(&state);
+        let tools = active_session_tools(&state)
+            .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
+        (allow_ft, tools)
     };
+    let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let fallback_dir = if local_dir.trim().is_empty() {
+            let state = app_bg.state::<AppState>();
+            let prefs = sync_prefs_from_disk_if_proxy(&state);
+            Some((
+                prefs.resolved_file_transfer_dir(),
+                prefs.is_default_file_transfer_dir(),
+            ))
+        } else {
+            None
+        };
         let effective_dir = match fallback_dir {
             Some((dir, is_default)) => {
                 if is_macos_package_bundle(&dir) {
@@ -333,6 +344,7 @@ pub async fn file_download(
         )
     })?
     .map_err(|e| {
+        let state = app.state::<AppState>();
         let cur_allow_ft = active_session_file_transfer_allowed(&state);
         UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
     })

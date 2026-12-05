@@ -738,7 +738,11 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
     if let Some((sid, lease, frame)) = attach_req {
         crate::attach_layer_on_main_thread(&app, sid, lease, frame);
     }
-    let _ = crate::commands::sync_shortcut_tap_runtime(&app, &st);
+    let app_tap = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st_tap = app_tap.state::<AppState>();
+        let _ = crate::commands::sync_shortcut_tap_runtime(&app_tap, &st_tap);
+    });
     Ok(())
 }
 

@@ -93,8 +93,14 @@ pub struct AppState {
     pub server_io_lock: Mutex<()>,
     /// 应用级偏好设置（远程协助持久化开关、画质/帧率/分辨率记忆、设备壁纸快照）。
     pub prefs: Mutex<AppPrefs>,
-    /// 串行化 `prefs.json` 磁盘写入的专用锁（锁序恒为 `prefs_io_lock -> prefs`）。
+    /// 串行化 `prefs.json` 磁盘写入的专用锁（锁序恒为 `prefs_io_lock -> prefs`，严禁持 `prefs` 锁做磁盘 I/O 或 PBKDF2）。
     pub prefs_io_lock: Mutex<()>,
+    /// 串行化被控端状态变更命令（`set_host_enabled` / `set_host_password`）的最外层锁，防止并发连点导致代理 IPC 乱序。
+    pub host_mutation_lock: Mutex<()>,
+    /// 串行化常规偏好系统副作用（`save_general_prefs` 写盘 + `launchctl` / `caffeinate` + 回滚）的最外层锁，防止连点导致磁盘与系统态倒挂。
+    pub general_prefs_apply_lock: Mutex<()>,
+    /// 串行化外设与快捷键偏好命令（`set_session_peripherals`）的最外层锁，防止并发切换或回滚覆盖其他字段。
+    pub peripherals_mutation_lock: Mutex<()>,
     /// 认证会话、Refresh Token 自动轮换与设备证书生命周期管理器。
     pub auth: Arc<AuthSessionManager>,
     /// 后台令牌轮换与证书续签维护线程句柄。
@@ -114,6 +120,9 @@ pub struct AppState {
     /// macOS 系统快捷键主动拦截器（开启「发送系统快捷键到被控端」且 S1 窗口获焦时生效）。
     #[cfg(target_os = "macos")]
     pub shortcut_tap: Mutex<Option<rc_input_macos::SystemShortcutTap>>,
+    /// macOS 系统快捷键拦截器状态代次（用于淘汰并发 `stop` / `disable` 期间在途的 `SystemShortcutTap::spawn`）。
+    #[cfg(target_os = "macos")]
+    pub shortcut_tap_epoch: AtomicU64,
     /// 最近一次建立的活动会话连接参数（供 `ByeReason::SessionSwitching` / 自动重连 / 切换模式复用，不含口令出参）。
     pub last_session_params: Mutex<Option<(bool, ActiveSessionMeta)>>,
     /// 自动重连退避期唤醒信号（切网恢复或用户点击「立即重试」时递增序列并通知条件变量）。
@@ -268,6 +277,9 @@ impl AppState {
             server_io_lock: Mutex::new(()),
             prefs: Mutex::new(initial_prefs),
             prefs_io_lock: Mutex::new(()),
+            host_mutation_lock: Mutex::new(()),
+            general_prefs_apply_lock: Mutex::new(()),
+            peripherals_mutation_lock: Mutex::new(()),
             auth,
             auth_maintainer: Mutex::new(None),
             allow_registration: Mutex::new(true),
@@ -278,6 +290,8 @@ impl AppState {
             gui_ipc: Mutex::new(None),
             #[cfg(target_os = "macos")]
             shortcut_tap: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            shortcut_tap_epoch: AtomicU64::new(0),
             last_session_params: Mutex::new(None),
             auto_reconnect_wake: Arc::new((Mutex::new(0), Condvar::new())),
             auto_reconnect_active: Arc::new(AtomicU64::new(0)),

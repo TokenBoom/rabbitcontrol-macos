@@ -59,7 +59,13 @@
     if (!fn) {
       return Promise.reject(new Error("Tauri IPC 不可用"));
     }
-    return Promise.resolve(fn(cmd, args || {})).catch(function (err) {
+    var pending;
+    try {
+      pending = Promise.resolve(fn(cmd, args || {}));
+    } catch (err) {
+      return Promise.reject(normalizeInvokeError(err));
+    }
+    return pending.catch(function (err) {
       throw normalizeInvokeError(err);
     });
   }
@@ -69,7 +75,11 @@
     if (!fn) {
       return Promise.resolve(function () {});
     }
-    return fn(eventName, handler);
+    try {
+      return Promise.resolve(fn(eventName, handler));
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   root.RCBridge = {

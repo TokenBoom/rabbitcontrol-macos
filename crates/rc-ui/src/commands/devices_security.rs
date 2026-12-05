@@ -520,19 +520,18 @@ pub async fn save_security_prefs(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-            let (prev, next) = {
-                let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-                let prev = prefs.clone();
-                if state.is_service_proxy() && prefs_path.exists() {
-                    *prefs = app_prefs::load_from_path(&prefs_path);
-                }
-                patch.apply_to(&mut prefs)?;
-                (prev, prefs.clone())
+            let mut next = if state.is_service_proxy() && prefs_path.exists() {
+                app_prefs::load_from_path(&prefs_path)
+            } else {
+                state
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
             };
-            if let Err(err) = app_prefs::save_to_path(&prefs_path, &next) {
-                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = prev;
-                return Err(err);
-            }
+            patch.apply_to(&mut next)?;
+            app_prefs::save_to_path(&prefs_path, &next)?;
+            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
             if state.gate_state() == AppGateState::Authenticated && !state.is_service_proxy() {
                 let host_missing = state
                     .host
@@ -686,148 +685,164 @@ pub fn get_client_lock_status(state: State<'_, AppState>) -> ClientLockStatus {
     build_client_lock_status(&state)
 }
 
-/// IPC 命令：开启客户端「安全锁定」（首次锁定或修改密码时传入 8–16 位安全密码，已设密码时可传 `None` 直接锁定）。
+/// IPC 命令：开启客户端「安全锁定」（首次锁定或修改密码时传入 8–16 位安全密码，已设密码时可传 `None` 直接锁定；在阻塞线程池执行 PBKDF2 与落盘）。
 #[tauri::command]
-pub fn lock_client(
+pub async fn lock_client(
     password: Option<String>,
     app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<ClientLockStatus, String> {
-    let prefs_path = app_prefs::default_prefs_path();
-    {
-        let _io = state
-            .prefs_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-        let next = {
-            let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-            if state.is_service_proxy() && prefs_path.exists() {
-                *prefs = app_prefs::load_from_path(&prefs_path);
-            }
-            let prev = prefs.clone();
-            if prefs.client_lock_enabled {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs_path = app_prefs::default_prefs_path();
+        let already_locked = {
+            let _io = state
+                .prefs_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let mut next = if state.is_service_proxy() && prefs_path.exists() {
+                app_prefs::load_from_path(&prefs_path)
+            } else {
+                state
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            if next.client_lock_enabled {
                 if password.is_some() {
                     return Err("客户端已处于锁定状态，请先解锁后再修改安全密码".to_string());
                 }
-                drop(prefs);
-                drop(_file_lock);
-                drop(_io);
-                return Ok(build_client_lock_status(&state));
-            }
-            if let Some(pw) = password {
-                if prefs.has_client_lock_password() {
-                    return Err("已设置安全密码，修改密码需先校验当前安全密码".to_string());
+                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                state.client_locked.store(true, Ordering::Release);
+                true
+            } else {
+                if let Some(pw) = password {
+                    if next.has_client_lock_password() {
+                        return Err("已设置安全密码，修改密码需先校验当前安全密码".to_string());
+                    }
+                    next.set_client_lock_password(&pw)?;
+                } else if !next.has_client_lock_password() {
+                    return Err("请先设置 8-16 位安全密码".to_string());
                 }
-                if let Err(err) = prefs.set_client_lock_password(&pw) {
-                    *prefs = prev;
-                    return Err(err);
-                }
-            } else if !prefs.has_client_lock_password() {
-                return Err("请先设置 8-16 位安全密码".to_string());
+                next.client_lock_enabled = true;
+                app_prefs::save_to_path(&prefs_path, &next)?;
+                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                state.client_locked.store(true, Ordering::Release);
+                false
             }
-            prefs.client_lock_enabled = true;
-            let cloned = prefs.clone();
-            if let Err(err) = app_prefs::save_to_path(&prefs_path, &cloned) {
-                *prefs = prev;
-                return Err(err);
-            }
-            state.client_locked.store(true, Ordering::Release);
-            cloned
         };
-        let _ = next;
-    }
-    // 锁定时关闭已打开的设置、远控与工具窗口并停止快捷键拦截器，防止通过已开窗口绕过锁定。
-    stop_shortcut_tap_runtime(&state);
-    disconnect_active_session(&app);
-    window::close_all_child_windows(&app);
-    let status = build_client_lock_status(&state);
-    let _ = app.emit("client://lock-changed", &status);
-    Ok(status)
+        if already_locked {
+            return Ok(build_client_lock_status(&state));
+        }
+        // 锁定时关闭已打开的设置、远控与工具窗口并停止快捷键拦截器，防止通过已开窗口绕过锁定；
+        // 复核原子锁定位避免与紧随其后的 `unlock_client` 交错误关窗。
+        if state.client_locked.load(Ordering::Acquire) {
+            stop_shortcut_tap_runtime(&state);
+            disconnect_active_session(&app_bg);
+            window::close_all_child_windows(&app_bg);
+        }
+        let status = build_client_lock_status(&state);
+        let _ = app_bg.emit("client://lock-changed", &status);
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("锁定客户端任务异常：{e}"))?
 }
 
-/// IPC 命令：校验安全密码并解除客户端「安全锁定」。
+/// IPC 命令：校验安全密码并解除客户端「安全锁定」（在阻塞线程池执行 PBKDF2 与落盘）。
 #[tauri::command]
-pub fn unlock_client(
-    password: String,
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<ClientLockStatus, String> {
-    let prefs_path = app_prefs::default_prefs_path();
-    {
-        let _io = state
-            .prefs_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && prefs_path.exists() {
-            *prefs = app_prefs::load_from_path(&prefs_path);
+pub async fn unlock_client(password: String, app: AppHandle) -> Result<ClientLockStatus, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs_path = app_prefs::default_prefs_path();
+        let already_unlocked = {
+            let _io = state
+                .prefs_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let mut next = if state.is_service_proxy() && prefs_path.exists() {
+                app_prefs::load_from_path(&prefs_path)
+            } else {
+                state
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            if !next.client_lock_enabled {
+                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                state.client_locked.store(false, Ordering::Release);
+                true
+            } else {
+                if !next.verify_client_lock_password(&password) {
+                    return Err("安全密码错误，请重新输入".to_string());
+                }
+                next.client_lock_enabled = false;
+                app_prefs::save_to_path(&prefs_path, &next)?;
+                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                state.client_locked.store(false, Ordering::Release);
+                false
+            }
+        };
+        let status = build_client_lock_status(&state);
+        if !already_unlocked {
+            let _ = app_bg.emit("client://lock-changed", &status);
         }
-        if !prefs.client_lock_enabled {
-            return Ok(ClientLockStatus {
-                locked: false,
-                has_password: prefs.has_client_lock_password(),
-                account_masked: state
-                    .auth
-                    .current_session()
-                    .map(|s| app_prefs::mask_account_display(&s.email))
-                    .filter(|s| !s.is_empty()),
-            });
-        }
-        if !prefs.verify_client_lock_password(&password) {
-            return Err("安全密码错误，请重新输入".to_string());
-        }
-        let prev = prefs.clone();
-        prefs.client_lock_enabled = false;
-        if let Err(err) = app_prefs::save_to_path(&prefs_path, &prefs) {
-            *prefs = prev;
-            return Err(err);
-        }
-        state.client_locked.store(false, Ordering::Release);
-    }
-    let status = build_client_lock_status(&state);
-    let _ = app.emit("client://lock-changed", &status);
-    Ok(status)
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("解锁客户端任务异常：{e}"))?
 }
 
-/// IPC 命令：修改客户端「安全锁定」密码（需先处于已解锁态；若已有旧密码须提供当前密码校验）。
+/// IPC 命令：修改客户端「安全锁定」密码（需先处于已解锁态；在阻塞线程池执行 PBKDF2 与落盘）。
 #[tauri::command]
-pub fn change_client_lock_password(
+pub async fn change_client_lock_password(
     current_password: Option<String>,
     new_password: String,
     app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<ClientLockStatus, String> {
-    state.require_unlocked()?;
-    let prefs_path = app_prefs::default_prefs_path();
-    {
-        let _io = state
-            .prefs_io_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && prefs_path.exists() {
-            *prefs = app_prefs::load_from_path(&prefs_path);
-        }
-        if prefs.has_client_lock_password() {
-            let cur = current_password.as_deref().unwrap_or("");
-            if !prefs.verify_client_lock_password(cur) {
-                return Err("当前安全密码不正确".to_string());
+    app.state::<AppState>().require_unlocked()?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs_path = app_prefs::default_prefs_path();
+        {
+            let _io = state
+                .prefs_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.require_unlocked()?;
+            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let mut next = if state.is_service_proxy() && prefs_path.exists() {
+                app_prefs::load_from_path(&prefs_path)
+            } else {
+                state
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            if next.client_lock_enabled {
+                return Err("客户端已锁定，请先输入安全密码解锁".to_string());
             }
+            if next.has_client_lock_password() {
+                let cur = current_password.as_deref().unwrap_or("");
+                if !next.verify_client_lock_password(cur) {
+                    return Err("当前安全密码不正确".to_string());
+                }
+            }
+            next.set_client_lock_password(&new_password)?;
+            app_prefs::save_to_path(&prefs_path, &next)?;
+            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
         }
-        let prev = prefs.clone();
-        if let Err(err) = prefs.set_client_lock_password(&new_password) {
-            *prefs = prev;
-            return Err(err);
-        }
-        if let Err(err) = app_prefs::save_to_path(&prefs_path, &prefs) {
-            *prefs = prev;
-            return Err(err);
-        }
-    }
-    let status = build_client_lock_status(&state);
-    let _ = app.emit("client://lock-changed", &status);
-    Ok(status)
+        let status = build_client_lock_status(&state);
+        let _ = app_bg.emit("client://lock-changed", &status);
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("修改安全锁定密码任务异常：{e}"))?
 }

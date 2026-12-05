@@ -316,41 +316,53 @@ pub fn get_cached_release(state: State<'_, AppState>) -> Option<rc_ui::updater::
         .clone()
 }
 
-/// IPC 命令：读取「设置 → 网络」配置的更新镜像加速前缀。
+/// IPC 命令：读取「设置 → 网络」配置的更新镜像加速前缀（在阻塞线程池执行代理同步读盘）。
 #[tauri::command]
-pub fn get_update_mirror_url(state: State<'_, AppState>) -> String {
-    sync_prefs_from_disk_if_proxy(&state).update_mirror_url
+pub async fn get_update_mirror_url(app: AppHandle) -> Result<String, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        sync_prefs_from_disk_if_proxy(&state).update_mirror_url
+    })
+    .await
+    .map_err(|e| format!("读取更新镜像配置任务异常：{e}"))
 }
 
-/// IPC 命令：保存「设置 → 网络」更新镜像加速前缀至 `prefs.json` 并同步通知后台服务。
+/// IPC 命令：保存「设置 → 网络」更新镜像加速前缀至 `prefs.json` 并同步通知后台服务（在阻塞线程池执行）。
 #[tauri::command]
-pub fn save_update_mirror_url(
-    mirror_url: String,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    state.require_unlocked()?;
+pub async fn save_update_mirror_url(mirror_url: String, app: AppHandle) -> Result<String, String> {
+    app.state::<AppState>().require_unlocked()?;
     let sanitized = rc_ui::updater::sanitize_update_mirror_url(&mirror_url)?;
-    let prefs_path = app_prefs::default_prefs_path();
-    let _io = state
-        .prefs_io_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-    let (prev, next) = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = prefs.clone();
-        if state.is_service_proxy() && prefs_path.exists() {
-            *prefs = app_prefs::load_from_path(&prefs_path);
-        }
-        prefs.apply_update_mirror_url(&sanitized)?;
-        (prev, prefs.clone())
-    };
-    if let Err(err) = app_prefs::save_to_path(&prefs_path, &next) {
-        *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = prev;
-        return Err(err);
-    }
-    notify_background_services_reload(&state, false);
-    Ok(next.update_mirror_url)
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs_path = app_prefs::default_prefs_path();
+        let next_url = {
+            let _io = state
+                .prefs_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let mut next = if state.is_service_proxy() && prefs_path.exists() {
+                app_prefs::load_from_path(&prefs_path)
+            } else {
+                state
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            next.apply_update_mirror_url(&sanitized)?;
+            app_prefs::save_to_path(&prefs_path, &next)?;
+            let url = next.update_mirror_url.clone();
+            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+            url
+        };
+        notify_background_services_reload(&state, false);
+        Ok(next_url)
+    })
+    .await
+    .map_err(|e| format!("保存更新镜像配置任务异常：{e}"))?
 }
 
 /// IPC 命令：启动本机自更新（下载 → SHA-256 校验 → codesign 证书钉扎 → 原子替换 → 重启）。

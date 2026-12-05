@@ -368,10 +368,16 @@ pub(super) fn save_server_config_to_path(
     Ok(snap)
 }
 
-/// IPC 命令：获取当前信令与中继服务器配置与实时连接状态快照。
+/// IPC 命令：获取当前信令与中继服务器配置与实时连接状态快照（在阻塞线程池执行代理 IPC）。
 #[tauri::command]
-pub fn get_server_config(state: State<'_, AppState>) -> ServerStatusSnapshot {
-    get_server_config_inner(&state)
+pub async fn get_server_config(app: AppHandle) -> Result<ServerStatusSnapshot, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        get_server_config_inner(&state)
+    })
+    .await
+    .map_err(|e| format!("获取服务器配置任务异常：{e}"))
 }
 
 /// IPC 命令：在后台线程池校验、持久化信令与中继服务器配置，重启信令客户端并广播 `"server://status"`（H2 + H8）。
@@ -568,15 +574,18 @@ pub(super) fn save_stream_prefs_to_path(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _file_lock = config_paths::acquire_file_lock(path, Duration::from_secs(3));
-    let next = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && path.exists() {
-            *prefs = app_prefs::load_from_path(path);
-        }
-        prefs.apply_stream_patch(patch)?;
-        prefs.clone()
+    let mut next = if state.is_service_proxy() && path.exists() {
+        app_prefs::load_from_path(path)
+    } else {
+        state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     };
+    next.apply_stream_patch(patch)?;
     app_prefs::save_to_path(path, &next)?;
+    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     notify_background_services_reload(state, false);
     Ok(next)
 }
@@ -591,15 +600,18 @@ pub(super) fn save_terminal_prefs_to_path(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _file_lock = config_paths::acquire_file_lock(path, Duration::from_secs(3));
-    let next = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && path.exists() {
-            *prefs = app_prefs::load_from_path(path);
-        }
-        prefs.apply_terminal_patch(patch)?;
-        prefs.clone()
+    let mut next = if state.is_service_proxy() && path.exists() {
+        app_prefs::load_from_path(path)
+    } else {
+        state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     };
+    next.apply_terminal_patch(patch)?;
     app_prefs::save_to_path(path, &next)?;
+    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     notify_background_services_reload(state, false);
     Ok(next)
 }
@@ -662,13 +674,19 @@ pub async fn save_stream_prefs(
     Ok(saved)
 }
 
-/// IPC 命令：获取已连接设备的历史快照与壁纸 Data URL 视图列表。
+/// IPC 命令：获取已连接设备的历史快照与壁纸 Data URL 视图列表（在阻塞线程池读盘与编码）。
 #[tauri::command]
-pub fn get_device_snapshots(state: State<'_, AppState>) -> Result<Vec<DeviceSnapshotView>, String> {
-    state.require_authenticated()?;
-    let wallpapers_dir = app_prefs::default_wallpapers_dir();
-    let prefs = sync_prefs_from_disk_if_proxy(&state);
-    Ok(prefs.snapshot_views(&wallpapers_dir))
+pub async fn get_device_snapshots(app: AppHandle) -> Result<Vec<DeviceSnapshotView>, String> {
+    app.state::<AppState>().require_authenticated()?;
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let wallpapers_dir = app_prefs::default_wallpapers_dir();
+        let prefs = sync_prefs_from_disk_if_proxy(&state);
+        Ok(prefs.snapshot_views(&wallpapers_dir))
+    })
+    .await
+    .map_err(|e| format!("读取设备快照列表任务异常：{e}"))?
 }
 
 /// IPC 命令：获取当前活动远控会话只读状态快照（供主窗显示控制状态）。

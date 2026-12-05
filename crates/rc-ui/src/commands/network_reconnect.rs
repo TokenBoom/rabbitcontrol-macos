@@ -210,12 +210,14 @@ pub(super) fn save_proxy_prefs_to_path(
         .unwrap_or_else(|e| e.into_inner());
     let _file_lock = config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
 
-    let mut next = {
-        let mut prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        if state.is_service_proxy() && prefs_path.exists() {
-            *prefs = app_prefs::load_from_path(prefs_path);
-        }
-        prefs.clone()
+    let mut next = if state.is_service_proxy() && prefs_path.exists() {
+        app_prefs::load_from_path(prefs_path)
+    } else {
+        state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     };
 
     let prev_proxy = next.proxy.clone();
@@ -266,11 +268,17 @@ pub(super) fn save_proxy_prefs_to_path(
     Ok((proxy_prefs_view_from_config(&candidate), candidate, changed))
 }
 
-/// IPC 命令：读取当前出站网络代理配置（脱敏视图，不返回明文密码）。
+/// IPC 命令：读取当前出站网络代理配置（脱敏视图，不返回明文密码；在阻塞线程池执行代理同步读盘）。
 #[tauri::command]
-pub fn get_proxy_prefs(state: State<'_, AppState>) -> ProxyPrefsView {
-    let prefs = sync_prefs_from_disk_if_proxy(&state);
-    proxy_prefs_view_from_config(&prefs.proxy)
+pub async fn get_proxy_prefs(app: AppHandle) -> Result<ProxyPrefsView, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let prefs = sync_prefs_from_disk_if_proxy(&state);
+        proxy_prefs_view_from_config(&prefs.proxy)
+    })
+    .await
+    .map_err(|e| format!("读取代理配置任务异常：{e}"))
 }
 
 /// IPC 命令：校验并保存出站网络代理配置，立即更新全局代理并在变更时触发信令重连及后台服务重载。

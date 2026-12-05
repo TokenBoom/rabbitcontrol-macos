@@ -477,22 +477,32 @@ pub fn terminal_fetch_remote_font(
     active_session_tools(&state)?.terminal_fetch_remote_font(font_id)
 }
 
-/// IPC 命令：读取已缓存的远程字体原始二进制（先查活动会话内存缓存并落盘，未命中时回退本机持久化缓存）。
+/// IPC 命令：读取已缓存的远程字体原始二进制（先查活动会话内存缓存并落盘，未命中时回退本机持久化缓存；在阻塞线程池执行避免大内存拷贝与写盘冻结主线程）。
 #[tauri::command]
-pub fn terminal_get_remote_font_bytes(
+pub async fn terminal_get_remote_font_bytes(
     font_id: String,
-    state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<tauri::ipc::Response, String> {
-    state.require_unlocked()?;
-    state.require_authenticated()?;
-    if let Ok(tools) = active_session_tools(&state) {
-        if let Ok(bytes) = tools.terminal_get_cached_remote_font(&font_id) {
-            let _ = save_cached_remote_font_to_dir(&terminal_font_cache_dir(), &font_id, &bytes);
-            return Ok(tauri::ipc::Response::new(bytes));
-        }
+    {
+        let state = app.state::<AppState>();
+        state.require_unlocked()?;
+        state.require_authenticated()?;
     }
-    let bytes = load_cached_remote_font_from_dir(&terminal_font_cache_dir(), &font_id)?;
-    Ok(tauri::ipc::Response::new(bytes))
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        if let Ok(tools) = active_session_tools(&state) {
+            if let Ok(bytes) = tools.terminal_get_cached_remote_font(&font_id) {
+                let _ =
+                    save_cached_remote_font_to_dir(&terminal_font_cache_dir(), &font_id, &bytes);
+                return Ok(tauri::ipc::Response::new(bytes));
+            }
+        }
+        let bytes = load_cached_remote_font_from_dir(&terminal_font_cache_dir(), &font_id)?;
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|e| format!("读取远程字体数据任务异常：{e}"))?
 }
 
 /// IPC 命令：保存 W3 终端字体偏好设置。

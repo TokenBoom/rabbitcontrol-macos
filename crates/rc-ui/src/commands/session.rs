@@ -516,8 +516,14 @@ pub async fn open_session(
                     let _ = window::fit_session_window_to_video(&app, vw, vh, false);
                 }
             }
-            let preallocated = preallocate_metal_layer_for_session(&app, prefer_hardware)
-                .map(metal_attach::MainThreadMetalLayer::into_render_surface);
+            let app_prealloc = app.clone();
+            let preallocated = tauri::async_runtime::spawn_blocking(move || {
+                preallocate_metal_layer_for_session(&app_prealloc, prefer_hardware)
+            })
+            .await
+            .ok()
+            .flatten()
+            .map(metal_attach::MainThreadMetalLayer::into_render_surface);
             let still_refine_cmd = still_refinement_command_for_desktop_open(&state, false);
             let upgrade_result = {
                 let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -568,7 +574,12 @@ pub async fn open_session(
                 if let Some((attach_sid, lease, frame)) = attach_req {
                     crate::attach_layer_on_main_thread(&app, attach_sid, lease, frame);
                 }
-                let _ = sync_shortcut_tap_runtime(&app, &state);
+                let app_tap = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let st_tap = app_tap.state::<AppState>();
+                    let _ = sync_shortcut_tap_runtime(&app_tap, &st_tap);
+                })
+                .await;
                 return Ok(());
             }
             // 若并发期间该纯工具会话恰好断开或已被替换，落回正常建连路径。
@@ -664,7 +675,14 @@ pub async fn open_session(
                 watch_only: cfg.watch_only,
             },
         );
-        preallocate_metal_layer_for_session(&app, cfg.prefer_hardware)
+        let app_prealloc = app.clone();
+        let prefer_hw = cfg.prefer_hardware;
+        tauri::async_runtime::spawn_blocking(move || {
+            preallocate_metal_layer_for_session(&app_prealloc, prefer_hw)
+        })
+        .await
+        .ok()
+        .flatten()
     } else {
         None
     };

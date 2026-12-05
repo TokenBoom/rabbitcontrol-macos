@@ -592,31 +592,32 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                 }
                             }
 
-                            let (next_prefs, views) = {
-                                let mut prefs = st.prefs.lock().unwrap_or_else(|e| e.into_inner());
-                                if st.is_service_proxy() && prefs_path.exists() {
-                                    *prefs = app_prefs::load_from_path(&prefs_path);
-                                }
-                                if let Some((key, name)) = negotiated_record {
-                                    let rec = prefs.device_snapshots.entry(key).or_default();
-                                    if !name.is_empty() {
-                                        rec.name = name;
-                                    }
-                                    rec.last_connected_ts = now_ts;
-                                }
-                                for (key, name, filename) in saved_wallpapers {
-                                    let rec = prefs.device_snapshots.entry(key).or_default();
-                                    if !name.is_empty() {
-                                        rec.name = name;
-                                    }
-                                    rec.last_connected_ts = rec.last_connected_ts.max(now_ts);
-                                    rec.wallpaper_file = Some(filename);
-                                }
-                                let cloned = prefs.clone();
-                                let views = cloned.snapshot_views(&wallpapers_dir);
-                                (cloned, views)
+                            let mut next_prefs = if st.is_service_proxy() && prefs_path.exists() {
+                                app_prefs::load_from_path(&prefs_path)
+                            } else {
+                                st.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone()
                             };
+                            if let Some((key, name)) = negotiated_record {
+                                let rec = next_prefs.device_snapshots.entry(key).or_default();
+                                if !name.is_empty() {
+                                    rec.name = name;
+                                }
+                                rec.last_connected_ts = now_ts;
+                            }
+                            for (key, name, filename) in saved_wallpapers {
+                                let rec = next_prefs.device_snapshots.entry(key).or_default();
+                                if !name.is_empty() {
+                                    rec.name = name;
+                                }
+                                rec.last_connected_ts = rec.last_connected_ts.max(now_ts);
+                                rec.wallpaper_file = Some(filename);
+                            }
                             let _ = app_prefs::save_to_path(&prefs_path, &next_prefs);
+                            *st.prefs.lock().unwrap_or_else(|e| e.into_inner()) =
+                                next_prefs.clone();
+                            drop(_file_lock);
+                            drop(_io);
+                            let views = next_prefs.snapshot_views(&wallpapers_dir);
                             commands::notify_background_services_reload(&st, false);
                             let _ = app_wp.emit("device://snapshots", &views);
                         });
