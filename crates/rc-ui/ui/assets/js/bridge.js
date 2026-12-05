@@ -264,6 +264,9 @@
     terminalInput: function (termId, data) {
       return invoke("terminal_input", { termId: Number(termId), data: String(data) });
     },
+    terminalInputBinary: function (termId, dataB64) {
+      return invoke("terminal_input", { termId: Number(termId), dataB64: String(dataB64) });
+    },
     terminalResize: function (termId, cols, rows) {
       return invoke("terminal_resize", { termId: Number(termId), cols: Number(cols), rows: Number(rows) });
     },

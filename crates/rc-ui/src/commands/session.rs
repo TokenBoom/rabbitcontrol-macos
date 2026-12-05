@@ -532,8 +532,12 @@ pub async fn open_session(
                     .filter(|a| a.id == sid && !a.disconnecting && !a.meta.media_active)
                 {
                     if active.watch_only != cfg.watch_only {
+                        if cfg.watch_only {
+                            state.release_active_inputs();
+                        }
                         active.watch_only = cfg.watch_only;
                         active.handle.set_watch_only(cfg.watch_only);
+                        state.set_active_input_watch_only(active.id, cfg.watch_only);
                     }
                     let tools_to_detach = cfg.watch_only.then(|| active.handle.tools());
                     if let Some(cmd) = still_refine_cmd {

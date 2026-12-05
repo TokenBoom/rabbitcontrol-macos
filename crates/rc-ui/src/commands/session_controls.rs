@@ -396,20 +396,18 @@ pub(crate) fn sync_shortcut_tap_with_params(
 
     let app_cb = app.clone();
     let on_event = Arc::new(move |ev: rc_input_macos::InterceptedShortcutEvent| {
+        // 仅短持独立 `active_input` 轻锁并立即放锁，绝不在系统全局 Active CGEventTap 回调内
+        // 触碰粗锁 `AppState::session`，防止锁争用触发 `kCGEventTapDisabledByTimeout`。
         let st = app_cb.state::<AppState>();
-        let guard = st.session.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = guard.as_ref() else {
+        let target = {
+            let guard = st.active_input.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(target) = target else {
             return;
         };
-        if active.disconnecting || active.watch_only {
-            return;
-        }
         // `SystemShortcutTap` 已通过 `FlagsChanged` 精确配对修饰键按下/抬起，此处直接按原序发送每个扫描码。
-        active.handle.send_input(rc_input::InputEvent::Key {
-            scancode: ev.scancode,
-            pressed: ev.pressed,
-            modifiers: ev.modifiers,
-        });
+        target.send_native_key(ev.scancode, ev.pressed, ev.modifiers);
     });
 
     let tap = rc_input_macos::SystemShortcutTap::spawn(true, exceptions, on_event)?;

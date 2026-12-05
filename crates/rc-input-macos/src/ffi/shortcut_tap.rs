@@ -254,9 +254,11 @@ fn release_all_synthetic_state(shared: &TapShared) {
         }
     }
     if held_mods != 0 {
+        let mut remaining = held_mods;
         for &(bit, sc) in MOD_SCANCODE_TABLE.iter().rev() {
-            if (held_mods & bit) != 0 {
-                emit_mod_bit(shared, sc, false, 0);
+            if (remaining & bit) != 0 {
+                remaining &= !bit;
+                emit_mod_bit(shared, sc, false, remaining);
             }
         }
     }
@@ -303,6 +305,9 @@ unsafe extern "C" fn shortcut_tap_callback(
             // SAFETY: `port` 为本线程持有的存活 `CFMachPortRef`。
             unsafe { CGEventTapEnable(port as CFMachPortRef, 1) };
         }
+        // 禁用窗口期内的 KeyUp / FlagsChanged 会绕过本 tap，恢复后立即释放残留吞键与合成修饰键，
+        // 防止被控端卡键及下次正常 KeyUp 被误吞。
+        release_all_synthetic_state(shared);
         return event;
     }
 
@@ -576,6 +581,8 @@ impl Drop for SystemShortcutTap {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+        // 线程已完全退出，无并发回调；兜底排空可能尚未释放的合成键状态（已释放时为空操作）。
+        release_all_synthetic_state(&self.shared);
     }
 }
 

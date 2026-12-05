@@ -12,6 +12,12 @@ use crate::state::AppState;
 use super::server_prefs::{sanitize_app_prefs_for_ui, save_terminal_prefs_to_path};
 use super::tools_file::active_session_tools;
 
+/// W3 单次终端输入最大字节数（M10：64 KiB）。
+pub(super) const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
+
+/// `MAX_TERMINAL_INPUT_BYTES` 经标准 Base64 编码后的精确长度上限（防恶意超大字符串在解码前内存放大）。
+pub(super) const MAX_TERMINAL_INPUT_B64_LEN: usize = MAX_TERMINAL_INPUT_BYTES.div_ceil(3) * 4;
+
 /// 校验 W3 终端行列尺寸（M10：1–512）。
 pub(super) fn validate_terminal_size(cols: u16, rows: u16) -> Result<(), String> {
     if cols == 0 || rows == 0 || cols > 512 || rows > 512 {
@@ -22,10 +28,36 @@ pub(super) fn validate_terminal_size(cols: u16, rows: u16) -> Result<(), String>
 
 /// 校验 W3 单次终端输入字节上限（M10：<= 64 KiB）。
 pub(super) fn validate_terminal_input_len(len: usize) -> Result<(), String> {
-    if len > 64 * 1024 {
+    if len > MAX_TERMINAL_INPUT_BYTES {
         return Err("单次终端输入不能超过 64 KiB".to_string());
     }
     Ok(())
+}
+
+/// 解析 W3 终端输入载荷：支持普通 UTF-8 `data` 与原始字节 Base64 `data_b64`（用于 `xterm.onBinary` 保真 0x80–0xFF 字节）。
+pub(super) fn decode_terminal_input_payload(
+    data: Option<String>,
+    data_b64: Option<String>,
+) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    match (data, data_b64) {
+        (Some(_), Some(_)) => Err("终端输入不能同时提供 data 与 data_b64".to_string()),
+        (None, None) => Err("缺少终端输入数据".to_string()),
+        (Some(text), None) => {
+            validate_terminal_input_len(text.len())?;
+            Ok(text.into_bytes())
+        }
+        (None, Some(b64)) => {
+            if b64.len() > MAX_TERMINAL_INPUT_B64_LEN {
+                return Err("单次终端输入不能超过 64 KiB".to_string());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&b64)
+                .map_err(|_| "终端二进制输入 Base64 格式无效".to_string())?;
+            validate_terminal_input_len(bytes.len())?;
+            Ok(bytes)
+        }
+    }
 }
 
 /// IPC 命令：在远端开启新的 PTY 终端会话（支持可选会话名称与仅后台创建模式），返回分配的 `termId`（后台创建时返回 `0`，真实 ID 通过 `"terminal://event"` 推送）。
@@ -80,19 +112,20 @@ pub fn terminal_rename(
     active_session_tools(&state)?.terminal_rename(term_id, &name)
 }
 
-/// IPC 命令：向远端指定 PTY 终端发送键盘/粘贴文本输入（M10：限制单次 64 KiB 并核验终端活跃）。
+/// IPC 命令：向远端指定 PTY 终端发送键盘/粘贴文本或原始二进制输入（M10：限制单次 64 KiB 并核验终端活跃）。
 #[tauri::command]
 pub fn terminal_input(
     term_id: u32,
-    data: String,
+    data: Option<String>,
+    data_b64: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    validate_terminal_input_len(data.len())?;
+    let bytes = decode_terminal_input_payload(data, data_b64)?;
     let tools = active_session_tools(&state)?;
     if !tools.has_active_terminal(term_id) {
         return Err("目标终端会话不存在或已关闭".to_string());
     }
-    tools.terminal_input(term_id, data.as_bytes())
+    tools.terminal_input(term_id, &bytes)
 }
 
 /// IPC 命令：调整远端指定 PTY 终端尺寸（M10：校验行列范围 1–512）。

@@ -224,6 +224,9 @@
     }
 
     function openPrivacyModal() {
+      if (typeof ctx.fn.releaseActiveInputs === 'function') {
+        ctx.fn.releaseActiveInputs(true);
+      }
       ctx.fn.closePopover();
       privacyState.draftPreset = privacyState.preset || 'preset-1';
       privacyState.draftCustomDataUrl = privacyState.customDataUrl || '';
@@ -237,6 +240,9 @@
 
     function openPrivacyPreview() {
       if (!dom.privacyPreviewOverlay || !dom.privacyPreviewSurface) return;
+      if (typeof ctx.fn.releaseActiveInputs === 'function') {
+        ctx.fn.releaseActiveInputs(true);
+      }
       var sel = ns.normalizePrivacyPreset(privacyState.draftPreset || 'preset-1');
       var customUrl = privacyState.draftCustomDataUrl || privacyState.customDataUrl || '';
       dom.privacyPreviewSurface.className = 'sn-privacy-preview-card';
@@ -541,7 +547,14 @@
         e.preventDefault();
         var nextWatch = !state.watchMode;
         if (IS_TAURI && typeof Bridge.setSessionWatchOnly === 'function') {
-          Bridge.setSessionWatchOnly(nextWatch)
+          var preRelease =
+            nextWatch && typeof ctx.fn.releaseActiveInputs === 'function'
+              ? Promise.resolve(ctx.fn.releaseActiveInputs(true)).catch(function () {})
+              : Promise.resolve();
+          preRelease
+            .then(function () {
+              return Bridge.setSessionWatchOnly(nextWatch);
+            })
             .then(function () {
               ctx.fn.setWatchMode(nextWatch);
               toast(nextWatch ? '已开启观看模式（禁止操作）' : '已恢复远程操作控制');

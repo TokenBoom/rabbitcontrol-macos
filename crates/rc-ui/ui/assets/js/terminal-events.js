@@ -594,6 +594,9 @@
       }
 
       if (ev.type === 'exited') {
+        if (ctx.xterm && typeof ctx.xterm.clearInputQueue === 'function') {
+          ctx.xterm.clearInputQueue(ev.termId);
+        }
         var wasActive = state.activeTermId === ev.termId;
         delete state.tabByTermId[String(ev.termId)];
         state.sessions = state.sessions.filter(function (s) {

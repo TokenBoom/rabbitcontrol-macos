@@ -194,6 +194,9 @@
           input: function (termId, data) {
             return Bridge.terminalInput(termId, data);
           },
+          inputBinary: function (termId, dataB64) {
+            return Bridge.terminalInputBinary(termId, dataB64);
+          },
           resize: function (termId, cols, rows) {
             return Bridge.terminalResize(termId, cols, rows);
           },

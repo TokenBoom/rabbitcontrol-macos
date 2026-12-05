@@ -305,6 +305,15 @@
         }
         return Promise.resolve();
       },
+      inputBinary: function (termId, dataB64) {
+        var decoded = '';
+        try {
+          decoded = typeof atob === 'function' ? atob(String(dataB64 || '')) : '';
+        } catch (_e) {
+          decoded = '';
+        }
+        return this.input(termId, decoded);
+      },
       resize: function (termId, cols, rows) {
         var rec = findById(termId);
         if (rec) {

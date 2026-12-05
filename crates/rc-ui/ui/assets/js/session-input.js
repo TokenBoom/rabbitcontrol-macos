@@ -35,308 +35,6 @@
       }
     });
 
-    /* ── 外设：鼠标模式 & 光标可见性（WindowServer CSS/DOM 硬件光标层）& 系统快捷键 ── */
-    var MAX_CURSOR_CACHE_ENTRIES = 64;
-    var cursorShapeCache = new Map();
-    var preloadingCursorKeys = new Set();
-    var cursorCacheEpoch = 0;
-    var cursorRefreshRaf = 0;
-    var cursorRefreshSeq = 0;
-    var lastAppliedStageCursorRaw = '';
-    var lastAppliedStageCursorReadback = '';
-    var needsFirstPointerMoveCursorRefresh = false;
-    var seenFirstCursorBitmap = false;
-    var wasActiveCtrl = false;
-
-    function applyStageCursor(val) {
-      if (!dom.stage || !dom.stage.style) return;
-      dom.stage.style.cursor = val;
-      lastAppliedStageCursorRaw = val;
-      lastAppliedStageCursorReadback = dom.stage.style.cursor || '';
-    }
-
-    function isStageCursorApplied(target) {
-      if (!dom.stage || !dom.stage.style) return false;
-      var cur = dom.stage.style.cursor || '';
-      if (cur === target) return true;
-      return (
-        target !== '' &&
-        lastAppliedStageCursorRaw === target &&
-        cur === lastAppliedStageCursorReadback
-      );
-    }
-
-    function cancelCursorRefreshRaf() {
-      cursorRefreshSeq += 1;
-      if (cursorRefreshRaf && typeof window.cancelAnimationFrame === 'function') {
-        window.cancelAnimationFrame(cursorRefreshRaf);
-      }
-      cursorRefreshRaf = 0;
-    }
-
-    function storeCachedCursorShape(key, cssVal) {
-      if (cursorShapeCache.has(key)) {
-        cursorShapeCache.delete(key);
-      }
-      while (cursorShapeCache.size >= MAX_CURSOR_CACHE_ENTRIES) {
-        var oldest = cursorShapeCache.keys().next().value;
-        if (oldest === undefined) break;
-        cursorShapeCache.delete(oldest);
-      }
-      cursorShapeCache.set(key, cssVal);
-    }
-
-    function decodeBase64Bytes(b64) {
-      if (typeof atob !== 'function') return null;
-      try {
-        var bin = atob(b64);
-        var out = new Uint8ClampedArray(bin.length);
-        for (var i = 0; i < bin.length; i++) {
-          out[i] = bin.charCodeAt(i);
-        }
-        return out;
-      } catch (_err) {
-        return null;
-      }
-    }
-
-    function cursorCacheKey(cs) {
-      var scalePct = Math.round(Number(cs && cs.scalePct) || 0);
-      return String(cs.shapeId) + ':' + String(scalePct);
-    }
-
-    function cacheCursorShapeIfReady(cs) {
-      if (!cs || !cs.hasCustomShape || !cs.shapeId) return;
-      var key = cursorCacheKey(cs);
-      if (cursorShapeCache.has(key)) {
-        storeCachedCursorShape(key, cursorShapeCache.get(key));
-        return;
-      }
-      if (preloadingCursorKeys.has(key)) return;
-      if (typeof cs.rgbaB64 !== 'string' || !cs.rgbaB64 || !(cs.width > 0) || !(cs.height > 0)) {
-        return;
-      }
-      var w = Math.round(Number(cs.width));
-      var h = Math.round(Number(cs.height));
-      if (!(w > 0 && h > 0 && w <= 512 && h <= 512)) return;
-      var bytes = decodeBase64Bytes(cs.rgbaB64);
-      if (!bytes || bytes.length !== w * h * 4) return;
-      var maxAlpha = 0;
-      for (var p = 3; p < bytes.length; p += 4) {
-        if (bytes[p] > maxAlpha) {
-          maxAlpha = bytes[p];
-          break;
-        }
-      }
-      if (maxAlpha === 0) return;
-
-      var srcCanvas = document.createElement('canvas');
-      srcCanvas.width = w;
-      srcCanvas.height = h;
-      var srcCtx = typeof srcCanvas.getContext === 'function' ? srcCanvas.getContext('2d') : null;
-      if (!srcCtx || typeof srcCtx.createImageData !== 'function') return;
-      var imgData = srcCtx.createImageData(w, h);
-      if (!imgData || !imgData.data) return;
-      if (typeof imgData.data.set === 'function') {
-        imgData.data.set(bytes);
-      } else {
-        for (var i = 0; i < bytes.length; i++) imgData.data[i] = bytes[i];
-      }
-      srcCtx.putImageData(imgData, 0, 0);
-
-      var scalePct = Math.round(Number(cs.scalePct) || 0);
-      var outW = w;
-      var outH = h;
-      var useRetina2x = false;
-      if (scalePct >= 50 && scalePct <= 800) {
-        var scale = scalePct / 100;
-        outW = Math.max(1, Math.round(w / scale));
-        outH = Math.max(1, Math.round(h / scale));
-        // WebKit `-webkit-image-set` 要求 2x 位图严格为 1x 的精确 2 倍且 <= 128px 上限
-        useRetina2x = scalePct === 200 && w % 2 === 0 && h % 2 === 0 && w <= 128 && h <= 128;
-      } else if (w > 36 || h > 36) {
-        // 兼容未升级的旧被控端（未携带 scale_pct / scale_pct == 0）：沿用原 >36px 启发式
-        outW = Math.max(1, Math.round(w / 2));
-        outH = Math.max(1, Math.round(h / 2));
-      }
-
-      var outCanvas = srcCanvas;
-      if (outW !== w || outH !== h) {
-        outCanvas = document.createElement('canvas');
-        outCanvas.width = outW;
-        outCanvas.height = outH;
-        var outCtx = typeof outCanvas.getContext === 'function' ? outCanvas.getContext('2d') : null;
-        if (!outCtx || typeof outCtx.drawImage !== 'function') return;
-        outCtx.drawImage(srcCanvas, 0, 0, outW, outH);
-      }
-
-      var chx = Math.max(0, Math.min(outW - 1, Math.round((Number(cs.hotspotX) || 0) * (outW / w))));
-      var chy = Math.max(0, Math.min(outH - 1, Math.round((Number(cs.hotspotY) || 0) * (outH / h))));
-      var dataUrl1x = typeof outCanvas.toDataURL === 'function' ? outCanvas.toDataURL('image/png') : '';
-      if (typeof dataUrl1x !== 'string' || dataUrl1x.indexOf('data:image/') !== 0) return;
-
-      var dataUrl2x = '';
-      if (useRetina2x) {
-        dataUrl2x = typeof srcCanvas.toDataURL === 'function' ? srcCanvas.toDataURL('image/png') : '';
-        if (typeof dataUrl2x !== 'string' || dataUrl2x.indexOf('data:image/') !== 0) {
-          useRetina2x = false;
-        }
-      }
-
-      var cssVal = useRetina2x
-        ? '-webkit-image-set(url("' +
-          dataUrl1x +
-          '") 1x, url("' +
-          dataUrl2x +
-          '") 2x) ' +
-          chx +
-          ' ' +
-          chy +
-          ', url("' +
-          dataUrl1x +
-          '") ' +
-          chx +
-          ' ' +
-          chy +
-          ', auto'
-        : 'url("' + dataUrl1x + '") ' + chx + ' ' + chy + ', auto';
-
-      if (typeof Image === 'function') {
-        var epoch = cursorCacheEpoch;
-        preloadingCursorKeys.add(key);
-        var urlsToLoad = useRetina2x ? [dataUrl1x, dataUrl2x] : [dataUrl1x];
-        var remaining = urlsToLoad.length;
-        var failed = false;
-        urlsToLoad.forEach(function (srcUrl) {
-          var img = new Image();
-          img.onload = function () {
-            if (failed || epoch !== cursorCacheEpoch) return;
-            if (!(img.naturalWidth > 0)) {
-              failed = true;
-              preloadingCursorKeys.delete(key);
-              return;
-            }
-            remaining -= 1;
-            if (remaining === 0) {
-              preloadingCursorKeys.delete(key);
-              storeCachedCursorShape(key, cssVal);
-              if (!seenFirstCursorBitmap) {
-                seenFirstCursorBitmap = true;
-                needsFirstPointerMoveCursorRefresh = true;
-              }
-              syncCursorVisibility(true);
-            }
-          };
-          img.onerror = function () {
-            if (failed || epoch !== cursorCacheEpoch) return;
-            failed = true;
-            preloadingCursorKeys.delete(key);
-          };
-          img.src = srcUrl;
-        });
-      } else {
-        storeCachedCursorShape(key, cssVal);
-        if (!seenFirstCursorBitmap) {
-          seenFirstCursorBitmap = true;
-          needsFirstPointerMoveCursorRefresh = true;
-        }
-      }
-    }
-
-    function clearCursorShapeCache() {
-      cursorCacheEpoch += 1;
-      cursorShapeCache.clear();
-      preloadingCursorKeys.clear();
-      lastAppliedStageCursorRaw = '';
-      lastAppliedStageCursorReadback = '';
-      seenFirstCursorBitmap = false;
-      needsFirstPointerMoveCursorRefresh = false;
-      wasActiveCtrl = false;
-      cancelCursorRefreshRaf();
-    }
-
-    function syncCursorVisibility(forceRefresh) {
-      var mm = peripheralsState.mouseMode || 'smart';
-      var activeCtrl = Boolean(
-        state.realSessionActive && state.sessionLifecycleState === 'active' && !state.watchMode
-      );
-      if (activeCtrl && !wasActiveCtrl) {
-        wasActiveCtrl = true;
-        needsFirstPointerMoveCursorRefresh = true;
-      } else if (!activeCtrl) {
-        wasActiveCtrl = false;
-      }
-      var cs = state.cursorShapeState || { visible: true, hasCustomShape: false, shapeId: 0 };
-      var remoteCursor = mm === 'remote';
-      var hideDom = false;
-      var stageCursor = '';
-      if (remoteCursor) {
-        hideDom = true;
-      } else if (mm === 'smart' && activeCtrl) {
-        if (cs.visible !== false && cs.hasCustomShape && cs.shapeId) {
-          var cachedCss = cursorShapeCache.get(cursorCacheKey(cs));
-          if (cachedCss) {
-            stageCursor = cachedCss;
-          }
-        }
-      }
-      if (dom.stage && dom.stage.style) {
-        var alreadyApplied = isStageCursorApplied(stageCursor);
-        if (forceRefresh === true && stageCursor && alreadyApplied) {
-          cancelCursorRefreshRaf();
-          var expectedSeq = cursorRefreshSeq;
-          var targetCursor = stageCursor;
-          if (typeof window.requestAnimationFrame === 'function') {
-            applyStageCursor('default');
-            cursorRefreshRaf = window.requestAnimationFrame(function () {
-              cursorRefreshRaf = 0;
-              if (cursorRefreshSeq !== expectedSeq) return;
-              cursorRefreshRaf = window.requestAnimationFrame(function () {
-                cursorRefreshRaf = 0;
-                if (cursorRefreshSeq !== expectedSeq) return;
-                applyStageCursor(targetCursor);
-              });
-            });
-          } else {
-            applyStageCursor('');
-            applyStageCursor(targetCursor);
-          }
-        } else if (forceRefresh === true || !alreadyApplied) {
-          cancelCursorRefreshRaf();
-          applyStageCursor(stageCursor);
-        }
-      }
-      dom.stage.classList.toggle('is-remote-cursor', remoteCursor);
-      dom.stage.classList.toggle('is-cursor-hidden', hideDom);
-      dom.stage.classList.toggle('is-smart-cursor', mm === 'smart');
-      dom.stage.classList.toggle('is-local-cursor', mm === 'local');
-    }
-
-    function handleStageFirstHoverCursorRefresh() {
-      if (!needsFirstPointerMoveCursorRefresh) return;
-      needsFirstPointerMoveCursorRefresh = false;
-      syncCursorVisibility(true);
-    }
-
-    if (dom.stage && typeof dom.stage.addEventListener === 'function') {
-      dom.stage.addEventListener('pointerenter', function () {
-        needsFirstPointerMoveCursorRefresh = false;
-        syncCursorVisibility(true);
-      });
-      dom.stage.addEventListener('pointermove', handleStageFirstHoverCursorRefresh);
-      dom.stage.addEventListener('mouseover', handleStageFirstHoverCursorRefresh);
-    }
-    if (typeof window.addEventListener === 'function') {
-      window.addEventListener('focus', function () {
-        syncCursorVisibility(true);
-      });
-    }
-
-    function onCursorShapeState(cs) {
-      cacheCursorShapeIfReady(cs);
-      syncCursorVisibility();
-    }
-
     function syncPeripheralsUi() {
       if (dom.optSendSysShortcutsBtn) {
         var on = Boolean(peripheralsState.sendSystemShortcuts);
@@ -359,7 +57,9 @@
           }
         );
       }
-      syncCursorVisibility();
+      if (typeof ctx.fn.syncCursorVisibility === 'function') {
+        ctx.fn.syncCursorVisibility();
+      }
     }
 
     function applyMouseMode(mode, persist, showToast, rollbackOverride) {
@@ -446,6 +146,7 @@
     }
 
     function openShortcutsModal() {
+      releaseActiveInputs(true);
       ctx.fn.closePopover();
       if (!dom.shortcutsModalBackdrop || !dom.shortcutsListEl) return;
       dom.shortcutsListEl.textContent = '';
@@ -647,18 +348,118 @@
       );
     }
 
-    /* ── 快捷键（§7.3）────────────────────────────────────────── */
+    /* ── 快捷键与键盘按压状态追踪（§7.3，防失焦/浮层/观看模式/⌘组合键卡键） ── */
     var swallowEscapeKeyup = false;
     var swallowNextScreenKeyup = false;
+    /** 仅追踪已转发过 pressed:true 且尚未转发 pressed:false 的瞬时键（排除锁存键 CapsLock）。 */
+    var forwardedPressedKeys = new Map();
+    var releasePointerButtonsFn = null;
+
+    function isTypingTarget(target) {
+      return Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'SELECT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.isContentEditable)
+      );
+    }
+
+    function isModifierKeyCode(code) {
+      return (
+        code === 'ControlLeft' ||
+        code === 'ControlRight' ||
+        code === 'ShiftLeft' ||
+        code === 'ShiftRight' ||
+        code === 'AltLeft' ||
+        code === 'AltRight' ||
+        code === 'MetaLeft' ||
+        code === 'MetaRight'
+      );
+    }
+
+    function modifierFlagsFromCodes(codes) {
+      var flags = { ctrl: false, shift: false, alt: false, meta: false };
+      for (var i = 0; i < codes.length; i++) {
+        var c = codes[i];
+        if (c === 'ControlLeft' || c === 'ControlRight') flags.ctrl = true;
+        else if (c === 'ShiftLeft' || c === 'ShiftRight') flags.shift = true;
+        else if (c === 'AltLeft' || c === 'AltRight') flags.alt = true;
+        else if (c === 'MetaLeft' || c === 'MetaRight') flags.meta = true;
+      }
+      return flags;
+    }
+
+    function releaseForwardedKeys(sendEvents) {
+      swallowEscapeKeyup = false;
+      swallowNextScreenKeyup = false;
+      if (forwardedPressedKeys.size === 0) {
+        return Promise.resolve();
+      }
+      var codes = Array.from(forwardedPressedKeys.keys());
+      forwardedPressedKeys.clear();
+      if (sendEvents === false || !IS_TAURI || !state.realSessionActive) {
+        return Promise.resolve();
+      }
+      if (typeof ctx.fn.flushStagePointerMove === 'function') {
+        ctx.fn.flushStagePointerMove();
+      }
+      if (typeof ctx.fn.flushStageWheel === 'function') {
+        ctx.fn.flushStageWheel();
+      }
+      var normalKeys = [];
+      var modKeys = [];
+      for (var i = 0; i < codes.length; i++) {
+        if (isModifierKeyCode(codes[i])) {
+          modKeys.push(codes[i]);
+        } else {
+          normalKeys.push(codes[i]);
+        }
+      }
+      var promises = [];
+      var activeFlags = modifierFlagsFromCodes(modKeys);
+      for (var n = 0; n < normalKeys.length; n++) {
+        promises.push(
+          Bridge.sendInputEvent({
+            kind: 'key',
+            code: normalKeys[n],
+            pressed: false,
+            ctrl: activeFlags.ctrl,
+            shift: activeFlags.shift,
+            alt: activeFlags.alt,
+            meta: activeFlags.meta
+          }).catch(function () {})
+        );
+      }
+      for (var m = modKeys.length - 1; m >= 0; m--) {
+        var modCode = modKeys.pop();
+        var remFlags = modifierFlagsFromCodes(modKeys);
+        promises.push(
+          Bridge.sendInputEvent({
+            kind: 'key',
+            code: modCode,
+            pressed: false,
+            ctrl: remFlags.ctrl,
+            shift: remFlags.shift,
+            alt: remFlags.alt,
+            meta: remFlags.meta
+          }).catch(function () {})
+        );
+      }
+      return promises.length > 0 ? Promise.all(promises) : Promise.resolve();
+    }
+
+    function releaseActiveInputs(sendEvents) {
+      var kp = releaseForwardedKeys(sendEvents);
+      var mp =
+        typeof releasePointerButtonsFn === 'function'
+          ? releasePointerButtonsFn(sendEvents)
+          : Promise.resolve();
+      return Promise.all([kp, mp]);
+    }
 
     document.addEventListener('keydown', function (e) {
-      var target = e.target;
-      var typing =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'SELECT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable);
+      var typing = isTypingTarget(e.target);
 
       if (e.key === 'Escape') {
         if (dom.privacyPreviewOverlay && !dom.privacyPreviewOverlay.hidden) {
@@ -729,12 +530,19 @@
 
       /* Tauri 真实控制会话：转发键盘按下（含单键 f/F 与未消费的 Esc） */
       if (Bridge && Bridge.isTauri && state.realSessionActive && !state.watchMode && !state.openPopover) {
+        var code = e.code || '';
+        if (!code) return;
         e.preventDefault();
+        if (code !== 'CapsLock' && !forwardedPressedKeys.has(code)) {
+          forwardedPressedKeys.set(code, {
+            pressedUnderMeta: Boolean(e.metaKey) && !isModifierKeyCode(code)
+          });
+        }
         ctx.fn.flushStagePointerMove();
         ctx.fn.flushStageWheel();
         Bridge.sendInputEvent({
           kind: 'key',
-          code: e.code || '',
+          code: code,
           pressed: true,
           ctrl: e.ctrlKey,
           shift: e.shiftKey,
@@ -746,44 +554,108 @@
 
     if (IS_TAURI) {
       document.addEventListener('keyup', function (e) {
+        var code = e.code || '';
+        var typing = isTypingTarget(e.target);
+
+        /* 只要该物理键此前已向被控端转发过 pressed:true，无论当前是否切入观看模式、
+         * 打开浮层/弹窗或聚焦输入框，都必须成对补发 pressed:false，绝不卡键。 */
+        if (code && forwardedPressedKeys.has(code)) {
+          forwardedPressedKeys.delete(code);
+          if (!typing) {
+            e.preventDefault();
+          }
+          if (state.realSessionActive) {
+            ctx.fn.flushStagePointerMove();
+            ctx.fn.flushStageWheel();
+            Bridge.sendInputEvent({
+              kind: 'key',
+              code: code,
+              pressed: false,
+              ctrl: e.ctrlKey,
+              shift: e.shiftKey,
+              alt: e.altKey,
+              meta: e.metaKey
+            }).catch(function () {});
+
+            /* macOS WKWebView 在按住 Meta(⌘) 期间不会对非修饰键派发 keyup；
+             * 当双侧 Meta 全部抬起时，补发所有在 Meta 按住期间压下的非修饰键释放事件。 */
+            if (
+              (code === 'MetaLeft' || code === 'MetaRight') &&
+              !forwardedPressedKeys.has('MetaLeft') &&
+              !forwardedPressedKeys.has('MetaRight')
+            ) {
+              var metaStale = [];
+              forwardedPressedKeys.forEach(function (metaInfo, heldCode) {
+                if (metaInfo && metaInfo.pressedUnderMeta && !isModifierKeyCode(heldCode)) {
+                  metaStale.push(heldCode);
+                }
+              });
+              for (var s = 0; s < metaStale.length; s++) {
+                forwardedPressedKeys.delete(metaStale[s]);
+                Bridge.sendInputEvent({
+                  kind: 'key',
+                  code: metaStale[s],
+                  pressed: false,
+                  ctrl: e.ctrlKey,
+                  shift: e.shiftKey,
+                  alt: e.altKey,
+                  meta: false
+                }).catch(function () {});
+              }
+            }
+          }
+          return;
+        }
+
         if (e.key === 'Escape' && swallowEscapeKeyup) {
           swallowEscapeKeyup = false;
           e.preventDefault();
           return;
         }
-        if (swallowNextScreenKeyup && (e.code === 'KeyN' || e.key === 'n' || e.key === 'N')) {
+        if (swallowNextScreenKeyup && (code === 'KeyN' || e.key === 'n' || e.key === 'N')) {
           swallowNextScreenKeyup = false;
           e.preventDefault();
           return;
         }
+        /* CapsLock 在 macOS WKWebView 为电平事件（关闭大写时仅发 keyup 无前置 keydown），
+         * 在可控制态下透传。 */
         if (
-          !state.realSessionActive ||
-          state.watchMode ||
-          state.openPopover ||
-          ns.isAnySessionModalOpen(ctx)
+          code === 'CapsLock' &&
+          state.realSessionActive &&
+          !state.watchMode &&
+          !state.openPopover &&
+          !ns.isAnySessionModalOpen(ctx) &&
+          !typing
         ) {
-          return;
+          e.preventDefault();
+          ctx.fn.flushStagePointerMove();
+          ctx.fn.flushStageWheel();
+          Bridge.sendInputEvent({
+            kind: 'key',
+            code: code,
+            pressed: false,
+            ctrl: e.ctrlKey,
+            shift: e.shiftKey,
+            alt: e.altKey,
+            meta: e.metaKey
+          }).catch(function () {});
         }
-        var target = e.target;
-        var typing =
-          target &&
-          (target.tagName === 'INPUT' ||
-            target.tagName === 'SELECT' ||
-            target.tagName === 'TEXTAREA' ||
-            target.isContentEditable);
-        if (typing) return;
-        e.preventDefault();
-        ctx.fn.flushStagePointerMove();
-        ctx.fn.flushStageWheel();
-        Bridge.sendInputEvent({
-          kind: 'key',
-          code: e.code || '',
-          pressed: false,
-          ctrl: e.ctrlKey,
-          shift: e.shiftKey,
-          alt: e.altKey,
-          meta: e.metaKey
-        }).catch(function () {});
+      });
+
+      document.addEventListener('focusin', function (e) {
+        if (isTypingTarget(e.target)) {
+          releaseForwardedKeys(true);
+        }
+      });
+
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) {
+          releaseActiveInputs(true);
+        }
+      });
+
+      document.addEventListener('rc-modal-open', function () {
+        releaseActiveInputs(true);
       });
 
       /* Stage ResizeObserver → Rust stage_rect（CSS 像素，由 Rust 乘以 scale_factor） */
@@ -1001,7 +873,7 @@
 
       ctx.fn.flushStageWheel = flushWheelBatch;
 
-      function releaseCapturedButtons(pointerIdOpt) {
+      function releaseCapturedButtons(pointerIdOpt, sendEvents) {
         if (pointerIdOpt !== null && pointerIdOpt !== undefined && capturedPointerId !== null) {
           if (typeof dom.stage.releasePointerCapture === 'function') {
             try {
@@ -1012,19 +884,29 @@
         var mask = capturedButtonsMask;
         capturedPointerId = null;
         capturedButtonsMask = 0;
-        if (!mask || !state.realSessionActive) return;
+        if (!mask || sendEvents === false || !state.realSessionActive) {
+          return Promise.resolve();
+        }
         flushWheelBatch();
         flushPointerMoveBatch();
+        var promises = [];
         for (var btn = 0; btn <= 4; btn++) {
           if (mask & (1 << btn)) {
-            Bridge.sendInputEvent({
-              kind: 'mouse_button',
-              button: btn,
-              pressed: false
-            }).catch(function () {});
+            promises.push(
+              Bridge.sendInputEvent({
+                kind: 'mouse_button',
+                button: btn,
+                pressed: false
+              }).catch(function () {})
+            );
           }
         }
+        return promises.length > 0 ? Promise.all(promises) : Promise.resolve();
       }
+
+      releasePointerButtonsFn = function (sendEvents) {
+        return releaseCapturedButtons(capturedPointerId, sendEvents);
+      };
 
       dom.stage.addEventListener('pointermove', function (e) {
         var isCaptured = capturedPointerId !== null && e.pointerId === capturedPointerId;
@@ -1106,7 +988,7 @@
       }
       dom.stage.addEventListener('pointerleave', flushAllStageInputBatches);
       window.addEventListener('blur', function () {
-        releaseCapturedButtons(capturedPointerId);
+        releaseActiveInputs(true);
         flushAllStageInputBatches();
       });
 
@@ -1158,15 +1040,14 @@
       }
     });
 
-    ctx.fn.onCursorShapeState = onCursorShapeState;
-    ctx.fn.clearCursorShapeCache = clearCursorShapeCache;
-    ctx.fn.syncCursorVisibility = syncCursorVisibility;
     ctx.fn.syncPeripheralsUi = syncPeripheralsUi;
     ctx.fn.applyMouseMode = applyMouseMode;
     ctx.fn.applySystemShortcuts = applySystemShortcuts;
     ctx.fn.openShortcutsModal = openShortcutsModal;
     ctx.fn.closeShortcutsModal = closeShortcutsModal;
     ctx.fn.sendKeyCombo = sendKeyCombo;
+    ctx.fn.releaseForwardedKeys = releaseForwardedKeys;
+    ctx.fn.releaseActiveInputs = releaseActiveInputs;
   }
 
   ns.initInput = initInput;

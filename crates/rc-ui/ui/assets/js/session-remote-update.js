@@ -148,6 +148,9 @@
       ) {
         return;
       }
+      if (typeof ctx.fn.releaseActiveInputs === 'function') {
+        ctx.fn.releaseActiveInputs(true);
+      }
       ctx.fn.closePopover();
       if (dom.remoteUpdateVerPill) {
         dom.remoteUpdateVerPill.textContent = targetVer

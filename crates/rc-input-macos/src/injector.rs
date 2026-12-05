@@ -83,6 +83,11 @@ impl<P: EventPoster> Injector<P> {
         self.screen = bounds;
     }
 
+    /// 查询底层投递器报告的当前真实光标全局坐标（若可用）。
+    pub(crate) fn current_cursor_position(&self) -> Option<(f64, f64)> {
+        self.poster.current_cursor_position()
+    }
+
     /// 注入一条输入事件：翻译（坐标钳制 + 滚动取整 + 键码映射）→ 投递。
     pub fn inject(&mut self, event: InputEvent) -> Result<(), InputError> {
         let planned = plan::plan(&event, self.screen)?;

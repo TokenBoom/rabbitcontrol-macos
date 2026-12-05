@@ -13,8 +13,9 @@ use crate::commands::tools_file::{
 };
 use crate::commands::tools_portmap::{persist_portmaps_to_path, validate_portmap_add};
 use crate::commands::tools_terminal::{
-    load_cached_remote_font_from_dir, save_cached_remote_font_to_dir, terminal_font_cache_path,
-    validate_terminal_input_len, validate_terminal_size, MAX_DISK_CACHED_TERMINAL_FONTS,
+    decode_terminal_input_payload, load_cached_remote_font_from_dir,
+    save_cached_remote_font_to_dir, terminal_font_cache_path, validate_terminal_input_len,
+    validate_terminal_size, MAX_DISK_CACHED_TERMINAL_FONTS, MAX_TERMINAL_INPUT_B64_LEN,
 };
 
 #[test]
@@ -41,6 +42,41 @@ fn terminal_and_portmap_command_validators_enforce_bounds() {
     assert!(validate_terminal_input_len(64 * 1024).is_ok());
     assert_eq!(
         validate_terminal_input_len(64 * 1024 + 1).unwrap_err(),
+        "单次终端输入不能超过 64 KiB"
+    );
+
+    // 二进制 Base64 载荷必须精确往返 0x00..=0xFF（含 0x80–0xFF 高位字节，绝不 UTF-8 膨胀损坏）。
+    use base64::Engine as _;
+    let raw_all: Vec<u8> = (0u8..=255u8).collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_all);
+    let decoded = decode_terminal_input_payload(None, Some(b64)).expect("decode binary b64");
+    assert_eq!(decoded, raw_all);
+
+    // 普通 UTF-8 文本通道保持 100% 兼容。
+    assert_eq!(
+        decode_terminal_input_payload(Some("ls -la\n".to_string()), None).unwrap(),
+        b"ls -la\n"
+    );
+
+    // 互斥与空参数校验。
+    assert!(
+        decode_terminal_input_payload(Some("a".to_string()), Some("YQ==".to_string())).is_err()
+    );
+    assert!(decode_terminal_input_payload(None, None).is_err());
+    assert!(decode_terminal_input_payload(None, Some("!!!not_b64!!!".to_string())).is_err());
+
+    // 64 KiB 二进制正好允许，64 KiB + 1 在解码前/后均被拒绝。
+    let max_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0xFFu8; 64 * 1024]);
+    assert_eq!(max_b64.len(), MAX_TERMINAL_INPUT_B64_LEN);
+    assert_eq!(
+        decode_terminal_input_payload(None, Some(max_b64))
+            .unwrap()
+            .len(),
+        64 * 1024
+    );
+    let over_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0xFFu8; 64 * 1024 + 1]);
+    assert_eq!(
+        decode_terminal_input_payload(None, Some(over_b64)).unwrap_err(),
         "单次终端输入不能超过 64 KiB"
     );
 

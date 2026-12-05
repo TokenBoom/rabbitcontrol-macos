@@ -132,6 +132,9 @@
         closePopover();
         return;
       }
+      if (typeof ctx.fn.releaseActiveInputs === 'function') {
+        ctx.fn.releaseActiveInputs(true);
+      }
       closePopover();
       el.hidden = false;
       state.openPopover = { el: el, anchor: anchor, align: align };

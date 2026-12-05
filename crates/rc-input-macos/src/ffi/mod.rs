@@ -445,11 +445,15 @@ impl CgPoster {
         })
     }
 
+    #[inline]
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
     /// 根据 [`PlannedEvent`] 构造待投递的 `CGEvent` 并同步合成修饰键掩码（不执行 `post`）。
     pub(crate) fn build_cg_event(&mut self, planned: &PlannedEvent) -> Result<CGEvent, InputError> {
         match planned {
             PlannedEvent::Mouse { kind, button, x, y } => {
-                let t_us = u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let qx = x.round() as i64;
                 let qy = y.round() as i64;
                 let (delta_x, delta_y) = match self.last_delta_pos {
@@ -484,6 +488,7 @@ impl CgPoster {
                             None => (CGEventType::MouseMoved, CGMouseButton::Left, 1, None, true),
                         },
                         (PlannedMouseKind::Down, PointerButtonKind::Left) => {
+                            let t_us = self.elapsed_us();
                             let c = self.clicks.on_down(PointerButtonKind::Left, t_us, *x, *y);
                             (
                                 CGEventType::LeftMouseDown,
@@ -504,6 +509,7 @@ impl CgPoster {
                             )
                         }
                         (PlannedMouseKind::Down, PointerButtonKind::Right) => {
+                            let t_us = self.elapsed_us();
                             let c = self.clicks.on_down(PointerButtonKind::Right, t_us, *x, *y);
                             (
                                 CGEventType::RightMouseDown,
@@ -524,6 +530,7 @@ impl CgPoster {
                             )
                         }
                         (PlannedMouseKind::Down, PointerButtonKind::Middle) => {
+                            let t_us = self.elapsed_us();
                             let c = self.clicks.on_down(PointerButtonKind::Middle, t_us, *x, *y);
                             (
                                 CGEventType::OtherMouseDown,
@@ -622,6 +629,14 @@ impl EventPoster for CgPoster {
         let event = self.build_cg_event(planned)?;
         event.post(CGEventTapLocation::HID);
         Ok(())
+    }
+
+    fn current_cursor_position(&self) -> Option<(f64, f64)> {
+        // 必须使用 CombinedSessionState（而非本机的 Private 事件源）读取真实系统光标位置。
+        let src = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+        let ev = CGEvent::new(src).ok()?;
+        let p = ev.location();
+        (p.x.is_finite() && p.y.is_finite()).then_some((p.x, p.y))
     }
 }
 

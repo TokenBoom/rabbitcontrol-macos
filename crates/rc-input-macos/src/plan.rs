@@ -113,6 +113,12 @@ pub enum PlannedEvent {
 pub trait EventPoster {
     /// 投递一条计划事件。
     fn post(&mut self, planned: &PlannedEvent) -> Result<(), InputError>;
+
+    /// 可选查询系统当前真实光标全局坐标（逻辑点）；无先导鼠标移动时供 [`InputBridge`](crate::bridge::InputBridge)
+    /// 避免将点击错误落到屏幕中心。默认返回 `None`（供离线测试假投递器沿用确定性回退）。
+    fn current_cursor_position(&self) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 /// 翻译一条输入事件（纯函数）。

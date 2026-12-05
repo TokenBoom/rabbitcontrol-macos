@@ -89,6 +89,7 @@ fn net_signal_popover_and_hud_split_dom_behavior() {
         "session-resolution.js",
         "session-security.js",
         "session-remote-update.js",
+        "session-cursor.js",
         "session-input.js",
         "session-lifecycle.js",
         "session.js",

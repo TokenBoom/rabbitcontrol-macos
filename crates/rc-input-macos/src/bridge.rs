@@ -108,14 +108,17 @@ impl<P: EventPoster + Send> InputBridge<P> {
                         )));
                     }
                 };
-                // 线格式的按钮事件不带坐标：用批内最近移动位置，
-                // 没有则退到屏幕中心（确定性兜底，TODO 读真实光标）。
-                let (x, y) = self.last_pos.unwrap_or_else(|| {
-                    (
-                        self.origin.0 + self.size.0 / 2.0,
-                        self.origin.1 + self.size.1 / 2.0,
-                    )
-                });
+                // 线格式的按钮事件不带坐标：优先用批内最近移动位置，其次查询系统真实光标，
+                // 不可用时再退到屏幕中心（离线单测与无窗口服务兜底）。
+                let (x, y) = self
+                    .last_pos
+                    .or_else(|| self.injector.current_cursor_position())
+                    .unwrap_or_else(|| {
+                        (
+                            self.origin.0 + self.size.0 / 2.0,
+                            self.origin.1 + self.size.1 / 2.0,
+                        )
+                    });
                 Ok(Some(MacEvent::PointerButton {
                     button: kind,
                     pressed: *pressed,

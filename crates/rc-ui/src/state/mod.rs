@@ -429,6 +429,28 @@ impl AppState {
         }
     }
 
+    /// 排空当前活动会话已记录的按住键鼠并补发配对抬起事件（必须在置位 `watch_only = true` 之前调用）。
+    pub fn release_active_inputs(&self) {
+        let target = {
+            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(target) = target {
+            target.release_all_held();
+        }
+    }
+
+    /// 同步更新当前输入快路径目标的 `watch_only` 镜像位（按会话 `sid` 校验）。
+    pub fn set_active_input_watch_only(&self, sid: u64, enabled: bool) {
+        let target = {
+            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().filter(|t| t.sid == sid).cloned()
+        };
+        if let Some(target) = target {
+            target.set_watch_only(enabled);
+        }
+    }
+
     /// 同步刷新无锁输入门禁镜像原子位（从状态切换边界与后台同步线程调用，绝不在鼠标热路径调用）。
     pub fn sync_input_gates(&self) {
         let locked = self
@@ -464,6 +486,8 @@ impl AppState {
         let unmapped_key = target.input.send_ui_input(ev, target.video_size());
         if unmapped_key {
             let _ = self.record_dropped_key();
+        } else {
+            target.record_ui_input(ev);
         }
         Ok(())
     }

@@ -873,3 +873,96 @@ fn send_input_fast_dispatches_without_blocking_on_session_prefs_or_server_locks(
         .expect_err("client_locked=true 必须拒收输入");
     assert!(locked_err.contains("已锁定"));
 }
+
+#[test]
+fn held_input_tracker_releases_buttons_and_normal_keys_before_modifiers_and_ignores_capslock() {
+    let mut tracker = HeldInputTracker::default();
+    tracker.record_ui_input(&UiInputEvent::Key {
+        code: "ShiftLeft".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: true,
+        alt: false,
+        meta: false,
+    });
+    tracker.record_ui_input(&UiInputEvent::Key {
+        code: "MetaLeft".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: true,
+        alt: false,
+        meta: true,
+    });
+    tracker.record_ui_input(&UiInputEvent::Key {
+        code: "KeyA".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: true,
+        alt: false,
+        meta: true,
+    });
+    // CapsLock 为锁存键，不得纳入瞬时自动释放集合。
+    tracker.record_ui_input(&UiInputEvent::Key {
+        code: "CapsLock".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: true,
+        alt: false,
+        meta: true,
+    });
+    tracker.record_ui_input(&UiInputEvent::MouseButton {
+        button: 0,
+        pressed: true,
+    });
+    tracker.record_ui_input(&UiInputEvent::MouseButton {
+        button: 2,
+        pressed: true,
+    });
+    // 已正常抬起的鼠标右键不应重复补发。
+    tracker.record_ui_input(&UiInputEvent::MouseButton {
+        button: 2,
+        pressed: false,
+    });
+
+    let released = tracker.drain_release_events();
+    assert_eq!(released.len(), 4);
+    assert!(matches!(
+        &released[0],
+        UiInputEvent::MouseButton {
+            button: 0,
+            pressed: false
+        }
+    ));
+    assert!(matches!(
+        &released[1],
+        UiInputEvent::Key {
+            code,
+            pressed: false,
+            shift: true,
+            meta: true,
+            ..
+        } if code == "KeyA"
+    ));
+    assert!(matches!(
+        &released[2],
+        UiInputEvent::Key {
+            code,
+            pressed: false,
+            shift: true,
+            meta: false,
+            ..
+        } if code == "MetaLeft"
+    ));
+    assert!(matches!(
+        &released[3],
+        UiInputEvent::Key {
+            code,
+            pressed: false,
+            shift: false,
+            meta: false,
+            ..
+        } if code == "ShiftLeft"
+    ));
+    // 再次排空幂等为空。
+    assert!(tracker.drain_release_events().is_empty());
+}

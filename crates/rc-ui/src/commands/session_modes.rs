@@ -466,16 +466,29 @@ pub async fn set_session_watch_only(
     enabled: bool,
     app: AppHandle,
 ) -> Result<ActiveSessionInfo, String> {
-    let (info, tools_to_detach, restore_req) = {
+    {
         let state = app.state::<AppState>();
         state.require_unlocked()?;
         state.require_authenticated()?;
+        if enabled {
+            // 切入观看模式前先停用系统快捷键拦截器并释放已按住键鼠（此时 watch_only 仍为 false），
+            // 避免释放事件被 watch_only 门控吞掉导致被控端卡键，切入后仍保持严格零注入（T21 U9）。
+            stop_shortcut_tap_runtime(&state);
+            state.release_active_inputs();
+        }
+    }
+    let (info, tools_to_detach, restore_req) = {
+        let state = app.state::<AppState>();
         let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = slot.as_mut().filter(|a| !a.disconnecting) else {
             return Err("当前无活动远控会话".to_string());
         };
+        if enabled && !active.watch_only {
+            state.release_active_inputs();
+        }
         active.watch_only = enabled;
         active.handle.set_watch_only(enabled);
+        state.set_active_input_watch_only(active.id, enabled);
         let tools_to_detach = enabled.then(|| active.handle.tools());
         let restore_req = if !enabled && active.meta.connected && !active.portmaps_restored {
             active.portmaps_restored = true;

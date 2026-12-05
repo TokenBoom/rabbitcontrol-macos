@@ -407,6 +407,13 @@
     doc.addEventListener("keydown", activeModalKeyHandler);
     doc.body.appendChild(backdrop);
     activeModalBackdrop = backdrop;
+    try {
+      if (typeof doc.dispatchEvent === "function" && typeof CustomEvent === "function") {
+        doc.dispatchEvent(new CustomEvent("rc-modal-open"));
+      }
+    } catch (_e) {
+      /* ignore */
+    }
     if (focusTarget && typeof focusTarget.focus === "function") {
       try {
         focusTarget.focus();

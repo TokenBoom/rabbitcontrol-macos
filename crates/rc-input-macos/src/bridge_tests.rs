@@ -401,3 +401,51 @@ fn inject_failure_does_not_drop_sibling_events_in_batch() {
         "失败后的兄弟事件必须照常投递"
     );
 }
+
+#[derive(Clone)]
+struct CursorAwarePoster {
+    posted: Arc<Mutex<Vec<PlannedEvent>>>,
+    cursor: Option<(f64, f64)>,
+}
+
+impl EventPoster for CursorAwarePoster {
+    fn post(&mut self, planned: &PlannedEvent) -> std::result::Result<(), InputError> {
+        self.posted.lock().expect("posted").push(*planned);
+        Ok(())
+    }
+
+    fn current_cursor_position(&self) -> Option<(f64, f64)> {
+        self.cursor
+    }
+}
+
+/// 无先导鼠标移动时：优先使用投递器返回的真实系统光标坐标，避免误点屏幕中心；
+/// 收到后续 MouseMove 后以最新移动位置为准。
+#[test]
+fn button_without_prior_move_uses_current_cursor_position_when_available() {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let poster = CursorAwarePoster {
+        posted: Arc::clone(&recorded),
+        cursor: Some((320.0, 240.0)),
+    };
+    let injector = Injector::from_parts(poster, ScreenBounds::new(0.0, 0.0, 1920.0, 1080.0), true)
+        .expect("trusted parts");
+    let mut bridge = InputBridge::from_injector(injector);
+
+    bridge
+        .inject(&[InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }])
+        .expect("inject click without prior move");
+    let posted = recorded.lock().expect("posted");
+    assert_eq!(
+        posted[0],
+        PlannedEvent::Mouse {
+            kind: PlannedMouseKind::Down,
+            button: PointerButtonKind::Left,
+            x: 320.0,
+            y: 240.0,
+        }
+    );
+}

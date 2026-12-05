@@ -80,6 +80,9 @@
     function setWatchMode(enabled) {
       state.watchMode = Boolean(enabled);
       if (state.watchMode) {
+        if (typeof ctx.fn.releaseActiveInputs === 'function') {
+          ctx.fn.releaseActiveInputs(true);
+        }
         dom.win.setAttribute('data-watch', '');
         if (dom.watchPill) dom.watchPill.hidden = false;
       } else {
@@ -148,6 +151,9 @@
     }
 
     function showStageOverlay(stateKind, title, desc, uiError, variant) {
+      if (typeof ctx.fn.releaseActiveInputs === 'function') {
+        ctx.fn.releaseActiveInputs(false);
+      }
       if (!dom.stageOverlayEl) return;
       var kind = stateKind || 'connecting';
       dom.stageOverlayEl.setAttribute('data-state', kind);

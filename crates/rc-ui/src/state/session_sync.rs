@@ -1,7 +1,8 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rc_ui::app_prefs::ConnectionMode;
+use rc_ui::input_bridge::UiInputEvent;
 use rc_ui::metal_attach::Frame;
 use rc_ui::session_bridge::{LayerLease, SessionHandle, SessionInputHandle, SessionUpdate};
 
@@ -600,6 +601,133 @@ pub fn unpack_video_size(packed: u64) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// 单次会话已转发但尚未释放的 DOM 键鼠按压状态追踪器（仅键/按钮事件触碰，移动/滚轮零开销）。
+#[derive(Debug, Default)]
+pub struct HeldInputTracker {
+    pressed_keys: Vec<String>,
+    pressed_buttons_mask: u8,
+}
+
+fn is_modifier_dom_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ControlLeft"
+            | "ControlRight"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "AltLeft"
+            | "AltRight"
+            | "MetaLeft"
+            | "MetaRight"
+    )
+}
+
+fn modifier_flags_from_codes(codes: &[String]) -> (bool, bool, bool, bool) {
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut meta = false;
+    for c in codes {
+        match c.as_str() {
+            "ControlLeft" | "ControlRight" => ctrl = true,
+            "ShiftLeft" | "ShiftRight" => shift = true,
+            "AltLeft" | "AltRight" => alt = true,
+            "MetaLeft" | "MetaRight" => meta = true,
+            _ => {}
+        }
+    }
+    (ctrl, shift, alt, meta)
+}
+
+impl HeldInputTracker {
+    /// 上限防极端异常注入无界增长（物理键盘并发按压远小于 32 键）。
+    const MAX_TRACKED_KEYS: usize = 32;
+
+    /// 记录键/鼠标按钮按下或抬起状态（排除锁存键 `CapsLock` 及空键码）。
+    pub fn record_ui_input(&mut self, ev: &UiInputEvent) {
+        match ev {
+            UiInputEvent::Key { code, pressed, .. } => {
+                if code.is_empty() || code == "CapsLock" {
+                    return;
+                }
+                if *pressed {
+                    if !self.pressed_keys.iter().any(|k| k == code)
+                        && self.pressed_keys.len() < Self::MAX_TRACKED_KEYS
+                    {
+                        self.pressed_keys.push(code.clone());
+                    }
+                } else {
+                    self.pressed_keys.retain(|k| k != code);
+                }
+            }
+            UiInputEvent::MouseButton { button, pressed } => {
+                if *button <= 4 {
+                    let bit = 1u8 << *button;
+                    if *pressed {
+                        self.pressed_buttons_mask |= bit;
+                    } else {
+                        self.pressed_buttons_mask &= !bit;
+                    }
+                }
+            }
+            UiInputEvent::MouseMove { .. } | UiInputEvent::MouseWheel { .. } => {}
+        }
+    }
+
+    /// 排空全部仍处于按下态的鼠标键与键盘键（先鼠标/普通键、后修饰键，逐位递减修饰快照）。
+    pub fn drain_release_events(&mut self) -> Vec<UiInputEvent> {
+        let mut out = Vec::new();
+        let mask = self.pressed_buttons_mask;
+        self.pressed_buttons_mask = 0;
+        if mask != 0 {
+            for btn in 0u8..=4 {
+                if (mask & (1u8 << btn)) != 0 {
+                    out.push(UiInputEvent::MouseButton {
+                        button: btn,
+                        pressed: false,
+                    });
+                }
+            }
+        }
+        if self.pressed_keys.is_empty() {
+            return out;
+        }
+        let keys = std::mem::take(&mut self.pressed_keys);
+        let mut normal = Vec::new();
+        let mut mods = Vec::new();
+        for code in keys {
+            if is_modifier_dom_code(&code) {
+                mods.push(code);
+            } else {
+                normal.push(code);
+            }
+        }
+        let (ctrl, shift, alt, meta) = modifier_flags_from_codes(&mods);
+        for code in normal {
+            out.push(UiInputEvent::Key {
+                code,
+                pressed: false,
+                ctrl,
+                shift,
+                alt,
+                meta,
+            });
+        }
+        while let Some(code) = mods.pop() {
+            let (ctrl, shift, alt, meta) = modifier_flags_from_codes(&mods);
+            out.push(UiInputEvent::Key {
+                code,
+                pressed: false,
+                ctrl,
+                shift,
+                alt,
+                meta,
+            });
+        }
+        out
+    }
+}
+
 /// 独立于 `AppState::session` 的高频键鼠输入快路径目标句柄（供 `send_input_event` 无锁/低锁直达队列）。
 #[derive(Clone)]
 pub struct ActiveInputTarget {
@@ -609,6 +737,10 @@ pub struct ActiveInputTarget {
     pub input: SessionInputHandle,
     /// 无锁打包的远端视频分辨率 `(width << 32) | height`。
     pub video_size_packed: Arc<AtomicU64>,
+    /// 镜像观看模式标志（供快捷键 tap 与按压追踪无锁判定，脱离 `AppState::session` 粗锁）。
+    pub watch_only: Arc<AtomicBool>,
+    /// 当前会话仍处于按下态的 DOM 键鼠集合（仅在 Key/MouseButton 时短持锁更新）。
+    pub held: Arc<Mutex<HeldInputTracker>>,
 }
 
 impl ActiveInputTarget {
@@ -616,6 +748,59 @@ impl ActiveInputTarget {
     #[inline]
     pub fn video_size(&self) -> Option<(u32, u32)> {
         unpack_video_size(self.video_size_packed.load(Ordering::Acquire))
+    }
+
+    /// 同步更新镜像观看模式标志。
+    #[inline]
+    pub fn set_watch_only(&self, enabled: bool) {
+        self.watch_only.store(enabled, Ordering::Release);
+    }
+
+    /// 仅对 Key / MouseButton 记录按压态（MouseMove / MouseWheel 零锁直返）。
+    #[inline]
+    pub fn record_ui_input(&self, ev: &UiInputEvent) {
+        if matches!(
+            ev,
+            UiInputEvent::MouseMove { .. } | UiInputEvent::MouseWheel { .. }
+        ) {
+            return;
+        }
+        if self.watch_only.load(Ordering::Acquire) || !self.input.is_running() {
+            return;
+        }
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_ui_input(ev);
+    }
+
+    /// 在仍允许发送输入时排空全部按住键鼠并补发配对抬起事件（用于切入 `watch_only` 前零竞态收口）。
+    pub fn release_all_held(&self) {
+        let events = self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_release_events();
+        if events.is_empty() {
+            return;
+        }
+        let video_size = self.video_size();
+        for ev in &events {
+            let _ = self.input.send_ui_input(ev, video_size);
+        }
+    }
+
+    /// 低锁直投原生按键扫描码（供 macOS `SystemShortcutTap` 回调使用，绝不触碰 `AppState::session` 粗锁）。
+    #[inline]
+    pub fn send_native_key(&self, scancode: u16, pressed: bool, modifiers: u8) {
+        if self.watch_only.load(Ordering::Acquire) || !self.input.is_running() {
+            return;
+        }
+        self.input.send_input(rc_input::InputEvent::Key {
+            scancode,
+            pressed,
+            modifiers,
+        });
     }
 }
 
@@ -626,6 +811,8 @@ impl ActiveSession<SessionHandle> {
             sid: self.id,
             input: self.handle.input_handle(),
             video_size_packed: Arc::clone(&self.video_size_packed),
+            watch_only: Arc::new(AtomicBool::new(self.watch_only)),
+            held: Arc::new(Mutex::new(HeldInputTracker::default())),
         }
     }
 }

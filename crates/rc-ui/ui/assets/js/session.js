@@ -9,9 +9,10 @@
  *   6. session-resolution.js     —— 分辨率预设/二级「更多」收起、多屏与虚拟屏管理
  *   7. session-security.js       —— S2 安全状态气泡、防窥隐私幕布、声音、锁屏与 mTLS
  *   8. session-remote-update.js  —— 远程升级被控端确认弹窗、进度条与 Markdown 说明
- *   9. session-input.js          —— 外设、系统快捷键弹窗、键鼠/滚轮热路径合并转发与 Stage Rect
- *  10. session-lifecycle.js      —— 会话生命周期状态机、Prefs 恢复与 session://update 分发
- *  11. session.js                —— 本入口编排器与 window.RCSession 时钟注入点
+ *   9. session-cursor.js         —— WindowServer 硬件光标位图缓存与可见性同步
+ *  10. session-input.js          —— 外设、系统快捷键弹窗、键鼠/滚轮热路径合并转发与 Stage Rect
+ *  11. session-lifecycle.js      —— 会话生命周期状态机、Prefs 恢复与 session://update 分发
+ *  12. session.js                —— 本入口编排器与 window.RCSession 时钟注入点
  */
 (() => {
   'use strict';
@@ -46,6 +47,9 @@
     ns.initResolution(ctx);
     ns.initSecurity(ctx);
     ns.initRemoteUpdate(ctx);
+    if (typeof ns.initCursor === 'function') {
+      ns.initCursor(ctx);
+    }
     ns.initInput(ctx);
     ns.initLifecycle(ctx);
     ns.applyPreview(ctx);
