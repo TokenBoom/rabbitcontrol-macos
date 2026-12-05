@@ -311,7 +311,7 @@ fn mode_metrics(mode: *const c_void) -> Option<DisplayModeMetrics> {
 }
 
 /// 查询指定显示器的当前合成帧缓冲像素分辨率（backing pixels，优先读取 `CGDisplayCopyDisplayMode`，回退 `CGDisplay::pixels_wide/high`）。
-pub(super) fn display_backing_resolution(display_id: u32) -> Option<Resolution> {
+pub(crate) fn display_backing_resolution(display_id: u32) -> Option<Resolution> {
     // SAFETY: 纯只读查询当前显示模式，返回 +1 所有权 CF 对象或 null，交由 CfOwned 自动释放。
     let mode_ptr = unsafe { raw::CGDisplayCopyDisplayMode(display_id) };
     if let Some(mode) = CfOwned::from_raw(mode_ptr) {

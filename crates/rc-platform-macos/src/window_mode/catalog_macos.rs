@@ -14,7 +14,7 @@ use rc_client_core::display_ctrl::RemoteAppInfo;
 
 use super::icons_imp::nsstring_to_rust;
 use super::{
-    compute_app_icon_meta_hash, is_excluded_input_method_bundle, resolve_pid_attribution,
+    compute_app_icon_meta_hash, resolve_pid_attribution, should_include_running_app,
     RunningAppSnapshot, WECHAT_BUNDLE_ID,
 };
 use crate::window_mode::ax_lookup;
@@ -231,7 +231,7 @@ pub fn resolve_shared_pid_to_bundle_map_for_window_pids(
     resolve_pid_attribution(my_pid, shared_bundle_ids, &running, &ppid_map, &exec_paths)
 }
 
-/// 枚举当前可供拉窗的 macOS 应用程序列表（排除自身 PID、`.inputmethod.`、`alpha <= 0.01`）。
+/// 枚举当前可供拉窗的 macOS 应用程序列表（排除自身、RabbitControl 组件、系统 UI/Shell、输入法与不可见窗口）。
 pub fn list_remote_apps() -> Result<Vec<RemoteAppInfo>, String> {
     let my_pid = std::process::id() as i32;
     let running = snapshot_running_apps();
@@ -249,11 +249,8 @@ pub fn list_remote_apps() -> Result<Vec<RemoteAppInfo>, String> {
 
     let mut by_bundle: HashMap<String, RemoteAppInfo> = HashMap::new();
     for app in running {
-        if app.pid <= 1 || app.pid == my_pid || is_excluded_input_method_bundle(&app.bundle_id) {
-            continue;
-        }
         let win_count = win_counts_by_pid.get(&app.pid).copied().unwrap_or(0);
-        if !app.is_regular && win_count == 0 {
+        if !should_include_running_app(&app, my_pid, win_count) {
             continue;
         }
         let entry = by_bundle

@@ -528,7 +528,9 @@ impl WindowSckBackend {
             InvalidationReason::Unknown.to_capture_error("单窗采集序号耗尽 u64".to_string())
         })?;
         self.seq = CaptureSeq(next_seq);
-        let ts_us = self.last_emitted_ts_us.saturating_add(16_000);
+        let prev_ts_us = self.last_emitted_ts_us;
+        let now_rel = self.pts_to_relative_ts(ffi::host_time_us()).0;
+        let ts_us = shadow_crop::compute_idle_refine_timestamp_us(prev_ts_us, now_rel);
         self.last_emitted_ts_us = ts_us;
         let texture = FrameTexture::CVPixelBuffer(buf_arc.as_opaque_ptr());
         self.diag_counters

@@ -706,6 +706,8 @@ pub(crate) fn open_window_stream(
         )));
     };
 
+    // 先确保 CoreGraphics WindowServer CGS 连接已初始化，避免 headless/CLI 进程触发 `CGS_REQUIRE_INIT` 中止。
+    let _ = super::main_display_id();
     // 先建 desktopIndependentWindow filter，再读 pointPixelScale（适配 1x 外接屏与 2x Retina 屏）。
     // SAFETY: 标准 `alloc` + `initWithDesktopIndependentWindow:` 构造，`sc_window` 有效。
     let filter = unsafe {

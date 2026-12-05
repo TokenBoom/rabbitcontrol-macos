@@ -60,6 +60,23 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         style
     }
 
+    fn normal_window_bg_color() -> Retained<NSColor> {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.12, 0.14, 0.96)
+    }
+
+    fn activate_self_app(app: &NSApplication) {
+        // SAFETY: 运行期通过 `respondsToSelector:` 探测 macOS 14+ `activate`，避免旧系统抛异常。
+        unsafe {
+            let sel = objc2::sel!(activate);
+            let supported: objc2::runtime::Bool = msg_send![app, respondsToSelector: sel];
+            if supported.as_bool() {
+                let _: () = msg_send![app, activate];
+            }
+        }
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+
     struct PopoverPlacement {
         parent_window_id: u32,
         rel_x: f64,
@@ -91,6 +108,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         pipelines: WindowPipelineMap,
         wrapper_dir: Option<PathBuf>,
         watch_only: bool,
+        audio_muted: bool,
         cleaned_up: bool,
     }
 
@@ -279,7 +297,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                         if w.level_kind == WindowLevelKind::Normal
                             && w.resize_guard.should_send_live_resize(now_ms())
                         {
-                            let sz = w.window.contentLayoutRect().size;
+                            let sz = w.view.bounds().size;
                             Some((
                                 Arc::clone(&mgr.ipc),
                                 sz.width.round().max(160.0) as u32,
@@ -312,7 +330,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                         if w.level_kind == WindowLevelKind::Normal {
                             w.resize_guard.on_end_live_resize(now_ms());
                             if !watch_only {
-                                let sz = w.window.contentLayoutRect().size;
+                                let sz = w.view.bounds().size;
                                 Some((
                                     ipc,
                                     sz.width.round().max(160.0) as u32,
@@ -444,6 +462,57 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
             });
     }
 
+    fn handle_first_frame_on_main(window_id: u32) {
+        let (resize_target, popover_parent, mgr_rc_opt) = ACTIVE_MANAGER.with(|cell| {
+            let Some(mgr_rc) = cell.borrow().clone() else {
+                return (None, None, None);
+            };
+            let (resize_target, popover_parent) = {
+                let mut mgr = mgr_rc.borrow_mut();
+                let Some(w) = mgr.windows.get_mut(&window_id) else {
+                    return (None, None, None);
+                };
+                w.view.mark_first_frame_presented();
+                let mut resize_target = None;
+                let mut popover_parent = None;
+                if !w.has_auto_sized {
+                    w.has_auto_sized = true;
+                    if w.level_kind == WindowLevelKind::Normal
+                        && !w.resize_guard.is_protected_from_remote_rebound(now_ms())
+                    {
+                        let (target_w, target_h) = w.resize_guard.remote_logical_size();
+                        if target_w >= 50.0 && target_h >= 50.0 {
+                            let cur_frame = w.window.frame();
+                            let cur_content = w.view.bounds().size;
+                            if (cur_content.width - target_w).abs() > ASPECT_SNAP_TOLERANCE_PT
+                                || (cur_content.height - target_h).abs() > ASPECT_SNAP_TOLERANCE_PT
+                            {
+                                let top_y = cur_frame.origin.y + cur_frame.size.height;
+                                let rect = CGRect::new(
+                                    CGPoint::new(cur_frame.origin.x, top_y - target_h),
+                                    CGSize::new(target_w, target_h),
+                                );
+                                resize_target = Some((w.window.clone(), rect));
+                            }
+                        }
+                    } else if let Some(pop) = &w.popover {
+                        popover_parent = Some(pop.parent_window_id);
+                    }
+                }
+                (resize_target, popover_parent)
+            };
+            (resize_target, popover_parent, Some(mgr_rc))
+        });
+
+        // 释放 `ACTIVE_MANAGER` 与 `RefCell` 借用后再调整窗口尺寸或联动子弹窗，避免重入 Panic。
+        if let Some((win, rect)) = resize_target {
+            win.setFrame_display(rect, true);
+        }
+        if let (Some(parent_wid), Some(mgr_rc)) = (popover_parent, mgr_rc_opt) {
+            sync_child_popovers_for_parent(&mgr_rc, parent_wid);
+        }
+    }
+
     fn upsert_window_on_main(
         mtm: MainThreadMarker,
         manager: &SharedManager,
@@ -454,30 +523,30 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         let mut mgr = manager.borrow_mut();
         if let Some(existing) = mgr.windows.get_mut(&spec.window_id) {
             existing.stream_id.store(spec.stream_id, Ordering::Release);
-            existing.window.setTitle(&NSString::from_str(&spec.title));
+            existing.view.update_title(&spec.title);
             let prev_kind = existing.level_kind;
             let prev_resizable = existing.resizable;
             existing.level_kind = level_kind;
             existing.resizable = spec.resizable;
-            if level_kind == WindowLevelKind::Normal
+            let next_style = if level_kind == WindowLevelKind::Normal
                 && (prev_kind != WindowLevelKind::Normal || prev_resizable != spec.resizable)
             {
-                existing
-                    .window
-                    .setStyleMask(normal_window_style(spec.resizable));
-            }
-            existing.window.setLevel(level_kind.macos_window_level());
-            existing
-                .window
-                .setIgnoresMouseEvents(level_kind.ignores_mouse_events());
-            existing
-                .window
-                .setHidesOnDeactivate(level_kind.hides_on_deactivate());
+                Some(normal_window_style(spec.resizable))
+            } else {
+                None
+            };
+            let next_bg = if prev_kind != level_kind {
+                Some(if level_kind == WindowLevelKind::Normal {
+                    normal_window_bg_color()
+                } else {
+                    NSColor::clearColor()
+                })
+            } else {
+                None
+            };
             existing
                 .view
-                .ivars()
-                .is_floating_popover
-                .set(level_kind != WindowLevelKind::Normal);
+                .set_is_floating_popover(level_kind != WindowLevelKind::Normal);
             let target_w = f64::from(spec.width.max(50));
             let target_h = f64::from(spec.height.max(50));
             existing
@@ -488,14 +557,14 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                 .ivars()
                 .remote_logical_size
                 .set((target_w, target_h));
-            let mut resize_target: Option<(Retained<NSWindow>, CGRect)> = None;
+            let mut resize_target: Option<CGRect> = None;
             if level_kind == WindowLevelKind::Normal
                 && !existing
                     .resize_guard
                     .is_protected_from_remote_rebound(now_ms())
             {
                 let cur_frame = existing.window.frame();
-                let cur_content = existing.window.contentLayoutRect().size;
+                let cur_content = existing.view.bounds().size;
                 if (cur_content.width - target_w).abs() > ASPECT_SNAP_TOLERANCE_PT
                     || (cur_content.height - target_h).abs() > ASPECT_SNAP_TOLERANCE_PT
                 {
@@ -504,7 +573,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                         CGPoint::new(cur_frame.origin.x, top_y - target_h),
                         CGSize::new(target_w, target_h),
                     );
-                    resize_target = Some((existing.window.clone(), rect));
+                    resize_target = Some(rect);
                 }
             }
             if let Some(parent_id) = spec.parent_window_id {
@@ -515,9 +584,22 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                     fallback_size: (target_w, target_h),
                 });
             }
+            let win = existing.window.clone();
+            let title = spec.title;
             let parent_id_opt = spec.parent_window_id;
             drop(mgr);
-            if let Some((win, rect)) = resize_target {
+            // 释放 `RefCell` 借用后再变更 `NSWindow` 属性，防止 `setStyleMask:` 等同步触发 `windowDidResize:` 导致重入 Panic。
+            win.setTitle(&NSString::from_str(&title));
+            if let Some(style) = next_style {
+                win.setStyleMask(style);
+            }
+            if let Some(bg) = next_bg {
+                win.setBackgroundColor(Some(&bg));
+            }
+            win.setLevel(level_kind.macos_window_level());
+            win.setIgnoresMouseEvents(level_kind.ignores_mouse_events());
+            win.setHidesOnDeactivate(level_kind.hides_on_deactivate());
+            if let Some(rect) = resize_target {
                 win.setFrame_display(rect, true);
             }
             if let Some(pid) = parent_id_opt {
@@ -528,6 +610,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
 
         let ipc = Arc::clone(&mgr.ipc);
         let watch_only = mgr.watch_only;
+        let audio_muted = mgr.audio_muted;
         let width = f64::from(spec.width.max(50));
         let height = f64::from(spec.height.max(50));
         let rect = CGRect::new(
@@ -537,7 +620,8 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
             ),
             CGSize::new(width, height),
         );
-        let style = if level_kind == WindowLevelKind::Normal {
+        let is_normal = level_kind == WindowLevelKind::Normal;
+        let style = if is_normal {
             normal_window_style(spec.resizable)
         } else {
             NSWindowStyleMask::Borderless
@@ -558,7 +642,11 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         window.setTitle(&NSString::from_str(&spec.title));
         window.setTitlebarAppearsTransparent(true);
         window.setOpaque(false);
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        if is_normal {
+            window.setBackgroundColor(Some(&normal_window_bg_color()));
+        } else {
+            window.setBackgroundColor(Some(&NSColor::clearColor()));
+        }
         window.setHasShadow(true);
         window.setAcceptsMouseMovedEvents(true);
         window.setLevel(level_kind.macos_window_level());
@@ -581,10 +669,10 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
             Arc::clone(&ipc),
             metal_layer.clone(),
             spec.window_id,
+            &spec.title,
+            audio_muted,
+            !is_normal,
         );
-        view.ivars()
-            .is_floating_popover
-            .set(level_kind != WindowLevelKind::Normal);
         view.ivars().watch_only.set(watch_only);
         view.ivars().remote_logical_size.set((width, height));
         window.setContentView(Some(&view));
@@ -601,10 +689,20 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         let sid_idr = Arc::clone(&stream_id_shared);
         let ipc_req_idr = Arc::clone(&ipc);
         let sid_req_idr = Arc::clone(&stream_id_shared);
-        let pipeline = WindowVideoPipeline::spawn(
+        let pipeline = match WindowVideoPipeline::spawn(
             spec.window_id,
             layer_ptr,
             (phys_w, phys_h),
+            Some(Arc::new(move |wid, _w, _h| {
+                let block = RcBlock::new(move || {
+                    handle_first_frame_on_main(wid);
+                });
+                let main_q = NSOperationQueue::mainQueue();
+                // SAFETY: 主队列执行首帧呈现后的 UI 隐藏与尺寸同步。
+                unsafe {
+                    main_q.addOperationWithBlock(&block);
+                }
+            })),
             Some(Arc::new(move |_wid, ts_us| {
                 let sid = sid_idr.load(Ordering::Acquire);
                 if sid != 0 {
@@ -623,8 +721,13 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                     });
                 }
             })),
-        )
-        .ok();
+        ) {
+            Ok(pipe) => Some(pipe),
+            Err(err) => {
+                eprintln!("[rc-dock-proxy] init video pipeline failed: {err}");
+                None
+            }
+        };
 
         let pipe_slot = Arc::new(Mutex::new(pipeline));
         pipelines_map
@@ -666,8 +769,17 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         if level_kind == WindowLevelKind::OverlayPreview {
             win_to_show.orderFront(None);
         } else {
+            if is_normal {
+                let app = NSApplication::sharedApplication(mtm);
+                activate_self_app(&app);
+            }
             win_to_show.makeKeyAndOrderFront(None);
             let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
+            if is_normal {
+                ipc.send_control(&ProxyToParentControl::FirstWindowShown {
+                    window_id: spec.window_id,
+                });
+            }
         }
         if let Some(pid) = parent_id_opt {
             sync_child_popovers_for_parent(manager, pid);
@@ -742,8 +854,23 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         pipelines_map: &WindowPipelineMap,
     ) {
         match msg {
-            ParentToProxyControl::SyncInitialState { watch_only, .. }
-            | ParentToProxyControl::SetWatchOnly { watch_only } => {
+            ParentToProxyControl::SyncInitialState {
+                watch_only,
+                audio_muted,
+                ..
+            } => {
+                let mut mgr = manager.borrow_mut();
+                mgr.watch_only = watch_only;
+                mgr.audio_muted = audio_muted;
+                for w in mgr.windows.values() {
+                    w.view.ivars().watch_only.set(watch_only);
+                    w.view.set_audio_muted(audio_muted);
+                    if watch_only {
+                        w.view.release_all_pressed_inputs();
+                    }
+                }
+            }
+            ParentToProxyControl::SetWatchOnly { watch_only } => {
                 let mut mgr = manager.borrow_mut();
                 mgr.watch_only = watch_only;
                 for w in mgr.windows.values() {
@@ -751,6 +878,13 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                     if watch_only {
                         w.view.release_all_pressed_inputs();
                     }
+                }
+            }
+            ParentToProxyControl::SetAudioMuted { muted } => {
+                let mut mgr = manager.borrow_mut();
+                mgr.audio_muted = muted;
+                for w in mgr.windows.values() {
+                    w.view.set_audio_muted(muted);
                 }
             }
             ParentToProxyControl::WindowTopologyItem { spec } => {
@@ -795,8 +929,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
             }
             ParentToProxyControl::FocusWindows { window_id } => {
                 let app = NSApplication::sharedApplication(mtm);
-                #[allow(deprecated)]
-                app.activateIgnoringOtherApps(true);
+                activate_self_app(&app);
                 let wins_to_focus: Vec<Retained<NSWindow>> = {
                     let mgr = manager.borrow();
                     if let Some(wid) = window_id {
@@ -889,7 +1022,6 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                 request_proxy_app_terminate();
             }
             ParentToProxyControl::SetDebugHud { .. }
-            | ParentToProxyControl::SetAudioMuted { .. }
             | ParentToProxyControl::YieldActivation { .. } => {}
         }
     }
@@ -916,6 +1048,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         pipelines: Arc::clone(&pipelines_by_window),
         wrapper_dir: args.wrapper_dir.clone(),
         watch_only: false,
+        audio_muted: false,
         cleaned_up: false,
     }));
     let app_delegate = RcProxyAppDelegate::new(mtm, Rc::clone(&manager));

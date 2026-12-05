@@ -11,33 +11,82 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSCursor, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSPasteboardTypeFileURL,
+    NSColor, NSCursor, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont,
+    NSPasteboardTypeFileURL, NSScreen, NSTextAlignment, NSTextField,
 };
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSAttributedString, NSString};
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CAMetalLayer, CATransaction};
 
 use crate::drag_drop::DragOutItemDescriptor;
 use crate::drag_drop_appkit::drag_out_runtime;
+use crate::hover_bar_appkit::{HoverTitlebarView, HOVER_REVEAL_TOP_ZONE_PT};
 use crate::ime_view::{
     macos_modifiers_to_rc_bits, normalize_view_point_to_u16, PressedInputTracker,
 };
 use crate::ime_view_appkit::{InteractiveViewIvars, ProxyInteractiveView};
 use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
 
+fn format_loading_caption(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        "正在连接远端窗口画面…".to_string()
+    } else {
+        format!("正在连接「{trimmed}」画面…")
+    }
+}
+
+fn normal_backing_color() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.12, 0.14, 0.96)
+}
+
 impl ProxyInteractiveView {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mtm: MainThreadMarker,
         frame: CGRect,
         ipc: Arc<DockProxyIpcClient>,
         metal_layer: Retained<CAMetalLayer>,
         window_id: u32,
+        initial_title: &str,
+        initial_muted: bool,
+        is_floating_popover: bool,
     ) -> Retained<Self> {
+        // 在 `MetalRenderer::from_raw_layer` 接管前立即同步初始 frame 与缩放因子，杜绝首帧 0x0 渲染目标。
+        let initial_scale = NSScreen::mainScreen(mtm)
+            .map(|s| s.backingScaleFactor())
+            .filter(|&s| s > 0.0)
+            .unwrap_or(2.0);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        metal_layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), frame.size));
+        metal_layer.setContentsScale(initial_scale);
+        metal_layer.setZPosition(-1.0);
+        CATransaction::commit();
+
+        let hover_bar = HoverTitlebarView::new(mtm, Arc::clone(&ipc), initial_title, initial_muted);
+        hover_bar.set_is_popover(is_floating_popover);
+
+        let loading_label = NSTextField::labelWithString(
+            &NSString::from_str(&format_loading_caption(initial_title)),
+            mtm,
+        );
+        loading_label.setFont(Some(&NSFont::systemFontOfSize(13.5)));
+        loading_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            1.0, 1.0, 1.0, 0.85,
+        )));
+        loading_label.setAlignment(NSTextAlignment::Center);
+        loading_label.setWantsLayer(true);
+        loading_label.setHidden(is_floating_popover);
+
         let ivars = InteractiveViewIvars {
             ipc,
             metal_layer: metal_layer.clone(),
+            hover_bar: hover_bar.clone(),
+            loading_label: loading_label.clone(),
+            has_first_frame: Cell::new(false),
             window_id: Cell::new(window_id),
-            is_floating_popover: Cell::new(false),
+            is_floating_popover: Cell::new(is_floating_popover),
             watch_only: Cell::new(false),
             remote_logical_size: Cell::new((960.0, 680.0)),
             marked_text: RefCell::new(String::new()),
@@ -59,13 +108,86 @@ impl ProxyInteractiveView {
         if let Some(root_layer) = view.layer() {
             root_layer.setCornerRadius(10.0);
             root_layer.setMasksToBounds(true);
+            if !is_floating_popover {
+                let bg = normal_backing_color();
+                root_layer.setBackgroundColor(Some(&bg.CGColor()));
+            }
             root_layer.addSublayer(&metal_layer);
         }
+        view.addSubview(&loading_label);
+        if let Some(layer) = loading_label.layer() {
+            layer.setZPosition(1.0);
+        }
+        view.addSubview(&hover_bar);
+        if let Some(layer) = hover_bar.layer() {
+            layer.setZPosition(2.0);
+        }
+        hover_bar.layout_in_parent(frame.size);
+        view.layout_loading_label(frame.size);
+
         // SAFETY: `NSPasteboardTypeFileURL` 为系统常量静态字符串。
         let file_url_type = unsafe { NSPasteboardTypeFileURL };
         let types = NSArray::from_slice(&[file_url_type]);
         view.registerForDraggedTypes(&types);
         view
+    }
+
+    pub(crate) fn layout_loading_label(&self, parent_size: CGSize) {
+        let label_w = (parent_size.width - 40.0).max(120.0);
+        let label_h = 26.0;
+        let x = ((parent_size.width - label_w) * 0.5).max(8.0);
+        let y = ((parent_size.height - label_h) * 0.5).max(8.0);
+        self.ivars().loading_label.setFrame(CGRect::new(
+            CGPoint::new(x, y),
+            CGSize::new(label_w, label_h),
+        ));
+    }
+
+    pub(crate) fn update_title(&self, title: &str) {
+        self.ivars().hover_bar.set_title(title);
+        if !self.ivars().has_first_frame.get() {
+            self.ivars()
+                .loading_label
+                .setStringValue(&NSString::from_str(&format_loading_caption(title)));
+        }
+    }
+
+    pub(crate) fn set_audio_muted(&self, muted: bool) {
+        self.ivars().hover_bar.set_audio_muted(muted);
+    }
+
+    pub(crate) fn set_is_floating_popover(&self, is_popover: bool) {
+        self.ivars().is_floating_popover.set(is_popover);
+        self.ivars().hover_bar.set_is_popover(is_popover);
+        let hide_loading = is_popover || self.ivars().has_first_frame.get();
+        self.ivars().loading_label.setHidden(hide_loading);
+        if let Some(root_layer) = self.layer() {
+            if is_popover {
+                root_layer.setBackgroundColor(None);
+            } else {
+                let bg = normal_backing_color();
+                root_layer.setBackgroundColor(Some(&bg.CGColor()));
+            }
+        }
+    }
+
+    pub(crate) fn mark_first_frame_presented(&self) {
+        self.ivars().has_first_frame.set(true);
+        self.ivars().loading_label.setHidden(true);
+        self.ivars().hover_bar.set_loading(false);
+    }
+
+    pub(crate) fn update_hover_bar_for_event(&self, event: &NSEvent) {
+        if self.ivars().is_floating_popover.get() {
+            return;
+        }
+        let local = self.convertPoint_fromView(event.locationInWindow(), None);
+        let bounds = self.bounds();
+        let in_top_zone = local.x >= 0.0
+            && local.x <= bounds.size.width
+            && local.y >= (bounds.size.height - HOVER_REVEAL_TOP_ZONE_PT)
+            && local.y <= bounds.size.height;
+        self.ivars().hover_bar.set_hovered(in_top_zone);
     }
 
     pub(crate) fn release_all_pressed_inputs(&self) {

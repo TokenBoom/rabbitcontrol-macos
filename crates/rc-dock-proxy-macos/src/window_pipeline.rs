@@ -24,6 +24,16 @@ use rc_types::{FrameKind, Resolution, Timestamp};
 
 use crate::ipc::{codec_from_wire, EncodedVideoPacket};
 
+/// `VtDecoder` 内部 `clock_us`（`u32` 微秒）安全回绕防护阈值：距 `u32::MAX` 预留 10 秒余量，
+/// 到达前主动重建 `VtDecoder` 归零 `clock_us`，杜绝 `deadline_ts` 回绕后 `saturating_sub` 归零死锁。
+const DECODER_CLOCK_RESET_GUARD_US: u64 = (u32::MAX as u64) - 10_000_000;
+
+/// 单帧解码截止时间相对当前真实耗时时钟的余量（100ms，足额覆盖 IDR 100ms 与 P 帧 25ms 上限）。
+const DECODE_DEADLINE_SLACK_US: u64 = 100_000;
+
+/// 首个视频帧解码并上屏后的回调类型：`(window_id, decoded_width, decoded_height)`。
+pub(crate) type FirstFrameCallback = Arc<dyn Fn(u32, u32, u32) + Send + Sync>;
+
 struct MailboxState {
     stop: bool,
     pending_idr: Option<EncodedVideoPacket>,
@@ -46,6 +56,7 @@ impl WindowVideoPipeline {
         window_id: u32,
         layer_ptr: *mut c_void,
         initial_phys_size: (u32, u32),
+        on_first_frame: Option<FirstFrameCallback>,
         on_idr_decoded: Option<Arc<dyn Fn(u32, u64) + Send + Sync>>,
         on_request_idr: Option<Arc<dyn Fn(u32, u8) + Send + Sync>>,
     ) -> Result<Self, String> {
@@ -75,9 +86,10 @@ impl WindowVideoPipeline {
             .spawn(move || {
                 let mut active_codec: Option<Codec> = None;
                 let mut decoder: Option<VtDecoder> = None;
-                let mut logical_clock_us: u32 = 100_000;
+                let mut decode_clock_origin = Instant::now();
                 let mut current_render_size = size;
                 let mut last_idr_req_at: Option<Instant> = None;
+                let mut notified_first_frame = false;
 
                 loop {
                     let pkt = {
@@ -99,7 +111,13 @@ impl WindowVideoPipeline {
                     };
 
                     let codec = codec_from_wire(pkt.codec).unwrap_or(Codec::H264);
-                    if active_codec != Some(codec) || decoder.is_none() {
+                    let elapsed_us = u64::try_from(decode_clock_origin.elapsed().as_micros())
+                        .unwrap_or(u64::MAX);
+                    let need_clock_reset = elapsed_us >= DECODER_CLOCK_RESET_GUARD_US;
+                    if active_codec != Some(codec) || decoder.is_none() || need_clock_reset {
+                        if need_clock_reset {
+                            decoder = None;
+                        }
                         let bitstream_format = match codec {
                             Codec::H264 | Codec::Hevc => BitstreamFormat::AnnexB,
                             Codec::Av1 => BitstreamFormat::Obu,
@@ -113,6 +131,7 @@ impl WindowVideoPipeline {
                             Ok(dec) => {
                                 decoder = Some(dec);
                                 active_codec = Some(codec);
+                                decode_clock_origin = Instant::now();
                             }
                             Err(_) => continue,
                         }
@@ -126,8 +145,13 @@ impl WindowVideoPipeline {
                     } else {
                         FrameKind::P
                     };
-                    logical_clock_us = logical_clock_us.wrapping_add(50_000);
-                    let deadline_ts = Timestamp(logical_clock_us);
+                    // `VtDecoder::clock_us` 仅按实际解码墙钟递增，严格 <= `decode_clock_origin.elapsed()`，
+                    // 因此 `elapsed + 100_000` 保证 `deadline_ts - clock_us >= 100_000us` 且永不回绕。
+                    let fresh_elapsed_us = u64::try_from(decode_clock_origin.elapsed().as_micros())
+                        .unwrap_or(DECODER_CLOCK_RESET_GUARD_US)
+                        .min(DECODER_CLOCK_RESET_GUARD_US);
+                    let deadline_ts =
+                        Timestamp((fresh_elapsed_us + DECODE_DEADLINE_SLACK_US) as u32);
 
                     match dec.decode(&pkt.data, kind, deadline_ts) {
                         Ok(DecodeOutput::Frame(decoded)) => {
@@ -138,6 +162,12 @@ impl WindowVideoPipeline {
                                 current_render_size = target_sz;
                             }
                             let _ = renderer.present(decoded);
+                            if !notified_first_frame {
+                                notified_first_frame = true;
+                                if let Some(cb) = &on_first_frame {
+                                    cb(window_id, target_sz.0, target_sz.1);
+                                }
+                            }
                             if pkt.is_keyframe() {
                                 if let Some(cb) = &on_idr_decoded {
                                     cb(window_id, pkt.timestamp_us);
@@ -150,7 +180,9 @@ impl WindowVideoPipeline {
                             if should_req {
                                 last_idr_req_at = Some(Instant::now());
                                 if let Some(cb) = &on_request_idr {
-                                    cb(window_id, 1);
+                                    // `reason = 0` (`DecoderNeedKeyframe`)，不可用 `1` (`WatchdogStall`)，
+                                    // 避免被控端在 450ms 后抑制关键帧请求。
+                                    cb(window_id, 0);
                                 }
                             }
                         }

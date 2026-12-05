@@ -17,7 +17,8 @@ use rc_platform_macos::window_mode::notif_badge::{
     NotifBadgeStateMachine, RawBannerWindow, BANNER_FINGERPRINT_EXPIRY,
 };
 use rc_platform_macos::window_mode::topology::{
-    ObservedWindow, PollCadenceScheduler, TopologyEngine, NORMAL_POLL_INTERVAL,
+    compute_display_scale_factor, compute_display_scale_factor_2d, resolve_window_scale_factor,
+    DisplayScaleEntry, ObservedWindow, PollCadenceScheduler, TopologyEngine, NORMAL_POLL_INTERVAL,
 };
 use rc_platform_macos::{register_all, MacosWindowPlatformHooks};
 
@@ -426,4 +427,65 @@ fn register_all_exposes_window_platform_hooks_and_wave2b_slots() {
         assert!(direct.create_window_input_router().is_none());
         assert!(direct.create_drag_out_monitor().is_none());
     }
+}
+
+#[test]
+fn display_scale_factor_resolves_retina_external_and_main_fallback() {
+    assert_eq!(compute_display_scale_factor(1512, 3024), 200);
+    assert_eq!(compute_display_scale_factor(1920, 1920), 100);
+    assert_eq!(compute_display_scale_factor(0, 1920), 100);
+    assert_eq!(compute_display_scale_factor(1920, 960), 100);
+
+    let displays = vec![
+        DisplayScaleEntry {
+            bounds: AxRect::new(0.0, 0.0, 1512.0, 982.0),
+            scale_factor: 200,
+            is_main: true,
+        },
+        DisplayScaleEntry {
+            bounds: AxRect::new(1512.0, 0.0, 1920.0, 1080.0),
+            scale_factor: 100,
+            is_main: false,
+        },
+    ];
+
+    // 完全位于 2x Retina 主屏内
+    assert_eq!(
+        resolve_window_scale_factor(AxRect::new(100.0, 100.0, 800.0, 600.0), &displays),
+        200
+    );
+    // 完全位于 1x 外接屏内
+    assert_eq!(
+        resolve_window_scale_factor(AxRect::new(1700.0, 120.0, 900.0, 700.0), &displays),
+        100
+    );
+    // 跨屏窗口按最大重叠面积归属：大部分在 1x 外接屏
+    assert_eq!(
+        resolve_window_scale_factor(AxRect::new(1412.0, 100.0, 600.0, 500.0), &displays),
+        100
+    );
+    // 跨屏窗口按最大重叠面积归属：大部分在 2x Retina 主屏
+    assert_eq!(
+        resolve_window_scale_factor(AxRect::new(1012.0, 100.0, 600.0, 500.0), &displays),
+        200
+    );
+    // 屏外窗口回退主屏 scale_factor (200)
+    assert_eq!(
+        resolve_window_scale_factor(AxRect::new(-4000.0, -4000.0, 400.0, 300.0), &displays),
+        200
+    );
+    // 空显示器列表安全回退默认 100
+    assert_eq!(
+        resolve_window_scale_factor(AxRect::new(100.0, 100.0, 400.0, 300.0), &[]),
+        100
+    );
+}
+
+#[test]
+fn display_scale_factor_rotated_4k_portrait_computes_200_percent() {
+    // 90°/270° 旋转 4K 竖屏：CGDisplay::bounds() 返回 1080×1920 逻辑点，CGDisplayMode 返回未旋转 3840×2160 像素。
+    assert_eq!(compute_display_scale_factor_2d(1080, 1920, 3840, 2160), 200);
+    // 正常横屏 4K 2× 与 1× 旋转竖屏均保持准确。
+    assert_eq!(compute_display_scale_factor_2d(1920, 1080, 3840, 2160), 200);
+    assert_eq!(compute_display_scale_factor_2d(1080, 1920, 1920, 1080), 100);
 }

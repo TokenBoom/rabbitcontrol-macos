@@ -19,8 +19,7 @@ use rc_client_core::display_ctrl::{
 
 use super::imp::resolve_shared_pid_to_bundle_map;
 use super::{
-    compute_app_icon_meta_hash, encode_rgba_to_png, is_excluded_input_method_bundle,
-    APP_ICON_TARGET_SIZE,
+    compute_app_icon_meta_hash, encode_rgba_to_png, is_excluded_app_bundle, APP_ICON_TARGET_SIZE,
 };
 use crate::window_mode::ax_lookup;
 use crate::window_mode::main_thread::run_on_main_thread_default;
@@ -173,7 +172,7 @@ pub(crate) fn fallback_process_icon_png(pid: i32) -> Option<Vec<u8>> {
 pub fn fetch_app_icons(app_ids: &[String]) -> Result<Vec<RemoteAppIcon>, String> {
     let capped: Vec<String> = app_ids
         .iter()
-        .filter(|id| !id.is_empty() && !is_excluded_input_method_bundle(id))
+        .filter(|id| !id.is_empty() && !is_excluded_app_bundle(id))
         .take(MAX_APP_ICONS_PER_REQUEST)
         .cloned()
         .collect();
@@ -250,7 +249,7 @@ pub fn fetch_app_icons(app_ids: &[String]) -> Result<Vec<RemoteAppIcon>, String>
 
 /// 唤起或启动指定 Bundle ID 的应用（取消隐藏、恢复最小化窗口、无可见层-0窗时发送 reopen）。
 pub fn launch_or_reopen_app(app_id: &str) -> Result<Option<i32>, String> {
-    if app_id.is_empty() || is_excluded_input_method_bundle(app_id) {
+    if app_id.is_empty() || is_excluded_app_bundle(app_id) {
         return Err("无效的应用 Bundle ID".to_string());
     }
     let target = app_id.to_string();
@@ -327,6 +326,9 @@ pub fn launch_or_reopen_app(app_id: &str) -> Result<Option<i32>, String> {
 
 /// 优雅请求退出指定应用（仅在 `quit_app == true` 时调用）。
 pub fn terminate_app_gracefully(app_id: &str) -> Result<(), String> {
+    if app_id.is_empty() || is_excluded_app_bundle(app_id) {
+        return Err("无效的应用 Bundle ID".to_string());
+    }
     let target = app_id.to_string();
     run_on_main_thread_default(move || {
         let Some(cls) = AnyClass::get(c"NSRunningApplication") else {

@@ -315,7 +315,7 @@ pub(crate) fn activate_proxy_pid_once(pid: i32) {
     use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
     use objc2_foundation::{MainThreadMarker, NSOperationQueue};
 
-    fn yield_on_main(mtm: MainThreadMarker, pid: i32) {
+    fn yield_and_activate_on_main(mtm: MainThreadMarker, pid: i32) {
         let app = NSApplication::sharedApplication(mtm);
         // SAFETY: 运行期通过 `respondsToSelector:` 检查 macOS 14+ `yieldActivationToApplicationWithProcessIdentifier:`，
         // 仅在系统支持时调用，避免在 macOS 13 上抛 unrecognized selector 异常。
@@ -326,27 +326,28 @@ pub(crate) fn activate_proxy_pid_once(pid: i32) {
                 let _: () = msg_send![&app, yieldActivationToApplicationWithProcessIdentifier: pid];
             }
         }
+        if let Some(running) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+            #[allow(deprecated)]
+            let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+            let _ = running.activateWithOptions(opts);
+        }
     }
 
     if let Some(mtm) = MainThreadMarker::new() {
-        yield_on_main(mtm, pid);
+        yield_and_activate_on_main(mtm, pid);
     } else {
-        // 后台重试线程必须派发至主队列调用 `NSApplication::yieldActivation...`，否则 `MainThreadMarker` 恒 `None` 漏调。
+        // 后台重试线程必须派发至主队列顺序执行 `yieldActivation` + `activateWithOptions`，
+        // 确保 macOS 14+ 协同激活权让渡严格先于目标进程激活生效。
         let block = RcBlock::new(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                yield_on_main(mtm, pid);
+                yield_and_activate_on_main(mtm, pid);
             }
         });
         let main_q = NSOperationQueue::mainQueue();
-        // SAFETY: 向主队列投递异步 block 执行 macOS 14+ `yieldActivation`。
+        // SAFETY: 向主队列投递异步 block 执行 macOS 14+ `yieldActivation` 与代理激活。
         unsafe {
             main_q.addOperationWithBlock(&block);
         }
-    }
-    if let Some(running) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-        #[allow(deprecated)]
-        let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
-        let _ = running.activateWithOptions(opts);
     }
 }
 

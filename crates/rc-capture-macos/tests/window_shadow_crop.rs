@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use rc_capture_macos::window_sck::shadow_crop::{
-    analyze_bgra_shadow_margin, classify_window_capture_kind, compute_window_encode_resolution,
-    crop_and_scale_bgra_into, ensure_minimum_encode_dimensions, has_visible_bgra_pixels,
-    resolve_effective_window_layer, select_window_dispatch_qos, should_accept_window_frame,
-    should_trigger_window_resize, AlphaTrimDecision, IdleRefineState, PixelCropRect,
-    ScreenshotFallbackState, WindowCaptureKind, WindowDispatchQos, NORMAL_WINDOW_QUEUE_DEPTH,
-    POPOVER_MIN_ENCODE_DIM, POPOVER_WINDOW_QUEUE_DEPTH,
+    analyze_bgra_shadow_margin, classify_window_capture_kind, compute_idle_refine_timestamp_us,
+    compute_window_encode_resolution, crop_and_scale_bgra_into, ensure_minimum_encode_dimensions,
+    has_visible_bgra_pixels, resolve_effective_window_layer, select_window_dispatch_qos,
+    should_accept_window_frame, should_trigger_window_resize, AlphaTrimDecision, IdleRefineState,
+    PixelCropRect, ScreenshotFallbackState, WindowCaptureKind, WindowDispatchQos,
+    NORMAL_WINDOW_QUEUE_DEPTH, POPOVER_MIN_ENCODE_DIM, POPOVER_WINDOW_QUEUE_DEPTH,
 };
 use rc_types::Resolution;
 
@@ -352,4 +352,27 @@ fn effective_window_layer_prefers_sc_layer_and_ignores_negative_z_order() {
     // 仅当 sc_layer <= 0 且 cfg > 0 时回退 cfg
     assert_eq!(resolve_effective_window_layer(0, 8), 8);
     assert_eq!(resolve_effective_window_layer(-1, 8), 8);
+}
+
+#[test]
+fn idle_refine_timestamp_uses_fresh_session_clock_and_stays_strictly_monotonic() {
+    // 停动 180ms 后应采用当前会话相对时钟 now_rel（而非 last + 16ms 导致落后 ~164ms 被判 Stale）
+    assert_eq!(
+        compute_idle_refine_timestamp_us(1_000_000, 1_180_000),
+        1_180_000
+    );
+    // 若 now_rel 恰好等于或略小于 last_emitted_ts_us，保证严格单调递增（+1us）
+    assert_eq!(
+        compute_idle_refine_timestamp_us(1_180_000, 1_180_000),
+        1_180_001
+    );
+    assert_eq!(
+        compute_idle_refine_timestamp_us(1_180_500, 1_180_000),
+        1_180_501
+    );
+    // 饱和边界不溢出回绕
+    assert_eq!(
+        compute_idle_refine_timestamp_us(u32::MAX, u32::MAX),
+        u32::MAX
+    );
 }

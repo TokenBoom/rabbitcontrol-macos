@@ -9,8 +9,8 @@ use rc_platform_macos::window_mode::ax_lookup::{
     match_window_candidate, AxRect, AxWindowCandidate,
 };
 use rc_platform_macos::window_mode::catalog::{
-    canonical_shared_bundle_id, is_excluded_input_method_bundle, resolve_pid_attribution,
-    RunningAppSnapshot, WECHAT_BUNDLE_ID,
+    canonical_shared_bundle_id, is_excluded_app_bundle, is_excluded_input_method_bundle,
+    resolve_pid_attribution, should_include_running_app, RunningAppSnapshot, WECHAT_BUNDLE_ID,
 };
 use rc_platform_macos::window_mode::main_thread::{
     clamp_main_thread_timeout, run_on_main_thread_bounded, MainThreadCancelToken,
@@ -438,4 +438,118 @@ fn macos_sysctl_ppid_map_and_proc_pidpath_find_current_process() {
 
     let exec_path = executable_path_for_pid(my_pid).expect("proc_pidpath must return path");
     assert!(!exec_path.is_empty());
+}
+
+#[test]
+fn excluded_app_bundles_and_running_app_filter_reject_self_and_system_daemons() {
+    for rejected in [
+        "com.rabbitcontrol",
+        "com.rabbitcontrol.dev",
+        "com.rabbitcontrol.dockproxy.slot0",
+        "com.RabbitControl.App",
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.WindowManager",
+        "com.apple.windowmanager",
+        "com.apple.notificationcenterui",
+        "com.apple.SystemUIServer",
+        "com.apple.Spotlight",
+        "com.apple.loginwindow",
+        "com.apple.ScreenSaver.Engine",
+        "com.apple.wallpaper.agent",
+        "com.apple.Wallpaper",
+        "com.apple.universalcontrol",
+        "com.apple.AccessibilityVisualsAgent",
+        "com.apple.CoreLocationAgent",
+        "com.apple.Siri",
+        "com.apple.TextInputMenuAgent",
+        "com.apple.TextInputSwitcher",
+        "com.apple.OSDUIHelper",
+        "com.apple.ViewBridgeAuxiliary",
+        "com.apple.screencaptureui",
+        "com.apple.SecurityAgent",
+        "com.apple.UserNotificationCenter",
+        "com.apple.wifi.WiFiAgent",
+        "com.apple.AirPlayUIAgent",
+        "com.apple.ControlStrip",
+        "com.apple.inputmethod.SCIM",
+        "com.sogou.inputmethod.sogou",
+    ] {
+        assert!(
+            is_excluded_app_bundle(rejected),
+            "expected bundle to be excluded: {rejected}"
+        );
+    }
+
+    for accepted in [
+        "com.apple.finder",
+        "com.apple.Terminal",
+        "com.google.Chrome",
+        "com.tencent.xinWeChat",
+    ] {
+        assert!(
+            !is_excluded_app_bundle(accepted),
+            "expected user app bundle to be accepted: {accepted}"
+        );
+    }
+
+    let make_app = |pid: i32, bundle_id: &str, is_regular: bool| RunningAppSnapshot {
+        pid,
+        bundle_id: bundle_id.to_string(),
+        localized_name: bundle_id.to_string(),
+        bundle_path: None,
+        is_hidden: false,
+        is_regular,
+    };
+
+    // 自身 PID、系统 PID、RabbitControl 与 Dock 均必须被拒
+    assert!(!should_include_running_app(
+        &make_app(1, "com.apple.finder", true),
+        999,
+        1
+    ));
+    assert!(!should_include_running_app(
+        &make_app(999, "com.apple.finder", true),
+        999,
+        1
+    ));
+    assert!(!should_include_running_app(
+        &make_app(500, "com.rabbitcontrol.dev", true),
+        999,
+        2
+    ));
+    assert!(!should_include_running_app(
+        &make_app(501, "com.apple.dock", false),
+        999,
+        2
+    ));
+
+    // 非 regular：拒绝所有 com.apple.* 辅助进程（即使有窗口），仅放行有窗口的第三方应用
+    assert!(!should_include_running_app(
+        &make_app(502, "com.apple.SomeSystemHelper", false),
+        999,
+        3
+    ));
+    assert!(!should_include_running_app(
+        &make_app(503, "com.example.MenuBarTool", false),
+        999,
+        0
+    ));
+    assert!(should_include_running_app(
+        &make_app(504, "com.example.MenuBarTool", false),
+        999,
+        1
+    ));
+
+    // 常规用户应用（含 Finder/Terminal/Chrome/WeChat）放行
+    assert!(should_include_running_app(
+        &make_app(505, "com.apple.finder", true),
+        999,
+        0
+    ));
+    assert!(should_include_running_app(
+        &make_app(506, "com.tencent.xinWeChat", true),
+        999,
+        1
+    ));
 }

@@ -13,8 +13,8 @@ use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly
 use objc2_app_kit::{
     NSCursor, NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo,
     NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType,
-    NSTextCursorAccessoryPlacement, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions,
-    NSView,
+    NSTextCursorAccessoryPlacement, NSTextField, NSTextInputClient, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -27,6 +27,7 @@ use crate::drag_drop::{
     filter_valid_drag_in_paths, should_trigger_drag_out, DragOutItemDescriptor,
 };
 use crate::drag_drop_appkit::drag_out_runtime;
+use crate::hover_bar_appkit::HoverTitlebarView;
 use crate::ime_view::{
     compute_ime_candidate_rect, is_cmd_w_shortcut, macos_vk_to_set1_scancode, should_bypass_ime,
     PressedInputTracker, Rect2D,
@@ -37,6 +38,9 @@ use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
 pub(crate) struct InteractiveViewIvars {
     pub(crate) ipc: Arc<DockProxyIpcClient>,
     pub(crate) metal_layer: Retained<CAMetalLayer>,
+    pub(crate) hover_bar: Retained<HoverTitlebarView>,
+    pub(crate) loading_label: Retained<NSTextField>,
+    pub(crate) has_first_frame: Cell<bool>,
     pub(crate) window_id: Cell<u32>,
     pub(crate) is_floating_popover: Cell<bool>,
     pub(crate) watch_only: Cell<bool>,
@@ -96,6 +100,8 @@ define_class!(
             self.ivars().metal_layer.setContentsScale(scale);
             self.ivars().metal_layer.setFrame(bounds);
             CATransaction::commit();
+            self.ivars().hover_bar.layout_in_parent(bounds.size);
+            self.layout_loading_label(bounds.size);
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -137,6 +143,7 @@ define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.ivars().is_mouse_inside.set(false);
+            self.ivars().hover_bar.set_hovered(false);
             NSCursor::arrowCursor().set();
         }
 
@@ -151,8 +158,20 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
+            self.update_hover_bar_for_event(event);
             if self.ivars().watch_only.get() {
                 return;
+            }
+            if !self.ivars().hover_bar.isHidden() {
+                let local = self.convertPoint_fromView(event.locationInWindow(), None);
+                let bar_frame = self.ivars().hover_bar.frame();
+                if local.x >= bar_frame.origin.x
+                    && local.x <= bar_frame.origin.x + bar_frame.size.width
+                    && local.y >= bar_frame.origin.y
+                    && local.y <= bar_frame.origin.y + bar_frame.size.height
+                {
+                    return;
+                }
             }
             let now = Instant::now();
             if self

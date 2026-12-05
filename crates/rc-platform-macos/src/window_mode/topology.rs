@@ -34,7 +34,11 @@ pub use classify::{
     PollCadenceScheduler, SuppressedWindowState, MAX_CAPTURABLE_POPOVER_LAYER,
     MENU_WINDOW_MIN_LAYER, NORMAL_POLL_INTERVAL, POST_INTERACTION_RESCAN_DELAYS_MS,
 };
-pub use monitor::{should_refresh_pid_map, MacosWindowTopologyMonitor, PID_MAP_REFRESH_INTERVAL};
+pub use monitor::{
+    compute_display_scale_factor, compute_display_scale_factor_2d, resolve_window_scale_factor,
+    should_refresh_pid_map, DisplayScaleEntry, MacosWindowTopologyMonitor,
+    PID_MAP_REFRESH_INTERVAL,
+};
 
 /// 纯 Rust 四态拓扑状态机（无 OS 依赖，支持外置单测覆盖全部状态转换）。
 #[derive(Debug, Default)]

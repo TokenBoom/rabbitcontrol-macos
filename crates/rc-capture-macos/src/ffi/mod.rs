@@ -42,7 +42,7 @@ use dirty_rects::{
     MAX_DIRTY_RECTS,
 };
 
-use display_power::display_backing_resolution;
+pub(crate) use display_power::display_backing_resolution;
 #[cfg(test)]
 pub(crate) use display_power::has_lock_screen_symbol;
 #[cfg(test)]

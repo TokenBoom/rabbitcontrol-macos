@@ -76,10 +76,74 @@ pub struct RunningAppSnapshot {
     pub is_regular: bool,
 }
 
+/// 应从远程单应用选择器中排除的 macOS 系统 UI / Shell 守护进程 Bundle ID（小写归一化）。
+const EXCLUDED_SYSTEM_UI_BUNDLES: &[&str] = &[
+    "com.apple.dock",
+    "com.apple.windowmanager",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.systemuiserver",
+    "com.apple.spotlight",
+    "com.apple.loginwindow",
+    "com.apple.screensaver.engine",
+    "com.apple.wallpaper.agent",
+    "com.apple.wallpaper",
+    "com.apple.universalcontrol",
+    "com.apple.accessibilityvisualsagent",
+    "com.apple.corelocationagent",
+    "com.apple.siri",
+    "com.apple.textinputmenuagent",
+    "com.apple.textinputswitcher",
+    "com.apple.osduihelper",
+    "com.apple.viewbridgeauxiliary",
+    "com.apple.screencaptureui",
+    "com.apple.securityagent",
+    "com.apple.usernotificationcenter",
+    "com.apple.wifi.wifiagent",
+    "com.apple.airplayuiagent",
+    "com.apple.controlstrip",
+];
+
 /// 判断 Bundle ID 是否属于应被过滤的系统输入法进程（`.inputmethod.`）。
 #[must_use]
 pub fn is_excluded_input_method_bundle(bundle_id: &str) -> bool {
     bundle_id.to_ascii_lowercase().contains(".inputmethod.")
+}
+
+/// 判断 Bundle ID 是否应从远程单应用选择器、图标拉取与启停控制中排除。
+///
+/// 排除范围：
+/// - 所有输入法进程（`.inputmethod.`）；
+/// - 所有 RabbitControl 自身组件（`com.rabbitcontrol` 及 `com.rabbitcontrol.*`）；
+/// - macOS 系统 UI / Shell 守护进程（如 `com.apple.dock`、`com.apple.WindowManager`、`com.apple.controlcenter` 等）。
+#[must_use]
+pub fn is_excluded_app_bundle(bundle_id: &str) -> bool {
+    let lower = bundle_id.to_ascii_lowercase();
+    if lower.contains(".inputmethod.") {
+        return true;
+    }
+    if lower == "com.rabbitcontrol" || lower.starts_with("com.rabbitcontrol.") {
+        return true;
+    }
+    EXCLUDED_SYSTEM_UI_BUNDLES.contains(&lower.as_str())
+}
+
+/// 判断运行中的应用进程是否应被纳入远程单应用列表。
+///
+/// 排除：
+/// - `pid <= 1`、当前进程自身 `my_pid` 或命中 [`is_excluded_app_bundle`] 的应用；
+/// - 非前台常规应用（`!is_regular`）中所有 `com.apple.` 系统辅助进程，或无可见窗口（`win_count == 0`）的第三方后台进程。
+#[must_use]
+pub fn should_include_running_app(app: &RunningAppSnapshot, my_pid: i32, win_count: u32) -> bool {
+    if app.pid <= 1 || app.pid == my_pid || is_excluded_app_bundle(&app.bundle_id) {
+        return false;
+    }
+    if !app.is_regular
+        && (win_count == 0 || app.bundle_id.to_ascii_lowercase().starts_with("com.apple."))
+    {
+        return false;
+    }
+    true
 }
 
 /// 将原始 Bundle ID 归一化映射至当前共享集合中的标准 Bundle ID。
@@ -88,7 +152,7 @@ pub fn canonical_shared_bundle_id(
     raw_bundle_id: &str,
     shared_bundle_ids: &HashSet<String>,
 ) -> Option<String> {
-    if raw_bundle_id.is_empty() || is_excluded_input_method_bundle(raw_bundle_id) {
+    if raw_bundle_id.is_empty() || is_excluded_app_bundle(raw_bundle_id) {
         return None;
     }
     if shared_bundle_ids.contains(raw_bundle_id) {

@@ -401,3 +401,101 @@ fn concurrent_topology_updates_child_disconnect_reclaim_and_no_pending_leak() {
     assert!(!coord.has_active_proxies());
     let _ = std::fs::remove_dir_all(&cache_root);
 }
+
+#[test]
+fn topology_new_proxy_and_new_normal_window_queue_focus_and_handle_first_window_shown() {
+    use rc_dock_proxy_macos::ipc::{
+        DockProxyIpcClient, IpcClientCallbacks, ParentToProxyControl, ProxyToParentControl,
+    };
+
+    let cache_root = temp_test_dir("focus-handover").join("DockProxies");
+    let sock = PathBuf::from(format!(
+        "/tmp/rc-focus-{}.sock",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    let fixed_sha = Arc::new("3".repeat(64));
+    let sha_clone = Arc::clone(&fixed_sha);
+
+    let cfg = DockProxyConfig {
+        cache_root: cache_root.clone(),
+        socket_path: Some(sock.clone()),
+        brand_icon_png: None,
+        spawn_processes: false,
+        exe_sha_provider: Some(Arc::new(move || Ok((*sha_clone).clone()))),
+    };
+    let coord =
+        DockProxyCoordinator::with_config(cfg, Arc::new(NoopActionSink)).expect("coordinator");
+
+    // 1. 首次拓扑新增代理应用：必须自动向子进程排入 FocusWindows。
+    coord
+        .handle_topology_update(1, &[make_window(501, 1, "com.example.focus", "FocusApp")])
+        .expect("topology 1");
+
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<ParentToProxyControl>();
+    let client = DockProxyIpcClient::connect(
+        &sock,
+        "com.example.focus".to_string(),
+        1,
+        (*fixed_sha).clone(),
+        IpcClientCallbacks {
+            on_control_message: Some(Arc::new(move |msg| {
+                let _ = ctrl_tx.send(msg);
+            })),
+            ..Default::default()
+        },
+    )
+    .expect("connect child");
+
+    let mut saw_initial_focus = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match ctrl_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ParentToProxyControl::FocusWindows { window_id: None }) => {
+                saw_initial_focus = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_initial_focus,
+        "spawning a new proxy must emit FocusWindows"
+    );
+
+    // 2. 子进程上报 FirstWindowShown：父进程回调安全触发协同激活且连接保持存活。
+    client.send_control(&ProxyToParentControl::FirstWindowShown { window_id: 501 });
+
+    // 3. 向已存活代理追加第二个正常窗口：必须再次触发 FocusWindows。
+    while ctrl_rx.try_recv().is_ok() {}
+    coord
+        .handle_topology_update(
+            2,
+            &[
+                make_window(501, 1, "com.example.focus", "FocusApp"),
+                make_window(502, 2, "com.example.focus", "FocusApp 2"),
+            ],
+        )
+        .expect("topology 2");
+
+    let mut saw_second_focus = false;
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline2 {
+        match ctrl_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ParentToProxyControl::FocusWindows { window_id: None }) => {
+                saw_second_focus = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_second_focus,
+        "adding a new normal window to an existing proxy must emit FocusWindows"
+    );
+
+    client.stop();
+    coord.shutdown_all();
+    let _ = std::fs::remove_dir_all(&cache_root);
+}

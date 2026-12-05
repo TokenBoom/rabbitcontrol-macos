@@ -22,9 +22,10 @@ use rc_session::{WindowEncodedFrame, WindowFrameSink};
 use crate::icon_compositor::{composite_dock_icon_base64, composite_dock_icon_png};
 use crate::ipc::{
     resolve_socket_path, DockProxyIpcServer, IpcServerCallbacks, ParentToProxyControl,
-    ParentToProxyWindowSpec,
+    ParentToProxyWindowSpec, ProxyToParentControl,
 };
 use crate::manager_wrapper::{activate_proxy_pid_once, dispatch_child_control_to_sink};
+use crate::proxy_window::WindowLevelKind;
 
 pub use crate::manager_wrapper::{
     build_proxy_app_wrapper, compute_file_sha256, current_exe_sha256,
@@ -79,6 +80,7 @@ pub struct DockProxyCoordinator {
     client_locked: Arc<AtomicBool>,
     watch_only: Arc<AtomicBool>,
     next_generation: AtomicU64,
+    activation_epoch: Arc<AtomicU64>,
     ipc: Arc<DockProxyIpcServer>,
     sink: Arc<dyn DockProxyActionSink>,
     topology_lock: Mutex<()>,
@@ -113,6 +115,8 @@ impl DockProxyCoordinator {
         let ipc_weak_holder: Arc<OnceLock<Weak<DockProxyIpcServer>>> = Arc::new(OnceLock::new());
 
         let sink_for_ctrl = Arc::clone(&sink);
+        let inner_for_ctrl = Arc::clone(&inner);
+        let ipc_for_ctrl = Arc::clone(&ipc_weak_holder);
         let inner_for_disc = Arc::clone(&inner);
         let sink_for_disc = Arc::clone(&sink);
         let ipc_for_disc = Arc::clone(&ipc_weak_holder);
@@ -127,7 +131,20 @@ impl DockProxyCoordinator {
                     generation,
                 );
             })),
-            on_control_message: Some(Arc::new(move |_app_key, msg| {
+            on_control_message: Some(Arc::new(move |app_key, msg| {
+                if let ProxyToParentControl::FirstWindowShown { .. } = &msg {
+                    let pid_opt = ipc_for_ctrl
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .and_then(|ipc| ipc.child_pid(app_key))
+                        .or_else(|| {
+                            let inner = inner_for_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                            inner.proxies.get(app_key).and_then(|e| e.child_pid)
+                        });
+                    if let Some(pid) = pid_opt {
+                        activate_proxy_pid_once(pid as i32);
+                    }
+                }
                 dispatch_child_control_to_sink(&*sink_for_ctrl, msg);
             })),
         };
@@ -150,6 +167,7 @@ impl DockProxyCoordinator {
             client_locked,
             watch_only,
             next_generation: AtomicU64::new(1),
+            activation_epoch: Arc::new(AtomicU64::new(0)),
             ipc,
             sink,
             topology_lock: Mutex::new(()),
@@ -361,6 +379,7 @@ impl DockProxyCoordinator {
 
         // 1. 为新出现的应用逐个预留槽位，并在 `inner` 锁外完成 PNG 合成、wrapper 写盘与 `posix_spawn`，
         //    重加锁前/后双重校验 `client_locked` 与 `!contains_key`。
+        let mut apps_to_activate: Vec<String> = Vec::new();
         for app_key in &new_apps {
             let (slot, display_name, remote_icon) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,6 +514,8 @@ impl DockProxyCoordinator {
                     }
                     return Err(DockProxyError::ClientLocked);
                 }
+            } else if !apps_to_activate.iter().any(|k| k == app_key) {
+                apps_to_activate.push(app_key.clone());
             }
         }
 
@@ -509,11 +530,12 @@ impl DockProxyCoordinator {
                 let desired_items = grouped.get(&app_key).cloned().unwrap_or_default();
                 let desired_ids: HashSet<u32> = desired_items.iter().map(|w| w.window_id).collect();
 
-                let removed_wids: Vec<u32> = inner
+                let prev_wids: HashSet<u32> = inner
                     .proxies
                     .get(&app_key)
-                    .map(|entry| entry.window_ids.difference(&desired_ids).copied().collect())
+                    .map(|entry| entry.window_ids.clone())
                     .unwrap_or_default();
+                let removed_wids: Vec<u32> = prev_wids.difference(&desired_ids).copied().collect();
 
                 for wid in removed_wids {
                     inner.window_to_app.remove(&wid);
@@ -524,7 +546,14 @@ impl DockProxyCoordinator {
                     );
                 }
 
+                let mut added_normal_window = false;
                 for (idx, item) in desired_items.iter().enumerate() {
+                    if !prev_wids.contains(&item.window_id)
+                        && WindowLevelKind::from_spec(item.kind, item.is_overlay_preview)
+                            == WindowLevelKind::Normal
+                    {
+                        added_normal_window = true;
+                    }
                     let scale = item.scale_factor_f32();
                     let phys_w = ((item.rel_w as f32) * scale).round().clamp(1.0, 65535.0) as u16;
                     let phys_h = ((item.rel_h as f32) * scale).round().clamp(1.0, 65535.0) as u16;
@@ -559,6 +588,9 @@ impl DockProxyCoordinator {
                 if let Some(entry) = inner.proxies.get_mut(&app_key) {
                     entry.window_ids = desired_ids;
                 }
+                if added_normal_window && !apps_to_activate.iter().any(|k| k == &app_key) {
+                    apps_to_activate.push(app_key);
+                }
             }
 
             if list_changed {
@@ -569,6 +601,10 @@ impl DockProxyCoordinator {
 
         if list_changed {
             self.sink.on_proxy_list_changed(active_ids_snapshot);
+        }
+        // 在锁外触发新拉起代理或新增正常窗口的协同激活置前（macOS 14+ yieldActivation + 4 档重试）。
+        for app_key in apps_to_activate {
+            let _ = self.activate_and_focus(&app_key, None);
         }
         Ok(())
     }
@@ -698,6 +734,8 @@ impl DockProxyCoordinator {
             self.ipc.child_pid(app_key).or(entry.child_pid)
         };
 
+        let my_epoch = self.activation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+
         self.ipc
             .send_control(app_key, &ParentToProxyControl::FocusWindows { window_id });
 
@@ -709,6 +747,7 @@ impl DockProxyCoordinator {
 
         let ipc_clone = Arc::clone(&self.ipc);
         let inner_clone = Arc::clone(&self.inner);
+        let epoch_clone = Arc::clone(&self.activation_epoch);
         let key_owned = app_key.to_string();
         let _ = thread::Builder::new()
             .name("rc-dock-activate".to_string())
@@ -718,6 +757,9 @@ impl DockProxyCoordinator {
                     let delta = delay_ms.saturating_sub(elapsed);
                     elapsed = delay_ms;
                     thread::sleep(Duration::from_millis(delta));
+                    if epoch_clone.load(Ordering::Acquire) != my_epoch {
+                        break;
+                    }
                     let still_tracked = {
                         let inner = inner_clone.lock().unwrap_or_else(|e| e.into_inner());
                         inner.proxies.contains_key(&key_owned)
@@ -728,6 +770,9 @@ impl DockProxyCoordinator {
                     // 严格校验存活同 PID 才激活与发送，杜绝向已拆除应用泄漏 `pending_by_app`。
                     if ipc_clone.child_pid(&key_owned) != Some(pid) {
                         continue;
+                    }
+                    if epoch_clone.load(Ordering::Acquire) != my_epoch {
+                        break;
                     }
                     activate_proxy_pid_once(pid_i32);
                     let _ = ipc_clone.send_control_if_connected_pid(
@@ -747,6 +792,7 @@ impl DockProxyCoordinator {
 
     /// 立即终止全部活跃代理进程、关闭通道并清扫所有槽位临时 `.app` 目录。
     pub fn shutdown_all(&self) {
+        self.activation_epoch.fetch_add(1, Ordering::AcqRel);
         let entries: Vec<ActiveProxyEntry> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.window_to_app.clear();

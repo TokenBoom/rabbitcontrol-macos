@@ -26,6 +26,8 @@ mod manager_wrapper;
 #[cfg(target_os = "macos")]
 mod drag_drop_appkit;
 #[cfg(target_os = "macos")]
+mod hover_bar_appkit;
+#[cfg(target_os = "macos")]
 mod ime_view_appkit;
 #[cfg(target_os = "macos")]
 mod ime_view_helpers;

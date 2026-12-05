@@ -4,6 +4,7 @@
 
   var ns = (globalThis.__rcApp = globalThis.__rcApp || {});
   var BASE64_SAFE_RE = /^[A-Za-z0-9+/=]+$/;
+  var OPENING_TIMEOUT_MS = 8000;
 
   function defaultCapabilities() {
     return {
@@ -21,9 +22,13 @@
     capabilitiesReceived: false, capabilities: defaultCapabilities(),
     apps: [], icons: {}, activeApps: [], desiredApps: [],
     audioEnabled: true, muteHost: true, audioMode: "shared_apps_only",
-    displayScheme: "physical_screen", badges: {}, watchOnly: false, lastError: ""
+    displayScheme: "physical_screen", badges: {}, watchOnly: false,
+    lastError: "", bannerError: ""
   };
-  var modalDismissWired = false;
+  var openingApps = {};
+  var openingTimers = {};
+  var renderedGridQuery = null;
+  var containerWired = false;
   var activePickerCtx = null;
   var awaitingAppsTimer = null;
 
@@ -34,11 +39,62 @@
     }
   }
 
+  function clearAppOpening(appId) {
+    if (!appId) return;
+    if (openingTimers[appId] !== undefined) {
+      window.clearTimeout(openingTimers[appId]);
+      delete openingTimers[appId];
+    }
+    delete openingApps[appId];
+  }
+
+  function clearAllOpeningApps() {
+    Object.keys(openingTimers).forEach(function (id) {
+      window.clearTimeout(openingTimers[id]);
+    });
+    openingTimers = {};
+    openingApps = {};
+  }
+
+  function isAppOpening(appId) {
+    return Boolean(appId && openingApps[appId] && pickerState.activeApps.indexOf(appId) === -1);
+  }
+
+  function markAppOpening(ctx, appId) {
+    if (!appId) return;
+    clearAppOpening(appId);
+    openingApps[appId] = Date.now();
+    openingTimers[appId] = window.setTimeout(function () {
+      clearAppOpening(appId);
+      if (pickerState.open && activePickerCtx) {
+        renderPicker(activePickerCtx);
+      }
+    }, OPENING_TIMEOUT_MS);
+    if (pickerState.open) renderPicker(ctx);
+  }
+
+  function showBannerError(ctx, msg) {
+    var text = String(msg || "").trim();
+    if (!text) return;
+    pickerState.bannerError = text;
+    ns.toast(ctx, text);
+    if (pickerState.open) renderBannerErrorSlot();
+  }
+
+  function clearBannerError() {
+    if (!pickerState.bannerError) return;
+    pickerState.bannerError = "";
+    renderBannerErrorSlot();
+  }
+
   function closePicker(ctx) {
     clearAwaitingAppsTimer();
+    clearAllOpeningApps();
     pickerState.open = false;
     pickerState.connecting = false;
     pickerState.loading = false;
+    pickerState.bannerError = "";
+    renderedGridQuery = null;
     renderPicker(ctx);
   }
 
@@ -48,16 +104,58 @@
     return Boolean(gate && !gate.hidden);
   }
 
-  function ensureModalDismissListeners(ctx) {
+  function findAppById(appId) {
+    if (!appId) return null;
+    for (var i = 0; i < pickerState.apps.length; i += 1) {
+      if (pickerState.apps[i] && pickerState.apps[i].app_id === appId) {
+        return pickerState.apps[i];
+      }
+    }
+    return null;
+  }
+
+  function ensureContainerListeners(ctx) {
     activePickerCtx = ctx;
-    if (modalDismissWired) return;
-    modalDismissWired = true;
+    if (containerWired) return;
+    containerWired = true;
     var container = getContainer();
     if (container) {
       container.addEventListener("click", function (e) {
-        if (e.target === container && pickerState.open && activePickerCtx) {
+        if (!pickerState.open || !activePickerCtx) return;
+        if (e.target === container) {
           closePicker(activePickerCtx);
+          return;
         }
+        var target = e.target;
+        if (!target || typeof target.closest !== "function") return;
+        if (target.closest(".app-picker__error-close")) {
+          clearBannerError();
+          return;
+        }
+        var closeBtn = target.closest(".app-picker__tile-close");
+        if (closeBtn) {
+          e.stopPropagation();
+          var closeApp = findAppById(closeBtn.getAttribute("data-app-id"));
+          if (closeApp) handleCloseAppClick(activePickerCtx, closeApp);
+          return;
+        }
+        var tile = target.closest(".app-picker__tile");
+        if (tile) {
+          var openApp = findAppById(tile.getAttribute("data-app-id"));
+          if (openApp) handleOpenAppClick(activePickerCtx, openApp);
+        }
+      });
+      container.addEventListener("keydown", function (e) {
+        if (!pickerState.open || !activePickerCtx) return;
+        if (e.key !== "Enter" && e.key !== " ") return;
+        var target = e.target;
+        if (!target || typeof target.closest !== "function") return;
+        if (target.closest(".app-picker__tile-close")) return;
+        var tile = target.closest(".app-picker__tile");
+        if (!tile) return;
+        e.preventDefault();
+        var app = findAppById(tile.getAttribute("data-app-id"));
+        if (app) handleOpenAppClick(activePickerCtx, app);
       });
     }
     document.addEventListener("keydown", function (e) {
@@ -132,7 +230,12 @@
       });
       pickerState.icons = nextIcons;
     }
-    if (Array.isArray(snap.activeApps)) pickerState.activeApps = snap.activeApps;
+    if (Array.isArray(snap.activeApps)) {
+      pickerState.activeApps = snap.activeApps;
+      pickerState.activeApps.forEach(function (id) {
+        clearAppOpening(id);
+      });
+    }
     if (Array.isArray(snap.desiredApps)) pickerState.desiredApps = snap.desiredApps;
     if (typeof snap.audioEnabled === "boolean") pickerState.audioEnabled = snap.audioEnabled;
     if (typeof snap.muteHost === "boolean") pickerState.muteHost = snap.muteHost;
@@ -172,6 +275,7 @@
 
   function resetAppWindowPicker(ctx) {
     clearAwaitingAppsTimer();
+    clearAllOpeningApps();
     pickerState.open = false;
     pickerState.loading = false;
     pickerState.connecting = false;
@@ -179,6 +283,8 @@
     pickerState.targetDeviceId = null;
     clearSessionSnapshotFields();
     pickerState.lastError = "";
+    pickerState.bannerError = "";
+    renderedGridQuery = null;
     renderPicker(ctx);
   }
 
@@ -212,6 +318,7 @@
     clearAwaitingAppsTimer();
     pickerState.loading = true;
     pickerState.lastError = "";
+    pickerState.bannerError = "";
     renderPicker(ctx);
     ctx.Bridge.windowModeGetState()
       .then(function (snap) {
@@ -234,7 +341,6 @@
           renderPicker(ctx);
           return;
         }
-        // 已下发 WindowListAppsReq 但远端异步回包尚未到达，短暂保持加载态避免闪现空列表。
         clearAwaitingAppsTimer();
         awaitingAppsTimer = window.setTimeout(function () {
           awaitingAppsTimer = null;
@@ -257,7 +363,7 @@
     ctx.Bridge.windowModeSetAudio(enabled, muteHost, enabled ? "shared_apps_only" : "muted")
       .then(function (snap) { applySnapshot(snap); renderPicker(ctx); })
       .catch(function (err) {
-        ns.toast(ctx, errPrefix + err);
+        showBannerError(ctx, errPrefix + err);
         renderPicker(ctx);
       });
   }
@@ -271,7 +377,24 @@
     ctx.Bridge.windowModeSetDisplayScheme(scheme, false)
       .then(function (snap) { applySnapshot(snap); renderPicker(ctx); })
       .catch(function (err) {
-        ns.toast(ctx, errPrefix + err);
+        showBannerError(ctx, errPrefix + err);
+        renderPicker(ctx);
+      });
+  }
+
+  function startOpenApp(ctx, app) {
+    if (typeof ctx.Bridge.windowModeOpenApp !== "function") return;
+    clearBannerError();
+    markAppOpening(ctx, app.app_id);
+    ctx.Bridge.windowModeOpenApp(app.app_id, pickerState.displayScheme)
+      .then(function (snap) {
+        applySnapshot(snap);
+        ns.toast(ctx, "正在打开「" + (app.name || app.app_id) + "」独立窗口");
+        renderPicker(ctx);
+      })
+      .catch(function (err) {
+        clearAppOpening(app.app_id);
+        showBannerError(ctx, "打开应用窗口失败：" + err);
         renderPicker(ctx);
       });
   }
@@ -286,40 +409,38 @@
       ns.toast(ctx, "浏览器预览模式：将打开「" + (app.name || app.app_id) + "」独立窗口");
       return;
     }
+    if (isAppOpening(app.app_id)) {
+      ns.toast(ctx, "正在打开「" + (app.name || app.app_id) + "」，请稍候…");
+      return;
+    }
     if (isAppOpen(app.app_id) && typeof ctx.Bridge.windowModeFocusApp === "function") {
       ctx.Bridge.windowModeFocusApp(app.app_id, null)
         .then(function (focused) {
-          if (!focused && typeof ctx.Bridge.windowModeOpenApp === "function") {
-            return ctx.Bridge.windowModeOpenApp(app.app_id, pickerState.displayScheme);
+          if (focused) {
+            ns.toast(ctx, "已前置「" + (app.name || app.app_id) + "」独立窗口");
+            return;
           }
+          startOpenApp(ctx, app);
         })
         .catch(function (err) {
-          ns.toast(ctx, "聚焦应用窗口失败：" + err);
+          showBannerError(ctx, "聚焦应用窗口失败：" + err);
         });
       return;
     }
-    if (typeof ctx.Bridge.windowModeOpenApp !== "function") return;
-    ctx.Bridge.windowModeOpenApp(app.app_id, pickerState.displayScheme)
-      .then(function (snap) {
-        applySnapshot(snap);
-        ns.toast(ctx, "正在打开「" + (app.name || app.app_id) + "」独立窗口");
-        renderPicker(ctx);
-      })
-      .catch(function (err) {
-        ns.toast(ctx, "打开应用窗口失败：" + err);
-      });
+    startOpenApp(ctx, app);
   }
 
   function handleCloseAppClick(ctx, app) {
     if (!app || !app.app_id || !ctx.IS_TAURI) return;
     if (typeof ctx.Bridge.windowModeCloseApp !== "function") return;
+    clearAppOpening(app.app_id);
     ctx.Bridge.windowModeCloseApp(app.app_id, false)
       .then(function (snap) {
         applySnapshot(snap);
         renderPicker(ctx);
       })
       .catch(function (err) {
-        ns.toast(ctx, "关闭应用窗口失败：" + err);
+        showBannerError(ctx, "关闭应用窗口失败：" + err);
       });
   }
 
@@ -362,13 +483,14 @@
       actions.appendChild(
         makeBtn("rc-btn rc-btn--secondary", "关闭全部窗口", function () {
           if (!ctx.IS_TAURI || typeof ctx.Bridge.windowModeCloseAll !== "function") return;
+          clearAllOpeningApps();
           ctx.Bridge.windowModeCloseAll()
             .then(function (snap) {
               applySnapshot(snap);
               renderPicker(ctx);
             })
             .catch(function (err) {
-              ns.toast(ctx, "关闭应用窗口失败：" + err);
+              showBannerError(ctx, "关闭应用窗口失败：" + err);
             });
         })
       );
@@ -432,7 +554,7 @@
             renderPicker(ctx);
           })
           .catch(function (err) {
-            ns.toast(ctx, "移回主屏失败：" + err);
+            showBannerError(ctx, "移回主屏失败：" + err);
           });
       })
     );
@@ -461,22 +583,39 @@
     return bar;
   }
 
-  function buildAppTile(ctx, app) {
-    var open = isAppOpen(app.app_id);
-    var tile = ns.el("div", "app-picker__tile" + (open ? " is-open" : ""));
-    tile.setAttribute("role", "button");
-    tile.setAttribute("tabindex", "0");
-    tile.title = (app.name || app.app_id) + " (" + app.app_id + ")";
+  function renderBannerErrorSlot() {
+    var container = getContainer();
+    if (!container) return;
+    var slot = container.querySelector(".app-picker__error-slot");
+    if (!slot) return;
+    clearNode(slot);
+    if (!pickerState.bannerError) {
+      slot.hidden = true;
+      return;
+    }
+    slot.hidden = false;
+    var banner = ns.el("div", "app-picker__error-banner");
+    banner.setAttribute("role", "alert");
+    banner.appendChild(ns.el("span", "app-picker__error-text", pickerState.bannerError));
+    var closeBtn = ns.el("button", "app-picker__error-close", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "关闭错误提示");
+    banner.appendChild(closeBtn);
+    slot.appendChild(banner);
+  }
 
-    var iconBox = ns.el("div", "app-picker__icon-box");
+  function fillIconBox(iconBox, app) {
+    clearNode(iconBox);
     var iconB64 = pickerState.icons[app.app_id];
     if (isSafePngBase64(iconB64)) {
       var img = document.createElement("img");
       img.className = "app-picker__icon-img";
       img.alt = app.name || app.app_id;
       img.src = "data:image/png;base64," + iconB64;
+      iconBox.setAttribute("data-icon-len", String(iconB64.length));
       iconBox.appendChild(img);
     } else {
+      iconBox.removeAttribute("data-icon-len");
       var ch = String(app.name || app.app_id || "?").trim().charAt(0).toUpperCase() || "?";
       iconBox.appendChild(ns.el("span", "app-picker__icon-fallback", ch));
     }
@@ -488,11 +627,14 @@
     if (badgeText && String(badgeText).trim()) {
       iconBox.appendChild(ns.el("span", "app-picker__badge", String(badgeText).trim()));
     }
-    tile.appendChild(iconBox);
-    tile.appendChild(ns.el("div", "app-picker__name", app.name || app.app_id));
+  }
 
-    var meta = ns.el("div", "app-picker__meta");
-    if (open) {
+  function fillTileMeta(meta, app, open, opening) {
+    clearNode(meta);
+    if (opening) {
+      meta.appendChild(ns.el("span", "app-picker__dot app-picker__dot--opening"));
+      meta.appendChild(document.createTextNode("正在打开…"));
+    } else if (open) {
       meta.appendChild(ns.el("span", "app-picker__dot"));
       meta.appendChild(document.createTextNode("已打开"));
     } else if (app.is_running) {
@@ -502,27 +644,156 @@
     } else {
       meta.appendChild(document.createTextNode("点击启动"));
     }
+  }
+
+  function buildTileCloseBtn(app) {
+    var closeBtn = ns.el("button", "app-picker__tile-close", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("data-app-id", app.app_id);
+    closeBtn.setAttribute("aria-label", "关闭 " + (app.name || app.app_id));
+    return closeBtn;
+  }
+
+  function buildAppTile(app) {
+    var open = isAppOpen(app.app_id);
+    var opening = isAppOpening(app.app_id);
+    var cls = "app-picker__tile" + (open ? " is-open" : "") + (opening ? " is-opening" : "");
+    var tile = ns.el("div", cls);
+    tile.setAttribute("role", "button");
+    tile.setAttribute("tabindex", "0");
+    tile.setAttribute("data-app-id", app.app_id);
+    tile.title = (app.name || app.app_id) + " (" + app.app_id + ")";
+
+    var iconBox = ns.el("div", "app-picker__icon-box");
+    fillIconBox(iconBox, app);
+    tile.appendChild(iconBox);
+    tile.appendChild(ns.el("div", "app-picker__name", app.name || app.app_id));
+
+    var meta = ns.el("div", "app-picker__meta");
+    fillTileMeta(meta, app, open, opening);
     tile.appendChild(meta);
 
     if (open) {
-      var closeBtn = makeBtn("app-picker__tile-close", "×", function (e) {
-        e.stopPropagation();
-        handleCloseAppClick(ctx, app);
-      });
-      closeBtn.setAttribute("aria-label", "关闭 " + (app.name || app.app_id));
-      tile.appendChild(closeBtn);
+      tile.appendChild(buildTileCloseBtn(app));
+    }
+    return tile;
+  }
+
+  function patchTileInPlace(tile, app) {
+    var open = isAppOpen(app.app_id);
+    var opening = isAppOpening(app.app_id);
+    tile.classList.toggle("is-open", open);
+    tile.classList.toggle("is-opening", opening);
+    tile.title = (app.name || app.app_id) + " (" + app.app_id + ")";
+
+    var iconBox = tile.querySelector(".app-picker__icon-box");
+    if (iconBox) {
+      var iconB64 = pickerState.icons[app.app_id];
+      var expectedLen = isSafePngBase64(iconB64) ? String(iconB64.length) : null;
+      var curLen = iconBox.getAttribute("data-icon-len");
+      var badgeText =
+        pickerState.badges[app.app_id] !== undefined
+          ? pickerState.badges[app.app_id]
+          : app.badge_label;
+      var nextBadge = badgeText && String(badgeText).trim() ? String(badgeText).trim() : "";
+      var curBadgeEl = iconBox.querySelector(".app-picker__badge");
+      var curBadge = curBadgeEl ? curBadgeEl.textContent : "";
+      if (expectedLen !== curLen || nextBadge !== curBadge) {
+        fillIconBox(iconBox, app);
+      }
     }
 
-    tile.addEventListener("click", function () {
-      handleOpenAppClick(ctx, app);
+    var nameEl = tile.querySelector(".app-picker__name");
+    var nextName = app.name || app.app_id;
+    if (nameEl && nameEl.textContent !== nextName) {
+      nameEl.textContent = nextName;
+    }
+
+    var metaEl = tile.querySelector(".app-picker__meta");
+    if (metaEl) {
+      fillTileMeta(metaEl, app, open, opening);
+    }
+
+    var existingClose = tile.querySelector(".app-picker__tile-close");
+    if (open && !existingClose) {
+      tile.appendChild(buildTileCloseBtn(app));
+    } else if (!open && existingClose) {
+      tile.removeChild(existingClose);
+    }
+  }
+
+  function patchAppIconsInPlace(iconAppIds) {
+    if (!pickerState.open || !Array.isArray(iconAppIds) || iconAppIds.length === 0) return;
+    var container = getContainer();
+    if (!container) return;
+    var grid = container.querySelector(".app-picker__grid");
+    if (!grid) return;
+    var wantSet = {};
+    iconAppIds.forEach(function (id) {
+      if (id) wantSet[id] = true;
     });
-    tile.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        handleOpenAppClick(ctx, app);
+    var tiles = grid.querySelectorAll(".app-picker__tile");
+    for (var i = 0; i < tiles.length; i += 1) {
+      var id = tiles[i].getAttribute("data-app-id");
+      if (!id || !wantSet[id]) continue;
+      var app = findAppById(id);
+      var iconBox = tiles[i].querySelector(".app-picker__icon-box");
+      if (app && iconBox) {
+        fillIconBox(iconBox, app);
       }
+    }
+  }
+
+  function getFilteredApps() {
+    var q = pickerState.query.trim().toLowerCase();
+    return pickerState.apps.filter(function (app) {
+      if (!q) return true;
+      var name = String(app.name || "").toLowerCase();
+      var id = String(app.app_id || "").toLowerCase();
+      return name.indexOf(q) !== -1 || id.indexOf(q) !== -1;
     });
-    return tile;
+  }
+
+  function shouldShowGrid(ctx) {
+    var device = currentDeviceForPicker(ctx);
+    if (pickerState.connecting && !hasReadyConnection(ctx, device)) return false;
+    if (pickerState.lastError) return false;
+    if (
+      ctx.IS_TAURI &&
+      hasReadyConnection(ctx, device) &&
+      pickerState.capabilitiesReceived &&
+      !pickerState.capabilities.supports_window_mode &&
+      pickerState.apps.length === 0
+    ) {
+      return false;
+    }
+    if (
+      (ctx.IS_TAURI &&
+        hasReadyConnection(ctx, device) &&
+        !pickerState.capabilitiesReceived &&
+        pickerState.apps.length === 0) ||
+      (pickerState.loading && pickerState.apps.length === 0)
+    ) {
+      return false;
+    }
+    return getFilteredApps().length > 0;
+  }
+
+  function tryPatchBodyInPlace(ctx, bodyEl) {
+    if (!shouldShowGrid(ctx)) return false;
+    if (renderedGridQuery !== pickerState.query) return false;
+    var grid = bodyEl.querySelector(".app-picker__grid");
+    if (!grid) return false;
+    var filtered = getFilteredApps();
+    var tiles = grid.querySelectorAll(".app-picker__tile");
+    if (tiles.length !== filtered.length) return false;
+    for (var i = 0; i < filtered.length; i += 1) {
+      if (tiles[i].getAttribute("data-app-id") !== filtered[i].app_id) return false;
+    }
+    for (var j = 0; j < filtered.length; j += 1) {
+      patchTileInPlace(tiles[j], filtered[j]);
+    }
+    return true;
   }
 
   function renderAppGridOnly(ctx) {
@@ -533,6 +804,7 @@
       renderPicker(ctx);
       return;
     }
+    if (tryPatchBodyInPlace(ctx, existingBody)) return;
     clearNode(existingBody);
     fillPickerBody(ctx, existingBody);
   }
@@ -540,12 +812,14 @@
   function fillPickerBody(ctx, bodyEl) {
     var device = currentDeviceForPicker(ctx);
     if (pickerState.connecting && !hasReadyConnection(ctx, device)) {
+      renderedGridQuery = null;
       bodyEl.appendChild(
         ns.el("div", "app-picker__status", "正在连接并获取远端应用列表…")
       );
       return;
     }
     if (pickerState.lastError) {
+      renderedGridQuery = null;
       bodyEl.appendChild(ns.el("div", "app-picker__status", pickerState.lastError));
       return;
     }
@@ -556,6 +830,7 @@
       !pickerState.capabilities.supports_window_mode &&
       pickerState.apps.length === 0
     ) {
+      renderedGridQuery = null;
       bodyEl.appendChild(
         ns.el(
           "div",
@@ -572,23 +847,20 @@
         pickerState.apps.length === 0) ||
       (pickerState.loading && pickerState.apps.length === 0)
     ) {
+      renderedGridQuery = null;
       bodyEl.appendChild(ns.el("div", "app-picker__status", "正在获取远端应用列表…"));
       return;
     }
 
-    var q = pickerState.query.trim().toLowerCase();
-    var filtered = pickerState.apps.filter(function (app) {
-      if (!q) return true;
-      var name = String(app.name || "").toLowerCase();
-      var id = String(app.app_id || "").toLowerCase();
-      return name.indexOf(q) !== -1 || id.indexOf(q) !== -1;
-    });
+    var q = pickerState.query.trim();
+    var filtered = getFilteredApps();
     if (filtered.length === 0) {
+      renderedGridQuery = null;
       bodyEl.appendChild(
         ns.el(
           "div",
           "app-picker__status",
-          q ? "未找到匹配「" + pickerState.query.trim() + "」的应用" : "暂无可拉取的应用，点击「刷新列表」重试"
+          q ? "未找到匹配「" + q + "」的应用" : "暂无可拉取的应用，点击「刷新列表」重试"
         )
       );
       return;
@@ -596,17 +868,19 @@
 
     var grid = ns.el("div", "app-picker__grid");
     for (var i = 0; i < filtered.length; i += 1) {
-      grid.appendChild(buildAppTile(ctx, filtered[i]));
+      grid.appendChild(buildAppTile(filtered[i]));
     }
+    renderedGridQuery = pickerState.query;
     bodyEl.appendChild(grid);
   }
 
   function renderPicker(ctx) {
     var container = getContainer();
     if (!container) return;
-    ensureModalDismissListeners(ctx);
+    ensureContainerListeners(ctx);
     if (!pickerState.open) {
       container.hidden = true;
+      renderedGridQuery = null;
       clearNode(container);
       return;
     }
@@ -616,21 +890,26 @@
     var dialog = container.querySelector(".app-picker__dialog");
     var headSlot = dialog && dialog.querySelector(".app-picker__head-slot");
     var togglesEl = dialog && dialog.querySelector(".app-picker__toggles");
+    var errorSlot = dialog && dialog.querySelector(".app-picker__error-slot");
     var bodyEl = dialog && dialog.querySelector(".app-picker__body");
     var searchInput = dialog && dialog.querySelector(".app-picker__search");
 
-    // 首次展开构建持久模态壳；后续增量局部刷新 header/toggles/body，绝不销毁搜索框焦点与 IME 拼写状态。
-    if (!dialog || !headSlot || !togglesEl || !bodyEl || !searchInput) {
+    // 首次展开构建持久模态壳；后续增量原地更新 header/toggles/error/tiles，绝不销毁正在点击的磁贴或搜索框焦点。
+    if (!dialog || !headSlot || !togglesEl || !errorSlot || !bodyEl || !searchInput) {
       clearNode(container);
       dialog = ns.el("div", "app-picker__dialog");
       headSlot = ns.el("div", "app-picker__head-slot");
       headSlot.appendChild(buildHeader(ctx, device));
       dialog.appendChild(headSlot);
       dialog.appendChild(buildControlsBar(ctx));
+      errorSlot = ns.el("div", "app-picker__error-slot");
+      errorSlot.hidden = true;
+      dialog.appendChild(errorSlot);
       bodyEl = ns.el("div", "app-picker__body");
       fillPickerBody(ctx, bodyEl);
       dialog.appendChild(bodyEl);
       container.appendChild(dialog);
+      renderBannerErrorSlot();
       return;
     }
 
@@ -641,8 +920,11 @@
     }
     clearNode(togglesEl);
     fillToggles(ctx, togglesEl);
-    clearNode(bodyEl);
-    fillPickerBody(ctx, bodyEl);
+    renderBannerErrorSlot();
+    if (!tryPatchBodyInPlace(ctx, bodyEl)) {
+      clearNode(bodyEl);
+      fillPickerBody(ctx, bodyEl);
+    }
   }
 
   function openAppWindowPicker(ctx, targetDevice) {
@@ -675,6 +957,7 @@
     }
     pickerState.open = true;
     pickerState.targetDeviceId = device.id || device.deviceId || null;
+    pickerState.bannerError = "";
 
     if (hasReadyConnection(ctx, device)) {
       pickerState.connecting = false;
@@ -682,6 +965,7 @@
       return;
     }
     clearAwaitingAppsTimer();
+    clearAllOpeningApps();
     clearSessionSnapshotFields();
     pickerState.connecting = true;
     pickerState.loading = true;
@@ -699,6 +983,7 @@
   function onAppWindowSessionFailed(ctx, err) {
     if (!pickerState.open) return;
     clearAwaitingAppsTimer();
+    clearAllOpeningApps();
     pickerState.connecting = false;
     pickerState.loading = false;
     pickerState.lastError = "连接目标设备失败：" + String(err || "请稍后重试");
@@ -714,7 +999,6 @@
     var s = raw && typeof raw === "object" ? raw : {};
     if (!s.active) {
       if (pickerState.open && (pickerState.connecting || ctx.runtime.sessionLaunching)) {
-        // 切换目标设备或重建会话期间旧会话断开产生的瞬态 !s.active，保留弹窗等待新会话就绪。
         clearSessionSnapshotFields();
         renderPicker(ctx);
         return;
@@ -733,7 +1017,7 @@
   }
 
   function wireAppWindowPicker(ctx) {
-    ensureModalDismissListeners(ctx);
+    ensureContainerListeners(ctx);
     var Bridge = ctx.Bridge;
     if (!ctx.IS_TAURI || !Bridge) return;
     if (typeof Bridge.onWindowModeState === "function") {
@@ -745,22 +1029,37 @@
     if (typeof Bridge.onWindowModeAppIcons === "function") {
       Bridge.onWindowModeAppIcons(function (icons) {
         if (!Array.isArray(icons)) return;
+        var updatedIds = [];
         icons.forEach(function (icon) {
           if (icon && icon.app_id && isSafePngBase64(icon.png_base64)) {
             pickerState.icons[icon.app_id] = icon.png_base64;
+            updatedIds.push(icon.app_id);
           }
         });
-        if (pickerState.open) renderAppGridOnly(ctx);
+        // 仅原地替换对应磁贴的图标容器，绝不重建网格吞掉用户点击。
+        if (pickerState.open && updatedIds.length > 0) {
+          patchAppIconsInPlace(updatedIds);
+        }
       });
     }
     if (typeof Bridge.onWindowModeOpenResult === "function") {
       Bridge.onWindowModeOpenResult(function (res) {
-        if (res && !res.ok && res.error) ns.toast(ctx, "打开应用失败：" + res.error);
+        if (!res || typeof res !== "object") return;
+        var appId = res.appId || res.app_id || "";
+        if (appId) clearAppOpening(appId);
+        if (!res.ok) {
+          var app = findAppById(appId);
+          var label = (app && app.name) || appId || "应用";
+          showBannerError(ctx, "打开「" + label + "」失败：" + (res.error || "远端返回失败"));
+        }
+        if (pickerState.open) renderPicker(ctx);
       });
     }
     if (typeof Bridge.onWindowModeError === "function") {
       Bridge.onWindowModeError(function (err) {
-        if (err && err.message) ns.toast(ctx, String(err.message));
+        if (err && err.message) {
+          showBannerError(ctx, String(err.message));
+        }
       });
     }
   }

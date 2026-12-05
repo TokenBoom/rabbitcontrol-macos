@@ -132,6 +132,21 @@ pub fn main_display_backing_resolution() -> Option<rc_types::Resolution> {
     ffi::main_display_backing_resolution()
 }
 
+/// 同步查询指定显示器的合成帧缓冲像素分辨率（backing pixels，已按偶数对齐，零 AppKit、零 TCC 弹窗）。
+///
+/// 非 macOS 平台返回 `None`。
+pub fn display_backing_resolution(display_id: u32) -> Option<rc_types::Resolution> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::display_backing_resolution(display_id)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display_id;
+        None
+    }
+}
+
 /// 同步查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（已按偶数对齐并匹配当前旋转朝向，零 AppKit、零 TCC 弹窗）。
 ///
 /// 基于 CoreGraphics `CGDisplayCopyAllDisplayModes` 与 `kDisplayModeNativeFlag` 做尽力而为（best-effort）判定：

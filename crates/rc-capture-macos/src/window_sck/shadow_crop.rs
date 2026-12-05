@@ -614,3 +614,18 @@ impl IdleRefineState {
         }
     }
 }
+
+/// 计算非弹窗停动 `180ms` 锐化帧的相对时间戳（微秒）。
+///
+/// 优先对齐当前会话单调时钟相对值 `now_rel_us`（避免仅 `+16ms` 导致相对当前时钟落后 `~164ms`
+/// 而被 `rc-sched` 判为 `DropReason::Stale`），同时保证不低于 `last_emitted_ts_us.saturating_add(1)`
+/// 以维持严格单调递增。
+#[must_use]
+pub const fn compute_idle_refine_timestamp_us(last_emitted_ts_us: u32, now_rel_us: u32) -> u32 {
+    let min_next = last_emitted_ts_us.saturating_add(1);
+    if now_rel_us > min_next {
+        now_rel_us
+    } else {
+        min_next
+    }
+}
