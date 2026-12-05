@@ -34,64 +34,123 @@
     accountMasked: ""
   });
 
-  /* ── Lucide 图标（lucide-static v1.77.0，ISC；内联路径，离线可用）── */
-  var ICONS = {
-    "folder-symlink":
-      '<path d="M2 9.35V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h7"/><path d="m8 16 3-3-3-3"/>',
-    "square-play":
-      '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 9.003a1 1 0 0 1 1.517-.859l4.997 2.997a1 1 0 0 1 0 1.718l-4.997 2.997A1 1 0 0 1 9 14.996z"/>',
-    "square-terminal":
-      '<path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/>',
-    unplug:
-      '<path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/>',
-    "rotate-ccw":
-      '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
-    "rotate-cw":
-      '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
-    power:
-      '<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>',
-    "chevron-right": '<path d="m9 18 6-6-6-6"/>',
-    ellipsis:
-      '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
-    lock:
-      '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
-    settings:
-      '<path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/>',
-    "circle-help":
-      '<circle cx="12" cy="12" r="10"/><path d="M9 9.5a3 2.5 0 016 0c0 2-2 2-3 3.5"/><path d="M12 17h.01"/>',
-    headphones:
-      '<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>',
-    info:
-      '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
-    "circle-user":
-      '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="10" r="3"/><path d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662"/>',
-    user:
-      '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
-    keyboard:
-      '<path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/>',
-    globe:
-      '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
-    "log-out":
-      '<path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>',
-    copy:
-      '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
-    bell:
-      '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
-    menu: '<path d="M4 5h16"/><path d="M4 12h16"/><path d="M4 19h16"/>',
-    "shield-check":
-      '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
-    "key-round":
-      '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
-    eye:
-      '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
-    "eye-off":
-      '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>'
+  /* ── Lucide 图标（lucide-static v1.77.0，ISC；结构化路径，纯 DOM 构造离线可用）── */
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var ICON_SPECS = {
+    "folder-symlink": [["path", { d: "M2 9.35V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h7" }], ["path", { d: "m8 16 3-3-3-3" }]],
+    "square-play": [["rect", { x: "3", y: "3", width: "18", height: "18", rx: "2" }], ["path", { d: "M9 9.003a1 1 0 0 1 1.517-.859l4.997 2.997a1 1 0 0 1 0 1.718l-4.997 2.997A1 1 0 0 1 9 14.996z" }]],
+    "square-terminal": [["path", { d: "m7 11 2-2-2-2" }], ["path", { d: "M11 13h4" }], ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2", ry: "2" }]],
+    unplug: [["path", { d: "m19 5 3-3" }], ["path", { d: "m2 22 3-3" }], ["path", { d: "M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z" }], ["path", { d: "M7.5 13.5 10 11" }], ["path", { d: "M10.5 16.5 13 14" }], ["path", { d: "m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" }]],
+    "rotate-ccw": [["path", { d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" }], ["path", { d: "M3 3v5h5" }]],
+    "rotate-cw": [["path", { d: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" }], ["path", { d: "M21 3v5h-5" }]],
+    power: [["path", { d: "M12 2v10" }], ["path", { d: "M18.4 6.6a9 9 0 1 1-12.77.04" }]],
+    "chevron-right": [["path", { d: "m9 18 6-6-6-6" }]],
+    ellipsis: [["circle", { cx: "12", cy: "12", r: "1" }], ["circle", { cx: "19", cy: "12", r: "1" }], ["circle", { cx: "5", cy: "12", r: "1" }]],
+    lock: [["rect", { width: "18", height: "11", x: "3", y: "11", rx: "2", ry: "2" }], ["path", { d: "M7 11V7a5 5 0 0 1 10 0v4" }]],
+    settings: [["path", { d: "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" }], ["circle", { cx: "12", cy: "12", r: "3" }]],
+    "circle-help": [["circle", { cx: "12", cy: "12", r: "10" }], ["path", { d: "M9 9.5a3 2.5 0 016 0c0 2-2 2-3 3.5" }], ["path", { d: "M12 17h.01" }]],
+    headphones: [["path", { d: "M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" }]],
+    info: [["circle", { cx: "12", cy: "12", r: "10" }], ["path", { d: "M12 16v-4" }], ["path", { d: "M12 8h.01" }]],
+    "circle-user": [["circle", { cx: "12", cy: "12", r: "10" }], ["circle", { cx: "12", cy: "10", r: "3" }], ["path", { d: "M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662" }]],
+    user: [["path", { d: "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" }], ["circle", { cx: "12", cy: "7", r: "4" }]],
+    keyboard: [["path", { d: "M10 8h.01" }], ["path", { d: "M12 12h.01" }], ["path", { d: "M14 8h.01" }], ["path", { d: "M16 12h.01" }], ["path", { d: "M18 8h.01" }], ["path", { d: "M6 8h.01" }], ["path", { d: "M7 16h10" }], ["path", { d: "M8 12h.01" }], ["rect", { width: "20", height: "16", x: "2", y: "4", rx: "2" }]],
+    globe: [["circle", { cx: "12", cy: "12", r: "10" }], ["path", { d: "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" }], ["path", { d: "M2 12h20" }]],
+    "log-out": [["path", { d: "m16 17 5-5-5-5" }], ["path", { d: "M21 12H9" }], ["path", { d: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" }]],
+    copy: [["rect", { width: "14", height: "14", x: "8", y: "8", rx: "2", ry: "2" }], ["path", { d: "M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" }]],
+    bell: [["path", { d: "M10.268 21a2 2 0 0 0 3.464 0" }], ["path", { d: "M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" }]],
+    menu: [["path", { d: "M4 5h16" }], ["path", { d: "M4 12h16" }], ["path", { d: "M4 19h16" }]],
+    "shield-check": [["path", { d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" }], ["path", { d: "m9 12 2 2 4-4" }]],
+    "key-round": [["path", { d: "M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" }], ["circle", { cx: "16.5", cy: "7.5", r: ".5", fill: "currentColor" }]],
+    eye: [["path", { d: "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" }], ["circle", { cx: "12", cy: "12", r: "3" }]],
+    "eye-off": [["path", { d: "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" }], ["path", { d: "M14.084 14.158a3 3 0 0 1-4.242-4.242" }], ["path", { d: "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" }], ["path", { d: "m2 2 20 20" }]]
   };
 
+  function clearChildren(node) {
+    while (node && node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function dom(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        var v = attrs[k];
+        if (v == null || v === false) return;
+        if (k === "className") {
+          node.className = String(v);
+        } else if (k === "textContent") {
+          node.textContent = String(v);
+        } else if (k === "hidden") {
+          node.hidden = Boolean(v);
+        } else if (k === "disabled") {
+          node.disabled = Boolean(v);
+        } else if (k === "type") {
+          node.type = String(v);
+          node.setAttribute("type", String(v));
+        } else if (v === true) {
+          node.setAttribute(k, "");
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      });
+    }
+    if (children != null) {
+      var list = Array.isArray(children) ? children : [children];
+      list.forEach(function (ch) {
+        if (ch == null || ch === false) return;
+        if (typeof ch === "string" || typeof ch === "number") {
+          node.appendChild(document.createTextNode(String(ch)));
+        } else {
+          node.appendChild(ch);
+        }
+      });
+    }
+    return node;
+  }
+
+  function iconEl(name, size) {
+    var spec = ICON_SPECS[name];
+    if (!spec) return null;
+    var s = String(size || 16);
+    var svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "rc-icon");
+    svg.setAttribute("width", s);
+    svg.setAttribute("height", s);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.5");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    spec.forEach(function (item) {
+      var child = document.createElementNS(SVG_NS, item[0]);
+      var attrs = item[1];
+      Object.keys(attrs).forEach(function (k) {
+        child.setAttribute(k, attrs[k]);
+      });
+      svg.appendChild(child);
+    });
+    return svg;
+  }
+
   function icon(name, size) {
-    var body = ICONS[name];
-    if (!body) return "";
+    var spec = ICON_SPECS[name];
+    if (!spec) return "";
     var s = size || 16;
+    var body = spec
+      .map(function (item) {
+        var attrs = item[1];
+        var attrStr = Object.keys(attrs)
+          .map(function (k) {
+            return " " + k + '="' + attrs[k] + '"';
+          })
+          .join("");
+        return "<" + item[0] + attrStr + "/>";
+      })
+      .join("");
     return (
       '<svg class="rc-icon" width="' +
       s +
@@ -316,30 +375,54 @@
       { tool: "portmap", label: "端口映射", icon: "unplug" }
     ];
 
-    var rows = tools
-      .map(function (t) {
-        return (
-          '<button type="button" class="rc-tools__item rc-tools__item--tile" ' +
-          'data-rc-tool="' + t.tool + '">' +
-          '<span class="rc-tools__icon">' + icon(t.icon, 20) + "</span>" +
-          '<span class="rc-tools__label">' + t.label + "</span>" +
-          '<span class="rc-tools__chevron">' + icon("chevron-right", 16) + "</span>" +
-          "</button>"
+    var listEl = dom(
+      "div",
+      { className: "rc-tools__list" },
+      tools.map(function (t) {
+        return dom(
+          "button",
+          {
+            type: "button",
+            className: "rc-tools__item rc-tools__item--tile",
+            "data-rc-tool": t.tool
+          },
+          [
+            dom("span", { className: "rc-tools__icon" }, iconEl(t.icon, 20)),
+            dom("span", { className: "rc-tools__label", textContent: t.label }),
+            dom("span", { className: "rc-tools__chevron" }, iconEl("chevron-right", 16))
+          ]
         );
       })
-      .join("");
+    );
 
-    layer.innerHTML =
-      '<div class="rc-tools" role="dialog" aria-modal="true" aria-labelledby="rc-o1-title">' +
-      '<h2 class="rc-tools__title" id="rc-o1-title">更多工具</h2>' +
-      '<div class="rc-tools__list">' + rows + "</div>" +
-      '<div class="rc-tools__footer">' +
-      '<button type="button" class="rc-btn rc-btn--secondary" data-action="reorder">调整顺序</button>' +
-      '<button type="button" class="rc-btn rc-btn--secondary" data-action="close">关闭</button>' +
-      "</div>" +
-      "</div>";
-
-    var card = layer.querySelector(".rc-tools");
+    var card = dom(
+      "div",
+      {
+        className: "rc-tools",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "rc-o1-title"
+      },
+      [
+        dom("h2", { className: "rc-tools__title", id: "rc-o1-title", textContent: "更多工具" }),
+        listEl,
+        dom("div", { className: "rc-tools__footer" }, [
+          dom("button", {
+            type: "button",
+            className: "rc-btn rc-btn--secondary",
+            "data-action": "reorder",
+            textContent: "调整顺序"
+          }),
+          dom("button", {
+            type: "button",
+            className: "rc-btn rc-btn--secondary",
+            "data-action": "close",
+            textContent: "关闭"
+          })
+        ])
+      ]
+    );
+    layer.appendChild(card);
     card.tabIndex = -1;
 
     card.addEventListener("click", function (e) {
@@ -491,23 +574,48 @@
 
     var layer = document.createElement("div");
     layer.className = "rc-layer";
-    layer.innerHTML =
-      '<div class="rc-about" role="dialog" aria-modal="true" aria-labelledby="rc-about-title">' +
-      '<div class="rc-about__header">' +
-      '<img class="rc-about__icon" src="assets/img/app-icon.png" alt="' + escapeHtml(name) + '">' +
-      '<h2 class="rc-about__title" id="rc-about-title">' + escapeHtml(name) + "</h2>" +
-      '<div class="rc-about__version">' + escapeHtml(versionPillText) + "</div>" +
-      '<p class="rc-about__desc">' + escapeHtml(description) + "</p>" +
-      "</div>" +
-      '<div class="rc-about__meta"></div>' +
-      '<div class="rc-about__footer">' +
-      '<button type="button" class="rc-btn rc-btn--secondary" data-action="copy">复制版本信息</button>' +
-      '<button type="button" class="rc-btn rc-btn--secondary" data-action="check-update">检查更新</button>' +
-      '<button type="button" class="rc-btn rc-btn--primary" data-action="close">关闭</button>' +
-      "</div>" +
-      "</div>";
+    var metaEl = dom("div", { className: "rc-about__meta" });
+    var closeBtn = dom("button", {
+      type: "button",
+      className: "rc-btn rc-btn--primary",
+      "data-action": "close",
+      textContent: "关闭"
+    });
+    var card = dom(
+      "div",
+      {
+        className: "rc-about",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-labelledby": "rc-about-title"
+      },
+      [
+        dom("div", { className: "rc-about__header" }, [
+          dom("img", { className: "rc-about__icon", src: "assets/img/app-icon.png", alt: name }),
+          dom("h2", { className: "rc-about__title", id: "rc-about-title", textContent: name }),
+          dom("div", { className: "rc-about__version", textContent: versionPillText }),
+          dom("p", { className: "rc-about__desc", textContent: description })
+        ]),
+        metaEl,
+        dom("div", { className: "rc-about__footer" }, [
+          dom("button", {
+            type: "button",
+            className: "rc-btn rc-btn--secondary",
+            "data-action": "copy",
+            textContent: "复制版本信息"
+          }),
+          dom("button", {
+            type: "button",
+            className: "rc-btn rc-btn--secondary",
+            "data-action": "check-update",
+            textContent: "检查更新"
+          }),
+          closeBtn
+        ])
+      ]
+    );
+    layer.appendChild(card);
 
-    var metaEl = layer.querySelector(".rc-about__meta");
     metaEl.appendChild(buildAboutMetaRow("前台界面 (GUI)", guiVerText, { title: guiVerText }));
     metaEl.appendChild(
       buildAboutMetaRow("后台守护 (rc-daemon)", daemonMeta.text, {
@@ -527,7 +635,6 @@
     metaEl.appendChild(buildAboutMetaRow("应用标识", bundleId, { title: bundleId }));
     metaEl.appendChild(buildAboutMetaRow("开源协议", license, { title: license }));
 
-    var card = layer.querySelector(".rc-about");
     card.tabIndex = -1;
 
     card.addEventListener("click", function (e) {
@@ -608,40 +715,33 @@
       { icon: "rotate-cw", label: "检查更新", act: function () { ns.openUpdateDialog(); } }
     ];
 
-    el.innerHTML = items
-      .map(function (it) {
-        if (it.sep) return '<div class="rc-menu__sep" role="separator"></div>';
-        return (
-          '<button type="button" class="rc-menu__item" role="menuitem">' +
-          '<span class="rc-menu__icon">' + icon(it.icon, 16) + "</span>" +
-          "<span>" + it.label + "</span>" +
-          "</button>"
-        );
-      })
-      .join("");
-
-    /* 选中即关闭菜单（NSMenu 行为），再由动作本身给 Toast / 跳转 */
-    var btns = el.querySelectorAll(".rc-menu__item");
-    var idx = 0;
-    items.forEach(function (it, i) {
-      if (it.sep) return;
-      var btn = btns[idx++];
+    var btns = [];
+    items.forEach(function (it) {
+      if (it.sep) {
+        el.appendChild(dom("div", { className: "rc-menu__sep", role: "separator" }));
+        return;
+      }
+      var btn = dom("button", { type: "button", className: "rc-menu__item", role: "menuitem" }, [
+        dom("span", { className: "rc-menu__icon" }, iconEl(it.icon, 16)),
+        dom("span", { textContent: it.label })
+      ]);
       btn.addEventListener("click", function () {
         closePopover();
         it.act();
       });
+      btns.push(btn);
+      el.appendChild(btn);
     });
 
     /* 上下键在菜单内移动焦点（原生菜单观感） */
     el.addEventListener("keydown", function (e) {
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
       e.preventDefault();
-      var list = Array.prototype.slice.call(btns);
-      var at = list.indexOf(document.activeElement);
+      var at = btns.indexOf(document.activeElement);
       var next = e.key === "ArrowDown" ? at + 1 : at - 1;
-      if (next < 0) next = list.length - 1;
-      if (next >= list.length) next = 0;
-      list[next].focus();
+      if (next < 0) next = btns.length - 1;
+      if (next >= btns.length) next = 0;
+      btns[next].focus();
     });
 
     return el;
@@ -673,7 +773,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function buildO3() {
@@ -688,25 +789,6 @@
       var certTitle = certValid && accountState.certSerialHex
         ? "序列号: " + accountState.certSerialHex
         : "";
-      el.innerHTML =
-        '<div class="rc-account__arrow" aria-hidden="true"></div>' +
-        '<button type="button" class="rc-btn rc-btn--ghost rc-account__logout" ' +
-        'aria-label="退出登录" title="退出登录">' + icon("log-out", 16) + "</button>" +
-        '<div class="rc-account__avatar">' + icon("user", 24) + "</div>" +
-        '<div class="rc-account__name">' + escapeHtml(displayName) + "</div>" +
-        '<div class="rc-account__email">' + escapeHtml(accountState.email) + "</div>" +
-        '<div class="rc-account__cert ' + (certValid ? "rc-account__cert--ok" : "rc-account__cert--warn") + '"' +
-        (certTitle ? ' title="' + escapeHtml(certTitle) + '"' : "") + ">" +
-        icon("shield-check", 13) +
-        "<span>" + (certValid ? "mTLS 设备证书有效" : "设备证书未签发") + "</span>" +
-        "</div>" +
-        '<div class="rc-account__actions">' +
-        '<button type="button" class="rc-btn rc-btn--secondary rc-account__action-btn" data-account-act="password">' +
-        icon("key-round", 14) + "<span>修改密码</span></button>" +
-        '<button type="button" class="rc-btn rc-btn--secondary rc-account__action-btn rc-account__action-btn--danger" data-account-act="logout">' +
-        icon("log-out", 14) + "<span>退出登录</span></button>" +
-        "</div>";
-
       var handleLogout = function () {
         closePopover();
         if (typeof api.onLogout === "function") {
@@ -715,9 +797,29 @@
           toast("已退出登录");
         }
       };
-      el.querySelector(".rc-account__logout").addEventListener("click", handleLogout);
-      el.querySelector('[data-account-act="logout"]').addEventListener("click", handleLogout);
-      el.querySelector('[data-account-act="password"]').addEventListener("click", function () {
+
+      var topLogoutBtn = dom(
+        "button",
+        {
+          type: "button",
+          className: "rc-btn rc-btn--ghost rc-account__logout",
+          "aria-label": "退出登录",
+          title: "退出登录"
+        },
+        iconEl("log-out", 16)
+      );
+      topLogoutBtn.addEventListener("click", handleLogout);
+
+      var pwdBtn = dom(
+        "button",
+        {
+          type: "button",
+          className: "rc-btn rc-btn--secondary rc-account__action-btn",
+          "data-account-act": "password"
+        },
+        [iconEl("key-round", 14), dom("span", { textContent: "修改密码" })]
+      );
+      pwdBtn.addEventListener("click", function () {
         closePopover();
         if (typeof api.onChangePassword === "function") {
           api.onChangePassword();
@@ -725,18 +827,52 @@
           toast("功能开发中");
         }
       });
+
+      var actLogoutBtn = dom(
+        "button",
+        {
+          type: "button",
+          className: "rc-btn rc-btn--secondary rc-account__action-btn rc-account__action-btn--danger",
+          "data-account-act": "logout"
+        },
+        [iconEl("log-out", 14), dom("span", { textContent: "退出登录" })]
+      );
+      actLogoutBtn.addEventListener("click", handleLogout);
+
+      [
+        dom("div", { className: "rc-account__arrow", "aria-hidden": "true" }),
+        topLogoutBtn,
+        dom("div", { className: "rc-account__avatar" }, iconEl("user", 24)),
+        dom("div", { className: "rc-account__name", textContent: displayName }),
+        dom("div", { className: "rc-account__email", textContent: accountState.email }),
+        dom(
+          "div",
+          {
+            className: "rc-account__cert " + (certValid ? "rc-account__cert--ok" : "rc-account__cert--warn"),
+            title: certTitle || null
+          },
+          [
+            iconEl("shield-check", 13),
+            dom("span", { textContent: certValid ? "mTLS 设备证书有效" : "设备证书未签发" })
+          ]
+        ),
+        dom("div", { className: "rc-account__actions" }, [pwdBtn, actLogoutBtn])
+      ].forEach(function (child) {
+        el.appendChild(child);
+      });
       return el;
     }
 
-    el.innerHTML =
-      '<div class="rc-account__arrow" aria-hidden="true"></div>' +
-      '<button type="button" class="rc-btn rc-btn--ghost rc-account__logout" ' +
-      'aria-label="退出登录">' + icon("log-out", 16) + "</button>" +
-      '<div class="rc-account__avatar">' + icon("user", 26) + "</div>" +
-      '<div class="rc-account__phone">' + MOCK.phone + "</div>" +
-      '<button type="button" class="rc-account__link">我的卡券</button>';
-
-    el.querySelector(".rc-account__logout").addEventListener("click", function () {
+    var mockLogoutBtn = dom(
+      "button",
+      {
+        type: "button",
+        className: "rc-btn rc-btn--ghost rc-account__logout",
+        "aria-label": "退出登录"
+      },
+      iconEl("log-out", 16)
+    );
+    mockLogoutBtn.addEventListener("click", function () {
       closePopover();
       if (typeof api.onLogout === "function") {
         api.onLogout();
@@ -744,8 +880,24 @@
         toast("已退出登录（mock）");
       }
     });
-    el.querySelector(".rc-account__link").addEventListener("click", function () {
+
+    var linkBtn = dom("button", {
+      type: "button",
+      className: "rc-account__link",
+      textContent: "我的卡券"
+    });
+    linkBtn.addEventListener("click", function () {
       toast("功能开发中");
+    });
+
+    [
+      dom("div", { className: "rc-account__arrow", "aria-hidden": "true" }),
+      mockLogoutBtn,
+      dom("div", { className: "rc-account__avatar" }, iconEl("user", 26)),
+      dom("div", { className: "rc-account__phone", textContent: MOCK.phone }),
+      linkBtn
+    ].forEach(function (child) {
+      el.appendChild(child);
     });
     return el;
   }
@@ -818,43 +970,37 @@
   function mountPreview(kind) {
     document.body.classList.add("rc-preview-mode");
 
-    var wrap = document.createElement("div");
-    wrap.className = "rc-preview";
-    wrap.innerHTML =
-      '<div class="rc-preview__bar">' +
-      '<div class="rc-traffic">' +
-      '<span class="rc-traffic__dot rc-traffic__dot--close"></span>' +
-      '<span class="rc-traffic__dot rc-traffic__dot--min"></span>' +
-      '<span class="rc-traffic__dot rc-traffic__dot--zoom"></span>' +
-      "</div>" +
-      '<div class="rc-preview__actions">' +
-      '<button type="button" class="rc-btn rc-btn--ghost" aria-label="复制设备 ID">' +
-      icon("copy", 20) + "</button>" +
-      '<button type="button" class="rc-btn rc-btn--ghost" aria-label="通知">' +
-      icon("bell", 20) + "</button>" +
-      '<button type="button" class="rc-btn rc-btn--ghost" data-rc-anchor="account" aria-label="账户">' +
-      icon("circle-user", 20) + "</button>" +
-      '<button type="button" class="rc-btn rc-btn--ghost" data-rc-anchor="menu" aria-label="菜单">' +
-      icon("menu", 20) + "</button>" +
-      "</div>" +
-      "</div>" +
-      '<div class="rc-preview__body">' +
-      '<aside class="rc-preview__sidebar">' +
-      '<div class="rc-preview__skeleton"></div>' +
-      '<div class="rc-preview__skeleton"></div>' +
-      '<div class="rc-preview__skeleton"></div>' +
-      "</aside>" +
-      '<main class="rc-preview__content">' +
-      '<div class="rc-preview__skeleton rc-preview__skeleton--wide"></div>' +
-      '<div class="rc-preview__skeleton rc-preview__skeleton--wide"></div>' +
-      "</main>" +
-      "</div>" +
+    var wrap = dom("div", { className: "rc-preview" }, [
+      dom("div", { className: "rc-preview__bar" }, [
+        dom("div", { className: "rc-traffic" }, [
+          dom("span", { className: "rc-traffic__dot rc-traffic__dot--close" }),
+          dom("span", { className: "rc-traffic__dot rc-traffic__dot--min" }),
+          dom("span", { className: "rc-traffic__dot rc-traffic__dot--zoom" })
+        ]),
+        dom("div", { className: "rc-preview__actions" }, [
+          dom("button", { type: "button", className: "rc-btn rc-btn--ghost", "aria-label": "复制设备 ID" }, iconEl("copy", 20)),
+          dom("button", { type: "button", className: "rc-btn rc-btn--ghost", "aria-label": "通知" }, iconEl("bell", 20)),
+          dom("button", { type: "button", className: "rc-btn rc-btn--ghost", "data-rc-anchor": "account", "aria-label": "账户" }, iconEl("circle-user", 20)),
+          dom("button", { type: "button", className: "rc-btn rc-btn--ghost", "data-rc-anchor": "menu", "aria-label": "菜单" }, iconEl("menu", 20))
+        ])
+      ]),
+      dom("div", { className: "rc-preview__body" }, [
+        dom("aside", { className: "rc-preview__sidebar" }, [
+          dom("div", { className: "rc-preview__skeleton" }),
+          dom("div", { className: "rc-preview__skeleton" }),
+          dom("div", { className: "rc-preview__skeleton" })
+        ]),
+        dom("main", { className: "rc-preview__content" }, [
+          dom("div", { className: "rc-preview__skeleton rc-preview__skeleton--wide" }),
+          dom("div", { className: "rc-preview__skeleton rc-preview__skeleton--wide" })
+        ])
+      ]),
       /* P1 工具条位（仅预览台）：第五组 ellipsis = O1 出口 */
-      '<div class="rc-preview__toolbar">' +
-      '<span class="rc-preview__toolhint">P1 工具条 ⋮（O1 出口占位）</span>' +
-      '<button type="button" class="rc-btn rc-btn--ghost" data-rc-anchor="more" aria-label="更多工具">' +
-      icon("ellipsis", 20) + "</button>" +
-      "</div>";
+      dom("div", { className: "rc-preview__toolbar" }, [
+        dom("span", { className: "rc-preview__toolhint", textContent: "P1 工具条 ⋮（O1 出口占位）" }),
+        dom("button", { type: "button", className: "rc-btn rc-btn--ghost", "data-rc-anchor": "more", "aria-label": "更多工具" }, iconEl("ellipsis", 20))
+      ])
+    ]);
     document.body.appendChild(wrap);
     wireAnchors(wrap);
 
@@ -884,6 +1030,9 @@
   ensureStylesheet();
 
   ns.icon = icon;
+  ns.iconEl = iconEl;
+  ns.dom = dom;
+  ns.clearChildren = clearChildren;
   ns.MOCK = MOCK;
   ns.toast = toast;
   ns.closePopover = closePopover;
@@ -896,6 +1045,7 @@
   var api = {
     toast: toast,
     icon: icon,
+    iconEl: iconEl,
     openO1: openO1,
     openO2: openO2,
     openO3: openO3,

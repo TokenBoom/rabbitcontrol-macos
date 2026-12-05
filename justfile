@@ -22,7 +22,35 @@ f:
     cargo fmt --all
     cargo clippy --workspace --all-targets -- -D warnings
 
-v: f ta
+ui-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    while IFS= read -r f; do
+        node --check "$f"
+    done < <(find crates/rc-ui/ui/assets/js -name '*.js' | sort)
+    node -e "const v = require('./crates/rc-ui/ui/assets/js/validate.js'); if (v.validateTargetAddr('127.0.0.1') !== '' || v.validateTargetAddr('127.0.0.1 bad') === '') process.exit(1);"
+    UI_FILES=()
+    while IFS= read -r f; do UI_FILES+=("$f"); done < <(find crates/rc-ui/ui/assets/js -name '*.js' | sort)
+    while IFS= read -r f; do UI_FILES+=("$f"); done < <(find crates/rc-ui/ui -maxdepth 1 -name '*.html' | sort)
+    if grep -nE '\.innerHTML\b|\.insertAdjacentHTML\b|\.outerHTML\b|document\.write\s*\(' "${UI_FILES[@]}"; then
+        echo "UI scripts and pages must not use .innerHTML, .insertAdjacentHTML, .outerHTML, or document.write" >&2
+        exit 1
+    fi
+    for s in scripts/*.sh; do
+        bash -n "$s"
+    done
+    python3 -c '
+    import json, re, sys
+    cargo_text = open("Cargo.toml", encoding="utf-8").read()
+    m_sec = re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)(?:^\[|\Z)", cargo_text)
+    m_ver = re.search(r"(?m)^\s*version\s*=\s*\"([^\"]+)\"", m_sec.group(1)) if m_sec else None
+    cargo_ver = m_ver.group(1).strip() if m_ver else ""
+    tauri_ver = str(json.load(open("crates/rc-ui/tauri.conf.json", encoding="utf-8")).get("version", "")).strip()
+    if not cargo_ver or cargo_ver != tauri_ver:
+        sys.exit(f"Version mismatch: Cargo.toml={cargo_ver!r} vs tauri.conf.json={tauri_ver!r}")
+    '
+
+v: f ui-check ta
     @echo "✓ all checks passed"
 
 clean-disk:

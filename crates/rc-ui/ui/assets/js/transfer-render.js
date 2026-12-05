@@ -13,15 +13,51 @@
   var Bridge = (ns.Bridge = window.RCBridge);
   var IS_TAURI = (ns.IS_TAURI = Boolean(Bridge && Bridge.isTauri));
 
-  /* ── 严格 HTML 转义（防文件系统名/路径注入） ──────────────── */
+  /* ── 纯 DOM 构造辅助（零 innerHTML，防文件系统名/路径注入）── */
+  var SVG_NS = 'http://www.w3.org/2000/svg';
 
-  function escapeHtml(value) {
-    return String(value == null ? '' : value)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
+  function clearChildren(node) {
+    while (node && node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function dom(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        var v = attrs[k];
+        if (v == null || v === false) return;
+        if (k === 'className') {
+          node.className = String(v);
+        } else if (k === 'textContent') {
+          node.textContent = String(v);
+        } else if (k === 'disabled') {
+          node.disabled = Boolean(v);
+        } else if (k === 'value') {
+          node.value = String(v);
+        } else if (k === 'type') {
+          node.type = String(v);
+          node.setAttribute('type', String(v));
+        } else if (v === true) {
+          node.setAttribute(k, '');
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      });
+    }
+    if (children != null) {
+      var list = Array.isArray(children) ? children : [children];
+      list.forEach(function (ch) {
+        if (ch == null || ch === false) return;
+        if (typeof ch === 'string' || typeof ch === 'number') {
+          node.appendChild(document.createTextNode(String(ch)));
+        } else {
+          node.appendChild(ch);
+        }
+      });
+    }
+    return node;
   }
 
   /* ── §6.0 mock 数据（仅 !IS_TAURI 浏览器静态预览使用） ──────── */
@@ -152,20 +188,45 @@
     openPaneContextMenu: null
   });
 
-  /* ── 内联 Lucide 图标（离线可跑，不引 CDN） ──────────────── */
+  /* ── 内联 Lucide 图标（离线可跑，纯 DOM 构造） ───────────── */
 
-  var ICON = {
-    file: '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>',
-    folder: '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
-    arrowLeft: '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>',
-    arrowUp: '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>',
-    rotateCw: '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>',
-    folderPlus: '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
-    chevronDown: '<svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
-    check: '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
-    x: '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
-    trash: '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>'
+  var ICON_SPECS = {
+    file: { size: 16, shapes: [['path', { d: 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z' }], ['path', { d: 'M14 2v4a2 2 0 0 0 2 2h4' }]] },
+    folder: { size: 16, shapes: [['path', { d: 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z' }]] },
+    arrowLeft: { size: 16, shapes: [['path', { d: 'm12 19-7-7 7-7' }], ['path', { d: 'M19 12H5' }]] },
+    arrowUp: { size: 16, shapes: [['path', { d: 'm5 12 7-7 7 7' }], ['path', { d: 'M12 19V5' }]] },
+    rotateCw: { size: 16, shapes: [['path', { d: 'M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8' }], ['path', { d: 'M21 3v5h-5' }]] },
+    folderPlus: { size: 16, shapes: [['path', { d: 'M12 10v6' }], ['path', { d: 'M9 13h6' }], ['path', { d: 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z' }]] },
+    chevronDown: { size: 12, shapes: [['path', { d: 'm6 9 6 6 6-6' }]] },
+    check: { size: 14, shapes: [['path', { d: 'M20 6 9 17l-5-5' }]] },
+    x: { size: 14, shapes: [['path', { d: 'M18 6 6 18' }], ['path', { d: 'm6 6 12 12' }]] },
+    trash: { size: 16, shapes: [['path', { d: 'M3 6h18' }], ['path', { d: 'M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6' }], ['path', { d: 'M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2' }], ['line', { x1: '10', x2: '10', y1: '11', y2: '17' }], ['line', { x1: '14', x2: '14', y1: '11', y2: '17' }]] }
   };
+
+  function svgIcon(name) {
+    var spec = ICON_SPECS[name];
+    if (!spec) return null;
+    var s = String(spec.size);
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'ico');
+    svg.setAttribute('width', s);
+    svg.setAttribute('height', s);
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    spec.shapes.forEach(function (item) {
+      var el = document.createElementNS(SVG_NS, item[0]);
+      Object.keys(item[1]).forEach(function (k) {
+        el.setAttribute(k, item[1][k]);
+      });
+      svg.appendChild(el);
+    });
+    return svg;
+  }
 
   /* ── Toast（§4 / §7.4） ─────────────────────────────────── */
 
@@ -397,137 +458,199 @@
     var rs = state.remoteSession;
     var files = pane.files || [];
     var dirDisplay = pane.dir || (pane.loading ? '加载中…' : '--');
-    var escDir = escapeHtml(dirDisplay);
     var paneEnabled = pane.side === 'local' || isRemoteReady();
 
-    var backAttr = IS_TAURI
-      ? 'data-action="back"' + (paneEnabled && pane.history.length ? '' : ' disabled')
-      : 'data-toast';
-    var upAttr = IS_TAURI
-      ? 'data-action="up"' + (paneEnabled && pane.dir && parentDir(pane.dir) !== pane.dir ? '' : ' disabled')
-      : 'data-toast';
-    var refreshAttr = IS_TAURI
-      ? 'data-action="refresh"' + (paneEnabled ? '' : ' disabled')
-      : 'data-toast';
-    var mkdirAttr = IS_TAURI
-      ? 'data-action="mkdir"' + (paneEnabled && pane.dir ? '' : ' disabled')
-      : 'data-toast';
+    function toolBtn(action, disabled, label, iconName) {
+      var attrs = {
+        type: 'button',
+        className: 'btn btn--ghost',
+        'aria-label': label,
+        title: label
+      };
+      if (IS_TAURI) {
+        attrs['data-action'] = action;
+        if (disabled) attrs.disabled = true;
+      } else {
+        attrs['data-toast'] = true;
+      }
+      return dom('button', attrs, svgIcon(iconName));
+    }
 
     var pathWidget;
     if (IS_TAURI && pane.editingPath) {
-      pathWidget =
-        '<form class="tr-path" data-path-form="' + escapeHtml(pane.side) + '" style="flex:1;padding:0;border:0;background:transparent;display:flex;gap:6px;">' +
-        '<input type="text" class="tr-path" data-path-input autocomplete="off" spellcheck="false" value="' + escDir + '" aria-label="输入目录路径" style="cursor:text;flex:1;" />' +
-        '<button type="submit" class="btn btn--primary" style="height:28px;padding:0 10px;font-size:var(--size-secondary);">前往</button>' +
-        '<button type="button" class="btn btn--secondary" data-action="path-cancel" style="height:28px;padding:0 8px;font-size:var(--size-secondary);">取消</button>' +
-        '</form>';
+      pathWidget = dom(
+        'form',
+        {
+          className: 'tr-path',
+          'data-path-form': pane.side,
+          style: 'flex:1;padding:0;border:0;background:transparent;display:flex;gap:6px;'
+        },
+        [
+          dom('input', {
+            type: 'text',
+            className: 'tr-path',
+            'data-path-input': true,
+            autocomplete: 'off',
+            spellcheck: 'false',
+            value: dirDisplay,
+            'aria-label': '输入目录路径',
+            style: 'cursor:text;flex:1;'
+          }),
+          dom('button', {
+            type: 'submit',
+            className: 'btn btn--primary',
+            style: 'height:28px;padding:0 10px;font-size:var(--size-secondary);',
+            textContent: '前往'
+          }),
+          dom('button', {
+            type: 'button',
+            className: 'btn btn--secondary',
+            'data-action': 'path-cancel',
+            style: 'height:28px;padding:0 8px;font-size:var(--size-secondary);',
+            textContent: '取消'
+          })
+        ]
+      );
     } else {
-      var pathAttr = IS_TAURI
-        ? (paneEnabled ? 'data-action="edit-path"' : 'disabled')
-        : 'data-toast';
-      pathWidget =
-        '<button type="button" class="tr-path" ' + pathAttr + ' aria-label="当前路径（点击可编辑跳转）" title="' + escDir + '">' +
-        '<span class="tr-path__icon">' + ICON.folder + '</span>' +
-        '<span class="tr-path__value">' + escDir + '</span>' +
-        '<span class="tr-path__chevron">' + ICON.chevronDown + '</span>' +
-        '</button>';
+      var pathBtnAttrs = {
+        type: 'button',
+        className: 'tr-path',
+        'aria-label': '当前路径（点击可编辑跳转）',
+        title: dirDisplay
+      };
+      if (IS_TAURI) {
+        if (paneEnabled) {
+          pathBtnAttrs['data-action'] = 'edit-path';
+        } else {
+          pathBtnAttrs.disabled = true;
+        }
+      } else {
+        pathBtnAttrs['data-toast'] = true;
+      }
+      pathWidget = dom('button', pathBtnAttrs, [
+        dom('span', { className: 'tr-path__icon' }, svgIcon('folder')),
+        dom('span', { className: 'tr-path__value', textContent: dirDisplay }),
+        dom('span', { className: 'tr-path__chevron' }, svgIcon('chevronDown'))
+      ]);
     }
 
-    var tools =
-      '<div class="tr-pane__tools">' +
-      '<button type="button" class="btn btn--ghost" ' + backAttr + ' aria-label="返回" title="返回">' + ICON.arrowLeft + '</button>' +
-      '<button type="button" class="btn btn--ghost" ' + upAttr + ' aria-label="上级" title="上级">' + ICON.arrowUp + '</button>' +
-      '<button type="button" class="btn btn--ghost" ' + refreshAttr + ' aria-label="刷新" title="刷新">' + ICON.rotateCw + '</button>' +
-      '<button type="button" class="btn btn--ghost" ' + mkdirAttr + ' aria-label="新建文件夹" title="新建文件夹">' + ICON.folderPlus + '</button>' +
-      pathWidget +
-      '</div>';
+    var toolsEl = dom('div', { className: 'tr-pane__tools' }, [
+      toolBtn('back', !(paneEnabled && pane.history.length), '返回', 'arrowLeft'),
+      toolBtn('up', !(paneEnabled && pane.dir && parentDir(pane.dir) !== pane.dir), '上级', 'arrowUp'),
+      toolBtn('refresh', !paneEnabled, '刷新', 'rotateCw'),
+      toolBtn('mkdir', !(paneEnabled && pane.dir), '新建文件夹', 'folderPlus'),
+      pathWidget
+    ]);
 
-    var mkdirBar = '';
+    var mkdirBarEl = null;
     if (IS_TAURI && pane.mkdirOpen) {
-      mkdirBar =
-        '<form class="tr-pane__tools" data-mkdir-form="' + escapeHtml(pane.side) + '">' +
-        '<input type="text" class="tr-path" data-mkdir-input autocomplete="off" spellcheck="false" placeholder="输入新文件夹名称" aria-label="新文件夹名称" style="cursor:text;" />' +
-        '<button type="submit" class="btn btn--primary" style="height:30px;padding:0 12px;font-size:var(--size-secondary);">创建</button>' +
-        '<button type="button" class="btn btn--secondary" data-action="mkdir-cancel" style="height:30px;padding:0 10px;font-size:var(--size-secondary);">取消</button>' +
-        '</form>';
+      mkdirBarEl = dom('form', { className: 'tr-pane__tools', 'data-mkdir-form': pane.side }, [
+        dom('input', {
+          type: 'text',
+          className: 'tr-path',
+          'data-mkdir-input': true,
+          autocomplete: 'off',
+          spellcheck: 'false',
+          placeholder: '输入新文件夹名称',
+          'aria-label': '新文件夹名称',
+          style: 'cursor:text;'
+        }),
+        dom('button', {
+          type: 'submit',
+          className: 'btn btn--primary',
+          style: 'height:30px;padding:0 12px;font-size:var(--size-secondary);',
+          textContent: '创建'
+        }),
+        dom('button', {
+          type: 'button',
+          className: 'btn btn--secondary',
+          'data-action': 'mkdir-cancel',
+          style: 'height:30px;padding:0 10px;font-size:var(--size-secondary);',
+          textContent: '取消'
+        })
+      ]);
     }
 
-    function thHtml(colKey, label, extraCls) {
+    function thEl(colKey, label, extraCls) {
       var active = pane.sortBy === colKey;
-      var arrowStyle = active && !pane.sortAsc ? ' style="transform:rotate(180deg);display:inline-flex;"' : '';
-      return (
-        '<span role="columnheader" tabindex="0" class="tr-th' + (extraCls ? ' ' + extraCls : '') + (active ? ' is-sorted' : '') + '" data-sort="' + colKey + '" style="cursor:pointer;">' +
-        label +
-        '<span class="tr-th__sort"' + arrowStyle + '>' + ICON.chevronDown + '</span></span>'
+      var arrowAttrs = { className: 'tr-th__sort' };
+      if (active && !pane.sortAsc) {
+        arrowAttrs.style = 'transform:rotate(180deg);display:inline-flex;';
+      }
+      return dom(
+        'span',
+        {
+          role: 'columnheader',
+          tabindex: '0',
+          className: 'tr-th' + (extraCls ? ' ' + extraCls : '') + (active ? ' is-sorted' : ''),
+          'data-sort': colKey,
+          style: 'cursor:pointer;'
+        },
+        [label, dom('span', arrowAttrs, svgIcon('chevronDown'))]
       );
     }
 
-    var thead =
-      '<div class="tr-thead" role="row">' +
-      '<span role="columnheader"></span>' +
-      thHtml('name', '名称', '') +
-      thHtml('date', '修改日期', '') +
-      thHtml('type', '类型', '') +
-      thHtml('size', '大小', 'tr-th--num') +
-      '</div>';
+    var theadEl = dom('div', { className: 'tr-thead', role: 'row' }, [
+      dom('span', { role: 'columnheader' }),
+      thEl('name', '名称', ''),
+      thEl('date', '修改日期', ''),
+      thEl('type', '类型', ''),
+      thEl('size', '大小', 'tr-th--num')
+    ]);
 
-    var contentHtml;
+    var contentEl;
     if (pane.error) {
-      if (pane.side === 'remote' && IS_TAURI && !isRemoteReady() && !rs.watchOnly) {
-        if (rs.phase === 'reconnecting') {
-          contentHtml =
-            '<div class="tr-empty" style="flex-direction:column;gap:10px;padding:16px;text-align:center;">' +
-            '<span>' + escapeHtml(pane.error) + '</span>' +
-            '<button type="button" class="btn btn--primary" data-action="reconnect-now" style="height:30px;padding:0 14px;font-size:var(--size-secondary);">立即重试</button>' +
-            '</div>';
-        } else if (!rs.active) {
-          contentHtml =
-            '<div class="tr-empty" style="flex-direction:column;gap:10px;padding:16px;text-align:center;">' +
-            '<span>' + escapeHtml(pane.error) + '</span>' +
-            '<button type="button" class="btn btn--primary" data-action="reconnect-now" style="height:30px;padding:0 14px;font-size:var(--size-secondary);">重新连接</button>' +
-            '</div>';
-        } else {
-          contentHtml = '<div class="tr-empty">' + escapeHtml(pane.error) + '</div>';
-        }
+      if (pane.side === 'remote' && IS_TAURI && !isRemoteReady() && !rs.watchOnly && (rs.phase === 'reconnecting' || !rs.active)) {
+        contentEl = dom('div', { className: 'tr-empty', style: 'flex-direction:column;gap:10px;padding:16px;text-align:center;' }, [
+          dom('span', { textContent: pane.error }),
+          dom('button', {
+            type: 'button',
+            className: 'btn btn--primary',
+            'data-action': 'reconnect-now',
+            style: 'height:30px;padding:0 14px;font-size:var(--size-secondary);',
+            textContent: rs.phase === 'reconnecting' ? '立即重试' : '重新连接'
+          })
+        ]);
       } else {
-        contentHtml = '<div class="tr-empty">' + escapeHtml(pane.error) + '</div>';
+        contentEl = dom('div', { className: 'tr-empty', textContent: pane.error });
       }
     } else if (pane.loading && !files.length) {
-      contentHtml = '<div class="tr-empty">正在读取目录…</div>';
+      contentEl = dom('div', { className: 'tr-empty', textContent: '正在读取目录…' });
     } else if (!files.length) {
-      contentHtml = '<div class="tr-empty">此文件夹为空</div>';
+      contentEl = dom('div', { className: 'tr-empty', textContent: '此文件夹为空' });
     } else {
-      var body = files
-        .map(function (file, index) {
-          var icon = file.folder ? ICON.folder : ICON.file;
-          var escName = escapeHtml(file.name);
-          var escDate = escapeHtml(file.date);
-          var escType = escapeHtml(file.type);
-          var escSize = escapeHtml(file.size);
-          return (
-            '<div class="tr-file-row" role="row" data-index="' + index + '">' +
-            '<span class="tr-file-row__check" role="cell">' +
-            '<input type="checkbox" class="checkbox" aria-label="' + escName + '"></span>' +
-            '<span class="tr-file-row__name" role="cell">' +
-            '<span class="tr-file-row__icon' + (file.folder ? ' tr-file-row__icon--folder' : '') + '">' + icon + '</span>' +
-            '<span class="tr-file-row__label" data-full="' + escName + '" title="' + escName + '">' + escName + '</span></span>' +
-            '<span class="tr-file-row__meta" role="cell">' + escDate + '</span>' +
-            '<span class="tr-file-row__meta" role="cell">' + escType + '</span>' +
-            '<span class="tr-file-row__size" role="cell">' + escSize + '</span>' +
-            '</div>'
-          );
-        })
-        .join('');
-      contentHtml = '<div class="tr-tbody" role="rowgroup">' + body + '</div>';
+      var tbodyEl = dom('div', { className: 'tr-tbody', role: 'rowgroup' });
+      var rowsFrag = document.createDocumentFragment();
+      files.forEach(function (file, index) {
+        rowsFrag.appendChild(
+          dom('div', { className: 'tr-file-row', role: 'row', 'data-index': String(index) }, [
+            dom('span', { className: 'tr-file-row__check', role: 'cell' }, [
+              dom('input', { type: 'checkbox', className: 'checkbox', 'aria-label': file.name })
+            ]),
+            dom('span', { className: 'tr-file-row__name', role: 'cell' }, [
+              dom(
+                'span',
+                { className: 'tr-file-row__icon' + (file.folder ? ' tr-file-row__icon--folder' : '') },
+                svgIcon(file.folder ? 'folder' : 'file')
+              ),
+              dom('span', { className: 'tr-file-row__label', 'data-full': file.name, title: file.name, textContent: file.name })
+            ]),
+            dom('span', { className: 'tr-file-row__meta', role: 'cell', textContent: file.date }),
+            dom('span', { className: 'tr-file-row__meta', role: 'cell', textContent: file.type }),
+            dom('span', { className: 'tr-file-row__size', role: 'cell', textContent: file.size })
+          ])
+        );
+      });
+      tbodyEl.appendChild(rowsFrag);
+      contentEl = tbodyEl;
     }
 
-    paneEl.innerHTML =
-      tools +
-      mkdirBar +
-      '<div class="tr-table">' +
-      thead +
-      contentHtml +
-      '</div>';
+    clearChildren(paneEl);
+    var paneFrag = document.createDocumentFragment();
+    paneFrag.appendChild(toolsEl);
+    if (mkdirBarEl) paneFrag.appendChild(mkdirBarEl);
+    paneFrag.appendChild(dom('div', { className: 'tr-table' }, [theadEl, contentEl]));
+    paneEl.appendChild(paneFrag);
 
     if (IS_TAURI && pane.editingPath) {
       var pathInput = paneEl.querySelector('[data-path-input]');
@@ -593,28 +716,29 @@
   function statusCell(row) {
     if (row.status === 'done') {
       var doneLabel = row.direction === 'download' ? '已接收' : '已发送';
-      return (
-        '<span class="tr-qrow__status tr-qrow__status--done" role="cell">' +
-        ICON.check + '<span class="tr-qrow__status-text">' + doneLabel + '</span></span>'
-      );
+      return dom('span', { className: 'tr-qrow__status tr-qrow__status--done', role: 'cell' }, [
+        svgIcon('check'),
+        dom('span', { className: 'tr-qrow__status-text', textContent: doneLabel })
+      ]);
     }
     if (row.status === 'failed' || row.status === 'cancelled') {
       var failLabel = row.status === 'cancelled' ? '已取消' : '失败';
-      var hint = escapeHtml(row.hint || (row.status === 'cancelled' ? '已取消传输' : '传输失败'));
-      return (
-        '<span class="tr-qrow__status tr-qrow__status--failed" role="cell" title="' +
-        hint + '">' + ICON.x + '<span class="tr-qrow__status-text">' + failLabel + '</span></span>'
-      );
+      var hint = row.hint || (row.status === 'cancelled' ? '已取消传输' : '传输失败');
+      return dom('span', { className: 'tr-qrow__status tr-qrow__status--failed', role: 'cell', title: hint }, [
+        svgIcon('x'),
+        dom('span', { className: 'tr-qrow__status-text', textContent: failLabel })
+      ]);
     }
     var pct = Math.max(0, Math.min(100, Number(row.progress || 0)));
-    return (
-      '<span class="tr-qrow__status tr-qrow__status--active" role="cell">' +
-      '<span class="tr-qrow__status-text">进行中</span>' +
-      '<span class="progress">' +
-      '<span class="progress__track"><span class="progress__fill" style="width:' + pct + '%"></span></span>' +
-      '<span class="progress__pct">' + pct + '%</span>' +
-      '</span></span>'
-    );
+    var fillEl = dom('span', { className: 'progress__fill' });
+    fillEl.style.width = pct + '%';
+    return dom('span', { className: 'tr-qrow__status tr-qrow__status--active', role: 'cell' }, [
+      dom('span', { className: 'tr-qrow__status-text', textContent: '进行中' }),
+      dom('span', { className: 'progress' }, [
+        dom('span', { className: 'progress__track' }, fillEl),
+        dom('span', { className: 'progress__pct', textContent: pct + '%' })
+      ])
+    ]);
   }
 
   function renderQueue() {
@@ -626,57 +750,74 @@
     }).length;
 
     count.textContent = '已传输 ' + done + ' 个文件';
+    clearChildren(body);
 
     if (!queue.length) {
-      body.innerHTML = '<div class="tr-qempty">暂无传输任务</div>';
+      body.appendChild(dom('div', { className: 'tr-qempty', textContent: '暂无传输任务' }));
       return;
     }
 
-    body.innerHTML = queue
-      .map(function (row, index) {
-        var escName = escapeHtml(row.name);
-        var escSize = escapeHtml(row.size);
-        var escFrom = escapeHtml(row.from);
-        var escTo = escapeHtml(row.to);
-        var isDownload = row.direction === 'download';
-        var fromPill = isDownload
-          ? '<span class="pill pill--remote">远端</span>'
-          : '<span class="pill pill--local">本机</span>';
-        var toPill = isDownload
-          ? '<span class="pill pill--local">本机</span>'
-          : '<span class="pill pill--remote">远端</span>';
+    var frag = document.createDocumentFragment();
+    queue.forEach(function (row, index) {
+      var isDownload = row.direction === 'download';
+      var fromPill = dom('span', {
+        className: isDownload ? 'pill pill--remote' : 'pill pill--local',
+        textContent: isDownload ? '远端' : '本机'
+      });
+      var toPill = dom('span', {
+        className: isDownload ? 'pill pill--local' : 'pill pill--remote',
+        textContent: isDownload ? '本机' : '远端'
+      });
 
-        var opBtn;
-        if (IS_TAURI && row.status === 'active') {
-          opBtn =
-            '<button type="button" class="btn btn--ghost" data-cancel="' + escapeHtml(row.id) + '" aria-label="取消任务" title="取消">' +
-            ICON.x + '</button>';
-        } else {
-          var removeVal = IS_TAURI ? escapeHtml(row.id) : String(index);
-          opBtn =
-            '<button type="button" class="btn btn--ghost" data-remove="' + removeVal + '" aria-label="移除任务" title="移除">' +
-            ICON.trash + '</button>';
-        }
-
-        return (
-          '<div class="tr-qrow" role="row" data-index="' + index + '">' +
-          '<span class="tr-qrow__name" role="cell">' +
-          '<span class="tr-qrow__icon">' + ICON.file + '</span>' +
-          '<span class="tr-qrow__label" data-full="' + escName + '" title="' + escName + '">' + escName + '</span></span>' +
-          statusCell(row) +
-          '<span class="tr-qrow__size" role="cell">' + escSize + '</span>' +
-          '<span class="tr-qrow__path" role="cell">' +
-          fromPill +
-          '<span class="tr-qrow__mono" title="' + escFrom + '">' + escFrom + '</span></span>' +
-          '<span class="tr-qrow__path" role="cell">' +
-          toPill +
-          '<span class="tr-qrow__mono" title="' + escTo + '">' + escTo + '</span></span>' +
-          '<span class="tr-qrow__op" role="cell">' +
-          opBtn + '</span>' +
-          '</div>'
+      var opBtn;
+      if (IS_TAURI && row.status === 'active') {
+        opBtn = dom(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--ghost',
+            'data-cancel': String(row.id),
+            'aria-label': '取消任务',
+            title: '取消'
+          },
+          svgIcon('x')
         );
-      })
-      .join('');
+      } else {
+        var removeVal = IS_TAURI ? String(row.id) : String(index);
+        opBtn = dom(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn--ghost',
+            'data-remove': removeVal,
+            'aria-label': '移除任务',
+            title: '移除'
+          },
+          svgIcon('trash')
+        );
+      }
+
+      frag.appendChild(
+        dom('div', { className: 'tr-qrow', role: 'row', 'data-index': String(index) }, [
+          dom('span', { className: 'tr-qrow__name', role: 'cell' }, [
+            dom('span', { className: 'tr-qrow__icon' }, svgIcon('file')),
+            dom('span', { className: 'tr-qrow__label', 'data-full': row.name, title: row.name, textContent: row.name })
+          ]),
+          statusCell(row),
+          dom('span', { className: 'tr-qrow__size', role: 'cell', textContent: row.size }),
+          dom('span', { className: 'tr-qrow__path', role: 'cell' }, [
+            fromPill,
+            dom('span', { className: 'tr-qrow__mono', title: row.from, textContent: row.from })
+          ]),
+          dom('span', { className: 'tr-qrow__path', role: 'cell' }, [
+            toPill,
+            dom('span', { className: 'tr-qrow__mono', title: row.to, textContent: row.to })
+          ]),
+          dom('span', { className: 'tr-qrow__op', role: 'cell' }, opBtn)
+        ])
+      );
+    });
+    body.appendChild(frag);
 
     truncateAll();
   }
@@ -746,8 +887,7 @@
     el.title = name;
   }
 
-  ns.escapeHtml = escapeHtml;
-  ns.ICON = ICON;
+  ns.svgIcon = svgIcon;
   ns.toast = toast;
   ns.formatBytes = formatBytes;
   ns.formatDate = formatDate;

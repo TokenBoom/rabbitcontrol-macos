@@ -61,41 +61,85 @@
       document.body.appendChild(lockScreenEl);
     }
     setBackgroundInert(true);
-    var accountLabel = clientLockState.accountMasked || "";
-    lockScreenEl.innerHTML =
-      '<div class="rc-lock-screen__drag" data-tauri-drag-region></div>' +
-      '<div class="rc-lock-screen__body">' +
-      '<div class="rc-lock-screen__shield" aria-hidden="true">' +
-      '<svg width="88" height="96" viewBox="0 0 88 96" fill="none">' +
-      '<path d="M44 4L10 18v26c0 24 14.4 42.4 34 48 19.6-5.6 34-24 34-48V18L44 4z" fill="rgba(255,255,255,0.92)" stroke="rgba(255,255,255,1)" stroke-width="2"/>' +
-      '<rect x="30" y="42" width="28" height="22" rx="5" fill="#2f7bff"/>' +
-      '<path d="M35 42v-7a9 9 0 0 1 18 0v7" stroke="#2f7bff" stroke-width="4" stroke-linecap="round"/>' +
-      "</svg>" +
-      "</div>" +
-      '<h2 class="rc-lock-screen__title">客户端已锁定</h2>' +
-      '<p class="rc-lock-screen__desc">防止客户端设置被修改，保障数据与使用安全</p>' +
-      (accountLabel ? '<div class="rc-lock-screen__account">' + ns.escapeHtml(accountLabel) + "</div>" : "") +
-      '<button type="button" class="rc-lock-screen__btn" id="rc-lock-unlock-trigger">立即解锁</button>' +
-      '<form class="rc-lock-screen__form" id="rc-lock-unlock-form" hidden>' +
-      '<div class="rc-lock-input-wrap">' +
-      '<input type="password" class="rc-lock-input" id="rc-lock-unlock-input" maxlength="16" autocomplete="off" placeholder="请输入 8-16 位安全密码" />' +
-      '<button type="button" class="rc-lock-eye" id="rc-lock-unlock-eye" aria-label="显示密码">' + ns.icon("eye-off", 16) + "</button>" +
-      "</div>" +
-      '<p class="rc-lock-error" id="rc-lock-unlock-err" hidden></p>' +
-      '<div class="rc-lock-screen__form-actions">' +
-      '<button type="button" class="rc-btn rc-btn--secondary" id="rc-lock-unlock-cancel">取消</button>' +
-      '<button type="submit" class="rc-btn rc-btn--primary" id="rc-lock-unlock-submit">确认解锁</button>' +
-      "</div>" +
-      "</form>" +
-      "</div>";
+    var SVG_NS = "http://www.w3.org/2000/svg";
+    function buildLockShieldSvg() {
+      var svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("width", "88");
+      svg.setAttribute("height", "96");
+      svg.setAttribute("viewBox", "0 0 88 96");
+      svg.setAttribute("fill", "none");
+      [
+        ["path", { d: "M44 4L10 18v26c0 24 14.4 42.4 34 48 19.6-5.6 34-24 34-48V18L44 4z", fill: "rgba(255,255,255,0.92)", stroke: "rgba(255,255,255,1)", "stroke-width": "2" }],
+        ["rect", { x: "30", y: "42", width: "28", height: "22", rx: "5", fill: "#2f7bff" }],
+        ["path", { d: "M35 42v-7a9 9 0 0 1 18 0v7", stroke: "#2f7bff", "stroke-width": "4", "stroke-linecap": "round" }]
+      ].forEach(function (item) {
+        var el = document.createElementNS(SVG_NS, item[0]);
+        Object.keys(item[1]).forEach(function (k) {
+          el.setAttribute(k, item[1][k]);
+        });
+        svg.appendChild(el);
+      });
+      return svg;
+    }
 
-    var triggerBtn = lockScreenEl.querySelector("#rc-lock-unlock-trigger");
-    var form = lockScreenEl.querySelector("#rc-lock-unlock-form");
-    var input = lockScreenEl.querySelector("#rc-lock-unlock-input");
-    var eyeBtn = lockScreenEl.querySelector("#rc-lock-unlock-eye");
-    var errEl = lockScreenEl.querySelector("#rc-lock-unlock-err");
-    var cancelBtn = lockScreenEl.querySelector("#rc-lock-unlock-cancel");
-    var submitBtn = lockScreenEl.querySelector("#rc-lock-unlock-submit");
+    var accountLabel = clientLockState.accountMasked || "";
+    ns.clearChildren(lockScreenEl);
+
+    var triggerBtn = ns.dom("button", {
+      type: "button",
+      className: "rc-lock-screen__btn",
+      id: "rc-lock-unlock-trigger",
+      textContent: "立即解锁"
+    });
+    var input = ns.dom("input", {
+      type: "password",
+      className: "rc-lock-input",
+      id: "rc-lock-unlock-input",
+      maxlength: "16",
+      autocomplete: "off",
+      placeholder: "请输入 8-16 位安全密码"
+    });
+    var eyeBtn = ns.dom(
+      "button",
+      {
+        type: "button",
+        className: "rc-lock-eye",
+        id: "rc-lock-unlock-eye",
+        "aria-label": "显示密码"
+      },
+      ns.iconEl("eye-off", 16)
+    );
+    var errEl = ns.dom("p", { className: "rc-lock-error", id: "rc-lock-unlock-err", hidden: true });
+    var cancelBtn = ns.dom("button", {
+      type: "button",
+      className: "rc-btn rc-btn--secondary",
+      id: "rc-lock-unlock-cancel",
+      textContent: "取消"
+    });
+    var submitBtn = ns.dom("button", {
+      type: "submit",
+      className: "rc-btn rc-btn--primary",
+      id: "rc-lock-unlock-submit",
+      textContent: "确认解锁"
+    });
+    var form = ns.dom("form", { className: "rc-lock-screen__form", id: "rc-lock-unlock-form", hidden: true }, [
+      ns.dom("div", { className: "rc-lock-input-wrap" }, [input, eyeBtn]),
+      errEl,
+      ns.dom("div", { className: "rc-lock-screen__form-actions" }, [cancelBtn, submitBtn])
+    ]);
+
+    var bodyChildren = [
+      ns.dom("div", { className: "rc-lock-screen__shield", "aria-hidden": "true" }, buildLockShieldSvg()),
+      ns.dom("h2", { className: "rc-lock-screen__title", textContent: "客户端已锁定" }),
+      ns.dom("p", { className: "rc-lock-screen__desc", textContent: "防止客户端设置被修改，保障数据与使用安全" })
+    ];
+    if (accountLabel) {
+      bodyChildren.push(ns.dom("div", { className: "rc-lock-screen__account", textContent: accountLabel }));
+    }
+    bodyChildren.push(triggerBtn, form);
+
+    lockScreenEl.appendChild(ns.dom("div", { className: "rc-lock-screen__drag", "data-tauri-drag-region": true }));
+    lockScreenEl.appendChild(ns.dom("div", { className: "rc-lock-screen__body" }, bodyChildren));
     if (triggerBtn) {
       window.setTimeout(function () {
         if (clientLockState.locked && triggerBtn && !triggerBtn.hidden) {
@@ -120,7 +164,8 @@
     eyeBtn.addEventListener("click", function () {
       var show = input.type === "password";
       input.type = show ? "text" : "password";
-      eyeBtn.innerHTML = ns.icon(show ? "eye" : "eye-off", 16);
+      ns.clearChildren(eyeBtn);
+      eyeBtn.appendChild(ns.iconEl(show ? "eye" : "eye-off", 16));
       eyeBtn.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
     });
     form.addEventListener("submit", function (e) {
@@ -157,39 +202,48 @@
   function openSetLockPasswordModal() {
     var layer = document.createElement("div");
     layer.className = "rc-layer rc-layer--confirm";
-    layer.innerHTML =
-      '<div class="rc-lock-pwd" role="dialog" aria-modal="true" aria-labelledby="rc-lock-pwd-title">' +
-      '<h2 class="rc-lock-pwd__title" id="rc-lock-pwd-title">设置安全密码</h2>' +
-      '<form class="rc-lock-pwd__form" id="rc-lock-pwd-form">' +
-      '<div class="rc-lock-pwd__box">' +
-      '<label class="rc-lock-pwd__row">' +
-      '<span class="rc-lock-pwd__label">安全密码</span>' +
-      '<div class="rc-lock-input-wrap">' +
-      '<input type="password" class="rc-lock-input" id="rc-lock-pwd-1" maxlength="16" autocomplete="off" placeholder="请输入 8-16 位安全密码" />' +
-      '<button type="button" class="rc-lock-eye" data-eye-for="rc-lock-pwd-1" aria-label="显示密码">' + ns.icon("eye-off", 16) + "</button>" +
-      "</div>" +
-      "</label>" +
-      '<label class="rc-lock-pwd__row">' +
-      '<span class="rc-lock-pwd__label">确认密码</span>' +
-      '<div class="rc-lock-input-wrap">' +
-      '<input type="password" class="rc-lock-input" id="rc-lock-pwd-2" maxlength="16" autocomplete="off" placeholder="请输入 8-16 位安全密码" />' +
-      '<button type="button" class="rc-lock-eye" data-eye-for="rc-lock-pwd-2" aria-label="显示密码">' + ns.icon("eye-off", 16) + "</button>" +
-      "</div>" +
-      "</label>" +
-      "</div>" +
-      '<p class="rc-lock-error" id="rc-lock-pwd-err" hidden></p>' +
-      '<div class="rc-lock-pwd__actions">' +
-      '<button type="button" class="rc-btn rc-btn--secondary" data-action="cancel">取消</button>' +
-      '<button type="submit" class="rc-btn rc-btn--primary" id="rc-lock-pwd-submit" disabled>保存并锁定</button>' +
-      "</div>" +
-      "</form>" +
-      "</div>";
 
-    var form = layer.querySelector("#rc-lock-pwd-form");
-    var p1 = layer.querySelector("#rc-lock-pwd-1");
-    var p2 = layer.querySelector("#rc-lock-pwd-2");
-    var errEl = layer.querySelector("#rc-lock-pwd-err");
-    var submitBtn = layer.querySelector("#rc-lock-pwd-submit");
+    var p1 = ns.dom("input", {
+      type: "password",
+      className: "rc-lock-input",
+      id: "rc-lock-pwd-1",
+      maxlength: "16",
+      autocomplete: "off",
+      placeholder: "请输入 8-16 位安全密码"
+    });
+    var p2 = ns.dom("input", {
+      type: "password",
+      className: "rc-lock-input",
+      id: "rc-lock-pwd-2",
+      maxlength: "16",
+      autocomplete: "off",
+      placeholder: "请输入 8-16 位安全密码"
+    });
+    var eye1 = ns.dom("button", { type: "button", className: "rc-lock-eye", "data-eye-for": "rc-lock-pwd-1", "aria-label": "显示密码" }, ns.iconEl("eye-off", 16));
+    var eye2 = ns.dom("button", { type: "button", className: "rc-lock-eye", "data-eye-for": "rc-lock-pwd-2", "aria-label": "显示密码" }, ns.iconEl("eye-off", 16));
+    var errEl = ns.dom("p", { className: "rc-lock-error", id: "rc-lock-pwd-err", hidden: true });
+    var cancelBtn = ns.dom("button", { type: "button", className: "rc-btn rc-btn--secondary", "data-action": "cancel", textContent: "取消" });
+    var submitBtn = ns.dom("button", { type: "submit", className: "rc-btn rc-btn--primary", id: "rc-lock-pwd-submit", disabled: true, textContent: "保存并锁定" });
+    var form = ns.dom("form", { className: "rc-lock-pwd__form", id: "rc-lock-pwd-form" }, [
+      ns.dom("div", { className: "rc-lock-pwd__box" }, [
+        ns.dom("label", { className: "rc-lock-pwd__row" }, [
+          ns.dom("span", { className: "rc-lock-pwd__label", textContent: "安全密码" }),
+          ns.dom("div", { className: "rc-lock-input-wrap" }, [p1, eye1])
+        ]),
+        ns.dom("label", { className: "rc-lock-pwd__row" }, [
+          ns.dom("span", { className: "rc-lock-pwd__label", textContent: "确认密码" }),
+          ns.dom("div", { className: "rc-lock-input-wrap" }, [p2, eye2])
+        ])
+      ]),
+      errEl,
+      ns.dom("div", { className: "rc-lock-pwd__actions" }, [cancelBtn, submitBtn])
+    ]);
+    layer.appendChild(
+      ns.dom("div", { className: "rc-lock-pwd", role: "dialog", "aria-modal": "true", "aria-labelledby": "rc-lock-pwd-title" }, [
+        ns.dom("h2", { className: "rc-lock-pwd__title", id: "rc-lock-pwd-title", textContent: "设置安全密码" }),
+        form
+      ])
+    );
 
     function updateValid() {
       var v1 = p1.value || "";
@@ -211,18 +265,22 @@
     p1.addEventListener("input", updateValid);
     p2.addEventListener("input", updateValid);
 
-    Array.prototype.forEach.call(layer.querySelectorAll("[data-eye-for]"), function (btn) {
+    [
+      [eye1, p1],
+      [eye2, p2]
+    ].forEach(function (pair) {
+      var btn = pair[0];
+      var target = pair[1];
       btn.addEventListener("click", function () {
-        var target = layer.querySelector("#" + btn.getAttribute("data-eye-for"));
-        if (!target) return;
         var show = target.type === "password";
         target.type = show ? "text" : "password";
-        btn.innerHTML = ns.icon(show ? "eye" : "eye-off", 16);
+        ns.clearChildren(btn);
+        btn.appendChild(ns.iconEl(show ? "eye" : "eye-off", 16));
         btn.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
       });
     });
 
-    layer.querySelector('[data-action="cancel"]').addEventListener("click", function () {
+    cancelBtn.addEventListener("click", function () {
       ns.popModal(layer);
     });
 
@@ -263,21 +321,31 @@
   function openLockConfirmModal(status) {
     var layer = document.createElement("div");
     layer.className = "rc-layer rc-layer--confirm";
-    layer.innerHTML =
-      '<div class="rc-lock-confirm" role="alertdialog" aria-modal="true" aria-labelledby="rc-lock-c-title">' +
-      '<div class="rc-lock-confirm__badge" aria-hidden="true">!</div>' +
-      '<h2 class="rc-lock-confirm__title" id="rc-lock-c-title">确定要开启客户端锁定吗？</h2>' +
-      '<p class="rc-lock-confirm__desc">防止客户端设置被修改，保障数据与使用安全。</p>' +
-      '<div class="rc-lock-confirm__actions">' +
-      '<button type="button" class="rc-lock-confirm__btn rc-lock-confirm__btn--cancel" data-action="cancel">取消</button>' +
-      '<button type="button" class="rc-lock-confirm__btn rc-lock-confirm__btn--ok" data-action="ok">确定</button>' +
-      "</div>" +
-      "</div>";
+    var cancelBtn = ns.dom("button", {
+      type: "button",
+      className: "rc-lock-confirm__btn rc-lock-confirm__btn--cancel",
+      "data-action": "cancel",
+      textContent: "取消"
+    });
+    var okBtn = ns.dom("button", {
+      type: "button",
+      className: "rc-lock-confirm__btn rc-lock-confirm__btn--ok",
+      "data-action": "ok",
+      textContent: "确定"
+    });
+    layer.appendChild(
+      ns.dom("div", { className: "rc-lock-confirm", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "rc-lock-c-title" }, [
+        ns.dom("div", { className: "rc-lock-confirm__badge", "aria-hidden": "true", textContent: "!" }),
+        ns.dom("h2", { className: "rc-lock-confirm__title", id: "rc-lock-c-title", textContent: "确定要开启客户端锁定吗？" }),
+        ns.dom("p", { className: "rc-lock-confirm__desc", textContent: "防止客户端设置被修改，保障数据与使用安全。" }),
+        ns.dom("div", { className: "rc-lock-confirm__actions" }, [cancelBtn, okBtn])
+      ])
+    );
 
-    layer.querySelector('[data-action="cancel"]').addEventListener("click", function () {
+    cancelBtn.addEventListener("click", function () {
       ns.popModal(layer);
     });
-    layer.querySelector('[data-action="ok"]').addEventListener("click", function () {
+    okBtn.addEventListener("click", function () {
       ns.popModal(layer);
       var hasPwd = Boolean(status && status.hasPassword);
       if (!hasPwd) {
@@ -302,7 +370,7 @@
       function () {
         ns.popModal(layer);
       },
-      layer.querySelector('[data-action="ok"]')
+      okBtn
     );
   }
 

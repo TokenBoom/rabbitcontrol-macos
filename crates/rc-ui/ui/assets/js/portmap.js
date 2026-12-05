@@ -4,7 +4,7 @@
  *   mock 数据逐字取自 docs/reference/design/08-ui-design.md §6.0，行为 100% 保持。
  * Tauri 真窗口（IS_TAURI）：
  *   先订阅 portmap://update 再调用 portmap_list；支持添加、启停切换、删除与状态/流量提示。
- * 安全纪律：所有规则名/目标地址/错误信息均经 escapeHtml() 严格转义。
+ * 安全纪律：全部动态文本与属性通过纯 DOM API（textContent / setAttribute）写入，零 innerHTML。
  */
 
 (function () {
@@ -13,16 +13,50 @@
   var Validate = window.RCValidate;
   var Bridge = window.RCBridge;
   var IS_TAURI = Boolean(Bridge && Bridge.isTauri);
+  var SVG_NS = 'http://www.w3.org/2000/svg';
 
-  /* ── 严格 HTML 转义 ─────────────────────────────────────── */
+  function clearChildren(node) {
+    while (node && node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
 
-  function escapeHtml(value) {
-    return String(value == null ? '' : value)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
+  function dom(tag, attrs, children) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        var v = attrs[k];
+        if (v == null || v === false) return;
+        if (k === 'className') {
+          node.className = String(v);
+        } else if (k === 'textContent') {
+          node.textContent = String(v);
+        } else if (k === 'checked') {
+          node.checked = Boolean(v);
+        } else if (k === 'disabled') {
+          node.disabled = Boolean(v);
+        } else if (k === 'type') {
+          node.type = String(v);
+          node.setAttribute('type', String(v));
+        } else if (v === true) {
+          node.setAttribute(k, '');
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      });
+    }
+    if (children != null) {
+      var list = Array.isArray(children) ? children : [children];
+      list.forEach(function (ch) {
+        if (ch == null || ch === false) return;
+        if (typeof ch === 'string' || typeof ch === 'number') {
+          node.appendChild(document.createTextNode(String(ch)));
+        } else {
+          node.appendChild(ch);
+        }
+      });
+    }
+    return node;
   }
 
   function formatBytes(bytes) {
@@ -71,18 +105,38 @@
   var triggerReconnectFn = null;
   var openAddBtn = document.getElementById('open-add');
 
-  var ICON = {
-    ellipsis:
-      '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>',
-    check:
-      '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
-    x:
-      '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
-    clock:
-      '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
-    pause:
-      '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>'
+  var ICON_SPECS = {
+    ellipsis: { size: 16, shapes: [['circle', { cx: '12', cy: '12', r: '1' }], ['circle', { cx: '19', cy: '12', r: '1' }], ['circle', { cx: '5', cy: '12', r: '1' }]] },
+    check: { size: 14, shapes: [['path', { d: 'M20 6 9 17l-5-5' }]] },
+    x: { size: 14, shapes: [['path', { d: 'M18 6 6 18' }], ['path', { d: 'm6 6 12 12' }]] },
+    clock: { size: 14, shapes: [['circle', { cx: '12', cy: '12', r: '10' }], ['polyline', { points: '12 6 12 12 16 14' }]] },
+    pause: { size: 14, shapes: [['rect', { x: '6', y: '4', width: '4', height: '16', rx: '1' }], ['rect', { x: '14', y: '4', width: '4', height: '16', rx: '1' }]] }
   };
+
+  function svgIcon(name) {
+    var spec = ICON_SPECS[name];
+    if (!spec) return null;
+    var s = String(spec.size);
+    var svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'ico');
+    svg.setAttribute('width', s);
+    svg.setAttribute('height', s);
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    spec.shapes.forEach(function (item) {
+      var el = document.createElementNS(SVG_NS, item[0]);
+      Object.keys(item[1]).forEach(function (k) {
+        el.setAttribute(k, item[1][k]);
+      });
+      svg.appendChild(el);
+    });
+    return svg;
+  }
 
   /* ── Toast（§4 / §7.4） ─────────────────────────────────── */
 
@@ -183,47 +237,35 @@
     return '';
   }
 
-  function statusMarkup(row) {
+  function statusNode(row) {
     var tip = statusTooltip(row);
-    var titleAttr = tip ? ' title="' + escapeHtml(tip) + '"' : '';
-    var badgeHtml;
+    var statusMod = 'pending';
+    var iconName = 'clock';
+    var label = '连接中';
     if (!row.enabled) {
-      badgeHtml =
-        '<span class="pm-row__status pm-row__status--paused"' +
-        titleAttr +
-        '>' +
-        ICON.pause +
-        '<span>已暂停</span></span>';
+      statusMod = 'paused';
+      iconName = 'pause';
+      label = '已暂停';
     } else if (row.status === 'ok') {
-      badgeHtml =
-        '<span class="pm-row__status pm-row__status--ok"' +
-        titleAttr +
-        '>' +
-        ICON.check +
-        '<span>' +
-        (IS_TAURI ? '正常' : '成功') +
-        '</span></span>';
+      statusMod = 'ok';
+      iconName = 'check';
+      label = IS_TAURI ? '正常' : '成功';
     } else if (row.status === 'fail') {
-      badgeHtml =
-        '<span class="pm-row__status pm-row__status--fail"' +
-        titleAttr +
-        '>' +
-        ICON.x +
-        '<span>失败</span></span>';
-    } else {
-      badgeHtml =
-        '<span class="pm-row__status pm-row__status--pending"' +
-        titleAttr +
-        '>' +
-        ICON.clock +
-        '<span>连接中</span></span>';
+      statusMod = 'fail';
+      iconName = 'x';
+      label = '失败';
     }
 
+    var badgeAttrs = {
+      className: 'pm-row__status pm-row__status--' + statusMod,
+      title: tip || null
+    };
     if (!IS_TAURI) {
-      return badgeHtml.replace(
-        '<span class="pm-row__status ',
-        '<span role="cell" class="pm-row__status '
-      );
+      badgeAttrs.role = 'cell';
+    }
+    var badgeEl = dom('span', badgeAttrs, [svgIcon(iconName), dom('span', { textContent: label })]);
+    if (!IS_TAURI) {
+      return badgeEl;
     }
 
     var metricsText =
@@ -232,24 +274,14 @@
       formatBytes(row.bytesTx) +
       ' / ↓ ' +
       formatBytes(row.bytesRx);
-    var errHtml = row.error
-      ? '<span class="pm-row__err" title="' +
-        escapeHtml(row.error) +
-        '">' +
-        escapeHtml(row.error) +
-        '</span>'
-      : '';
-    return (
-      '<div class="pm-row__status-wrap" role="cell">' +
-      badgeHtml +
-      '<span class="pm-row__metrics" title="' +
-      escapeHtml(metricsText) +
-      '">' +
-      escapeHtml(metricsText) +
-      '</span>' +
-      errHtml +
-      '</div>'
-    );
+    var children = [
+      badgeEl,
+      dom('span', { className: 'pm-row__metrics', title: metricsText, textContent: metricsText })
+    ];
+    if (row.error) {
+      children.push(dom('span', { className: 'pm-row__err', title: row.error, textContent: row.error }));
+    }
+    return dom('div', { className: 'pm-row__status-wrap', role: 'cell' }, children);
   }
 
   function orderedIndices() {
@@ -272,64 +304,81 @@
     sortEl.classList.toggle('is-asc', sortAsc === true);
     sortEl.classList.toggle('is-desc', sortAsc === false);
 
+    clearChildren(body);
     if (!mappings.length) {
       if (IS_TAURI && sessionPhase === 'connecting') {
-        body.innerHTML = '<div class="pm-empty">正在建立安全连接…</div>';
+        body.appendChild(dom('div', { className: 'pm-empty', textContent: '正在建立安全连接…' }));
         return;
       }
       if (IS_TAURI && sessionPhase === 'reconnecting') {
-        body.innerHTML =
-          '<div class="pm-empty" style="flex-direction:column;gap:10px;">' +
-          '<span>连接中断，正在自动重连 (' +
-          escapeHtml(reconnectAttempt || 1) +
-          '/' +
-          escapeHtml(reconnectMax || 8) +
-          ')…</span>' +
-          '<button type="button" class="btn btn--primary" data-reconnect-now>立即重试</button>' +
-          '</div>';
+        body.appendChild(
+          dom('div', { className: 'pm-empty', style: 'flex-direction:column;gap:10px;' }, [
+            dom('span', { textContent: '连接中断，正在自动重连 (' + (reconnectAttempt || 1) + '/' + (reconnectMax || 8) + ')…' }),
+            dom('button', { type: 'button', className: 'btn btn--primary', 'data-reconnect-now': true, textContent: '立即重试' })
+          ])
+        );
         return;
       }
       if (IS_TAURI && !sessionOnline && !sessionWatchOnly) {
-        body.innerHTML =
-          '<div class="pm-empty" style="flex-direction:column;gap:10px;">' +
-          '<span>' +
-          escapeHtml(lastEndedReason || '远控会话未连接') +
-          '</span>' +
-          '<button type="button" class="btn btn--primary" data-reconnect-now>重新连接</button>' +
-          '</div>';
+        body.appendChild(
+          dom('div', { className: 'pm-empty', style: 'flex-direction:column;gap:10px;' }, [
+            dom('span', { textContent: lastEndedReason || '远控会话未连接' }),
+            dom('button', { type: 'button', className: 'btn btn--primary', 'data-reconnect-now': true, textContent: '重新连接' })
+          ])
+        );
         return;
       }
-      body.innerHTML = '<div class="pm-empty">暂无映射，点击右上角添加</div>';
+      body.appendChild(dom('div', { className: 'pm-empty', textContent: '暂无映射，点击右上角添加' }));
       return;
     }
 
-    body.innerHTML = orderedIndices()
-      .map(function (index) {
-        var row = mappings[index];
-        var escName = escapeHtml(row.name);
-        var escLocalPort = escapeHtml(row.localPort);
-        var escTargetAddr = escapeHtml(row.targetAddr);
-        var escTargetPort = escapeHtml(row.targetPort);
-        var moreTitle = IS_TAURI ? '删除映射' : '更多';
-        var moreAria = IS_TAURI ? '删除映射 ' + escName : '更多操作';
-        var ruleIdAttr = IS_TAURI && row.id != null ? ' data-rule-id="' + escapeHtml(row.id) + '"' : '';
-        return (
-          '<div class="pm-row' + (row.enabled ? '' : ' is-off') + '" role="row" data-index="' + index + '"' + ruleIdAttr + '>' +
-          '<span class="pm-row__name" role="cell" title="' + escName + '">' + escName + '</span>' +
-          '<span class="pm-row__port" role="cell">' + escLocalPort + '</span>' +
-          '<span class="pm-row__addr" role="cell" title="' + escTargetAddr + '">' + escTargetAddr + '</span>' +
-          '<span class="pm-row__port" role="cell">' + escTargetPort + '</span>' +
-          statusMarkup(row) +
-          '<span class="pm-row__op" role="cell">' +
-          '<input type="checkbox" class="switch" data-toggle="' + index + '"' + ruleIdAttr + ' aria-label="启用 ' + escName + '"' +
-          (row.enabled ? ' checked' : '') + '>' +
-          '<button type="button" class="btn btn--ghost" data-more="' + index + '"' + ruleIdAttr + ' aria-label="' + moreAria + '" title="' + moreTitle + '">' +
-          ICON.ellipsis + '</button>' +
-          '</span>' +
-          '</div>'
-        );
-      })
-      .join('');
+    var frag = document.createDocumentFragment();
+    orderedIndices().forEach(function (index) {
+      var row = mappings[index];
+      var moreTitle = IS_TAURI ? '删除映射' : '更多';
+      var moreAria = IS_TAURI ? '删除映射 ' + row.name : '更多操作';
+      var ruleId = IS_TAURI && row.id != null ? String(row.id) : null;
+      var rowEl = dom(
+        'div',
+        {
+          className: 'pm-row' + (row.enabled ? '' : ' is-off'),
+          role: 'row',
+          'data-index': String(index),
+          'data-rule-id': ruleId
+        },
+        [
+          dom('span', { className: 'pm-row__name', role: 'cell', title: row.name, textContent: row.name }),
+          dom('span', { className: 'pm-row__port', role: 'cell', textContent: row.localPort }),
+          dom('span', { className: 'pm-row__addr', role: 'cell', title: row.targetAddr, textContent: row.targetAddr }),
+          dom('span', { className: 'pm-row__port', role: 'cell', textContent: row.targetPort }),
+          statusNode(row),
+          dom('span', { className: 'pm-row__op', role: 'cell' }, [
+            dom('input', {
+              type: 'checkbox',
+              className: 'switch',
+              'data-toggle': String(index),
+              'data-rule-id': ruleId,
+              'aria-label': '启用 ' + row.name,
+              checked: Boolean(row.enabled)
+            }),
+            dom(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn--ghost',
+                'data-more': String(index),
+                'data-rule-id': ruleId,
+                'aria-label': moreAria,
+                title: moreTitle
+              },
+              svgIcon('ellipsis')
+            )
+          ])
+        ]
+      );
+      frag.appendChild(rowEl);
+    });
+    body.appendChild(frag);
   }
 
   /* ── 添加 Modal ─────────────────────────────────────────── */
