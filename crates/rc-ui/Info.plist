@@ -4,6 +4,10 @@
 <dict>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>NSScreenCaptureUsageDescription</key>
@@ -12,6 +16,8 @@
     <string>RabbitControl 需要系统音频采集权限以将本机音频传输给控制端。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>RabbitControl 需要本地网络权限以发现局域网内的设备并建立低延迟直连。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>RabbitControl 需要管理员授权以安装或卸载系统级后台服务及执行本地更新替换。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_rabbitcontrol._udp</string>

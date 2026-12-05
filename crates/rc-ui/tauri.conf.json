@@ -43,6 +43,7 @@
     "longDescription": "RabbitControl 是一款基于 Rust 的低延迟远程桌面控制工具，支持局域网直连、P2P UDP 打洞、TCP 零拷贝中继、音频同步、剪贴板、文件传输、远程终端与端口映射。",
     "macOS": {
       "minimumSystemVersion": "13.0",
+      "entitlements": "entitlements/RabbitControl.entitlements",
       "dmg": {
         "appPosition": { "x": 180, "y": 170 },
         "applicationFolderPosition": { "x": 480, "y": 170 },

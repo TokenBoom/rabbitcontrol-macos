@@ -20,6 +20,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UI_DIR="$REPO_ROOT/crates/rc-ui"
 TAURI_CONF="$UI_DIR/tauri.conf.json"
 ICON_ICNS="$UI_DIR/icons/icon.icns"
+APP_ENTITLEMENTS="$UI_DIR/entitlements/RabbitControl.entitlements"
+HELPER_ENTITLEMENTS="$UI_DIR/entitlements/RabbitControlHelper.entitlements"
 
 PROFILE="release"
 MAKE_DMG=1
@@ -28,6 +30,7 @@ SIGN_KEYCHAIN="${RC_SIGN_KEYCHAIN:-}"
 OUT_DIR="$REPO_ROOT/target/dist"
 TARGET_TRIPLE=""
 VERSION_OVERRIDE=""
+FORCE_TIMESTAMP=0
 
 die() {
     echo "错误: $*" >&2
@@ -47,6 +50,7 @@ usage() {
   --out <目录>        指定输出目录（默认 target/dist）
   --target <triple>   指定 Cargo 目标三元组（如 aarch64-apple-darwin、x86_64-apple-darwin）
   --version <版本>    覆盖应用版本号与 DMG 文件名版本（自动去除可选前导 v）
+  --timestamp         强制为 codesign 启用安全时间戳（Developer ID Application 证书自动启用）
   -h, --help          显示帮助
 EOF
 }
@@ -81,6 +85,7 @@ while [[ $# -gt 0 ]]; do
             VERSION_OVERRIDE="$2"
             shift 2
             ;;
+        --timestamp) FORCE_TIMESTAMP=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "未知参数: $1（可用 --help 查看用法）" ;;
     esac
@@ -89,6 +94,10 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || die "本脚本仅支持在 macOS 上运行"
 [[ -f "$TAURI_CONF" ]] || die "找不到 $TAURI_CONF"
 [[ -f "$ICON_ICNS" ]] || die "找不到图标文件 $ICON_ICNS"
+[[ -f "$APP_ENTITLEMENTS" ]] || die "找不到主应用权限描述文件 $APP_ENTITLEMENTS"
+[[ -f "$HELPER_ENTITLEMENTS" ]] || die "找不到后台服务权限描述文件 $HELPER_ENTITLEMENTS"
+plutil -lint "$APP_ENTITLEMENTS" >/dev/null || die "无效的 entitlements plist: $APP_ENTITLEMENTS"
+plutil -lint "$HELPER_ENTITLEMENTS" >/dev/null || die "无效的 entitlements plist: $HELPER_ENTITLEMENTS"
 
 [[ -f "$REPO_ROOT/Cargo.toml" ]] || die "找不到 $REPO_ROOT/Cargo.toml"
 
@@ -332,6 +341,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <string>RabbitControl 需要系统音频采集权限以将本机音频传输给控制端。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>RabbitControl 需要本地网络权限以发现局域网内的设备并建立低延迟直连。</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>RabbitControl 需要管理员授权以安装或卸载系统级后台服务及执行本地更新替换。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_rabbitcontrol._udp</string>
@@ -341,13 +352,35 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 EOF
 
 echo "==> 代码签名 (identity=$SIGN_ID, bundle_id=$BUNDLE_ID)"
-CODESIGN_KEYCHAIN_ARGS=()
+CODESIGN_COMMON_ARGS=(--force)
 if [[ -n "$SIGN_KEYCHAIN" ]]; then
-    CODESIGN_KEYCHAIN_ARGS=(--keychain "$SIGN_KEYCHAIN")
+    CODESIGN_COMMON_ARGS+=(--keychain "$SIGN_KEYCHAIN")
 fi
-codesign --force ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --sign "$SIGN_ID" --identifier "${BUNDLE_ID}.daemon" "$APP_BUNDLE/Contents/MacOS/rc-daemon"
-codesign --force ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --sign "$SIGN_ID" --identifier "${BUNDLE_ID}.agent" "$APP_BUNDLE/Contents/MacOS/rc-host-agent"
-codesign --force ${CODESIGN_KEYCHAIN_ARGS[@]+"${CODESIGN_KEYCHAIN_ARGS[@]}"} --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+USE_RUNTIME=0
+USE_TIMESTAMP=0
+if [[ "$SIGN_ID" != "-" ]]; then
+    USE_RUNTIME=1
+    CODESIGN_COMMON_ARGS+=(--options runtime)
+    if [[ "$FORCE_TIMESTAMP" -eq 1 || "$SIGN_ID" == "Developer ID Application:"* ]]; then
+        USE_TIMESTAMP=1
+        CODESIGN_COMMON_ARGS+=(--timestamp)
+    else
+        CODESIGN_COMMON_ARGS+=(--timestamp=none)
+    fi
+fi
+
+HELPER_SIGN_ARGS=("${CODESIGN_COMMON_ARGS[@]}")
+APP_SIGN_ARGS=("${CODESIGN_COMMON_ARGS[@]}")
+if [[ "$USE_RUNTIME" -eq 1 ]]; then
+    HELPER_SIGN_ARGS+=(--entitlements "$HELPER_ENTITLEMENTS")
+    APP_SIGN_ARGS+=(--entitlements "$APP_ENTITLEMENTS")
+fi
+
+codesign "${HELPER_SIGN_ARGS[@]}" --sign "$SIGN_ID" --identifier "${BUNDLE_ID}.daemon" "$APP_BUNDLE/Contents/MacOS/rc-daemon"
+codesign "${HELPER_SIGN_ARGS[@]}" --sign "$SIGN_ID" --identifier "${BUNDLE_ID}.agent" "$APP_BUNDLE/Contents/MacOS/rc-host-agent"
+codesign "${APP_SIGN_ARGS[@]}" --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/rc-daemon"
+codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/rc-host-agent"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 DMG_PATH=""
@@ -379,6 +412,19 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
     done
     rm -rf "$STAGE_DIR"
     trap - EXIT
+    if [[ "$SIGN_ID" != "-" ]]; then
+        DMG_SIGN_ARGS=(--force)
+        if [[ -n "$SIGN_KEYCHAIN" ]]; then
+            DMG_SIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+        fi
+        if [[ "$USE_TIMESTAMP" -eq 1 ]]; then
+            DMG_SIGN_ARGS+=(--timestamp)
+        else
+            DMG_SIGN_ARGS+=(--timestamp=none)
+        fi
+        codesign "${DMG_SIGN_ARGS[@]}" --sign "$SIGN_ID" "$DMG_PATH"
+        codesign --verify --strict "$DMG_PATH"
+    fi
 fi
 
 echo ""

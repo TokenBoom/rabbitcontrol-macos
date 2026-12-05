@@ -4,6 +4,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      allow_adhoc:
+        description: "Allow ad-hoc signing for manual non-tag test builds"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -36,12 +42,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
-      - name: Setup optional macOS signing certificate
+      - name: Setup macOS signing certificate (fail-closed on tags)
         id: signing
         env:
           SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
           SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          ALLOW_ADHOC: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_adhoc || false }}
         run: |
           set -euo pipefail
           if [[ -n "$SIGN_P12_BASE64" && -n "$SIGN_P12_PASSWORD" && -n "$SIGN_IDENTITY" ]]; then
@@ -63,9 +70,13 @@ jobs:
             fi
             echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
             echo "sign_id=$SIGN_IDENTITY" >> "$GITHUB_OUTPUT"
-          else
+          elif [[ "$GITHUB_REF" != refs/tags/* && "$ALLOW_ADHOC" == "true" ]]; then
+            echo "Warning: manual non-tag build explicitly opted into ad-hoc signing" >&2
             echo "keychain_path=" >> "$GITHUB_OUTPUT"
             echo "sign_id=-" >> "$GITHUB_OUTPUT"
+          else
+            echo "Error: MACOS_SIGN_P12_BASE64 / MACOS_SIGN_P12_PASSWORD / MACOS_SIGN_IDENTITY secrets are required; refusing ad-hoc fallback." >&2
+            exit 1
           fi
       - name: Package RabbitControl.app and DMG
         env:
@@ -102,24 +113,74 @@ jobs:
             --version "$APP_VERSION" \
             --sign "$SIGN_ID" \
             --out dist
-      - name: Verify app signature, DMG, and generate SHA256 checksum
+      - name: Notarize and staple DMG (Developer ID Application)
+        env:
+          SIGN_ID: ${{ steps.signing.outputs.sign_id }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          DMG_NAME="RabbitControl-${APP_VERSION}-${{ matrix.arch }}.dmg"
+          if [[ "$SIGN_ID" != "Developer ID Application:"* ]]; then
+            echo "Skipping Apple notarization: signing identity is not Developer ID Application"
+            exit 0
+          fi
+          if [[ -z "$APPLE_API_KEY_BASE64" || -z "$APPLE_API_KEY_ID" || -z "$APPLE_API_ISSUER_ID" ]]; then
+            echo "Error: Developer ID Application signing requires APPLE_API_KEY_BASE64 / APPLE_API_KEY_ID / APPLE_API_ISSUER_ID for notarization" >&2
+            exit 1
+          fi
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          trap 'rm -f "$KEY_PATH"' EXIT
+          echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          xcrun notarytool submit "dist/$DMG_NAME" \
+            --key "$KEY_PATH" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER_ID" \
+            --wait
+          xcrun stapler staple "dist/$DMG_NAME"
+          xcrun stapler validate "dist/$DMG_NAME"
+          spctl -a -vvv -t open --context context:primary-signature "dist/$DMG_NAME"
+      - name: Verify app/helper signatures, hardened runtime, DMG, and generate SHA256 checksum
         env:
           SIGN_ID: ${{ steps.signing.outputs.sign_id }}
         run: |
           set -euo pipefail
-          SIG_INFO="$(codesign -dvv --requirements - "dist/RabbitControl.app" 2>&1)"
-          echo "$SIG_INFO"
-          if [[ "$SIGN_ID" != "-" ]]; then
-            if grep -Fq "Signature=adhoc" <<< "$SIG_INFO"; then
-              echo "Error: expected fixed certificate signing, got ad-hoc" >&2
-              exit 1
-            fi
-            if ! grep -Fq 'certificate leaf = H"' <<< "$SIG_INFO"; then
-              echo "Error: designated requirement missing fixed certificate leaf hash" >&2
-              exit 1
-            fi
-          fi
           DMG_NAME="RabbitControl-${APP_VERSION}-${{ matrix.arch }}.dmg"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$SIGN_ID" == "-" ]]; then
+            echo "Error: formal tag release must never use ad-hoc signing" >&2
+            exit 1
+          fi
+          for target in \
+            "dist/RabbitControl.app" \
+            "dist/RabbitControl.app/Contents/MacOS/rc-daemon" \
+            "dist/RabbitControl.app/Contents/MacOS/rc-host-agent"; do
+            SIG_INFO="$(codesign -dvv --requirements - "$target" 2>&1)"
+            echo "=== $target ==="
+            echo "$SIG_INFO"
+            if [[ "$SIGN_ID" != "-" ]]; then
+              if grep -Fq "Signature=adhoc" <<< "$SIG_INFO"; then
+                echo "Error: $target expected fixed certificate signing, got ad-hoc" >&2
+                exit 1
+              fi
+              if ! grep -Eq 'flags=.*\bruntime\b' <<< "$SIG_INFO"; then
+                echo "Error: $target missing Hardened Runtime flag" >&2
+                exit 1
+              fi
+              if ! grep -Eq 'certificate leaf = H"|anchor apple generic' <<< "$SIG_INFO"; then
+                echo "Error: $target designated requirement missing fixed certificate pin or Apple anchor" >&2
+                exit 1
+              fi
+              if ! codesign -d --entitlements :- "$target" 2>/dev/null | grep -Fq "com.apple.security."; then
+                echo "Error: $target missing embedded entitlements" >&2
+                exit 1
+              fi
+            fi
+          done
+          if [[ "$SIGN_ID" != "-" ]]; then
+            codesign --verify --strict "dist/$DMG_NAME"
+          fi
           hdiutil verify "dist/$DMG_NAME"
           (cd dist && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
       - name: Clean up temporary signing keychain
