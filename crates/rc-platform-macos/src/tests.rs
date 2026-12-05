@@ -1,4 +1,12 @@
+use std::time::Instant;
+
 use super::*;
+use rc_client_core::platform::ClientPlatformHooks;
+use rc_client_core::proxy::{ProxyConfig, ProxyMode, ProxyProtocol};
+use rc_encode::Codec;
+use rc_input::InputInjector;
+use rc_pipeline::{PipelineConfig, PlatformMediaProvider};
+use rc_types::Result;
 
 #[test]
 fn asymmetric_capabilities_match_platform_hardware_support() {

@@ -74,6 +74,32 @@ ui-check:
     if bad:
         sys.exit("Inline tests forbidden in production .rs files:\n" + "\n".join(bad))
     '
+    python3 -c '
+    import os, sys
+    over = []
+    for dirpath, _, filenames in os.walk("crates"):
+        for fn in sorted(filenames):
+            if not fn.endswith(".rs"):
+                continue
+            p = os.path.join(dirpath, fn)
+            norm = p.replace(os.sep, "/")
+            if "/src/" not in norm or fn == "tests.rs" or "/tests/" in norm or fn.endswith("_tests.rs") or fn == "test_support.rs":
+                continue
+            n = sum(1 for _ in open(p, encoding="utf-8"))
+            if n > 1200:
+                over.append(f"{n:5d} {norm}")
+    for dirpath, _, filenames in os.walk("crates/rc-ui/ui/assets/js"):
+        for fn in sorted(filenames):
+            if not fn.endswith(".js"):
+                continue
+            p = os.path.join(dirpath, fn)
+            norm = p.replace(os.sep, "/")
+            n = sum(1 for _ in open(p, encoding="utf-8"))
+            if n > 1200:
+                over.append(f"{n:5d} {norm}")
+    if over:
+        sys.exit("Production .rs/.js files exceeding 1200-line hard limit:\n" + "\n".join(over))
+    '
 
 v: f ui-check ta
     @echo "✓ all checks passed"
