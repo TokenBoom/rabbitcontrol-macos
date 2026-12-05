@@ -1,11 +1,15 @@
+#[cfg(target_os = "macos")]
 use std::time::Instant;
 
 use super::*;
+#[cfg(target_os = "macos")]
 use rc_client_core::platform::ClientPlatformHooks;
 use rc_client_core::proxy::{ProxyConfig, ProxyMode, ProxyProtocol};
 use rc_encode::Codec;
+#[cfg(target_os = "macos")]
 use rc_input::InputInjector;
 use rc_pipeline::{PipelineConfig, PlatformMediaProvider};
+#[cfg(target_os = "macos")]
 use rc_types::Result;
 
 #[test]

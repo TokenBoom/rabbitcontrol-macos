@@ -3,7 +3,6 @@
   "use strict";
 
   var ns = (globalThis.__rcSettings = globalThis.__rcSettings || {});
-  var IS_TAURI = ns.IS_TAURI;
   var activateTab = ns.activateTab;
 
   /* 支持 #network / #security 直达对应设置 tab（待所有域脚本注册完毕后激活） */

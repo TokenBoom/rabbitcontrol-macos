@@ -172,7 +172,7 @@ jobs:
                 echo "Error: $target designated requirement missing fixed certificate pin or Apple anchor" >&2
                 exit 1
               fi
-              if ! codesign -d --entitlements :- "$target" 2>/dev/null | grep -Fq "com.apple.security."; then
+              if ! codesign -d --entitlements - --xml "$target" 2>/dev/null | grep -Fq "com.apple.security."; then
                 echo "Error: $target missing embedded entitlements" >&2
                 exit 1
               fi

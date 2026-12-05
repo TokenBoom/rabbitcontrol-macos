@@ -3,7 +3,6 @@
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
 use rc_encode::EncoderConfig;
 
 #[cfg(target_os = "macos")]
@@ -320,7 +319,7 @@ fn dirty_area_ratio(dirty: Option<rc_types::Rect>, frame_pixels: u64) -> f64 {
 }
 
 /// Opt B1 运动自适应 `MinAllowedFrameQP` 规划结果（先规划、FFI 成功后再提交，防止状态脱节）。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MotionQpPlan {
     pub(crate) target_qp: Option<i32>,
@@ -331,7 +330,7 @@ pub(crate) struct MotionQpPlan {
 /// Opt B1：高码率（`ceiling_bps > 14 Mbps`）持续大面积运动（`dirty_ratio >= 0.30` 连续 >= 4 帧）
 /// 时把 `MinAllowedFrameQP` 上浮 `+3` 换取更稳定低复杂度帧间消耗；
 /// 在 `force_idr`、冷静帧（`dirty_ratio < 0.15`）或码率降回 `<= 14 Mbps` 时 **1 帧立刻归零**。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
 pub(crate) struct MotionAdaptiveQpController {
     frame_pixels: u64,
@@ -340,7 +339,7 @@ pub(crate) struct MotionAdaptiveQpController {
     pub(crate) active_offset: i32,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 impl MotionAdaptiveQpController {
     const HIGH_BITRATE_THRESHOLD_BPS: u32 = 14_000_000;
     const LARGE_MOTION_DIRTY_RATIO: f64 = 0.30;

@@ -2,13 +2,16 @@
 
 use rc_capture::CaptureBackend;
 use rc_decode::Decoder;
-use rc_encode::{BitstreamFormat, Codec, Encoder};
-use rc_pipeline::{
-    ChromaSubsampling, CodecCapability, LatencyTier, PipelineConfig, PlatformMediaProvider,
-    RefinementCapability,
-};
+use rc_encode::Encoder;
+#[cfg(target_os = "macos")]
+use rc_encode::{BitstreamFormat, Codec};
+#[cfg(target_os = "macos")]
+use rc_pipeline::{ChromaSubsampling, LatencyTier};
+use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability};
 use rc_render::Renderer;
-use rc_types::{Resolution, Result};
+#[cfg(target_os = "macos")]
+use rc_types::Resolution;
+use rc_types::Result;
 
 pub(crate) struct MacosMediaProvider;
 

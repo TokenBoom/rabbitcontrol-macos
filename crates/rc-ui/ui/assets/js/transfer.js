@@ -9,7 +9,7 @@
  *   mock 数据逐字取自 docs/reference/design/08-ui-design.md §6.0，行为 100% 保持。
  * Tauri 真窗口（IS_TAURI）：
  *   接入 RCBridge 本地/远端目录浏览、新建文件夹、上传/下载、实时进度与取消/清理队列。
- * 安全纪律：所有动态文件名/路径/错误信息均经 escapeHtml() 严格转义。
+ * 安全纪律：所有动态文件名/路径/错误信息均通过纯 DOM API（textContent / setAttribute）写入，零 innerHTML。
  */
 
 (function () {

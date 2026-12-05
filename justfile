@@ -101,12 +101,28 @@ ui-check:
         sys.exit("Production .rs/.js files exceeding 1200-line hard limit:\n" + "\n".join(over))
     '
     python3 -c '
-    import glob, plistlib, sys
-    forbidden_prefixes = ("com.apple.developer.", "application-identifier", "keychain-access-groups")
-    for p in sorted(glob.glob("crates/rc-ui/entitlements/*.entitlements") + ["crates/rc-ui/Info.plist"]):
+    import os, plistlib, sys
+    required_entitlements = [
+        "crates/rc-ui/entitlements/RabbitControl.entitlements",
+        "crates/rc-ui/entitlements/RabbitControlHelper.entitlements",
+    ]
+    forbidden_prefixes = (
+        "com.apple.developer.",
+        "application-identifier",
+        "com.apple.application-identifier",
+        "keychain-access-groups",
+        "com.apple.security.application-groups",
+        "com.apple.security.get-task-allow",
+        "aps-environment",
+    )
+    for p in required_entitlements + ["crates/rc-ui/Info.plist"]:
+        if not os.path.isfile(p):
+            sys.exit(f"Required plist missing: {p}")
         with open(p, "rb") as f:
             data = plistlib.load(f)
         if p.endswith(".entitlements"):
+            if not data:
+                sys.exit(f"Entitlements plist must not be empty: {p}")
             for k in data:
                 if any(k == fp or k.startswith(fp) for fp in forbidden_prefixes):
                     sys.exit(f"Restricted entitlement {k!r} forbidden in {p}")

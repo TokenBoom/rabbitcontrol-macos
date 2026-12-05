@@ -47,12 +47,14 @@ pub(crate) mod annexb;
 pub(crate) mod ffi;
 
 mod rate_control;
+#[cfg(target_os = "macos")]
 pub use rate_control::uses_low_latency_rate_control;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use rate_control::ContentAdaptiveRateController;
 #[cfg(target_os = "macos")]
 pub(crate) use rate_control::{
     should_apply_adaptive_attack, should_flush_pending_bitrate,
-    should_request_idle_drain_for_bitrate, ContentAdaptiveRateController,
-    MotionAdaptiveQpController, PendingBitrateUpdate,
+    should_request_idle_drain_for_bitrate, MotionAdaptiveQpController, PendingBitrateUpdate,
 };
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use rate_control::{MAX_DEFERRED_BITRATE_AGE, MAX_DEFERRED_BITRATE_FRAMES};

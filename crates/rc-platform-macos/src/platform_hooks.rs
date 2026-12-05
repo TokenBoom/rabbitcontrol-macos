@@ -1,6 +1,7 @@
 //! macOS 客户端平台钩子（显示器管理、硬件采集、代理探针、电源防休眠、安全锁屏与预分配渲染表面）。
 
 use std::any::Any;
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 use std::time::Instant;
 
