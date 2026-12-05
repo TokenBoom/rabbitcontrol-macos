@@ -835,14 +835,9 @@
         ctx.fn.syncStageHintForHostScreenState();
         return;
       }
-      if (upd.kind === 'display_config') {
-        handleDisplayConfigUpdate(data);
-        return;
-      }
+      if (upd.kind === 'display_config') { handleDisplayConfigUpdate(data); return; }
       if (upd.kind === 'network_diagnostics') {
-        if (typeof ctx.fn.updateNetDetailFromDiagnostics === 'function') {
-          ctx.fn.updateNetDetailFromDiagnostics(data);
-        }
+        if (typeof ctx.fn.updateNetDetailFromDiagnostics === 'function') ctx.fn.updateNetDetailFromDiagnostics(data);
         return;
       }
       if (upd.kind === 'hud') {
@@ -1108,16 +1103,10 @@
       };
 
       if (typeof Bridge.getActiveSessionInfo === 'function') {
-        Bridge.getActiveSessionInfo()
-          .then(function (info) {
-            applyActiveSessionMeta(info, false);
-          })
-          .catch(function () {});
+        Bridge.getActiveSessionInfo().then(function (info) { applyActiveSessionMeta(info, false); }).catch(function () {});
       }
       if (typeof Bridge.onActiveSessionState === 'function') {
-        Bridge.onActiveSessionState(function (info) {
-          applyActiveSessionMeta(info, true);
-        });
+        Bridge.onActiveSessionState(function (info) { applyActiveSessionMeta(info, true); });
       }
 
       /* Review M8 / #1：先完成事件监听注册，再拉取会话快照（含后端 last_terminal_error 补发），
