@@ -883,6 +883,19 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         displays: Vec::new(),
         active_display_id: 1,
     });
+    active.last_network_diagnostics = Some(SessionUpdate::NetworkDiagnostics(
+        rc_ui::session_bridge::NetworkDiagnostics {
+            self_nat_type: "cone_verified".to_string(),
+            self_nat_port_delta: Some(0),
+            self_nat_filtering: Some("port_independent".to_string()),
+            peer_nat_type: "apdm_random".to_string(),
+            peer_nat_port_delta: None,
+            peer_nat_filtering: None,
+            active_transport: Some("UDP P2P".to_string()),
+            stages: Vec::new(),
+            direct_fail_reasons: Vec::new(),
+        },
+    ));
     active.cache_cursor_shape_state(SessionUpdate::CursorShapeState {
         visible: true,
         has_custom_shape: true,
@@ -914,6 +927,10 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
     assert!(aux.host_mute_state.is_some());
     assert!(aux.mouse_mode_state.is_some());
     assert!(aux.displays_state.is_some());
+    assert!(matches!(
+        aux.network_diagnostics,
+        Some(SessionUpdate::NetworkDiagnostics(_))
+    ));
     match aux.cursor_shape_state {
         Some(SessionUpdate::CursorShapeState {
             shape_id: 42,
@@ -934,7 +951,122 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         .disconnecting = true;
     let (_snap2, aux2) = resolve_session_snapshot_with_aux(&state);
     assert!(aux2.display_config.is_none());
+    assert!(aux2.network_diagnostics.is_none());
     assert!(aux2.cursor_shape_state.is_none());
+}
+
+#[test]
+fn poller_excludes_network_diagnostics_from_top_snapshot_and_clears_on_reconnecting() {
+    use crate::commands::session_modes::should_emit_snap_before_aux;
+    use crate::main_app::{is_cacheable_session_snapshot, sync_network_diagnostics_cache};
+    use crate::state::CachedSessionAuxUpdates;
+    use rc_ui::hud::HudSnapshot;
+    use rc_ui::session_bridge::{ConnectPhase, NetworkDiagnostics};
+
+    let diag = SessionUpdate::NetworkDiagnostics(NetworkDiagnostics {
+        self_nat_type: "apdm_random".to_string(),
+        self_nat_port_delta: None,
+        self_nat_filtering: Some("address_port_dependent".to_string()),
+        peer_nat_type: "apdm_random".to_string(),
+        peer_nat_port_delta: None,
+        peer_nat_filtering: None,
+        active_transport: Some("TCP Relay".to_string()),
+        stages: Vec::new(),
+        direct_fail_reasons: vec!["UDP P2P 350ms 超时".to_string()],
+    });
+    let connecting = SessionUpdate::Connecting {
+        phase: ConnectPhase::Connecting,
+        watch_only: false,
+    };
+    let negotiated = SessionUpdate::Negotiated {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 14_000_000,
+        backend: "videotoolbox+metal".to_string(),
+        watch_only: false,
+        transport: "TCP Relay".to_string(),
+        mtls_active: true,
+        peer_cert_fingerprint: None,
+        local_ip: None,
+        remote_ip: None,
+    };
+    let hud = SessionUpdate::Hud(HudSnapshot {
+        elapsed: "00:00:05".to_string(),
+        transport: "TCP Relay",
+        fps: 60.0,
+        bitrate_kbps: 8200.0,
+        rtt_ms: Some(18.5),
+        frame_ms: Some(9.2),
+        loss_pct: 0.0,
+        resolution: "1920x1080".to_string(),
+        display_width: 1920,
+        display_height: 1080,
+        display_hidpi: false,
+        resolution_label: "1920x1080".to_string(),
+    });
+    let reconnecting = SessionUpdate::Reconnecting {
+        attempt: 1,
+        max_attempts: 8,
+        reason: "网络中断".to_string(),
+    };
+
+    // 1) NetworkDiagnostics 严禁覆盖 Connecting / Negotiated / Hud 顶层快照。
+    assert!(!is_cacheable_session_snapshot(&diag));
+    assert!(is_cacheable_session_snapshot(&connecting));
+    assert!(is_cacheable_session_snapshot(&negotiated));
+    assert!(is_cacheable_session_snapshot(&hud));
+
+    let batch = [negotiated.clone(), diag.clone()];
+    let latest_top = batch
+        .iter()
+        .rev()
+        .find(|u| is_cacheable_session_snapshot(u));
+    assert_eq!(latest_top, Some(&negotiated));
+
+    let hud_batch = [hud.clone(), diag.clone()];
+    let latest_hud_top = hud_batch
+        .iter()
+        .rev()
+        .find(|u| is_cacheable_session_snapshot(u));
+    assert_eq!(latest_hud_top, Some(&hud));
+
+    // 2) 晚挂载存在辅助重放事件时，Connecting / Negotiated 必须先于 aux 发射。
+    let empty_aux = CachedSessionAuxUpdates::default();
+    assert!(!empty_aux.has_any_replayable());
+    assert!(!should_emit_snap_before_aux(Some(&connecting), &empty_aux));
+
+    let diag_aux = CachedSessionAuxUpdates {
+        network_diagnostics: Some(diag.clone()),
+        ..Default::default()
+    };
+    assert!(diag_aux.has_any_replayable());
+    assert!(should_emit_snap_before_aux(Some(&connecting), &diag_aux));
+    assert!(should_emit_snap_before_aux(Some(&negotiated), &diag_aux));
+    assert!(!should_emit_snap_before_aux(Some(&hud), &diag_aux));
+    assert!(!should_emit_snap_before_aux(None, &diag_aux));
+
+    // 3) poller 缓存 NetworkDiagnostics，Connecting/Negotiated 不误清，Reconnecting 清空。
+    let handle = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    });
+    let mut active = ActiveSession::new(501, handle, false);
+    assert!(active.last_network_diagnostics.is_none());
+
+    sync_network_diagnostics_cache(&mut active, &diag);
+    assert_eq!(active.last_network_diagnostics, Some(diag.clone()));
+
+    // Connecting / Negotiated 等非重连事件不得误清缓存。
+    sync_network_diagnostics_cache(&mut active, &connecting);
+    assert_eq!(active.last_network_diagnostics, Some(diag.clone()));
+    sync_network_diagnostics_cache(&mut active, &negotiated);
+    assert_eq!(active.last_network_diagnostics, Some(diag));
+
+    // Reconnecting 必须清空旧网络诊断缓存。
+    sync_network_diagnostics_cache(&mut active, &reconnecting);
+    assert!(active.last_network_diagnostics.is_none());
 }
 
 #[test]

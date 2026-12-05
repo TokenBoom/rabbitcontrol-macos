@@ -6,6 +6,184 @@
 
   var SIGNAL_CLASSES = ['is-good', 'is-warn', 'is-poor', 'is-offline'];
 
+  var NAT_TYPE_LABELS = Object.assign(Object.create(null), {
+    public: '公网直连',
+    cone_verified: '已验证锥形',
+    cone_unverified: '未验证锥形',
+    cone: '未验证锥形',
+    adm_seq: '地址相关顺序对称',
+    adm_random: '地址相关随机对称',
+    apdm_seq: '顺序对称',
+    symmetric_seq: '顺序对称',
+    apdm_random: '随机对称',
+    symmetric_random: '随机对称',
+    udp_blocked: 'UDP 受阻',
+    unknown: '未知'
+  });
+
+  var NAT_FILTERING_LABELS = Object.assign(Object.create(null), {
+    endpoint_independent: '过滤: 端点独立',
+    port_independent: '过滤: 非端口受限',
+    address_port_dependent: '过滤: 端口受限'
+  });
+
+  var DIAG_STAGE_LABELS = Object.assign(Object.create(null), {
+    lan: 'LAN',
+    udp_p2p: 'UDP P2P',
+    tcp_p2p: 'TCP P2P',
+    relay: '中继',
+    reprobe: '复探',
+    signal: '信令'
+  });
+
+  function lookupOwn(map, key) {
+    return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : '';
+  }
+
+  function isFiniteNumericInput(v) {
+    return (
+      (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) &&
+      isFinite(Number(v))
+    );
+  }
+
+  function isSeqSymmetricNat(key) {
+    return key === 'adm_seq' || key === 'apdm_seq' || key === 'symmetric_seq';
+  }
+
+  function formatNatSummary(natType, portDelta, filtering) {
+    var typeKey = typeof natType === 'string' ? natType.trim().toLowerCase() : '';
+    var filterKey = typeof filtering === 'string' ? filtering.trim().toLowerCase() : '';
+    var filterLabel =
+      filterKey && filterKey !== 'unknown' ? lookupOwn(NAT_FILTERING_LABELS, filterKey) : '';
+
+    if (!typeKey) {
+      return filterLabel ? '未知 · ' + filterLabel : '--';
+    }
+
+    var base = lookupOwn(NAT_TYPE_LABELS, typeKey) || '未知';
+    if (isSeqSymmetricNat(typeKey) && isFiniteNumericInput(portDelta)) {
+      var delta = Math.trunc(Number(portDelta));
+      base += ' Δ' + (delta >= 0 ? '+' + delta : String(delta));
+    }
+    return filterLabel ? base + ' · ' + filterLabel : base;
+  }
+
+  function truncateDiagText(text, maxChars) {
+    var s = String(text || '').trim();
+    if (!s || s.length <= maxChars) return s;
+    return s.slice(0, Math.max(1, maxChars - 1)) + '…';
+  }
+
+  function formatDiagStageEntry(st) {
+    if (!st || typeof st !== 'object') return '';
+    var rawStage = typeof st.stage === 'string' ? st.stage.trim() : '';
+    if (!rawStage) return '';
+    var label = lookupOwn(DIAG_STAGE_LABELS, rawStage.toLowerCase()) || rawStage;
+    if (isFiniteNumericInput(st.elapsed_ms)) {
+      return label + ' ' + Math.max(0, Math.round(Number(st.elapsed_ms))) + 'ms';
+    }
+    return label;
+  }
+
+  function formatDirectDiagSummary(data) {
+    if (!data || typeof data !== 'object') {
+      return { text: '--', title: '' };
+    }
+
+    var reasons = [];
+    if (Array.isArray(data.direct_fail_reasons)) {
+      for (var i = 0; i < data.direct_fail_reasons.length; i += 1) {
+        var r = typeof data.direct_fail_reasons[i] === 'string' ? data.direct_fail_reasons[i].trim() : '';
+        if (r) reasons.push(r);
+      }
+    }
+
+    var stages = Array.isArray(data.stages) ? data.stages : [];
+    var transportLower =
+      typeof data.active_transport === 'string' ? data.active_transport.trim().toLowerCase() : '';
+    var isDirectTransport =
+      transportLower.indexOf('lan') !== -1 || transportLower.indexOf('p2p') !== -1;
+
+    var lastCompleted = null;
+    for (var sIdx = stages.length - 1; sIdx >= 0; sIdx -= 1) {
+      var item = stages[sIdx];
+      if (!item || typeof item !== 'object') continue;
+      var out = typeof item.outcome === 'string' ? item.outcome.trim().toLowerCase() : '';
+      if (out && out !== 'in_progress') {
+        lastCompleted = item;
+        break;
+      }
+    }
+    var lastFailed =
+      Boolean(lastCompleted) &&
+      typeof lastCompleted.outcome === 'string' &&
+      lastCompleted.outcome.trim().toLowerCase() === 'failed';
+
+    if (reasons.length > 0 && (!isDirectTransport || lastFailed)) {
+      var fullTitle = reasons.join('；');
+      var concise =
+        reasons.length === 1
+          ? truncateDiagText(reasons[0], 32)
+          : truncateDiagText(reasons[0], 22) + ' 等' + reasons.length + '项';
+      return { text: concise, title: fullTitle };
+    }
+
+    var chosenOk = null;
+    for (var j = stages.length - 1; j >= 0; j -= 1) {
+      var st = stages[j];
+      if (!st || typeof st !== 'object') continue;
+      var stOut = typeof st.outcome === 'string' ? st.outcome.trim().toLowerCase() : '';
+      var stKey = typeof st.stage === 'string' ? st.stage.trim().toLowerCase() : '';
+      if (stOut === 'ok' && stKey && stKey !== 'signal') {
+        chosenOk = st;
+        break;
+      }
+    }
+    if (!chosenOk) {
+      for (var k = stages.length - 1; k >= 0; k -= 1) {
+        var stAny = stages[k];
+        if (!stAny || typeof stAny !== 'object') continue;
+        var outAny = typeof stAny.outcome === 'string' ? stAny.outcome.trim().toLowerCase() : '';
+        if (outAny === 'ok') {
+          chosenOk = stAny;
+          break;
+        }
+      }
+    }
+
+    if (chosenOk) {
+      var stageText = formatDiagStageEntry(chosenOk) || '--';
+      var chainParts = [];
+      for (var m = 0; m < stages.length; m += 1) {
+        var entry = formatDiagStageEntry(stages[m]);
+        if (!entry) continue;
+        var entryOut =
+          typeof stages[m].outcome === 'string' ? stages[m].outcome.trim().toLowerCase() : '';
+        if (entryOut === 'failed') {
+          chainParts.push(entry + '(失败)');
+        } else if (entryOut === 'skipped') {
+          chainParts.push(entry + '(跳过)');
+        } else {
+          chainParts.push(entry);
+        }
+      }
+      return { text: stageText, title: chainParts.join(' → ') };
+    }
+
+    if (reasons.length > 0) {
+      return {
+        text:
+          reasons.length === 1
+            ? truncateDiagText(reasons[0], 32)
+            : truncateDiagText(reasons[0], 22) + ' 等' + reasons.length + '项',
+        title: reasons.join('；')
+      };
+    }
+
+    return { text: '--', title: '' };
+  }
+
   function computeSignalLevel(connected, disconnectedAfterConnect, rttMs, lossPct) {
     if (!connected) {
       return disconnectedAfterConnect ? 'poor' : 'offline';
@@ -186,6 +364,22 @@
       if (dom.netDetailLocalIpEl) {
         dom.netDetailLocalIpEl.textContent = nd.localIp || '--';
       }
+      if (dom.netDetailSelfNatEl) {
+        dom.netDetailSelfNatEl.textContent = nd.selfNat || '--';
+      }
+      if (dom.netDetailPeerNatEl) {
+        dom.netDetailPeerNatEl.textContent = nd.peerNat || '--';
+      }
+      if (dom.netDetailDirectDiagEl) {
+        dom.netDetailDirectDiagEl.textContent = nd.directDiag || '--';
+        if (nd.directDiagTitle) {
+          dom.netDetailDirectDiagEl.title = nd.directDiagTitle;
+          dom.netDetailDirectDiagEl.setAttribute('title', nd.directDiagTitle);
+        } else {
+          dom.netDetailDirectDiagEl.title = '';
+          dom.netDetailDirectDiagEl.removeAttribute('title');
+        }
+      }
       if (dom.netDetailClientVerEl) {
         dom.netDetailClientVerEl.textContent = formatClientVersion(state.clientAppInfo);
       }
@@ -261,6 +455,26 @@
       renderNetDetailPopover();
     }
 
+    function updateNetDetailFromDiagnostics(data) {
+      if (!data || typeof data !== 'object') return;
+      nd.selfNat = formatNatSummary(
+        data.self_nat_type,
+        data.self_nat_port_delta,
+        data.self_nat_filtering
+      );
+      nd.peerNat = formatNatSummary(
+        data.peer_nat_type,
+        data.peer_nat_port_delta,
+        data.peer_nat_filtering
+      );
+      var diag = formatDirectDiagSummary(data);
+      nd.directDiag = diag.text;
+      nd.directDiagTitle = diag.title;
+      if (isPopoverVisible()) {
+        renderNetDetailPopover();
+      }
+    }
+
     function resetNetDetailSession() {
       nd.connected = false;
       nd.rttMs = null;
@@ -272,6 +486,10 @@
       nd.mtlsActive = null;
       nd.localIp = '';
       nd.remoteIp = '';
+      nd.selfNat = '';
+      nd.peerNat = '';
+      nd.directDiag = '';
+      nd.directDiagTitle = '';
       nd.backend = '';
       nd.captureBackend = '';
       nd.encoderHardware = null;
@@ -316,6 +534,7 @@
     ctx.fn.updateNetDetailFromNegotiated = updateNetDetailFromNegotiated;
     ctx.fn.updateNetDetailFromDisplayConfig = updateNetDetailFromDisplayConfig;
     ctx.fn.updateNetDetailFromHud = updateNetDetailFromHud;
+    ctx.fn.updateNetDetailFromDiagnostics = updateNetDetailFromDiagnostics;
     ctx.fn.resetNetDetailSession = resetNetDetailSession;
   }
 
@@ -324,5 +543,7 @@
   ns.inferDecoderHardware = inferDecoderHardware;
   ns.formatHwCodecLabel = formatHwCodecLabel;
   ns.formatNetDetailCodec = formatNetDetailCodec;
+  ns.formatNatSummary = formatNatSummary;
+  ns.formatDirectDiagSummary = formatDirectDiagSummary;
   ns.initNetPopover = initNetPopover;
 })();

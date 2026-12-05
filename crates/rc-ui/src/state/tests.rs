@@ -966,3 +966,49 @@ fn held_input_tracker_releases_buttons_and_normal_keys_before_modifiers_and_igno
     // 再次排空幂等为空。
     assert!(tracker.drain_release_events().is_empty());
 }
+
+#[test]
+fn network_diagnostics_cached_in_aux_and_suppressed_when_disconnecting() {
+    use rc_ui::session_bridge::{NetworkDiagnostics, NetworkStageTiming};
+
+    let session_slot: Mutex<Option<ActiveSession<FakeSessionHandle>>> = Mutex::new(None);
+    let snap_slot: Mutex<Option<(u64, SessionUpdate)>> = Mutex::new(None);
+
+    let mut active = ActiveSession::new(88, FakeSessionHandle::default(), false);
+    assert!(active.last_network_diagnostics.is_none());
+
+    let diag = SessionUpdate::NetworkDiagnostics(NetworkDiagnostics {
+        self_nat_type: "apdm_seq".to_string(),
+        self_nat_port_delta: Some(3),
+        self_nat_filtering: Some("address_port_dependent".to_string()),
+        peer_nat_type: "cone_verified".to_string(),
+        peer_nat_port_delta: Some(0),
+        peer_nat_filtering: Some("port_independent".to_string()),
+        active_transport: Some("TCP Relay".to_string()),
+        stages: vec![NetworkStageTiming {
+            stage: "udp_p2p".to_string(),
+            outcome: "failed".to_string(),
+            elapsed_ms: 350,
+            detail: None,
+        }],
+        direct_fail_reasons: vec!["UDP P2P 超时".to_string()],
+    });
+    active.last_network_diagnostics = Some(diag.clone());
+    *session_slot.lock().unwrap() = Some(active);
+
+    let connecting = SessionUpdate::Connecting {
+        phase: rc_ui::session_bridge::ConnectPhase::Connecting,
+        watch_only: false,
+    };
+    record_session_update_locked(&snap_slot, 88, connecting.clone());
+
+    let (snap, aux) = current_session_snapshot_and_aux(&session_slot, &snap_slot);
+    assert_eq!(snap, Some(connecting));
+    assert_eq!(aux.network_diagnostics, Some(diag));
+
+    // disconnecting 后禁止向晚挂载 S1 重放任何网络诊断缓存。
+    session_slot.lock().unwrap().as_mut().unwrap().disconnecting = true;
+    let (snap2, aux2) = current_session_snapshot_and_aux(&session_slot, &snap_slot);
+    assert!(snap2.is_none());
+    assert!(aux2.network_diagnostics.is_none());
+}

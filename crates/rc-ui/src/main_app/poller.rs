@@ -25,6 +25,50 @@ use crate::{commands, window};
 /// HUD 本身在会话线程内已做 1s 节流）。
 const POLLER_INTERVAL: Duration = Duration::from_millis(20);
 
+/// 判断单条 [`SessionUpdate`] 是否可作为 `last_session_update` 顶层生命周期快照。
+///
+/// 跳过纯控制元数据与低频诊断帧（如 `DisplayConfig`、`NetworkDiagnostics`），
+/// 防止其覆盖 `Connecting` / `Negotiated` / `Hud` 导致晚挂载 S1 窗口误判连接态。
+pub(crate) fn is_cacheable_session_snapshot(upd: &SessionUpdate) -> bool {
+    !matches!(
+        upd,
+        SessionUpdate::DisplayConfig { .. }
+            | SessionUpdate::NetworkDiagnostics(_)
+            | SessionUpdate::PrivacyState { .. }
+            | SessionUpdate::HostMuteState { .. }
+            | SessionUpdate::MouseModeState { .. }
+            | SessionUpdate::DisplaysState { .. }
+            | SessionUpdate::CursorShapeState { .. }
+            | SessionUpdate::VirtualDisplayError { .. }
+            | SessionUpdate::HostVersion(_)
+            | SessionUpdate::RemoteUpdateStatus(_)
+            | SessionUpdate::HostScreenState { .. }
+            | SessionUpdate::MediaState { .. }
+            | SessionUpdate::ToolPermissionsUpdated(_)
+            | SessionUpdate::ToolPermissionDenied { .. }
+            | SessionUpdate::TerminalLockState { .. }
+            | SessionUpdate::TerminalUnlockResult { .. }
+            | SessionUpdate::Disconnected { .. }
+    )
+}
+
+/// 同步维护当前会话缓存的网络诊断快照：收到 `NetworkDiagnostics` 时更新缓存，
+/// 收到 `Reconnecting` 时清空过期诊断，供晚挂载 S1 窗口重放。
+pub(crate) fn sync_network_diagnostics_cache<H>(
+    active: &mut state::ActiveSession<H>,
+    upd: &SessionUpdate,
+) {
+    match upd {
+        SessionUpdate::NetworkDiagnostics(_) => {
+            active.last_network_diagnostics = Some(upd.clone());
+        }
+        SessionUpdate::Reconnecting { .. } => {
+            active.last_network_diagnostics = None;
+        }
+        _ => {}
+    }
+}
+
 /// 启动后台状态轮询线程：
 /// 1) 排空 `SessionHandle` 更新队列 → 缓存快照（M8）→ emit `"session://update"`，
 ///    并协调主线程上的 `CAMetalLayer` 挂载 / 摘除；
@@ -68,6 +112,7 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                         let mut saw_preempted = false;
                         let mut saw_busy_controlled = false;
                         while let Some(mut upd) = active.handle.try_recv_update() {
+                            sync_network_diagnostics_cache(active, &upd);
                             match upd {
                                 SessionUpdate::Connecting {
                                     ref mut watch_only, ..
@@ -447,28 +492,10 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                             state::clear_session_snapshot_locked(&st.last_session_update);
                             *st.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             portmap_update = Some(Vec::new());
-                        } else if let Some(latest) = updates.iter().rev().find(|u| {
-                            !matches!(
-                                u,
-                                SessionUpdate::DisplayConfig { .. }
-                                    | SessionUpdate::PrivacyState { .. }
-                                    | SessionUpdate::HostMuteState { .. }
-                                    | SessionUpdate::MouseModeState { .. }
-                                    | SessionUpdate::DisplaysState { .. }
-                                    | SessionUpdate::CursorShapeState { .. }
-                                    | SessionUpdate::VirtualDisplayError { .. }
-                                    | SessionUpdate::HostVersion(_)
-                                    | SessionUpdate::RemoteUpdateStatus(_)
-                                    | SessionUpdate::HostScreenState { .. }
-                                    | SessionUpdate::MediaState { .. }
-                                    | SessionUpdate::ToolPermissionsUpdated(_)
-                                    | SessionUpdate::ToolPermissionDenied { .. }
-                                    | SessionUpdate::TerminalLockState { .. }
-                                    | SessionUpdate::TerminalUnlockResult { .. }
-                                    | SessionUpdate::Disconnected { .. }
-                            )
-                        }) {
-                            // Review M8 + U-H3：在 `session` 锁内绑定 `sid` 缓存最新快照，跳过纯控制元数据帧。
+                        } else if let Some(latest) =
+                            updates.iter().rev().find(|u| is_cacheable_session_snapshot(u))
+                        {
+                            // Review M8 + U-H3：在 `session` 锁内绑定 `sid` 缓存最新快照，跳过纯控制元数据与诊断帧。
                             state::record_session_update_locked(
                                 &st.last_session_update,
                                 sid,

@@ -9,6 +9,8 @@ pub(crate) use layer_attach::attach_layer_on_main_thread;
 pub(crate) use menu::build_app_menu;
 pub(crate) use poller::start_background_poller;
 #[cfg(test)]
+pub(crate) use poller::{is_cacheable_session_snapshot, sync_network_diagnostics_cache};
+#[cfg(test)]
 pub(crate) use proxy_sync::{
     inject_client_supports_av1_if_missing, map_control_state_event,
     reconcile_standalone_controllers_on_tick, resolve_ended_terminal_outcome, ProxyQuitWatchdog,

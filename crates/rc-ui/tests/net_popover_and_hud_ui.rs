@@ -28,6 +28,9 @@ fn session_html_and_css_contain_net_popover_and_9th_hud_row() {
         "id=\"net-detail-channel\"",
         "id=\"net-detail-remote-ip\"",
         "id=\"net-detail-local-ip\"",
+        "id=\"net-detail-self-nat\"",
+        "id=\"net-detail-peer-nat\"",
+        "id=\"net-detail-direct-diag\"",
         "id=\"net-detail-client-ver\"",
         "id=\"net-detail-client-os\"",
         "id=\"net-detail-hw-codec\"",
@@ -75,6 +78,16 @@ fn session_html_and_css_contain_net_popover_and_9th_hud_row() {
         !js.contains("innerHTML") && !js.contains("insertAdjacentHTML"),
         "session-net-popover.js must not use innerHTML or insertAdjacentHTML"
     );
+    for extra_js in [
+        "assets/js/session-lifecycle.js",
+        "assets/js/session-state.js",
+    ] {
+        let src = std::fs::read_to_string(ui_root().join(extra_js)).expect("read extra session js");
+        assert!(
+            !src.contains("innerHTML") && !src.contains("insertAdjacentHTML"),
+            "{extra_js} must not use innerHTML or insertAdjacentHTML"
+        );
+    }
 }
 
 #[test]
@@ -237,6 +250,9 @@ const netDetailLoss = reg("net-detail-loss", "span"); netDetailLoss._textContent
 const netDetailChannel = reg("net-detail-channel", "span"); netDetailChannel._textContent = "--";
 const netDetailRemoteIp = reg("net-detail-remote-ip", "span"); netDetailRemoteIp._textContent = "--";
 const netDetailLocalIp = reg("net-detail-local-ip", "span"); netDetailLocalIp._textContent = "--";
+const netDetailSelfNat = reg("net-detail-self-nat", "span"); netDetailSelfNat._textContent = "--";
+const netDetailPeerNat = reg("net-detail-peer-nat", "span"); netDetailPeerNat._textContent = "--";
+const netDetailDirectDiag = reg("net-detail-direct-diag", "span"); netDetailDirectDiag._textContent = "--";
 const netDetailClientVer = reg("net-detail-client-ver", "span"); netDetailClientVer._textContent = "--";
 const netDetailClientOs = reg("net-detail-client-os", "span"); netDetailClientOs._textContent = "--";
 const netDetailHwCodec = reg("net-detail-hw-codec", "span"); netDetailHwCodec._textContent = "--";
@@ -377,17 +393,38 @@ async function flush() {{
       display_hidpi: true,
     }},
   }});
+  sessionUpdateCb({{
+    kind: "network_diagnostics",
+    data: {{
+      self_nat_type: "apdm_seq",
+      self_nat_port_delta: 3,
+      self_nat_filtering: "address_port_dependent",
+      peer_nat_type: "cone_verified",
+      peer_nat_port_delta: 0,
+      peer_nat_filtering: "port_independent",
+      active_transport: "UDP P2P",
+      stages: [
+        {{ stage: "signal", outcome: "ok", elapsed_ms: 42 }},
+        {{ stage: "udp_p2p", outcome: "ok", elapsed_ms: 180 }},
+      ],
+      direct_fail_reasons: [],
+    }},
+  }});
 
   assert(netSignalBtn.classList.contains("is-good"), "rtt=12.4ms & loss=0% must be is-good");
   assert.strictEqual(netDetailRemoteIp.textWrites, 0, "hidden popover must not write DOM");
   assert.strictEqual(netDetailRtt.textWrites, 0, "hidden popover must not write DOM");
+  assert.strictEqual(netDetailSelfNat.textWrites, 0, "hidden popover must not write self-nat DOM");
+  assert.strictEqual(netDetailPeerNat.textWrites, 0, "hidden popover must not write peer-nat DOM");
+  assert.strictEqual(netDetailDirectDiag.textWrites, 0, "hidden popover must not write direct-diag DOM");
+  assert.strictEqual(netDetailDirectDiag.title, "", "hidden popover must not write direct-diag title");
 
   // 验证任务 6：HUD HiDPI 拆 2 行
   assert.strictEqual(hudEl.children[7].textContent, "1512×982 HiDPI");
   assert.strictEqual(hudEl.children[8].hidden, false);
   assert.strictEqual(hudEl.children[8].textContent, "3024×1964 · HEVC");
 
-  // 2) 点击信号图标展开浮层，立刻渲染全部 12 个字段
+  // 2) 点击信号图标展开浮层，立刻渲染全部 15 个字段（含 NAT 与直连诊断）
   netSignalBtn.dispatchEvent({{ type: "click" }});
   assert.strictEqual(netDetailPopover.hidden, false, "popover must open on click");
   assert.strictEqual(netSignalBtn.getAttribute("aria-expanded"), "true");
@@ -400,6 +437,10 @@ async function flush() {{
   assert.strictEqual(netDetailChannel.textContent, "UDP 局域网直连");
   assert.strictEqual(netDetailRemoteIp.textContent, "192.168.1.20");
   assert.strictEqual(netDetailLocalIp.textContent, "192.168.1.10");
+  assert.strictEqual(netDetailSelfNat.textContent, "顺序对称 Δ+3 · 过滤: 端口受限");
+  assert.strictEqual(netDetailPeerNat.textContent, "已验证锥形 · 过滤: 非端口受限");
+  assert.strictEqual(netDetailDirectDiag.textContent, "UDP P2P 180ms");
+  assert.strictEqual(netDetailDirectDiag.title, "信令 42ms → UDP P2P 180ms");
   assert.strictEqual(netDetailClientVer.textContent, "macOS v0.2.36");
   assert.strictEqual(netDetailClientOs.textContent, "macOS (aarch64)");
   assert.strictEqual(netDetailHwCodec.textContent, "硬编/硬解");
@@ -490,6 +531,146 @@ async function flush() {{
   assert.strictEqual(netDetailCodec.textContent, "H264");
   assert.strictEqual(netDetailCapture.textContent, "Fake");
 
+  // 4b) 中继回退时展示直连失败原因精炼摘要，并在 title 透出完整拼接文本
+  sessionUpdateCb({{
+    kind: "network_diagnostics",
+    data: {{
+      self_nat_type: "adm_seq",
+      self_nat_port_delta: -1,
+      self_nat_filtering: "endpoint_independent",
+      peer_nat_type: "apdm_random",
+      peer_nat_port_delta: null,
+      peer_nat_filtering: "unknown",
+      active_transport: "TCP Relay",
+      stages: [
+        {{ stage: "udp_p2p", outcome: "failed", elapsed_ms: 350 }},
+        {{ stage: "tcp_p2p", outcome: "failed", elapsed_ms: 420 }},
+        {{ stage: "relay", outcome: "ok", elapsed_ms: 95 }},
+      ],
+      direct_fail_reasons: [
+        "UDP P2P 超时 (双端对称 NAT)",
+        "TCP P2P 失败: connection refused",
+      ],
+    }},
+  }});
+  assert.strictEqual(netDetailSelfNat.textContent, "地址相关顺序对称 Δ-1 · 过滤: 端点独立");
+  assert.strictEqual(netDetailPeerNat.textContent, "随机对称");
+  assert(
+    netDetailDirectDiag.textContent.includes("等2项"),
+    "multi fail reasons must render concise summary with count: " + netDetailDirectDiag.textContent
+  );
+  assert.strictEqual(
+    netDetailDirectDiag.title,
+    "UDP P2P 超时 (双端对称 NAT)；TCP P2P 失败: connection refused"
+  );
+  assert.strictEqual(
+    netDetailDirectDiag.getAttribute("title"),
+    "UDP P2P 超时 (双端对称 NAT)；TCP P2P 失败: connection refused"
+  );
+
+  // 验证 formatNatSummary 全量映射边界、原型安全与数值边界
+  const fmtNat = sandbox.__rcSession.formatNatSummary;
+  assert.strictEqual(fmtNat("public", null, null), "公网直连");
+  assert.strictEqual(fmtNat("cone_unverified", 0, null), "未验证锥形");
+  assert.strictEqual(fmtNat("adm_random", 5, null), "地址相关随机对称");
+  assert.strictEqual(fmtNat("udp_blocked", null, "unknown"), "UDP 受阻");
+  assert.strictEqual(fmtNat("unknown", null, null), "未知");
+  assert.strictEqual(fmtNat("", null, null), "--");
+  assert.strictEqual(fmtNat("constructor", true, "toString"), "未知");
+  assert.strictEqual(fmtNat("apdm_seq", true, null), "顺序对称");
+  assert.strictEqual(fmtNat("apdm_seq", "", null), "顺序对称");
+
+  const fmtDiag = sandbox.__rcSession.formatDirectDiagSummary;
+  const emptyDiag = fmtDiag(null);
+  assert.strictEqual(emptyDiag.text, "--");
+  assert.strictEqual(emptyDiag.title, "");
+  assert.strictEqual(
+    fmtDiag({{
+      active_transport: "UDP LAN",
+      stages: [{{ stage: "lan", outcome: "ok", elapsed_ms: 12 }}],
+      direct_fail_reasons: [],
+    }}).text,
+    "LAN 12ms"
+  );
+  assert.strictEqual(
+    fmtDiag({{
+      active_transport: "TCP P2P",
+      stages: [{{ stage: "tcp_p2p", outcome: "ok", elapsed_ms: 420 }}],
+      direct_fail_reasons: [],
+    }}).text,
+    "TCP P2P 420ms"
+  );
+  assert.strictEqual(
+    fmtDiag({{
+      active_transport: "UDP P2P",
+      stages: [{{ stage: "udp_p2p", outcome: "ok", elapsed_ms: "" }}],
+      direct_fail_reasons: [],
+    }}).text,
+    "UDP P2P"
+  );
+  assert.strictEqual(
+    fmtDiag({{
+      active_transport: "UDP P2P",
+      stages: [{{ stage: "constructor", outcome: "ok", elapsed_ms: false }}],
+      direct_fail_reasons: [],
+    }}).text,
+    "constructor"
+  );
+  const longReason =
+    "UDP P2P 穿透在双方企业级随机对称 NAT 环境下全部候选端口探测超时且被防火墙丢弃";
+  const longDiag = fmtDiag({{
+    active_transport: "TCP Relay",
+    stages: [{{ stage: "udp_p2p", outcome: "failed", elapsed_ms: 350 }}],
+    direct_fail_reasons: [longReason],
+  }});
+  assert(
+    longDiag.text.endsWith("…") && longDiag.text.length === 32,
+    "single long fail reason must truncate to 32 chars with ellipsis: " + longDiag.text
+  );
+  assert.strictEqual(longDiag.title, longReason);
+
+  // 4c) reconnecting 事件必须清空 3 个诊断字段回 "--" 并移除 title
+  sessionUpdateCb({{
+    kind: "reconnecting",
+    data: {{ attempt: 1, max_attempts: 8, reason: "网络中断" }},
+  }});
+  assert.strictEqual(netDetailSelfNat.textContent, "--");
+  assert.strictEqual(netDetailPeerNat.textContent, "--");
+  assert.strictEqual(netDetailDirectDiag.textContent, "--");
+  assert.strictEqual(netDetailDirectDiag.title, "");
+  assert.strictEqual(netDetailDirectDiag.getAttribute("title"), null);
+
+  // 恢复已连接态以继续后续互斥与断连回归
+  sessionUpdateCb({{
+    kind: "negotiated",
+    data: {{
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrate_bps: 8000000,
+      backend: "fake(降级)",
+      watch_only: false,
+      transport: "TCP Relay",
+      mtls_active: true,
+      local_ip: "10.0.0.5",
+      remote_ip: "203.0.113.8",
+    }},
+  }});
+  sessionUpdateCb({{
+    kind: "network_diagnostics",
+    data: {{
+      self_nat_type: "cone_verified",
+      self_nat_port_delta: 0,
+      self_nat_filtering: "port_independent",
+      peer_nat_type: "apdm_random",
+      peer_nat_port_delta: null,
+      peer_nat_filtering: null,
+      active_transport: "TCP Relay",
+      stages: [{{ stage: "relay", outcome: "ok", elapsed_ms: 88 }}],
+      direct_fail_reasons: ["UDP P2P 超时"],
+    }},
+  }});
+
   // 5) 与安全气泡互斥
   shieldBtn.dispatchEvent({{ type: "click" }});
   assert.strictEqual(netDetailPopover.hidden, true, "opening security popover must close net popover");
@@ -504,6 +685,11 @@ async function flush() {{
   netSignalBtn.dispatchEvent({{ type: "click" }});
   assert.strictEqual(netDetailRemoteIp.textContent, "--");
   assert.strictEqual(netDetailLocalIp.textContent, "--");
+  assert.strictEqual(netDetailSelfNat.textContent, "--");
+  assert.strictEqual(netDetailPeerNat.textContent, "--");
+  assert.strictEqual(netDetailDirectDiag.textContent, "--");
+  assert.strictEqual(netDetailDirectDiag.title, "");
+  assert.strictEqual(netDetailDirectDiag.getAttribute("title"), null);
   assert.strictEqual(netDetailHwCodec.textContent, "--");
   assert.strictEqual(netDetailCapture.textContent, "--");
   assert.strictEqual(getAppInfoCalls, 1, "getAppInfo must never be polled");
@@ -556,6 +742,259 @@ async function flush() {{
     assert!(
         out.status.success(),
         "Node net popover & hud UI test failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn late_mount_interleaved_diagnostics_before_connecting_preserved() {
+    let ui_dir = ui_root();
+    let js_files = [
+        "session-state.js",
+        "session-hud.js",
+        "session-menus.js",
+        "session-net-popover.js",
+        "session-quality.js",
+        "session-resolution.js",
+        "session-security.js",
+        "session-remote-update.js",
+        "session-cursor.js",
+        "session-input.js",
+        "session-lifecycle.js",
+        "session.js",
+    ];
+    let scripts_json = serde_json::to_string(
+        &js_files
+            .iter()
+            .map(|f| {
+                ui_dir
+                    .join("assets/js")
+                    .join(f)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>(),
+    )
+    .expect("serialize script paths");
+
+    let driver = format!(
+        r##"
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const scriptPaths = {scripts_json};
+
+class MockClassList {{
+  constructor(initial = "") {{
+    this.set = new Set(String(initial).split(/\s+/).filter(Boolean));
+  }}
+  add(...names) {{ names.forEach((n) => this.set.add(n)); }}
+  remove(...names) {{ names.forEach((n) => this.set.delete(n)); }}
+  toggle(name, force) {{
+    if (force === undefined) {{
+      if (this.set.has(name)) {{ this.set.delete(name); return false; }}
+      this.set.add(name); return true;
+    }}
+    if (force) this.set.add(name); else this.set.delete(name);
+    return Boolean(force);
+  }}
+  contains(name) {{ return this.set.has(name); }}
+}}
+
+class MockEl {{
+  constructor(tag = "div") {{
+    this.tagName = String(tag).toUpperCase();
+    this.id = "";
+    this.classList = new MockClassList();
+    this.attrs = new Map();
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.title = "";
+    this.style = {{ setProperty() {{}} }};
+    this.listeners = new Map();
+    this._textContent = "";
+    this.textWrites = 0;
+  }}
+  get textContent() {{ return this._textContent; }}
+  set textContent(v) {{
+    this._textContent = String(v == null ? "" : v);
+    this.textWrites += 1;
+  }}
+  get className() {{ return Array.from(this.classList.set).join(" "); }}
+  set className(v) {{ this.classList = new MockClassList(v); }}
+  get firstChild() {{ return this.children[0] || null; }}
+  appendChild(c) {{ c.parentNode = this; this.children.push(c); return c; }}
+  removeChild(c) {{
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    c.parentNode = null;
+    return c;
+  }}
+  setAttribute(k, v) {{ this.attrs.set(k, String(v)); }}
+  getAttribute(k) {{ return this.attrs.has(k) ? this.attrs.get(k) : null; }}
+  removeAttribute(k) {{ this.attrs.delete(k); }}
+  addEventListener(type, fn) {{
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }}
+  dispatchEvent(ev) {{
+    ev.preventDefault = ev.preventDefault || (() => {{}});
+    ev.stopPropagation = ev.stopPropagation || (() => {{}});
+    ev.target = ev.target || this;
+    for (const fn of (this.listeners.get(ev.type) || [])) fn(ev);
+  }}
+  contains(node) {{ return node === this || this.children.some((c) => c.contains(node)); }}
+  getBoundingClientRect() {{ return {{ left: 0, top: 0, right: 1280, bottom: 800, width: 120, height: 32 }}; }}
+  get offsetWidth() {{ return 272; }}
+  get offsetHeight() {{ return 320; }}
+  querySelectorAll() {{ return []; }}
+  querySelector() {{ return null; }}
+  closest() {{ return null; }}
+}}
+
+const byId = new Map();
+function reg(id, tag = "div", cls = "") {{
+  const el = new MockEl(tag);
+  if (id) {{ el.id = id; byId.set(id, el); }}
+  if (cls) el.className = cls;
+  return el;
+}}
+
+reg("session-window");
+reg("session-stage");
+reg("session-toast");
+const netSignalBtn = reg("btn-net-signal", "button", "sn-bar__btn sn-net-btn is-offline");
+const netDetailPopover = reg("net-detail-popover", "section", "sn-popover sn-net-popover");
+netDetailPopover.hidden = true;
+reg("net-detail-signal", "span", "sn-net-pop__signal is-offline");
+const netDetailSelfNat = reg("net-detail-self-nat", "span"); netDetailSelfNat._textContent = "--";
+const netDetailPeerNat = reg("net-detail-peer-nat", "span"); netDetailPeerNat._textContent = "--";
+const netDetailDirectDiag = reg("net-detail-direct-diag", "span"); netDetailDirectDiag._textContent = "--";
+
+let sessionUpdateCb = null;
+let resolveSnapshot = null;
+
+const document = {{
+  readyState: "complete",
+  title: "",
+  body: new MockEl("body"),
+  getElementById: (id) => byId.get(id) || null,
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  createElement: (tag) => new MockEl(tag),
+  createElementNS: (_ns, tag) => new MockEl(tag),
+  addEventListener: () => {{}},
+}};
+
+const windowObj = {{
+  location: {{ search: "", hash: "", assign() {{}} }},
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  addEventListener: () => {{}},
+  removeEventListener: () => {{}},
+  getComputedStyle: () => ({{ lineHeight: "16px" }}),
+  requestAnimationFrame: (cb) => cb(),
+  RCBridge: {{
+    isTauri: true,
+    onSessionUpdate: (cb) => {{ sessionUpdateCb = cb; return Promise.resolve(); }},
+    sessionSnapshot: () => new Promise((res) => {{ resolveSnapshot = res; }}),
+    getAppPrefs: () => Promise.resolve({{}}),
+    getAppInfo: () => Promise.resolve({{ version: "0.2.46", os: "macOS", arch: "aarch64" }}),
+    sessionCommand: () => Promise.resolve(),
+    saveStreamPrefs: () => Promise.resolve(),
+    listSessionDisplays: () => Promise.resolve(),
+    stageRect: () => Promise.resolve(),
+    reportStageRect: () => Promise.resolve(),
+  }},
+}};
+
+const sandbox = {{
+  window: windowObj,
+  document,
+  URLSearchParams,
+  console,
+  setTimeout: windowObj.setTimeout,
+  clearTimeout: windowObj.clearTimeout,
+  setInterval: windowObj.setInterval,
+  clearInterval: windowObj.clearInterval,
+}};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+for (const p of scriptPaths) {{
+  vm.runInContext(fs.readFileSync(p, "utf8"), sandbox, {{ filename: p }});
+}}
+
+async function flush() {{
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}}
+
+(async () => {{
+  await flush();
+  assert(typeof sessionUpdateCb === "function", "onSessionUpdate listener must be registered");
+  assert(typeof resolveSnapshot === "function", "sessionSnapshot must be in flight");
+
+  // 模拟晚挂载交错：在 idle 态先收到辅助重放 network_diagnostics，随后 sessionSnapshot() 才返回 connecting
+  sessionUpdateCb({{
+    kind: "network_diagnostics",
+    data: {{
+      self_nat_type: "apdm_seq",
+      self_nat_port_delta: 2,
+      self_nat_filtering: "port_independent",
+      peer_nat_type: "cone_verified",
+      peer_nat_port_delta: 0,
+      peer_nat_filtering: "endpoint_independent",
+      active_transport: null,
+      stages: [{{ stage: "signal", outcome: "ok", elapsed_ms: 35 }}],
+      direct_fail_reasons: [],
+    }},
+  }});
+  assert.strictEqual(netDetailSelfNat.textWrites, 0, "hidden popover must not write DOM before open");
+
+  resolveSnapshot({{
+    kind: "connecting",
+    data: {{ phase: "punching", watch_only: false }},
+  }});
+  await flush();
+
+  // 打开浮层，3 个诊断字段必须完整保留，不得被 idle -> connecting 误清零
+  netSignalBtn.dispatchEvent({{ type: "click" }});
+  assert.strictEqual(netDetailPopover.hidden, false);
+  assert.strictEqual(netDetailSelfNat.textContent, "顺序对称 Δ+2 · 过滤: 非端口受限");
+  assert.strictEqual(netDetailPeerNat.textContent, "已验证锥形 · 过滤: 端点独立");
+  assert.strictEqual(netDetailDirectDiag.textContent, "信令 35ms");
+  assert.strictEqual(netDetailDirectDiag.title, "信令 35ms");
+
+  // 随后收到 reconnecting 时，3 个诊断字段必须清空回 "--"
+  sessionUpdateCb({{
+    kind: "reconnecting",
+    data: {{ attempt: 1, max_attempts: 8, reason: "链路切换" }},
+  }});
+  assert.strictEqual(netDetailSelfNat.textContent, "--");
+  assert.strictEqual(netDetailPeerNat.textContent, "--");
+  assert.strictEqual(netDetailDirectDiag.textContent, "--");
+  assert.strictEqual(netDetailDirectDiag.title, "");
+  assert.strictEqual(netDetailDirectDiag.getAttribute("title"), null);
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+    );
+
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(&driver)
+        .output()
+        .expect("spawn node for late-mount diagnostics test");
+    assert!(
+        out.status.success(),
+        "Node late-mount diagnostics test failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );

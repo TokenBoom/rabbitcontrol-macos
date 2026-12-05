@@ -654,7 +654,7 @@
       if (!upd || !upd.kind) return;
       var data = upd.data || {};
       if (upd.kind === 'connecting') {
-        if (state.sessionLifecycleState !== 'connecting') {
+        if (state.sessionLifecycleState !== 'connecting' && state.sessionLifecycleState !== 'idle') {
           resetSessionControlsForNewSession(false);
         }
         state.hostScreenLocked = false;
@@ -837,6 +837,12 @@
       }
       if (upd.kind === 'display_config') {
         handleDisplayConfigUpdate(data);
+        return;
+      }
+      if (upd.kind === 'network_diagnostics') {
+        if (typeof ctx.fn.updateNetDetailFromDiagnostics === 'function') {
+          ctx.fn.updateNetDetailFromDiagnostics(data);
+        }
         return;
       }
       if (upd.kind === 'hud') {

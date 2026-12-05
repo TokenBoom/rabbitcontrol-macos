@@ -831,13 +831,33 @@ pub(crate) fn resolve_session_snapshot(
     (snap, aux.screen_state)
 }
 
+/// 判定晚挂载 S1 窗口拉取 `session_snapshot` 时，是否需要先于 `aux` 辅助状态发射主生命周期快照，
+/// 确保前端先切入 `connecting` / `active` 主态后再接收 `network_diagnostics` / `display_config` 等辅助事件。
+pub(crate) fn should_emit_snap_before_aux(
+    snap: Option<&SessionUpdate>,
+    aux: &state::CachedSessionAuxUpdates,
+) -> bool {
+    aux.has_any_replayable()
+        && matches!(
+            snap,
+            Some(SessionUpdate::Connecting { .. } | SessionUpdate::Negotiated { .. })
+        )
+}
+
 /// IPC 命令：拉取最近一次会话状态快照（Review M8 + U-H2 / U-H3 + M1：
 /// 在单次 `session` 锁内校验 `!disconnecting` 与匹配 `sid`，同时原子取出缓存的辅助会话状态；
-/// 补发最近一次 `DisplayConfig`（含 `client_supports_av1`）、外设/隐私/静音/显示器/光标状态及锁屏/工具权限；
+/// 若存在待重放辅助状态且主快照为 `Connecting`/`Negotiated`，先发射主生命周期快照再依次重放
+/// `Negotiated`（不重复）、`DisplayConfig`（含 `client_supports_av1`）、`NetworkDiagnostics`、
+/// 外设/隐私/静音/显示器/光标状态及锁屏/工具权限；
 /// 若当前无活动会话但处于重连中 / 协商中 / 当前代次终态失败，则补发对应状态避免 S1 永久转圈）。
 #[tauri::command]
 pub fn session_snapshot(app: AppHandle, state: State<'_, AppState>) -> Option<SessionUpdate> {
     let (snap, aux) = resolve_session_snapshot_with_aux(&state);
+    if should_emit_snap_before_aux(snap.as_ref(), &aux) {
+        if let Some(ref primary) = snap {
+            let _ = app.emit_to("session", "session://update", primary);
+        }
+    }
     if let Some(ref neg) = aux.negotiated {
         if !matches!(snap, Some(SessionUpdate::Negotiated { .. })) {
             let _ = app.emit_to("session", "session://update", neg);
@@ -851,6 +871,7 @@ pub fn session_snapshot(app: AppHandle, state: State<'_, AppState>) -> Option<Se
         let _ = app.emit_to("session", "session://update", &payload);
     }
     for cached in [
+        aux.network_diagnostics.as_ref(),
         aux.privacy_state.as_ref(),
         aux.host_mute_state.as_ref(),
         aux.mouse_mode_state.as_ref(),

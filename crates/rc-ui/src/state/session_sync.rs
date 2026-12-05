@@ -310,6 +310,8 @@ pub struct ActiveSession<H = SessionHandle> {
     pub terminal_unlock_seq: u64,
     /// 最近一次协商成功状态（含 `local_ip`/`remote_ip`/`backend`/`mtls_active`，供 S1 晚挂载重放）。
     pub last_negotiated: Option<SessionUpdate>,
+    /// 最近一次低频网络与 NAT 诊断快照（供 S1 晚挂载重放；重连时清空）。
+    pub last_network_diagnostics: Option<SessionUpdate>,
     /// 最近一次被控端显示器/编码能力配置（M1：供 S1 晚挂载重放，防快速局域网连接丢 HiDPI/HEVC/AV1 能力）。
     pub last_display_config: Option<SessionUpdate>,
     /// 最近一次被控端隐私遮罩状态（供 S1 晚挂载重放）。
@@ -348,6 +350,7 @@ impl<H> ActiveSession<H> {
             terminal_auto_unlock_in_flight: false,
             terminal_unlock_seq: 0,
             last_negotiated: None,
+            last_network_diagnostics: None,
             last_display_config: None,
             last_privacy_state: None,
             last_host_mute_state: None,
@@ -941,6 +944,8 @@ pub struct CachedSessionAuxUpdates {
     pub screen_state: Option<(bool, bool)>,
     /// 最近一次协商成功状态（含 `local_ip`/`remote_ip`/`backend`）。
     pub negotiated: Option<SessionUpdate>,
+    /// 最近一次低频网络与 NAT 诊断快照。
+    pub network_diagnostics: Option<SessionUpdate>,
     /// 最近一次被控端显示器/编码能力配置。
     pub display_config: Option<SessionUpdate>,
     /// 最近一次被控端隐私遮罩状态。
@@ -953,6 +958,21 @@ pub struct CachedSessionAuxUpdates {
     pub displays_state: Option<SessionUpdate>,
     /// 最近一次被控端光标形状/可见状态。
     pub cursor_shape_state: Option<SessionUpdate>,
+}
+
+impl CachedSessionAuxUpdates {
+    /// 是否存在任一需要向晚挂载 S1 窗口重放的辅助状态事件。
+    pub fn has_any_replayable(&self) -> bool {
+        self.screen_state.is_some()
+            || self.negotiated.is_some()
+            || self.display_config.is_some()
+            || self.network_diagnostics.is_some()
+            || self.privacy_state.is_some()
+            || self.host_mute_state.is_some()
+            || self.mouse_mode_state.is_some()
+            || self.displays_state.is_some()
+            || self.cursor_shape_state.is_some()
+    }
 }
 
 /// 在单次 `session -> last_session_update` 锁内原子读取当前活动会话的状态快照与缓存辅助状态。
@@ -980,6 +1000,7 @@ pub fn current_session_snapshot_and_aux<H>(
             .host_screen_state
             .filter(|(locked, suspended)| *locked || *suspended),
         negotiated: active.last_negotiated.clone(),
+        network_diagnostics: active.last_network_diagnostics.clone(),
         display_config: active.last_display_config.clone(),
         privacy_state: active.last_privacy_state.clone(),
         host_mute_state: active.last_host_mute_state.clone(),
