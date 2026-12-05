@@ -36,6 +36,14 @@ ui-check:
         echo "UI scripts and pages must not use .innerHTML, .insertAdjacentHTML, .outerHTML, or document.write" >&2
         exit 1
     fi
+    python3 -c '
+    import glob, re, sys
+    for path in sorted(glob.glob("crates/rc-ui/ui/*.html")):
+        text = open(path, encoding="utf-8").read()
+        for m in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S | re.I):
+            if m.group(1).strip():
+                sys.exit(f"Inline <script> block forbidden in {path}")
+    '
     for s in scripts/*.sh; do
         bash -n "$s"
     done

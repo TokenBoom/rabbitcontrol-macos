@@ -31,6 +31,23 @@ fn touched_session_and_terminal_scripts_contain_zero_innerhtml() {
         !settings_html.contains(".innerHTML") && !settings_html.contains(".insertAdjacentHTML"),
         "settings.html 严禁使用 .innerHTML / .insertAdjacentHTML"
     );
+    for name in [
+        "settings-state.js",
+        "settings-general.js",
+        "settings-service.js",
+        "settings-security.js",
+        "settings-network.js",
+        "settings-upnp.js",
+        "settings-proxy.js",
+        "settings.js",
+    ] {
+        let content = std::fs::read_to_string(js_dir.join(name))
+            .unwrap_or_else(|e| panic!("读取 {name} 失败: {e}"));
+        assert!(
+            !content.contains(".innerHTML") && !content.contains(".insertAdjacentHTML"),
+            "{name} 严禁使用 .innerHTML / .insertAdjacentHTML"
+        );
+    }
     let css = std::fs::read_to_string(ui_dir().join("assets/css/pages/session.css"))
         .expect("读取 session.css 失败");
     for rule in [

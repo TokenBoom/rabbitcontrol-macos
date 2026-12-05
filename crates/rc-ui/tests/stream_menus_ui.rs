@@ -34,6 +34,33 @@ fn read_session_scripts_in_html_order(ui: &std::path::Path, html: &str) -> Vec<(
     scripts
 }
 
+fn read_settings_scripts_in_html_order(ui: &std::path::Path, html: &str) -> Vec<(String, String)> {
+    let mut scripts = Vec::new();
+    let needle = "src=\"assets/js/settings";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after_quote = &rest[pos + 5..];
+        let end = after_quote.find('"').expect("未闭合的 <script src>");
+        let rel = &after_quote[..end];
+        if rel.ends_with(".js") {
+            let content = std::fs::read_to_string(ui.join(rel))
+                .unwrap_or_else(|e| panic!("读取 {rel} 失败: {e}"));
+            scripts.push((rel.to_string(), content));
+        }
+        rest = &after_quote[end + 1..];
+    }
+    assert!(
+        !scripts.is_empty(),
+        "settings.html 必须至少加载一个 assets/js/settings*.js 脚本"
+    );
+    assert_eq!(
+        scripts.last().map(|(p, _)| p.as_str()),
+        Some("assets/js/settings.js"),
+        "settings.html 中 assets/js/settings.js 必须作为最后一个设置脚本加载"
+    );
+    scripts
+}
+
 #[test]
 fn stream_menus_html_css_js_contracts_hold() {
     let ui = ui_dir();
@@ -76,26 +103,38 @@ fn stream_menus_html_css_js_contracts_hold() {
     );
     let settings_html =
         std::fs::read_to_string(ui.join("settings.html")).expect("读取 settings.html");
+    let settings_scripts = read_settings_scripts_in_html_order(&ui, &settings_html);
+    let settings_js = settings_scripts
+        .iter()
+        .map(|(_, content)| content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        !settings_html.contains("opt-drag-send") && !settings_html.contains("rc.settings.v1"),
-        "settings.html 不得残留伪开关 opt-drag-send 或 rc.settings.v1 localStorage"
+        !settings_html.contains("opt-drag-send")
+            && !settings_html.contains("rc.settings.v1")
+            && !settings_js.contains("opt-drag-send")
+            && !settings_js.contains("rc.settings.v1"),
+        "settings.html / settings*.js 不得残留伪开关 opt-drag-send 或 rc.settings.v1 localStorage"
     );
     assert!(
-        !settings_html.contains(".innerHTML") && !settings_html.contains(".insertAdjacentHTML"),
-        "settings.html 严禁使用 .innerHTML / .insertAdjacentHTML"
+        !settings_html.contains(".innerHTML")
+            && !settings_html.contains(".insertAdjacentHTML")
+            && !settings_js.contains(".innerHTML")
+            && !settings_js.contains(".insertAdjacentHTML"),
+        "settings.html / settings*.js 严禁使用 .innerHTML / .insertAdjacentHTML"
     );
     assert!(
         settings_html.contains("id=\"opt-still-refinement\"")
             && settings_html.contains("静止画面无损文字锐化")
-            && settings_html.contains("stillRefinementEnabled"),
-        "settings.html 缺少静止画面无损文字锐化开关与保存接线"
+            && settings_js.contains("stillRefinementEnabled"),
+        "settings.html / settings*.js 缺少静止画面无损文字锐化开关与保存接线"
     );
     assert!(
         settings_html.contains("id=\"opt-codec-pref-seg\"")
-            && settings_html.contains("saveCodecSelectionPref")
+            && settings_js.contains("saveCodecSelectionPref")
             && settings_html.contains("id=\"opt-conn-mode-seg\"")
-            && settings_html.contains("saveConnectionMode"),
-        "settings.html 缺少默认画质模式或默认连接模式三段切换与保存接线"
+            && settings_js.contains("saveConnectionMode"),
+        "settings.html / settings*.js 缺少默认画质模式或默认连接模式三段切换与保存接线"
     );
     let overlay_js =
         std::fs::read_to_string(ui.join("assets/js/overlay.js")).expect("读取 overlay.js");
