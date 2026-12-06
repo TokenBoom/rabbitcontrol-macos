@@ -7,7 +7,7 @@
 //! - [`DockProxyIpcServer`] 持有原子 `client_locked` 与 `watch_only`，收到交互/写控制帧前原子拦截丢弃；
 //! - [`DockProxyIpcServer::forward_video_packet_fast`] 仅持短锁将编码帧推入子进程独立写线程，零主线程跳转。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -30,8 +30,9 @@ pub use crate::ipc_proto::{
     VIDEO_HEADER_LEN, WIRE_CODEC_AV1, WIRE_CODEC_H264, WIRE_CODEC_HEVC,
 };
 
-/// 单条子进程每个窗口最多排队的压缩视频帧上限（满时绝不阻塞调用线程：IDR 清旧积压后入队，非 IDR 直接丢弃）。
-pub const CHILD_VIDEO_QUEUE_PER_WINDOW_CAP: usize = 12;
+/// 单条子进程每个窗口最多排队的压缩视频帧上限（与 `PENDING_VIDEO_FRAMES_PER_WINDOW` 对齐，避免冷启动截断 GOP；
+/// 满载时绝不阻塞或静默丢单帧 P 帧，而是整链清空并置位 `broken_windows` 触发立即补发 IDR）。
+pub const CHILD_VIDEO_QUEUE_PER_WINDOW_CAP: usize = 64;
 
 /// 计算 UDS 路径：默认 `$TMPDIR/rc-dock-<parent_pid>.sock`，若 UTF-8 长度 `>= 100B` 则降级
 /// `/tmp/rc-dock-<uid>-<parent_pid>.sock` 以严格适配 macOS `sockaddr_un.sun_path`（104B）。
@@ -184,20 +185,55 @@ pub(crate) fn read_next_frame(
     Ok((kind, payload))
 }
 
-/// 子进程写线程内部队列：控制帧无阻塞高优先队列 + 按 `window_id` 隔离的有界视频帧队列。
-#[derive(Default)]
-struct ChannelQueue {
+/// 单窗口视频帧推入 [`ChannelQueue`] 后的结果（区分正常入队、关闭与参考链断裂）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEnqueueOutcome {
+    /// 已顺序入队。
+    Enqueued,
+    /// 写通道已关闭。
+    Closed,
+    /// 本次非关键帧触发队列满载断链（已整链清空并标记 `broken_windows`，调用方应立即请求新 IDR）。
+    ChainBrokenNow,
+    /// 该窗口已处于断链等待 IDR 态，非关键帧已静默丢弃。
+    DroppedWhileBroken,
+}
+
+/// 视频快路径转发结果（供服务端区分「无路由」与「参考链断裂」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoForwardOutcome {
+    /// 已命中路由并成功投递或进入冷启动缓冲。
+    Forwarded,
+    /// 尚无对应窗口或流路由。
+    NoRoute,
+    /// 命中路由但触发队列满载断链（已清空残缺 P 帧并触发断链回调）。
+    ChainBrokenNow,
+    /// 命中路由但该窗口已处于断链等待 IDR 态或通道已关闭，帧已静默丢弃。
+    Dropped,
+}
+
+/// 子进程写线程内部队列：控制帧无阻塞高优先队列 + 按 `window_id` 隔离的有界保链视频帧队列。
+#[derive(Debug, Default)]
+pub struct ChannelQueue {
     /// 控制帧优先队列（永不因视频积压被丢弃，且始终优先于视频帧写出）。
     control: VecDeque<Vec<u8>>,
     /// 按 `window_id` 隔离的有界视频队列（单窗 ≤ [`CHILD_VIDEO_QUEUE_PER_WINDOW_CAP`] 帧）。
     video_by_window: HashMap<u32, VecDeque<Vec<u8>>>,
     /// 多窗公平轮询出队序列（仅包含当前非空的 `window_id`）。
     video_window_order: VecDeque<u32>,
+    /// 已因溢出或冷启动断链需要等待新 IDR 恢复的窗口集合。
+    broken_windows: HashSet<u32>,
     closed: bool,
 }
 
 impl ChannelQueue {
-    fn push_control(&mut self, bytes: Vec<u8>) -> bool {
+    /// 新建空通道队列。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 推入一条控制帧（通道关闭时返回 `false`）。
+    pub fn push_control(&mut self, bytes: Vec<u8>) -> bool {
         if self.closed {
             return false;
         }
@@ -205,29 +241,107 @@ impl ChannelQueue {
         true
     }
 
-    fn push_video(&mut self, window_id: u32, is_keyframe: bool, bytes: Vec<u8>) -> bool {
+    /// 显式将指定窗口标记为参考链断裂，并清空该窗所有待发残缺 P 帧。
+    pub fn mark_window_broken(&mut self, window_id: u32) {
+        self.video_by_window.remove(&window_id);
+        self.video_window_order.retain(|&wid| wid != window_id);
+        self.broken_windows.insert(window_id);
+    }
+
+    /// 查询指定窗口当前是否处于断链等待 IDR 态。
+    #[must_use]
+    pub fn is_window_broken(&self, window_id: u32) -> bool {
+        self.broken_windows.contains(&window_id)
+    }
+
+    /// 推入一条视频帧：
+    /// - IDR：清除断链标记并清空该窗旧积压后入队；
+    /// - 非关键帧：若已断链则立即丢弃；若满载则整链清空、标记断链并返回 [`VideoEnqueueOutcome::ChainBrokenNow`]。
+    pub fn push_video(
+        &mut self,
+        window_id: u32,
+        is_keyframe: bool,
+        bytes: Vec<u8>,
+    ) -> VideoEnqueueOutcome {
         if self.closed {
-            return false;
+            return VideoEnqueueOutcome::Closed;
+        }
+        if is_keyframe {
+            self.broken_windows.remove(&window_id);
+            let was_empty = !self.video_by_window.contains_key(&window_id);
+            let q = self.video_by_window.entry(window_id).or_default();
+            q.clear();
+            q.push_back(bytes);
+            if was_empty {
+                self.video_window_order.push_back(window_id);
+            }
+            return VideoEnqueueOutcome::Enqueued;
+        }
+        if self.broken_windows.contains(&window_id) {
+            return VideoEnqueueOutcome::DroppedWhileBroken;
+        }
+        let is_full = self
+            .video_by_window
+            .get(&window_id)
+            .is_some_and(|q| q.len() >= CHILD_VIDEO_QUEUE_PER_WINDOW_CAP);
+        if is_full {
+            self.mark_window_broken(window_id);
+            return VideoEnqueueOutcome::ChainBrokenNow;
         }
         let was_empty = !self.video_by_window.contains_key(&window_id);
         let q = self.video_by_window.entry(window_id).or_default();
-        if q.len() >= CHILD_VIDEO_QUEUE_PER_WINDOW_CAP {
-            if is_keyframe {
-                // 满载且新帧为 IDR：立即清空该窗旧积压后入队，绝不阻塞调用线程。
-                q.clear();
-                q.push_back(bytes);
-                return true;
-            }
-            return false;
-        }
         q.push_back(bytes);
         if was_empty {
             self.video_window_order.push_back(window_id);
         }
-        true
+        VideoEnqueueOutcome::Enqueued
     }
 
-    fn pop_next(&mut self) -> Option<Vec<u8>> {
+    /// 将冷启动 [`PendingBuffer`] 原子排入本通道队列（在通道挂入路由表前执行，杜绝实况帧插队）。
+    ///
+    /// 若 `PendingBuffer` 中某窗口已断链或入队时溢出，则在 [`ChannelQueue`] 中同步标记该窗断链，
+    /// 返回所有需要立即补发 IDR 的 `window_id` 列表。
+    pub fn drain_pending(&mut self, pending: PendingBuffer) -> Vec<u32> {
+        if self.closed {
+            return Vec::new();
+        }
+        let (controls, windows, broken) = pending.drain_parts_with_broken();
+        for frame_bytes in controls {
+            let _ = self.push_control(frame_bytes);
+        }
+        let mut newly_broken: Vec<u32> = broken.iter().copied().collect();
+        for wid in &broken {
+            self.mark_window_broken(*wid);
+        }
+        for (wid, frames) in windows {
+            if broken.contains(&wid) {
+                continue;
+            }
+            if frames.len() > CHILD_VIDEO_QUEUE_PER_WINDOW_CAP {
+                self.mark_window_broken(wid);
+                newly_broken.push(wid);
+                continue;
+            }
+            for frame_bytes in frames {
+                let is_key = frame_bytes
+                    .get(IPC_FRAME_HEADER_LEN + 1)
+                    .is_some_and(|flags| (*flags & VIDEO_FLAG_KEYFRAME) != 0);
+                if matches!(
+                    self.push_video(wid, is_key, frame_bytes),
+                    VideoEnqueueOutcome::ChainBrokenNow
+                ) {
+                    newly_broken.push(wid);
+                    break;
+                }
+            }
+        }
+        newly_broken.sort_unstable();
+        newly_broken.dedup();
+        newly_broken
+    }
+
+    /// 按「控制帧绝对优先、多窗视频公平轮询」取出下一条待写出的完整帧字节。
+    pub fn pop_next(&mut self) -> Option<Vec<u8>> {
         if let Some(ctrl) = self.control.pop_front() {
             return Some(ctrl);
         }
@@ -247,7 +361,9 @@ impl ChannelQueue {
         None
     }
 
-    fn has_pending(&self) -> bool {
+    /// 当前是否有待写出的控制帧或视频帧。
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
         !self.control.is_empty() || !self.video_window_order.is_empty()
     }
 }
@@ -324,19 +440,38 @@ impl ChildChannel {
         ok
     }
 
-    fn send_video_bytes(&self, window_id: u32, is_keyframe: bool, bytes: Vec<u8>) -> bool {
+    fn send_video_bytes(
+        &self,
+        window_id: u32,
+        is_keyframe: bool,
+        bytes: Vec<u8>,
+    ) -> VideoEnqueueOutcome {
         if self.closed.load(Ordering::Acquire) {
-            return false;
+            return VideoEnqueueOutcome::Closed;
         }
         let (lock, cvar) = &*self.queue;
-        let ok = {
+        let outcome = {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.push_video(window_id, is_keyframe, bytes)
         };
-        if ok {
+        if outcome == VideoEnqueueOutcome::Enqueued {
             cvar.notify_one();
         }
-        ok
+        outcome
+    }
+
+    fn seed_pending_before_publish(&self, pending: PendingBuffer) -> Vec<u32> {
+        let (lock, cvar) = &*self.queue;
+        let (broken, has_pending) = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let broken = guard.drain_pending(pending);
+            let has_pending = guard.has_pending();
+            (broken, has_pending)
+        };
+        if has_pending {
+            cvar.notify_one();
+        }
+        broken
     }
 
     fn close(&self) {
@@ -350,6 +485,7 @@ impl ChildChannel {
             guard.control.clear();
             guard.video_by_window.clear();
             guard.video_window_order.clear();
+            guard.broken_windows.clear();
         }
         cvar.notify_all();
         if let Some(stream) = self
@@ -372,6 +508,9 @@ pub type ChildDisconnectedCb = Arc<dyn Fn(&str, u64) + Send + Sync>;
 /// 服务端收到合法控制消息后的回调类型。
 pub type ServerControlMsgCb = Arc<dyn Fn(&str, ProxyToParentControl) + Send + Sync>;
 
+/// 视频队列溢出导致某窗口参考链新断裂时的回调类型：`(window_id, stream_id)`。
+pub type VideoChainBrokenCb = Arc<dyn Fn(u32, u8) + Send + Sync>;
+
 /// 服务端收到子进程事件时的回调集合。
 #[derive(Default)]
 pub struct IpcServerCallbacks {
@@ -381,6 +520,8 @@ pub struct IpcServerCallbacks {
     pub on_child_disconnected: Option<ChildDisconnectedCb>,
     /// 子进程发来合法且通过安全门禁的控制消息后回调 `(app_key, msg)`。
     pub on_control_message: Option<ServerControlMsgCb>,
+    /// 某窗口视频写队列因满载断链需要立即补发 IDR 时回调 `(window_id, stream_id)`。
+    pub on_video_chain_broken: Option<VideoChainBrokenCb>,
 }
 
 struct ServerShared {
@@ -602,30 +743,69 @@ impl DockProxyIpcServer {
 
     /// 零主线程视频快路径：直接按 `pkt.window_id` 查找目标子进程并推入其独立写线程（或冷启动 `PendingBuffer`）。
     ///
-    /// 返回 `true` 表示已命中路由并成功投递或进入冷启动缓冲，`false` 表示尚无对应窗口路由。
-    pub fn forward_video_packet_fast(&self, pkt: &EncodedVideoPacket) -> bool {
+    /// 返回 [`VideoForwardOutcome`] 区分无路由、成功投递、新触发断链与断链丢弃。
+    pub fn forward_video_packet_detailed(
+        &self,
+        pkt: &EncodedVideoPacket,
+        known_stream_id: Option<u8>,
+    ) -> VideoForwardOutcome {
         let encoded = encode_video_frame(pkt);
         let is_key = pkt.is_keyframe();
-        let channel = {
+        let (channel_and_bytes, stream_id_opt, pending_outcome) = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(app_key) = st.route_by_window.get(&pkt.window_id).cloned() else {
-                return false;
+                return VideoForwardOutcome::NoRoute;
             };
+            let resolved_stream_id = known_stream_id.or_else(|| {
+                st.route_by_stream
+                    .iter()
+                    .find_map(|(&sid, (_, wid, _))| (*wid == pkt.window_id).then_some(sid))
+            });
             if let Some(ch) = st.channels_by_app.get(&app_key) {
-                Some(Arc::clone(ch))
+                (Some((Arc::clone(ch), encoded)), resolved_stream_id, None)
             } else {
-                st.pending_by_app.entry(app_key).or_default().push_video(
-                    pkt.window_id,
-                    is_key,
-                    encoded,
-                );
-                return true;
+                let pending = st.pending_by_app.entry(app_key).or_default();
+                let was_broken = pending.is_window_broken(pkt.window_id);
+                let ok = pending.push_video(pkt.window_id, is_key, encoded);
+                let outcome = if ok {
+                    VideoForwardOutcome::Forwarded
+                } else if !was_broken && pending.is_window_broken(pkt.window_id) {
+                    VideoForwardOutcome::ChainBrokenNow
+                } else {
+                    VideoForwardOutcome::Dropped
+                };
+                (None, resolved_stream_id, Some(outcome))
             }
         };
-        if let Some(ch) = channel {
-            return ch.send_video_bytes(pkt.window_id, is_key, encoded);
+
+        let outcome = if let Some((ch, bytes)) = channel_and_bytes {
+            match ch.send_video_bytes(pkt.window_id, is_key, bytes) {
+                VideoEnqueueOutcome::Enqueued => VideoForwardOutcome::Forwarded,
+                VideoEnqueueOutcome::ChainBrokenNow => VideoForwardOutcome::ChainBrokenNow,
+                VideoEnqueueOutcome::DroppedWhileBroken | VideoEnqueueOutcome::Closed => {
+                    VideoForwardOutcome::Dropped
+                }
+            }
+        } else {
+            pending_outcome.unwrap_or(VideoForwardOutcome::Dropped)
+        };
+
+        if outcome == VideoForwardOutcome::ChainBrokenNow {
+            if let (Some(cb), Some(sid)) = (
+                &self.shared.callbacks.on_video_chain_broken,
+                stream_id_opt.filter(|&s| s > 0),
+            ) {
+                cb(pkt.window_id, sid);
+            }
         }
-        true
+        outcome
+    }
+
+    /// 零主线程视频快路径：直接按 `pkt.window_id` 查找目标子进程并推入其独立写线程（或冷启动 `PendingBuffer`）。
+    ///
+    /// 返回 `true` 表示已命中路由并成功投递或进入冷启动缓冲，`false` 表示尚无对应窗口路由或因断链丢弃。
+    pub fn forward_video_packet_fast(&self, pkt: &EncodedVideoPacket) -> bool {
+        self.forward_video_packet_detailed(pkt, None) == VideoForwardOutcome::Forwarded
     }
 
     /// 直接消费核心会话回调的 [`WindowEncodedFrame`] 并走零主线程视频快路径转发至对应子进程。
@@ -646,7 +826,8 @@ impl DockProxyIpcServer {
             timestamp_us: frame.frame_seq.0,
             data: frame.data,
         };
-        self.forward_video_packet_fast(&pkt)
+        self.forward_video_packet_detailed(&pkt, Some(frame.stream_id))
+            == VideoForwardOutcome::Forwarded
     }
 
     /// 停止监听、关闭全部子通道并移除 UDS 文件。
@@ -781,24 +962,34 @@ fn handle_client_connection(mut read_stream: UnixStream, shared: Arc<ServerShare
             let Ok(channel) = ChildChannel::spawn(&app_key, generation, pid, write_stream) else {
                 break;
             };
-            let (accepted, prev_channel, pending_opt) = {
+            let (accepted, prev_channel, broken_streams) = {
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = st.channels_by_app.get(&app_key) {
-                    if generation < existing.generation {
-                        (false, None, None)
-                    } else {
-                        let prev = st
-                            .channels_by_app
-                            .insert(app_key.clone(), Arc::clone(&channel));
-                        let pending = st.pending_by_app.remove(&app_key);
-                        (true, prev, pending)
-                    }
+                if st
+                    .channels_by_app
+                    .get(&app_key)
+                    .is_some_and(|existing| generation < existing.generation)
+                {
+                    (false, None, Vec::new())
                 } else {
+                    // 关键防交错：在将 `channel` 暴露进 `channels_by_app` 之前，先在持锁临界区内
+                    // 把冷启动 `pending` 完整预灌进 `channel`，彻底杜绝实时视频帧插队到冷启动 IDR 之前！
+                    let broken_wids = if let Some(pending) = st.pending_by_app.remove(&app_key) {
+                        channel.seed_pending_before_publish(pending)
+                    } else {
+                        Vec::new()
+                    };
+                    let broken_streams: Vec<(u32, u8)> = broken_wids
+                        .into_iter()
+                        .filter_map(|wid| {
+                            st.route_by_stream.iter().find_map(|(&sid, (_, w, _))| {
+                                (*w == wid && sid > 0).then_some((wid, sid))
+                            })
+                        })
+                        .collect();
                     let prev = st
                         .channels_by_app
                         .insert(app_key.clone(), Arc::clone(&channel));
-                    let pending = st.pending_by_app.remove(&app_key);
-                    (true, prev, pending)
+                    (true, prev, broken_streams)
                 }
             };
             if !accepted {
@@ -809,18 +1000,9 @@ fn handle_client_connection(mut read_stream: UnixStream, shared: Arc<ServerShare
             if let Some(prev) = prev_channel {
                 prev.close();
             }
-            if let Some(pending) = pending_opt {
-                let (controls, windows) = pending.drain_parts();
-                for frame_bytes in controls {
-                    let _ = channel.send_control_bytes(frame_bytes);
-                }
-                for (wid, frames) in windows {
-                    for frame_bytes in frames {
-                        let is_key = frame_bytes
-                            .get(IPC_FRAME_HEADER_LEN + 1)
-                            .is_some_and(|flags| (*flags & VIDEO_FLAG_KEYFRAME) != 0);
-                        let _ = channel.send_video_bytes(wid, is_key, frame_bytes);
-                    }
+            if let Some(cb) = &shared.callbacks.on_video_chain_broken {
+                for (wid, sid) in broken_streams {
+                    cb(wid, sid);
                 }
             }
             bound_identity = Some((app_key.clone(), generation));

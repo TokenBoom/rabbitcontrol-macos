@@ -133,8 +133,9 @@ define_class!(
         }
 
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
+        fn mouse_entered(&self, event: &NSEvent) {
             self.ivars().is_mouse_inside.set(true);
+            self.update_hover_bar_for_event(event);
             if let Some(cur) = self.ivars().current_cursor.borrow().as_ref() {
                 cur.set();
             }

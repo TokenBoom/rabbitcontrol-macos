@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use base64::Engine as _;
-use rc_client_core::display_ctrl::{WindowTopologyItem, WindowTopologyState};
+use rc_client_core::display_ctrl::{DisplayControlMsg, WindowTopologyItem, WindowTopologyState};
 use rc_client_core::session_bridge::WindowDropUpdateEvent;
 use rc_session::{WindowEncodedFrame, WindowFrameSink};
 
@@ -120,6 +120,7 @@ impl DockProxyCoordinator {
         let inner_for_disc = Arc::clone(&inner);
         let sink_for_disc = Arc::clone(&sink);
         let ipc_for_disc = Arc::clone(&ipc_weak_holder);
+        let sink_for_broken = Arc::clone(&sink);
         let callbacks = IpcServerCallbacks {
             on_child_connected: None,
             on_child_disconnected: Some(Arc::new(move |app_key, generation| {
@@ -146,6 +147,14 @@ impl DockProxyCoordinator {
                     }
                 }
                 dispatch_child_control_to_sink(&*sink_for_ctrl, msg);
+            })),
+            on_video_chain_broken: Some(Arc::new(move |_window_id, stream_id| {
+                if stream_id != 0 {
+                    sink_for_broken.send_window_ctrl(DisplayControlMsg::WindowRequestIdr {
+                        stream_id,
+                        reason: 0,
+                    });
+                }
             })),
         };
 
@@ -785,13 +794,16 @@ impl DockProxyCoordinator {
         true
     }
 
-    /// 会话结束时清理全部活跃代理与路由（供 `rc-ui` `SessionUpdate::Ended` 钩子调用）。
+    /// 会话结束时静默清理全部活跃代理与路由（供 `rc-ui` 会话结束/替换钩子调用，绝不触发 `on_proxy_list_changed`）。
     pub fn on_session_ended(&self) {
-        self.shutdown_all();
+        let _ = self.shutdown_all_silent();
     }
 
-    /// 立即终止全部活跃代理进程、关闭通道并清扫所有槽位临时 `.app` 目录。
-    pub fn shutdown_all(&self) {
+    /// 立即终止全部活跃代理进程、关闭通道并清扫所有槽位临时 `.app` 目录，但不回调 `on_proxy_list_changed`。
+    ///
+    /// 返回 `true` 表示此前存在至少一个活跃代理并已完成清理（用于 `on_session_ended_terminal` /
+    /// `on_session_replaced_for_new_connect` 等程序化收尾路径，避免误触发空闲会话自动断连）。
+    pub fn shutdown_all_silent(&self) -> bool {
         self.activation_epoch.fetch_add(1, Ordering::AcqRel);
         let entries: Vec<ActiveProxyEntry> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -805,7 +817,12 @@ impl DockProxyCoordinator {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.used_slots[slot] = false;
         }
-        if had_any {
+        had_any
+    }
+
+    /// 立即终止全部活跃代理进程、关闭通道并清扫所有槽位临时 `.app` 目录。
+    pub fn shutdown_all(&self) {
+        if self.shutdown_all_silent() {
             self.sink.on_proxy_list_changed(Vec::new());
         }
     }
@@ -936,5 +953,6 @@ fn handle_child_disconnected(
         let mut inner = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
         inner.used_slots[slot] = false;
     }
+    sink.on_proxy_closed_by_user(&entry.app_key);
     sink.on_proxy_list_changed(active_ids);
 }

@@ -16,7 +16,7 @@ pub(crate) mod sink;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rc_dock_proxy_macos::{
@@ -30,7 +30,7 @@ use tauri::AppHandle;
 
 pub(crate) use events::{
     handle_window_session_update, is_window_mode_update, on_session_attached,
-    on_session_ended_terminal,
+    on_session_ended_terminal, on_session_replaced_for_new_connect,
 };
 pub(crate) use sink::UiDockProxyActionSink;
 
@@ -112,6 +112,7 @@ impl Default for WindowModeCache {
 pub struct WindowModeRuntime {
     pub(crate) app_handle: Arc<OnceLock<AppHandle>>,
     pub(crate) cache: Mutex<WindowModeCache>,
+    pub(crate) picker_open: AtomicBool,
 }
 
 impl WindowModeRuntime {
@@ -184,6 +185,7 @@ impl WindowModeRuntime {
             Self {
                 app_handle,
                 cache: Mutex::new(WindowModeCache::default()),
+                picker_open: AtomicBool::new(false),
             },
             coordinator,
         )
@@ -216,6 +218,24 @@ impl WindowModeRuntime {
             topology: cache.topology.clone(),
             watch_only,
         }
+    }
+
+    /// 更新前端应用窗口选择器模态框的开合状态。
+    pub(crate) fn set_picker_open(&self, open: bool) {
+        self.picker_open.store(open, Ordering::Release);
+    }
+
+    /// 查询前端应用窗口选择器模态框当前是否处于打开态。
+    #[must_use]
+    pub(crate) fn is_picker_open(&self) -> bool {
+        self.picker_open.load(Ordering::Acquire)
+    }
+
+    /// 查询当前是否仍有用户期望保持打开的单应用列表。
+    #[must_use]
+    pub(crate) fn has_desired_apps(&self) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        !cache.desired_open_apps.is_empty()
     }
 
     /// 记录用户期望打开的 `app_id`（幂等去重，保序）。

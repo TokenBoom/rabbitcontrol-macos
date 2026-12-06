@@ -179,8 +179,12 @@ pub(crate) fn disconnect_active_session_with_lock(
         teardown_session(app, session);
     }
     let state = app.state::<AppState>();
-    state.dock_proxies.shutdown_all();
     state.window_mode.clear_session_runtime();
+    if state.dock_proxies.shutdown_all_silent() {
+        let _ = app.emit("window-mode://active-apps", &Vec::<String>::new());
+    }
+    let wm_snap = state.window_mode.snapshot(&state.dock_proxies);
+    let _ = app.emit("window-mode://state", &wm_snap);
     stop_shortcut_tap_runtime(&state);
     let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
     new_epoch
@@ -665,8 +669,8 @@ pub async fn open_session(
         *state.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
         slot.take()
     };
-    // 切设备或新建会话前彻底清理旧设备的单应用代理与缓存，杜绝旧代理残留与跨设备错重放 `desired_open_apps`。
-    crate::window_mode::on_session_ended_terminal(&app, &state);
+    // 切设备或新建会话前清理旧设备的单应用代理与缓存（保留 picker_open 且绝不触发空闲断连自毁新连接）。
+    crate::window_mode::on_session_replaced_for_new_connect(&app, &state);
     if let Some(old) = previous {
         let _ = old.handle.tools().detach_all_terminals();
         let _ = app.emit("portmap://update", &Vec::<PortMapRuleSnapshot>::new());

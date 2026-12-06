@@ -30,6 +30,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
         NSColor, NSImage, NSScreen, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowStyleMask,
+        NSWindowTitleVisibility,
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSData, NSNotification, NSOperationQueue, NSString};
@@ -41,7 +42,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         DockProxyIpcClient, EncodedVideoPacket, IpcClientCallbacks, ParentToProxyControl,
         ParentToProxyWindowSpec, ProxyToParentControl,
     };
-    use crate::window_pipeline::WindowVideoPipeline;
+    use crate::window_pipeline::{EarlyVideoSlot, WindowVideoPipeline};
 
     fn now_ms() -> u64 {
         SystemTime::now()
@@ -62,6 +63,20 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
 
     fn normal_window_bg_color() -> Retained<NSColor> {
         NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.12, 0.14, 0.96)
+    }
+
+    fn hide_native_titlebar_chrome(win: &NSWindow) {
+        win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        win.setTitlebarAppearsTransparent(true);
+        if let Some(btn) = win.standardWindowButton(NSWindowButton::CloseButton) {
+            btn.setHidden(true);
+        }
+        if let Some(btn) = win.standardWindowButton(NSWindowButton::MiniaturizeButton) {
+            btn.setHidden(true);
+        }
+        if let Some(btn) = win.standardWindowButton(NSWindowButton::ZoomButton) {
+            btn.setHidden(true);
+        }
     }
 
     fn activate_self_app(app: &NSApplication) {
@@ -100,7 +115,14 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
 
     type SharedManager = Rc<RefCell<ManagerState>>;
     type WindowPipelineSlot = Arc<Mutex<Option<WindowVideoPipeline>>>;
-    type WindowPipelineMap = Arc<Mutex<HashMap<u32, WindowPipelineSlot>>>;
+    type EarlyVideoMap = Arc<Mutex<HashMap<u32, EarlyVideoSlot>>>;
+
+    struct VideoRoutingState {
+        pipelines: HashMap<u32, WindowPipelineSlot>,
+        early_video: EarlyVideoMap,
+    }
+
+    type WindowPipelineMap = Arc<Mutex<VideoRoutingState>>;
 
     struct ManagerState {
         ipc: Arc<DockProxyIpcClient>,
@@ -112,12 +134,22 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         cleaned_up: bool,
     }
 
+    fn buffer_early_video_packet(early: &EarlyVideoMap, pkt: EncodedVideoPacket) {
+        let mut map = early.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(pkt.window_id).or_default().push(pkt);
+    }
+
     fn drop_window_pipeline(pipelines: &WindowPipelineMap, wid: u32) {
-        if let Some(slot) = pipelines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&wid)
-        {
+        let slot_opt = {
+            let mut routes = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            routes
+                .early_video
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&wid);
+            routes.pipelines.remove(&wid)
+        };
+        if let Some(slot) = slot_opt {
             // 同步 Drop `WindowVideoPipeline`，停解码线程并确定性释放 `VtDecoder` / `MetalRenderer` / `CAMetalLayer`。
             let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
@@ -144,8 +176,13 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         };
 
         let all_slots: Vec<WindowPipelineSlot> = {
-            let mut map = pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, s)| s).collect()
+            let mut routes = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            routes
+                .early_video
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            routes.pipelines.drain().map(|(_, s)| s).collect()
         };
         for slot in all_slots {
             let _ = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -210,7 +247,15 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
             #[unsafe(method(windowWillClose:))]
             fn window_will_close(&self, _notification: &NSNotification) {
                 let wid = self.ivars().window_id;
-                let (ipc, was_prog, watch_only, removed_parent, child_entries, pipelines) = {
+                let (
+                    ipc,
+                    was_prog,
+                    watch_only,
+                    has_remaining_normal,
+                    removed_parent,
+                    child_entries,
+                    pipelines,
+                ) = {
                     let mut mgr = self.ivars().manager.borrow_mut();
                     let child_ids: Vec<u32> = mgr
                         .windows
@@ -237,10 +282,15 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                             child_entries.push(cw);
                         }
                     }
+                    let has_remaining_normal = mgr
+                        .windows
+                        .values()
+                        .any(|w| w.level_kind == WindowLevelKind::Normal);
                     (
                         Arc::clone(&mgr.ipc),
                         was_prog,
                         mgr.watch_only,
+                        has_remaining_normal,
                         removed,
                         child_entries,
                         Arc::clone(&mgr.pipelines),
@@ -255,8 +305,15 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                 }
                 drop(removed_parent);
 
-                if !was_prog && !watch_only {
-                    ipc.send_control(&ProxyToParentControl::WindowClosedByUser { window_id: wid });
+                if !was_prog {
+                    if !watch_only {
+                        ipc.send_control(&ProxyToParentControl::WindowClosedByUser {
+                            window_id: wid,
+                        });
+                    } else if !has_remaining_normal {
+                        // 观看只读模式下关闭最后一个正常窗口时主动退出代理进程，避免孤儿进程滞留 Dock。
+                        request_proxy_app_terminate();
+                    }
                 }
             }
 
@@ -592,6 +649,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
             win.setTitle(&NSString::from_str(&title));
             if let Some(style) = next_style {
                 win.setStyleMask(style);
+                hide_native_titlebar_chrome(&win);
             }
             if let Some(bg) = next_bg {
                 win.setBackgroundColor(Some(&bg));
@@ -640,7 +698,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
             w
         };
         window.setTitle(&NSString::from_str(&spec.title));
-        window.setTitlebarAppearsTransparent(true);
+        hide_native_titlebar_chrome(&window);
         window.setOpaque(false);
         if is_normal {
             window.setBackgroundColor(Some(&normal_window_bg_color()));
@@ -652,15 +710,6 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         window.setLevel(level_kind.macos_window_level());
         window.setIgnoresMouseEvents(level_kind.ignores_mouse_events());
         window.setHidesOnDeactivate(level_kind.hides_on_deactivate());
-        if let Some(btn) = window.standardWindowButton(NSWindowButton::CloseButton) {
-            btn.setHidden(true);
-        }
-        if let Some(btn) = window.standardWindowButton(NSWindowButton::MiniaturizeButton) {
-            btn.setHidden(true);
-        }
-        if let Some(btn) = window.standardWindowButton(NSWindowButton::ZoomButton) {
-            btn.setHidden(true);
-        }
 
         let metal_layer = CAMetalLayer::layer();
         let view = ProxyInteractiveView::new(
@@ -730,10 +779,28 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         };
 
         let pipe_slot = Arc::new(Mutex::new(pipeline));
-        pipelines_map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(spec.window_id, Arc::clone(&pipe_slot));
+        {
+            let mut routes = pipelines_map.lock().unwrap_or_else(|e| e.into_inner());
+            let early_slot = routes
+                .early_video
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&spec.window_id);
+            if let Some(slot) = early_slot {
+                if let Some(pipe) = pipe_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    if slot.needs_immediate_idr() {
+                        pipe.request_idr_now();
+                    } else {
+                        for pkt in slot.queue {
+                            pipe.enqueue(pkt);
+                        }
+                    }
+                }
+            }
+            routes
+                .pipelines
+                .insert(spec.window_id, Arc::clone(&pipe_slot));
+        }
 
         let popover = spec
             .parent_window_id
@@ -805,18 +872,28 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         }
     }
 
-    // 共享每窗视频管线路由表（UDS 读线程直接喂帧，零主线程跳转！）。
-    let pipelines_by_window: WindowPipelineMap = Arc::new(Mutex::new(HashMap::new()));
+    // 共享每窗视频管线路由表与早到视频帧冷启动缓冲（UDS 读线程直接喂帧，零主线程跳转！）。
+    let early_video_by_window: EarlyVideoMap = Arc::new(Mutex::new(HashMap::new()));
+    let pipelines_by_window: WindowPipelineMap = Arc::new(Mutex::new(VideoRoutingState {
+        pipelines: HashMap::new(),
+        early_video: Arc::clone(&early_video_by_window),
+    }));
     let pipes_for_video = Arc::clone(&pipelines_by_window);
     let pipes_for_ctrl = Arc::clone(&pipelines_by_window);
 
     let callbacks = IpcClientCallbacks {
         on_video_packet: Some(Arc::new(move |pkt: EncodedVideoPacket| {
-            let slot_opt = pipes_for_video
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&pkt.window_id)
-                .cloned();
+            let slot_opt = {
+                let routes = pipes_for_video.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = routes.pipelines.get(&pkt.window_id).cloned() {
+                    Some(slot)
+                } else {
+                    // 在 `upsert_window_on_main` 建窗前到达的视频帧（含冷启动首 IDR）先行保序暂存，
+                    // 杜绝首帧 IDR 丢失导致后续 P 帧断链。
+                    buffer_early_video_packet(&routes.early_video, pkt);
+                    return;
+                }
+            };
             if let Some(slot) = slot_opt {
                 if let Some(pipe) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     pipe.enqueue(pkt);

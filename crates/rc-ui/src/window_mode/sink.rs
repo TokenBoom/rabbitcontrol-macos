@@ -84,6 +84,12 @@ impl DockProxyActionSink for UiDockProxyActionSink {
             if st.is_client_locked() {
                 return;
             }
+            if !should_allow_window_ctrl(st.dock_proxies.is_watch_only(), &msg) {
+                return;
+            }
+            if let DisplayControlMsg::WindowCloseAppReq { ref app_id, .. } = msg {
+                st.window_mode.untrack_desired_app(app_id);
+            }
             let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
             let Some(active) = slot
                 .as_ref()
@@ -91,9 +97,6 @@ impl DockProxyActionSink for UiDockProxyActionSink {
             else {
                 return;
             };
-            if let DisplayControlMsg::WindowCloseAppReq { ref app_id, .. } = msg {
-                st.window_mode.untrack_desired_app(app_id);
-            }
             active.handle.send_window_ctrl(msg);
         });
     }
@@ -214,12 +217,35 @@ impl DockProxyActionSink for UiDockProxyActionSink {
         });
     }
 
+    fn on_proxy_closed_by_user(&self, app_id: &str) {
+        self.with_app(|app| {
+            let st = app.state::<AppState>();
+            st.window_mode.untrack_desired_app(app_id);
+            if st.is_client_locked() {
+                return;
+            }
+            let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting && !a.watch_only) {
+                active
+                    .handle
+                    .send_window_ctrl(DisplayControlMsg::WindowCloseAppReq {
+                        app_id: app_id.to_string(),
+                        quit_app: false,
+                    });
+            }
+        });
+    }
+
     fn on_proxy_list_changed(&self, active_apps: Vec<String>) {
         self.with_app(|app| {
             let st = app.state::<AppState>();
+            let is_empty = active_apps.is_empty();
             let _ = app.emit("window-mode://active-apps", &active_apps);
             let snap = st.window_mode.snapshot(&st.dock_proxies);
             let _ = app.emit("window-mode://state", &snap);
+            if is_empty {
+                super::events::maybe_disconnect_idle_window_mode_session(app);
+            }
         });
     }
 }

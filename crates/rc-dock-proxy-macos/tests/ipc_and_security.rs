@@ -81,12 +81,20 @@ fn pending_buffer_enforces_caps_and_resets_window_queue_on_idr() {
     }
     assert_eq!(buf.control_len(), PENDING_CONTROL_CAP);
 
-    // 窗口 10 堆积 5 帧 P 帧，窗口 20 堆积 3 帧 P 帧。
-    for i in 0..5 {
-        assert!(buf.push_video(10, false, vec![10, i]));
+    // 窗口 10 在首 IDR 到达前收到孤立 P 帧必须被拒绝并标记断链（P1-2）。
+    assert!(!buf.push_video(10, false, vec![10, 0x00]));
+    assert!(buf.is_window_broken(10));
+    assert_eq!(buf.video_len(10), 0);
+
+    // 窗口 10 收到 IDR 后解除断链并堆积 4 帧 P 帧（共 5 帧）；窗口 20 收到 IDR + 2 帧 P 帧（共 3 帧）。
+    assert!(buf.push_video(10, true, vec![10, 0x01]));
+    assert!(!buf.is_window_broken(10));
+    for i in 1..5 {
+        assert!(buf.push_video(10, false, vec![10, i + 1]));
     }
-    for i in 0..3 {
-        assert!(buf.push_video(20, false, vec![20, i]));
+    assert!(buf.push_video(20, true, vec![20, 0x01]));
+    for i in 1..3 {
+        assert!(buf.push_video(20, false, vec![20, i + 1]));
     }
     assert_eq!(buf.video_len(10), 5);
     assert_eq!(buf.video_len(20), 3);
@@ -96,20 +104,27 @@ fn pending_buffer_enforces_caps_and_resets_window_queue_on_idr() {
     assert_eq!(buf.video_len(10), 1);
     assert_eq!(buf.video_len(20), 3);
 
-    // 窗口 10 超过 120 帧上限被截断。
+    // 窗口 10 填满 64 帧上限后，下一帧非关键帧触发断链保护：清空残缺 GOP 并置位 broken_windows！
     for i in 1..PENDING_VIDEO_FRAMES_PER_WINDOW {
         assert!(buf.push_video(10, false, vec![10, i as u8]));
     }
-    assert!(!buf.push_video(10, false, vec![10, 0xEE]));
     assert_eq!(buf.video_len(10), PENDING_VIDEO_FRAMES_PER_WINDOW);
+    assert!(!buf.is_window_broken(10));
+    assert!(!buf.push_video(10, false, vec![10, 0xEE]));
+    assert!(buf.is_window_broken(10));
+    assert_eq!(buf.video_len(10), 0);
+    // 断链态下后续 P 帧全部丢弃。
+    assert!(!buf.push_video(10, false, vec![10, 0xEF]));
+    assert_eq!(buf.video_len(10), 0);
+    // 新 IDR 到来立即解除断链并重新蓄帧。
+    assert!(buf.push_video(10, true, vec![10, 0xFE]));
+    assert!(!buf.is_window_broken(10));
+    assert_eq!(buf.video_len(10), 1);
 
     let drained = buf.drain_all();
-    assert_eq!(
-        drained.len(),
-        PENDING_CONTROL_CAP + PENDING_VIDEO_FRAMES_PER_WINDOW + 3
-    );
-    // 紧跟控制帧之后的第 1 帧视频必须是窗口 10 的新 IDR。
-    assert_eq!(drained[PENDING_CONTROL_CAP], vec![10, 0xFF]);
+    assert_eq!(drained.len(), PENDING_CONTROL_CAP + 1 + 3);
+    // 紧跟控制帧之后的第 1 帧视频必须是窗口 10 的恢复 IDR。
+    assert_eq!(drained[PENDING_CONTROL_CAP], vec![10, 0xFE]);
 }
 
 #[test]
@@ -143,13 +158,13 @@ fn uds_cloexec_0600_handshake_rejection_and_cold_start_flush() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
-    // 2. 冷启动阶段先向 PendingBuffer 压入控制帧与视频帧（旧 P 帧会被后到 IDR 清空）。
+    // 2. 冷启动阶段先向 PendingBuffer 压入控制帧与视频帧：首 IDR 前的孤立 P 帧被拒绝并标断链，后到 IDR 立即恢复。
     server.bind_window_route(77, 3, "com.example.chat", (1280, 720));
     server.send_control(
         "com.example.chat",
         &ParentToProxyControl::SetAudioMuted { muted: true },
     );
-    assert!(server.forward_window_frame_fast(WindowEncodedFrame {
+    assert!(!server.forward_window_frame_fast(WindowEncodedFrame {
         stream_id: 3,
         frame_seq: FrameSeq(10),
         is_idr: false,
@@ -501,21 +516,23 @@ fn stalled_child_video_never_blocks_caller_flushes_idr_and_prioritizes_control()
         .recv_timeout(Duration::from_secs(2))
         .expect("handshake ok");
 
-    // 连续灌入大量 256KiB 帧（足以填满 2MiB UDS 内核缓冲 + 12 帧应用层队列）并穿插关键帧与控制帧。
+    // 连续灌入大量 256KiB 帧（足以填满 2MiB UDS 内核缓冲 + 64 帧应用层队列）并穿插关键帧与控制帧。
     // 整个循环必须绝不阻塞调用线程（< 500ms 完成）。
+    let total_frames = (CHILD_VIDEO_QUEUE_PER_WINDOW_CAP as u64) + 32;
+    let recovery_idr_seq = total_frames - 4;
     let started = Instant::now();
     let mut dropped_non_idr = 0usize;
-    for seq in 1..=64u64 {
+    for seq in 1..=total_frames {
         let ok = server.forward_window_frame_fast(WindowEncodedFrame {
             stream_id: 7,
             frame_seq: FrameSeq(seq),
-            is_idr: seq == 1 || seq == 60,
+            is_idr: seq == 1 || seq == recovery_idr_seq,
             codec: Codec::H264,
             capture_ts: Timestamp(seq as u32 * 1000),
             encode_done_ts: Timestamp(seq as u32 * 1000 + 100),
             data: vec![0x55; 256 * 1024],
         });
-        if !ok && seq != 1 && seq != 60 {
+        if !ok && seq != 1 && seq != recovery_idr_seq {
             dropped_non_idr += 1;
         }
     }
@@ -538,13 +555,13 @@ fn stalled_child_video_never_blocks_caller_flushes_idr_and_prioritizes_control()
         "non-IDR frames should be dropped once per-window bounded queue ({CHILD_VIDEO_QUEUE_PER_WINDOW_CAP}) fills"
     );
 
-    // 恢复读取：验证两条控制帧全部完好送达，且最新 IDR (seq=60) 未丢失。
+    // 恢复读取：验证两条控制帧全部完好送达，且最新 IDR (seq=recovery_idr_seq) 未丢失。
     raw_peer
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("set read timeout");
     let mut saw_watch_only = false;
     let mut saw_close_window = false;
-    let mut saw_idr_60 = false;
+    let mut saw_idr_recovery = false;
     let mut hdr = [0u8; 5];
     while raw_peer.read_exact(&mut hdr).is_ok() {
         let kind = hdr[0];
@@ -564,12 +581,12 @@ fn stalled_child_video_never_blocks_caller_flushes_idr_and_prioritizes_control()
             }
         } else if kind == 1 {
             if let Some(pkt) = decode_video_payload(&body) {
-                if pkt.is_keyframe() && pkt.timestamp_us == 60 {
-                    saw_idr_60 = true;
+                if pkt.is_keyframe() && pkt.timestamp_us == recovery_idr_seq {
+                    saw_idr_recovery = true;
                 }
             }
         }
-        if saw_watch_only && saw_close_window && saw_idr_60 {
+        if saw_watch_only && saw_close_window && saw_idr_recovery {
             break;
         }
     }
@@ -582,7 +599,7 @@ fn stalled_child_video_never_blocks_caller_flushes_idr_and_prioritizes_control()
         "control frame CloseWindow must never be dropped"
     );
     assert!(
-        saw_idr_60,
+        saw_idr_recovery,
         "latest IDR must flush stale backlog and be delivered"
     );
 

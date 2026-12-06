@@ -787,6 +787,9 @@
     windowModeCloseAll: function () {
       return invoke("window_mode_close_all");
     },
+    windowModeSetPickerOpen: function (open) {
+      return invoke("window_mode_set_picker_open", { open: Boolean(open) });
+    },
     onWindowModeState: function (cb) {
       return listen("window-mode://state", function (ev) {
         if (typeof cb === "function") {

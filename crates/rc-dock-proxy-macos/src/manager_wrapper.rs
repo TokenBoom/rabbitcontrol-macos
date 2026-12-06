@@ -80,6 +80,8 @@ pub trait DockProxyActionSink: Send + Sync {
     fn on_before_paste_shortcut(&self) {}
     /// 用户请求唤起主控面板。
     fn on_open_main_panel(&self) {}
+    /// 用户主动关闭或退出代理进程（如 `Cmd+Q` / Dock 退出）时回调，严格早于 `on_proxy_list_changed`。
+    fn on_proxy_closed_by_user(&self, _app_id: &str) {}
     /// 活跃代理应用列表发生变化时通知 UI。
     fn on_proxy_list_changed(&self, _active_apps: Vec<String>) {}
 }

@@ -6,7 +6,7 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rc_client_core::display_ctrl::{WindowContentInset, WindowKind};
 use rc_encode::Codec;
@@ -46,8 +46,8 @@ pub const SOCKET_BUF_BYTES: i32 = 2 * 1024 * 1024;
 /// 冷启动 `PendingBuffer` 最多缓存的控制帧数量。
 pub const PENDING_CONTROL_CAP: usize = 256;
 
-/// 冷启动 `PendingBuffer` 每窗口最多缓存的压缩视频帧数量。
-pub const PENDING_VIDEO_FRAMES_PER_WINDOW: usize = 120;
+/// 冷启动 `PendingBuffer` 每窗口最多缓存的压缩视频帧数量（与 `CHILD_VIDEO_QUEUE_PER_WINDOW_CAP` 严格对齐，避免冷启动冲刷截断 GOP）。
+pub const PENDING_VIDEO_FRAMES_PER_WINDOW: usize = 64;
 
 /// 编解码器线格式枚举字节：H.264。
 pub const WIRE_CODEC_H264: u8 = 0;
@@ -562,16 +562,20 @@ impl ProxyToParentControl {
 ///
 /// 约束：
 /// - 控制帧上限 [`PENDING_CONTROL_CAP`]（256 条）；
-/// - 每窗口视频帧上限 [`PENDING_VIDEO_FRAMES_PER_WINDOW`]（120 帧），遇到新 IDR 时自动清空该窗旧帧，
-///   确保子进程连上后立即从最新关键帧无积压起播。
+/// - 每窗口视频帧上限 [`PENDING_VIDEO_FRAMES_PER_WINDOW`]（64 帧），遇到新 IDR 时自动清空该窗旧帧并解除断链标记；
+/// - 非关键帧溢出时绝不保留残缺 GOP，而是清空该窗旧帧并标记 `broken_windows`，后续 P 帧全部静默丢弃直至新 IDR 到达。
 #[derive(Debug, Default)]
 pub struct PendingBuffer {
     control_frames: Vec<Vec<u8>>,
     video_frames_by_window: HashMap<u32, Vec<Vec<u8>>>,
+    broken_windows: HashSet<u32>,
 }
 
 /// 冷启动缓冲拆分消费结果：`(控制帧列表, 按窗口 ID 排序的视频帧列表)`。
 pub type DrainedPendingFrames = (Vec<Vec<u8>>, Vec<(u32, Vec<Vec<u8>>)>);
+
+/// 冷启动缓冲完整拆分消费结果（含断链窗口集合）：`(控制帧列表, 按窗口 ID 排序的视频帧列表, 断链窗口集合)`。
+pub type DrainedPendingWithBroken = (Vec<Vec<u8>>, Vec<(u32, Vec<Vec<u8>>)>, HashSet<u32>);
 
 impl PendingBuffer {
     /// 新建空缓冲。
@@ -589,27 +593,47 @@ impl PendingBuffer {
         true
     }
 
-    /// 推入一条已编码视频帧；若为 IDR 则先清空该窗全部历史缓冲帧，超过 120 帧上限返回 `false`。
+    /// 推入一条已编码视频帧；若为 IDR 则清空该窗历史帧并恢复健康态；
+    /// 若非关键帧在首 IDR 到达前到来、处于断链态或超过上限，则清空该窗帧、标记断链并返回 `false`。
     pub fn push_video(
         &mut self,
         window_id: u32,
         is_keyframe: bool,
         encoded_frame: Vec<u8>,
     ) -> bool {
-        let entry = self.video_frames_by_window.entry(window_id).or_default();
         if is_keyframe {
+            self.broken_windows.remove(&window_id);
+            let entry = self.video_frames_by_window.entry(window_id).or_default();
             entry.clear();
+            entry.push(encoded_frame);
+            return true;
         }
-        if entry.len() >= PENDING_VIDEO_FRAMES_PER_WINDOW {
+        if self.broken_windows.contains(&window_id) {
+            return false;
+        }
+        let Some(entry) = self.video_frames_by_window.get_mut(&window_id) else {
+            self.broken_windows.insert(window_id);
+            return false;
+        };
+        if entry.is_empty() || entry.len() >= PENDING_VIDEO_FRAMES_PER_WINDOW {
+            entry.clear();
+            self.broken_windows.insert(window_id);
             return false;
         }
         entry.push(encoded_frame);
         true
     }
 
-    /// 清理指定窗口的缓冲视频帧（窗口关闭时调用）。
+    /// 清理指定窗口的缓冲视频帧及断链标记（窗口关闭时调用）。
     pub fn remove_window(&mut self, window_id: u32) {
         self.video_frames_by_window.remove(&window_id);
+        self.broken_windows.remove(&window_id);
+    }
+
+    /// 查询指定窗口当前是否因溢出处于参考链断裂态。
+    #[must_use]
+    pub fn is_window_broken(&self, window_id: u32) -> bool {
+        self.broken_windows.contains(&window_id)
     }
 
     /// 当前已缓存的控制帧数量。
@@ -626,13 +650,23 @@ impl PendingBuffer {
             .map_or(0, Vec::len)
     }
 
+    /// 按「控制帧列表 + 各窗口有序视频帧列表 + 断链窗口集合」完整拆分消费全部缓冲帧。
+    #[must_use]
+    pub fn drain_parts_with_broken(self) -> DrainedPendingWithBroken {
+        let mut windows: Vec<(u32, Vec<Vec<u8>>)> = self
+            .video_frames_by_window
+            .into_iter()
+            .filter(|(wid, frames)| !self.broken_windows.contains(wid) && !frames.is_empty())
+            .collect();
+        windows.sort_by_key(|(wid, _)| *wid);
+        (self.control_frames, windows, self.broken_windows)
+    }
+
     /// 按「控制帧列表 + 各窗口有序视频帧列表」拆分消费全部缓冲帧（保留窗口归属以便分别入队）。
     #[must_use]
     pub fn drain_parts(self) -> DrainedPendingFrames {
-        let mut windows: Vec<(u32, Vec<Vec<u8>>)> =
-            self.video_frames_by_window.into_iter().collect();
-        windows.sort_by_key(|(wid, _)| *wid);
-        (self.control_frames, windows)
+        let (controls, windows, _broken) = self.drain_parts_with_broken();
+        (controls, windows)
     }
 
     /// 按「控制帧优先，随后各窗口视频帧」顺序消费全部缓冲帧。

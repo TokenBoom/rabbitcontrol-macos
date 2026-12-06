@@ -87,6 +87,17 @@
     renderBannerErrorSlot();
   }
 
+  function syncPickerOpenToBackend(ctx, open) {
+    if (
+      ctx &&
+      ctx.IS_TAURI &&
+      ctx.Bridge &&
+      typeof ctx.Bridge.windowModeSetPickerOpen === "function"
+    ) {
+      ctx.Bridge.windowModeSetPickerOpen(Boolean(open)).catch(function () {});
+    }
+  }
+
   function closePicker(ctx) {
     clearAwaitingAppsTimer();
     clearAllOpeningApps();
@@ -96,6 +107,7 @@
     pickerState.bannerError = "";
     renderedGridQuery = null;
     renderPicker(ctx);
+    syncPickerOpenToBackend(ctx, false);
   }
 
   function hasBlockingTopModal() {
@@ -215,7 +227,8 @@
   }
 
   function applySnapshot(snap) {
-    if (!snap || typeof snap !== "object") return;
+    if (!snap || typeof snap !== "object") return false;
+    var openedPendingApp = false;
     if (typeof snap.capabilitiesReceived === "boolean") {
       pickerState.capabilitiesReceived = snap.capabilitiesReceived;
     } else if (typeof snap.capabilities_received === "boolean") {
@@ -233,6 +246,9 @@
     if (Array.isArray(snap.activeApps)) {
       pickerState.activeApps = snap.activeApps;
       pickerState.activeApps.forEach(function (id) {
+        if (openingApps[id]) {
+          openedPendingApp = true;
+        }
         clearAppOpening(id);
       });
     }
@@ -260,6 +276,7 @@
       clearAwaitingAppsTimer();
       pickerState.loading = false;
     }
+    return openedPendingApp;
   }
 
   function clearSessionSnapshotFields() {
@@ -274,6 +291,7 @@
   }
 
   function resetAppWindowPicker(ctx) {
+    var wasOpen = pickerState.open;
     clearAwaitingAppsTimer();
     clearAllOpeningApps();
     pickerState.open = false;
@@ -286,6 +304,9 @@
     pickerState.bannerError = "";
     renderedGridQuery = null;
     renderPicker(ctx);
+    if (wasOpen) {
+      syncPickerOpenToBackend(ctx, false);
+    }
   }
 
   function isAppOpen(appId) {
@@ -388,8 +409,12 @@
     markAppOpening(ctx, app.app_id);
     ctx.Bridge.windowModeOpenApp(app.app_id, pickerState.displayScheme)
       .then(function (snap) {
-        applySnapshot(snap);
+        var openedPending = applySnapshot(snap);
         ns.toast(ctx, "正在打开「" + (app.name || app.app_id) + "」独立窗口");
+        if (openedPending && pickerState.open) {
+          closePicker(ctx);
+          return;
+        }
         renderPicker(ctx);
       })
       .catch(function (err) {
@@ -487,7 +512,7 @@
           ctx.Bridge.windowModeCloseAll()
             .then(function (snap) {
               applySnapshot(snap);
-              renderPicker(ctx);
+              closePicker(ctx);
             })
             .catch(function (err) {
               showBannerError(ctx, "关闭应用窗口失败：" + err);
@@ -958,6 +983,7 @@
     pickerState.open = true;
     pickerState.targetDeviceId = device.id || device.deviceId || null;
     pickerState.bannerError = "";
+    syncPickerOpenToBackend(ctx, true);
 
     if (hasReadyConnection(ctx, device)) {
       pickerState.connecting = false;
@@ -1022,7 +1048,11 @@
     if (!ctx.IS_TAURI || !Bridge) return;
     if (typeof Bridge.onWindowModeState === "function") {
       Bridge.onWindowModeState(function (snap) {
-        applySnapshot(snap);
+        var openedPending = applySnapshot(snap);
+        if (openedPending && pickerState.open) {
+          closePicker(ctx);
+          return;
+        }
         if (pickerState.open) renderPicker(ctx);
       });
     }
@@ -1046,7 +1076,10 @@
       Bridge.onWindowModeOpenResult(function (res) {
         if (!res || typeof res !== "object") return;
         var appId = res.appId || res.app_id || "";
-        if (appId) clearAppOpening(appId);
+        var hasWindows = Boolean(res.ok && Array.isArray(res.windows) && res.windows.length > 0);
+        if (appId && !hasWindows) {
+          clearAppOpening(appId);
+        }
         if (!res.ok) {
           var app = findAppById(appId);
           var label = (app && app.name) || appId || "应用";

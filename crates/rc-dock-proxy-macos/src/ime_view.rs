@@ -298,6 +298,66 @@ pub fn normalize_view_point_to_u16(
     )
 }
 
+/// 顶部迷你悬浮胶囊宽度（逻辑点）。
+pub const HOVER_BAR_WIDTH_PT: f64 = 104.0;
+
+/// 顶部迷你悬浮胶囊高度（逻辑点）。
+pub const HOVER_BAR_HEIGHT_PT: f64 = 20.0;
+
+/// 顶部迷你悬浮胶囊距窗口顶边内边距（逻辑点）。
+pub const HOVER_BAR_TOP_INSET_PT: f64 = 2.0;
+
+/// 隐藏态下触发悬浮胶囊显现的顶边极窄感应带高度（逻辑点）。
+pub const HOVER_REVEAL_EDGE_STRIP_PT: f64 = 6.0;
+
+/// 隐藏态下触发悬浮胶囊显现的顶边水平居中半宽（逻辑点）。
+pub const HOVER_REVEAL_CENTER_HALF_WIDTH_PT: f64 = 60.0;
+
+/// 显现态下围绕悬浮胶囊四周的迟滞防抖扩展边距（逻辑点）。
+pub const HOVER_KEEP_PADDING_PT: f64 = 4.0;
+
+/// 计算顶部迷你悬浮胶囊在父视图内的布局矩形（AppKit 左下原点坐标系）。
+#[must_use]
+pub fn compute_hover_bar_frame(view_w: f64, view_h: f64) -> Rect2D {
+    let bar_w = HOVER_BAR_WIDTH_PT.min(view_w.max(0.0));
+    let x = ((view_w - bar_w) * 0.5).max(0.0);
+    let y = (view_h - HOVER_BAR_HEIGHT_PT - HOVER_BAR_TOP_INSET_PT).max(0.0);
+    Rect2D::new(x, y, bar_w, HOVER_BAR_HEIGHT_PT)
+}
+
+/// 精确判定顶部迷你悬浮胶囊是否应当可见：
+/// - 隐藏态仅当光标触及窗口顶边中段 `6pt × 120pt` 极窄感应带时显现，避免悬停远端页签/工具栏误触遮挡；
+/// - 显现态仅在胶囊外扩 `4pt` 迟滞区内保持可见，移回远端内容区或水平移开后立即隐藏。
+#[must_use]
+pub fn should_hover_bar_be_visible(
+    local_x: f64,
+    local_y: f64,
+    view_w: f64,
+    view_h: f64,
+    bar: Rect2D,
+    currently_visible: bool,
+) -> bool {
+    if view_w <= 0.0
+        || view_h <= 0.0
+        || local_x < 0.0
+        || local_x > view_w
+        || local_y < 0.0
+        || local_y > view_h
+    {
+        return false;
+    }
+    if currently_visible {
+        let min_x = bar.x - HOVER_KEEP_PADDING_PT;
+        let max_x = bar.max_x() + HOVER_KEEP_PADDING_PT;
+        let min_y = bar.y - HOVER_KEEP_PADDING_PT;
+        local_x >= min_x && local_x <= max_x && local_y >= min_y && local_y <= view_h
+    } else {
+        let in_top_edge = local_y >= view_h - HOVER_REVEAL_EDGE_STRIP_PT && local_y <= view_h;
+        let in_center = (local_x - view_w * 0.5).abs() <= HOVER_REVEAL_CENTER_HALF_WIDTH_PT;
+        in_top_edge && in_center
+    }
+}
+
 /// 计算 `NSTextInputClient::firstRectForCharacterRange` 候选框锚点矩形（优先跟随上次点击坐标）。
 #[must_use]
 pub fn compute_ime_candidate_rect(

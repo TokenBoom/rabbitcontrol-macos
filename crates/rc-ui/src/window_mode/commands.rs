@@ -358,5 +358,22 @@ pub fn window_mode_close_all(
     state.dock_proxies.shutdown_all();
     let snap = state.window_mode.snapshot(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
+    super::events::maybe_disconnect_idle_window_mode_session(&app);
     Ok(snap)
+}
+
+/// IPC 命令：同步前端单应用窗口选择器的开合状态；关闭时自动检查并断开空闲的纯工具无头会话。
+#[tauri::command]
+pub fn window_mode_set_picker_open(
+    open: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.require_unlocked()?;
+    state.require_authenticated()?;
+    state.window_mode.set_picker_open(open);
+    if !open {
+        super::events::maybe_disconnect_idle_window_mode_session(&app);
+    }
+    Ok(())
 }

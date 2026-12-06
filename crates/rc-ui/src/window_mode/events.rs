@@ -3,17 +3,20 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rc_dock_proxy_macos::{DockProxyCoordinator, DockProxyError, RemoteNotificationRequest};
 use rc_ui::display_ctrl::{
-    base64_decode, DisplayControlMsg, WindowAudioMode, WindowDisplaySchemeMode,
-    MAX_APP_ICONS_PER_REQUEST,
+    base64_decode, DisplayControlMsg, WindowAudioMode, WindowDisplaySchemeMode, WindowTopologyItem,
+    WindowTopologyState, MAX_APP_ICONS_PER_REQUEST,
 };
 use rc_ui::session_bridge::{SessionHandle, SessionUpdate};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::AppState;
+
+use super::WindowModeCache;
 
 /// 判定一条 [`SessionUpdate`] 是否属于单应用窗口模式事件（不覆盖 `last_session_update` 顶层连接态快照）。
 #[must_use]
@@ -43,10 +46,123 @@ pub(crate) fn on_session_attached(st: &AppState, handle: &SessionHandle, watch_o
 
 /// 在会话终态结束（非自动重连中）或重连彻底耗尽时清理所有 Dock 代理与窗口模式缓存。
 pub(crate) fn on_session_ended_terminal(app: &AppHandle, st: &AppState) {
+    st.window_mode.set_picker_open(false);
     st.window_mode.clear_session_runtime();
-    st.dock_proxies.on_session_ended();
+    if st.dock_proxies.shutdown_all_silent() {
+        let _ = app.emit("window-mode://active-apps", &Vec::<String>::new());
+    }
     let snap = st.window_mode.snapshot(&st.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
+}
+
+/// 供 `open_session` 替换旧会话/切换目标设备时执行单应用运行时清理（无 GUI 依赖，便于单测直验）：
+/// - 仅清空旧会话的拓扑、应用目录与 `desired_open_apps`，**绝不覆写 `picker_open`**；
+/// - 调用 `shutdown_all_silent()` 静默回收旧设备代理，绝不借道 `on_proxy_list_changed([])`
+///   触发 `maybe_disconnect_idle_window_mode_session` 误杀在途新连接；
+/// - 返回 `(是否清理了旧代理, 最新快照)`。
+pub(crate) fn reset_window_mode_for_new_connect_state(
+    st: &AppState,
+) -> (bool, super::WindowModeStateSnapshot) {
+    st.window_mode.clear_session_runtime();
+    let had_proxies = st.dock_proxies.shutdown_all_silent();
+    let snap = st.window_mode.snapshot(&st.dock_proxies);
+    (had_proxies, snap)
+}
+
+/// 仅由 `open_session` 在替换前序会话/切换设备时调用：清理旧单应用代理与缓存，保留 `picker_open` 且绝不自毁新连接。
+pub(crate) fn on_session_replaced_for_new_connect(app: &AppHandle, st: &AppState) {
+    let (had_proxies, snap) = reset_window_mode_for_new_connect_state(st);
+    if had_proxies {
+        let _ = app.emit("window-mode://active-apps", &Vec::<String>::new());
+    }
+    let _ = app.emit("window-mode://state", &snap);
+}
+
+/// 判定纯工具无头单应用会话是否已完全空闲并应当自动断开（避免被控端残留「被控中」状态）。
+#[must_use]
+pub(crate) fn should_disconnect_idle_window_mode_session(
+    picker_open: bool,
+    has_desired_apps: bool,
+    has_any_session_or_tool_window: bool,
+    active_session_tools_only_and_live: bool,
+    pending_tools_only_session: bool,
+) -> bool {
+    if picker_open || has_desired_apps || has_any_session_or_tool_window {
+        return false;
+    }
+    active_session_tools_only_and_live || pending_tools_only_session
+}
+
+/// 比较前后拓扑快照中的活跃 `app_id` 集合：若某应用此前存在窗口而新快照中已无任何窗口，
+/// 自动将其从 `desired_open_apps` 移除，使关闭最后一个窗口后能正常触发空闲断连。
+pub(crate) fn reconcile_topology_and_desired_apps(
+    cache: &mut WindowModeCache,
+    windows: &[WindowTopologyItem],
+) {
+    let prev_app_ids: HashSet<String> = cache
+        .topology
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.state,
+                WindowTopologyState::Normal | WindowTopologyState::Minimized
+            )
+        })
+        .map(|w| w.app_id.clone())
+        .collect();
+    let next_app_ids: HashSet<&str> = windows
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.state,
+                WindowTopologyState::Normal | WindowTopologyState::Minimized
+            )
+        })
+        .map(|w| w.app_id.as_str())
+        .collect();
+    for gone_app in prev_app_ids {
+        if !next_app_ids.contains(gone_app.as_str()) {
+            cache.desired_open_apps.retain(|id| id != &gone_app);
+        }
+    }
+    cache.topology = windows.to_vec();
+}
+
+/// 若单应用选择器已关闭、无期望/活跃单应用代理且无桌面或工具窗口，则自动断开空闲的纯工具无头会话。
+///
+/// 安全红线：桌面 `"session"` 窗口或 `"terminal"` / `"transfer"` / `"portmap"` 任意工具窗打开，
+/// 或当前会话非纯工具无头会话（`!tools_only`）时，绝不断开！
+pub(crate) fn maybe_disconnect_idle_window_mode_session(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let picker_open = st.window_mode.is_picker_open();
+    let has_desired_apps = st.window_mode.has_desired_apps();
+    let has_any_win = crate::commands::has_any_session_or_tool_window(app);
+    if picker_open || has_desired_apps || has_any_win {
+        return;
+    }
+    let active_tools_only_live = {
+        let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref()
+            .is_some_and(|a| !a.disconnecting && a.meta.tools_only)
+    };
+    let pending_tools_only = !active_tools_only_live
+        && (st.is_connecting_current_epoch() || st.is_auto_reconnect_active())
+        && st
+            .last_session_params
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(_, meta)| meta.tools_only);
+
+    if should_disconnect_idle_window_mode_session(
+        picker_open,
+        has_desired_apps,
+        has_any_win,
+        active_tools_only_live,
+        pending_tools_only,
+    ) {
+        crate::commands::disconnect_active_session(app);
+    }
 }
 
 /// 根据新会话确认的能力位自动重放重连前用户已打开的应用与音频/显示配置。
@@ -252,7 +368,8 @@ pub(crate) fn handle_window_session_update(
             error,
             windows,
         } => {
-            if !ok {
+            let empty_or_failed = !ok || windows.is_empty();
+            if empty_or_failed {
                 st.window_mode.untrack_desired_app(app_id);
             }
             let _ = app.emit(
@@ -266,6 +383,9 @@ pub(crate) fn handle_window_session_update(
             );
             let snap = st.window_mode.snapshot(&st.dock_proxies);
             let _ = app.emit("window-mode://state", &snap);
+            if empty_or_failed {
+                maybe_disconnect_idle_window_mode_session(app);
+            }
             true
         }
         SessionUpdate::WindowTopology { revision, windows } => {
@@ -275,7 +395,7 @@ pub(crate) fn handle_window_session_update(
                     .cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                cache.topology = windows.clone();
+                reconcile_topology_and_desired_apps(&mut cache, windows);
             }
             if let Err(err) = st.dock_proxies.handle_topology_update(*revision, windows) {
                 let restart_required =
@@ -297,6 +417,9 @@ pub(crate) fn handle_window_session_update(
             );
             let snap = st.window_mode.snapshot(&st.dock_proxies);
             let _ = app.emit("window-mode://state", &snap);
+            if windows.is_empty() {
+                maybe_disconnect_idle_window_mode_session(app);
+            }
             true
         }
         SessionUpdate::WindowNotification {

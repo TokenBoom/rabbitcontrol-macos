@@ -20,9 +20,10 @@ use objc2_quartz_core::{CAMetalLayer, CATransaction};
 
 use crate::drag_drop::DragOutItemDescriptor;
 use crate::drag_drop_appkit::drag_out_runtime;
-use crate::hover_bar_appkit::{HoverTitlebarView, HOVER_REVEAL_TOP_ZONE_PT};
+use crate::hover_bar_appkit::HoverTitlebarView;
 use crate::ime_view::{
-    macos_modifiers_to_rc_bits, normalize_view_point_to_u16, PressedInputTracker,
+    macos_modifiers_to_rc_bits, normalize_view_point_to_u16, should_hover_bar_be_visible,
+    PressedInputTracker, Rect2D,
 };
 use crate::ime_view_appkit::{InteractiveViewIvars, ProxyInteractiveView};
 use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
@@ -183,11 +184,23 @@ impl ProxyInteractiveView {
         }
         let local = self.convertPoint_fromView(event.locationInWindow(), None);
         let bounds = self.bounds();
-        let in_top_zone = local.x >= 0.0
-            && local.x <= bounds.size.width
-            && local.y >= (bounds.size.height - HOVER_REVEAL_TOP_ZONE_PT)
-            && local.y <= bounds.size.height;
-        self.ivars().hover_bar.set_hovered(in_top_zone);
+        let bar_frame = self.ivars().hover_bar.frame();
+        let bar = Rect2D::new(
+            bar_frame.origin.x,
+            bar_frame.origin.y,
+            bar_frame.size.width,
+            bar_frame.size.height,
+        );
+        let currently_visible = !self.ivars().hover_bar.isHidden();
+        let should_show = should_hover_bar_be_visible(
+            local.x,
+            local.y,
+            bounds.size.width,
+            bounds.size.height,
+            bar,
+            currently_visible,
+        );
+        self.ivars().hover_bar.set_hovered(should_show);
     }
 
     pub(crate) fn release_all_pressed_inputs(&self) {

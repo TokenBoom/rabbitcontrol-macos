@@ -34,7 +34,7 @@ mod ime_view_helpers;
 #[cfg(target_os = "macos")]
 mod proxy_window_appkit;
 #[cfg(target_os = "macos")]
-mod window_pipeline;
+pub mod window_pipeline;
 
 pub mod drag_drop;
 pub mod icon_compositor;
@@ -56,20 +56,22 @@ pub use icon_compositor::{
     COMPOSITED_ICON_SIZE,
 };
 pub use ime_view::{
-    compute_ime_candidate_rect, is_cmd_w_shortcut, is_non_text_control_vk,
+    compute_hover_bar_frame, compute_ime_candidate_rect, is_cmd_w_shortcut, is_non_text_control_vk,
     macos_modifiers_to_rc_bits, macos_vk_to_set1_scancode, normalize_view_point_to_u16,
-    should_bypass_ime, PressedInputTracker, Rect2D,
+    should_bypass_ime, should_hover_bar_be_visible, PressedInputTracker, Rect2D,
+    HOVER_BAR_HEIGHT_PT, HOVER_BAR_TOP_INSET_PT, HOVER_BAR_WIDTH_PT, HOVER_KEEP_PADDING_PT,
+    HOVER_REVEAL_CENTER_HALF_WIDTH_PT, HOVER_REVEAL_EDGE_STRIP_PT,
 };
 pub use ipc::{
     codec_from_wire, codec_to_wire, configure_ipc_socket_fd, decode_control_payload,
     decode_video_payload, encode_control_frame, encode_frame, encode_video_frame, fd_has_cloexec,
-    resolve_socket_path, resolve_socket_path_in, set_fd_cloexec, DockProxyIpcClient,
+    resolve_socket_path, resolve_socket_path_in, set_fd_cloexec, ChannelQueue, DockProxyIpcClient,
     DockProxyIpcServer, EncodedVideoPacket, IpcClientCallbacks, IpcServerCallbacks,
     ParentToProxyControl, ParentToProxyWindowSpec, PendingBuffer, ProxyInputPayload,
-    ProxyToParentControl, CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN, IPC_PROTOCOL_VERSION,
-    MAX_CHILD_READ_BYTES, MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP,
-    PENDING_VIDEO_FRAMES_PER_WINDOW, SOCKET_BUF_BYTES, VIDEO_FLAG_KEYFRAME, VIDEO_FRAME_KIND,
-    VIDEO_HEADER_LEN,
+    ProxyToParentControl, VideoChainBrokenCb, VideoEnqueueOutcome, VideoForwardOutcome,
+    CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN, IPC_PROTOCOL_VERSION, MAX_CHILD_READ_BYTES,
+    MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP, PENDING_VIDEO_FRAMES_PER_WINDOW, SOCKET_BUF_BYTES,
+    VIDEO_FLAG_KEYFRAME, VIDEO_FRAME_KIND, VIDEO_HEADER_LEN,
 };
 pub use manager::{
     build_proxy_app_wrapper, compute_file_sha256, current_exe_sha256,
@@ -94,4 +96,8 @@ pub use proxy_window::{
     compute_popover_frame, request_proxy_app_terminate, ResizeGuardState, WindowLevelKind,
     ASPECT_SNAP_DELAY_MS, ASPECT_SNAP_RATIO_THRESHOLD, ASPECT_SNAP_TOLERANCE_PT,
     LIVE_RESIZE_THROTTLE_MS, POPOVER_SCREEN_MARGIN_PT, POST_RESIZE_PROTECT_MS,
+};
+#[cfg(target_os = "macos")]
+pub use window_pipeline::{
+    EarlyVideoSlot, WindowDecodeQueue, EARLY_VIDEO_QUEUE_CAP, WINDOW_DECODE_QUEUE_CAP,
 };
