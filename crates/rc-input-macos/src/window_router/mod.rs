@@ -1022,6 +1022,6 @@ impl RouterCore {
 }
 
 #[cfg(test)]
-mod tests;
+mod item4b_tests;
 #[cfg(test)]
-mod tests_item4b;
+mod tests;
