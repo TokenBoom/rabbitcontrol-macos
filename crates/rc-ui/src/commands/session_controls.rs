@@ -229,6 +229,15 @@ pub async fn set_session_privacy_mode(
             *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
         }
 
+        {
+            let mut cache = state
+                .window_mode
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.privacy_mode = norm_mode.to_string();
+            cache.privacy_preset = resolved_preset.clone();
+        }
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = guard.as_ref() {
             if !active.disconnecting && !active.watch_only {
@@ -241,6 +250,8 @@ pub async fn set_session_privacy_mode(
                 );
             }
         }
+        drop(guard);
+        crate::window_mode::security::sync_security_state_everywhere(&app_bg, &state);
         Ok(())
     })
     .await
@@ -299,6 +310,15 @@ pub async fn set_session_host_mute(
             *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
         }
 
+        {
+            let mut cache = state
+                .window_mode
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.host_system_muted = muted;
+            cache.host_restore_audio_on_exit = eff_restore;
+        }
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = guard.as_ref() {
             if !active.disconnecting && !active.watch_only {
@@ -310,6 +330,8 @@ pub async fn set_session_host_mute(
                 );
             }
         }
+        drop(guard);
+        crate::window_mode::security::sync_security_state_everywhere(&app_bg, &state);
         Ok(())
     })
     .await

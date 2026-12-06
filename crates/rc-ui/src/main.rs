@@ -634,6 +634,10 @@ fn main() {
             window_mode::commands::window_mode_rescue_windows,
             window_mode::commands::window_mode_close_all,
             window_mode::commands::window_mode_set_picker_open,
+            window_mode::security::window_mode_get_security_config,
+            window_mode::security::window_mode_unlock_desktop,
+            window_mode::security::window_mode_unlock_desktop_with_saved_password,
+            window_mode::security::window_mode_set_lock_on_exit,
         ])
         .build(tauri::generate_context!())
         .expect("RabbitControl 主窗口启动失败");

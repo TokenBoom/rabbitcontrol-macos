@@ -415,6 +415,45 @@ impl DockProxyActionSink for UiDockProxyActionSink {
         });
     }
 
+    fn on_set_privacy_mode(&self, mode: String) {
+        self.with_app(|app| {
+            super::security::handle_proxy_set_privacy_mode(app, mode);
+        });
+    }
+
+    fn on_open_privacy_style_config(&self) {
+        self.with_app(|app| {
+            super::security::handle_proxy_open_main_prompt(app, "window-mode://open-privacy-style");
+        });
+    }
+
+    fn on_toggle_host_mute(&self) {
+        self.with_app(|app| {
+            super::security::handle_proxy_toggle_host_mute(app);
+        });
+    }
+
+    fn on_toggle_lock_on_exit(&self) {
+        self.with_app(|app| {
+            super::security::handle_proxy_toggle_lock_on_exit(app);
+        });
+    }
+
+    fn on_lock_remote_screen(&self) {
+        self.with_app(|app| {
+            super::security::handle_proxy_lock_remote_screen(app);
+        });
+    }
+
+    fn on_open_desktop_unlock(&self) {
+        self.with_app(|app| {
+            super::security::handle_proxy_open_main_prompt(
+                app,
+                "window-mode://open-desktop-unlock",
+            );
+        });
+    }
+
     fn on_proxy_closed_by_user(&self, app_id: &str) {
         self.with_app(|app| {
             let st = app.state::<AppState>();

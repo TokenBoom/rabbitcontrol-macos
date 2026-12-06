@@ -31,7 +31,7 @@ use crate::drag_drop_appkit::drag_out_runtime;
 use crate::ime_view_appkit::ProxyInteractiveView;
 use crate::ipc::{
     DockProxyIpcClient, EncodedVideoPacket, IpcClientCallbacks, ParentToProxyControl,
-    ProxyToParentControl,
+    ProxySecurityState, ProxyToParentControl,
 };
 use crate::proxy_main::cleanup_wrapper_dir_safely;
 use crate::proxy_menu_appkit::install_proxy_main_menu;
@@ -91,6 +91,7 @@ pub(crate) struct ManagerState {
     pub(crate) audio_muted: bool,
     pub(crate) reconnecting: Option<(u32, u32)>,
     pub(crate) host_screen_locked: bool,
+    pub(crate) security_state: ProxySecurityState,
     pub(crate) sent_first_window_shown: bool,
     pub(crate) cleaned_up: bool,
 }
@@ -701,6 +702,7 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
         audio_muted: false,
         reconnecting: None,
         host_screen_locked: false,
+        security_state: ProxySecurityState::default(),
         sent_first_window_shown: false,
         cleaned_up: false,
     }));

@@ -1129,6 +1129,14 @@
         });
       }
 
+      if (typeof Bridge.onLockOnExitPref === 'function') {
+        Bridge.onLockOnExitPref(function (enabled) {
+          if (typeof enabled === 'boolean' && typeof ctx.fn.applyLockOnExit === 'function') {
+            ctx.fn.applyLockOnExit(enabled, false, false);
+          }
+        });
+      }
+
       if (typeof Bridge.onStillRefinementPref === 'function') {
         Bridge.onStillRefinementPref(function (enabled) {
           if (

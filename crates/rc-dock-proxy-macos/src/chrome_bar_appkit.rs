@@ -24,13 +24,14 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSButton, NSColor, NSEvent, NSFont, NSImage, NSImageSymbolConfiguration, NSImageSymbolScale,
-    NSLineBreakMode, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSLineBreakMode, NSMenu, NSMenuItem, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSPoint, NSString};
 
 use crate::ime_view_appkit::ProxyInteractiveView;
-use crate::ipc::{DockProxyIpcClient, ProxyToParentControl};
+use crate::ipc::{DockProxyIpcClient, ProxySecurityState, ProxyToParentControl};
 use crate::proxy_window::{format_remote_top_bar_title, REMOTE_TOP_BAR_HEIGHT_PT};
 
 /// 左侧为 macOS 原生红黄绿三灯预留的安全宽度（逻辑点）。
@@ -193,12 +194,14 @@ pub(crate) struct RemoteTopBarIvars {
     app_display_name: RefCell<String>,
     title_label: Retained<NSTextField>,
     watch_only_badge: Retained<NSTextField>,
+    security_button: Retained<TopBarIconButton>,
     mute_button: Retained<TopBarIconButton>,
     panel_button: Retained<TopBarIconButton>,
     close_remote_button: Retained<TopBarIconButton>,
     divider_view: Retained<NSView>,
     audio_muted: Cell<bool>,
     watch_only: Cell<bool>,
+    security_state: RefCell<ProxySecurityState>,
 }
 
 define_class!(
@@ -227,7 +230,8 @@ define_class!(
             let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
             hit.map(|hit_view| {
                 let iv = self.ivars();
-                if hit_view.isDescendantOf(&iv.mute_button)
+                if hit_view.isDescendantOf(&iv.security_button)
+                    || hit_view.isDescendantOf(&iv.mute_button)
                     || hit_view.isDescendantOf(&iv.panel_button)
                     || hit_view.isDescendantOf(&iv.close_remote_button)
                 {
@@ -246,6 +250,92 @@ define_class!(
                     return;
                 }
                 win.performWindowDragWithEvent(event);
+            }
+        }
+
+        #[unsafe(method(onSecurityClicked:))]
+        fn on_security_clicked(&self, _sender: Option<&AnyObject>) {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            // 先拷贝快照并立即释放 RefCell 借用，防止弹出原生菜单的嵌套 RunLoop 期间发生重入 panic。
+            let sec = self.ivars().security_state.borrow().clone();
+            let watch_only = self.ivars().watch_only.get();
+            let menu = self.build_security_popup_menu(mtm, &sec, watch_only);
+            let anchor_view: &NSView = &self.ivars().security_button;
+            let _ = menu.popUpMenuPositioningItem_atLocation_inView(
+                None,
+                NSPoint::new(0.0, -4.0),
+                Some(anchor_view),
+            );
+        }
+
+        #[unsafe(method(onPrivacyModePrivacy:))]
+        fn on_privacy_mode_privacy(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.get() {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::SetPrivacyMode {
+                        mode: "privacy".to_string(),
+                    });
+            }
+        }
+
+        #[unsafe(method(onPrivacyModeBlack:))]
+        fn on_privacy_mode_black(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.get() {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::SetPrivacyMode {
+                        mode: "black".to_string(),
+                    });
+            }
+        }
+
+        #[unsafe(method(onPrivacyModeOff:))]
+        fn on_privacy_mode_off(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.get() {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::SetPrivacyMode {
+                        mode: "off".to_string(),
+                    });
+            }
+        }
+
+        #[unsafe(method(onOpenPrivacyStyleConfig:))]
+        fn on_open_privacy_style_config(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.get() {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::OpenPrivacyStyleConfig);
+            }
+        }
+
+        #[unsafe(method(onToggleHostMute:))]
+        fn on_toggle_host_mute(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.get() {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::ToggleHostMute);
+            }
+        }
+
+        #[unsafe(method(onToggleLockOnExit:))]
+        fn on_toggle_lock_on_exit(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.get() {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::ToggleLockOnExit);
+            }
+        }
+
+        #[unsafe(method(onLockRemoteScreenNow:))]
+        fn on_lock_remote_screen_now(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.get() {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::LockRemoteScreenNow);
             }
         }
 
@@ -281,6 +371,7 @@ define_class!(
 
 impl RemoteTopBarView {
     /// 构造 `28pt` 零遮挡原生风格远端顶栏。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mtm: MainThreadMarker,
         ipc: Arc<DockProxyIpcClient>,
@@ -289,6 +380,7 @@ impl RemoteTopBarView {
         app_display_name: &str,
         initial_muted: bool,
         initial_watch_only: bool,
+        initial_security: &ProxySecurityState,
     ) -> Retained<Self> {
         let init_frame = CGRect::new(
             CGPoint::new(0.0, 0.0),
@@ -326,6 +418,14 @@ impl RemoteTopBarView {
         }
         watch_only_badge.setHidden(!initial_watch_only);
 
+        let security_button = TopBarIconButton::new(
+            mtm,
+            "checkmark.shield",
+            Some("shield"),
+            "安",
+            "安全状态（防窥模式 / 被控静音 / 断开自动锁屏）",
+            false,
+        );
         let mute_button = TopBarIconButton::new(
             mtm,
             if initial_muted {
@@ -375,12 +475,14 @@ impl RemoteTopBarView {
             app_display_name: RefCell::new(app_display_name.to_string()),
             title_label: title_label.clone(),
             watch_only_badge: watch_only_badge.clone(),
+            security_button: security_button.clone(),
             mute_button: mute_button.clone(),
             panel_button: panel_button.clone(),
             close_remote_button: close_remote_button.clone(),
             divider_view: divider_view.clone(),
             audio_muted: Cell::new(initial_muted),
             watch_only: Cell::new(initial_watch_only),
+            security_state: RefCell::new(initial_security.clone()),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: 位于主线程，调用父类 `NSView::initWithFrame:` 完成初始化。
@@ -391,8 +493,10 @@ impl RemoteTopBarView {
             layer.setBackgroundColor(Some(&bg.CGColor()));
         }
 
-        // SAFETY: `view` 实现了三个 ObjC action 且强持有三个按钮，生命周期严格覆盖回调。
+        // SAFETY: `view` 实现了顶栏按钮 ObjC action 且强持有全部按钮，生命周期严格覆盖回调。
         unsafe {
+            security_button.setTarget(Some(&view));
+            security_button.setAction(Some(sel!(onSecurityClicked:)));
             mute_button.setTarget(Some(&view));
             mute_button.setAction(Some(sel!(onMuteClicked:)));
             panel_button.setTarget(Some(&view));
@@ -403,14 +507,187 @@ impl RemoteTopBarView {
 
         view.addSubview(&title_label);
         view.addSubview(&watch_only_badge);
+        view.addSubview(&security_button);
         view.addSubview(&mute_button);
         view.addSubview(&panel_button);
         view.addSubview(&close_remote_button);
         view.addSubview(&divider_view);
         view.set_audio_muted(initial_muted);
         view.set_watch_only(initial_watch_only);
+        view.set_security_state(initial_security);
         view.layout_controls(init_frame.size.width);
         view
+    }
+
+    fn make_popup_item(
+        &self,
+        mtm: MainThreadMarker,
+        title: &str,
+        action: Option<objc2::runtime::Sel>,
+        enabled: bool,
+        checked: bool,
+    ) -> Retained<NSMenuItem> {
+        let ns_title = NSString::from_str(title);
+        let empty = NSString::from_str("");
+        // SAFETY: 位于主线程，构造标准 NSMenuItem 并设置状态与目标。
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &ns_title,
+                action,
+                &empty,
+            )
+        };
+        item.setEnabled(enabled);
+        item.setState(if checked { 1 } else { 0 });
+        if action.is_some() && enabled {
+            // SAFETY: `self` 在弹出菜单同步追踪期间保持强引用存活。
+            unsafe {
+                item.setTarget(Some(self));
+            }
+        }
+        item
+    }
+
+    fn build_security_popup_menu(
+        &self,
+        mtm: MainThreadMarker,
+        sec: &ProxySecurityState,
+        watch_only: bool,
+    ) -> Retained<NSMenu> {
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        let p_mode = sec.normalized_privacy_mode();
+        let writable = !watch_only;
+
+        let header_text = if sec.needs_attention() {
+            "安全状态 · 需关注（未开防窥/自动锁屏）"
+        } else if p_mode == "privacy" {
+            "安全状态 · 隐私屏保已开启"
+        } else if p_mode == "black" {
+            "安全状态 · 黑屏防窥已开启"
+        } else {
+            "安全状态 · 已开启断开自动锁屏"
+        };
+        menu.addItem(&self.make_popup_item(mtm, header_text, None, false, false));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        // 1. 防窥模式子菜单（对齐远程桌面：隐私屏保 / 黑屏 / 关闭 + 配置屏保样式）
+        let privacy_label = match p_mode {
+            "privacy" => "防窥模式：隐私屏保",
+            "black" => "防窥模式：黑屏",
+            _ => "防窥模式：关闭",
+        };
+        let privacy_parent = self.make_popup_item(mtm, privacy_label, None, writable, false);
+        let privacy_sub = NSMenu::new(mtm);
+        privacy_sub.setAutoenablesItems(false);
+        privacy_sub.addItem(&self.make_popup_item(
+            mtm,
+            "隐私屏保",
+            Some(sel!(onPrivacyModePrivacy:)),
+            writable,
+            p_mode == "privacy",
+        ));
+        privacy_sub.addItem(&self.make_popup_item(
+            mtm,
+            "黑屏防窥",
+            Some(sel!(onPrivacyModeBlack:)),
+            writable,
+            p_mode == "black",
+        ));
+        privacy_sub.addItem(&self.make_popup_item(
+            mtm,
+            "关闭防窥",
+            Some(sel!(onPrivacyModeOff:)),
+            writable,
+            p_mode == "off",
+        ));
+        privacy_sub.addItem(&NSMenuItem::separatorItem(mtm));
+        privacy_sub.addItem(&self.make_popup_item(
+            mtm,
+            "配置隐私屏保样式…",
+            Some(sel!(onOpenPrivacyStyleConfig:)),
+            writable,
+            false,
+        ));
+        privacy_parent.setSubmenu(Some(&privacy_sub));
+        menu.addItem(&privacy_parent);
+
+        // 2. 被控静音 & 断开自动锁屏 & 立即锁屏（与远程桌面安全气泡保持一致）
+        menu.addItem(&self.make_popup_item(
+            mtm,
+            if sec.host_muted {
+                "被控静音：已静音"
+            } else {
+                "被控静音：已外放"
+            },
+            Some(sel!(onToggleHostMute:)),
+            writable,
+            sec.host_muted,
+        ));
+        menu.addItem(&self.make_popup_item(
+            mtm,
+            if sec.lock_on_exit {
+                "断开自动锁屏：已开启"
+            } else {
+                "断开自动锁屏：未开启"
+            },
+            Some(sel!(onToggleLockOnExit:)),
+            writable,
+            sec.lock_on_exit,
+        ));
+        menu.addItem(&self.make_popup_item(
+            mtm,
+            "立即锁定被控端屏幕",
+            Some(sel!(onLockRemoteScreenNow:)),
+            writable,
+            false,
+        ));
+
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let transport = if sec.transport_label.trim().is_empty() {
+            "mTLS 1.3 已验证"
+        } else {
+            sec.transport_label.trim()
+        };
+        let link_line = format!("链路加密：mTLS 1.3 · {transport}");
+        menu.addItem(&self.make_popup_item(mtm, &link_line, None, false, false));
+        if let Some(ref fp) = sec.peer_fingerprint {
+            if !fp.trim().is_empty() {
+                let fp_line = format!("对端指纹：{}", fp.trim());
+                menu.addItem(&self.make_popup_item(mtm, &fp_line, None, false, false));
+            }
+        }
+        menu
+    }
+
+    /// 同步安全状态至顶栏安全盾图标外观与 Tooltip（对齐远程桌面「需关注」规则）。
+    pub(crate) fn set_security_state(&self, security: &ProxySecurityState) {
+        *self.ivars().security_state.borrow_mut() = security.clone();
+        let btn = &self.ivars().security_button;
+        let p_mode = security.normalized_privacy_mode();
+        if p_mode != "off" {
+            let tint = NSColor::colorWithSRGBRed_green_blue_alpha(0.35, 0.72, 1.0, 0.96);
+            btn.apply_symbol("checkmark.shield.fill", Some("shield.fill"), "护", &tint);
+            let tip = if p_mode == "black" {
+                "安全状态：黑屏防窥保护中（点击配置防窥/静音/断联锁屏）"
+            } else {
+                "安全状态：隐私屏保保护中（点击配置防窥/静音/断联锁屏）"
+            };
+            btn.setToolTip(Some(&NSString::from_str(tip)));
+        } else if security.lock_on_exit {
+            let tint = NSColor::colorWithSRGBRed_green_blue_alpha(0.32, 0.85, 0.55, 0.94);
+            btn.apply_symbol("checkmark.shield", Some("shield"), "安", &tint);
+            btn.setToolTip(Some(&NSString::from_str(
+                "安全状态：已开启断开自动锁屏（点击配置防窥/静音/断联锁屏）",
+            )));
+        } else {
+            let tint = NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.76, 0.28, 0.96);
+            btn.apply_symbol("exclamationmark.shield", Some("shield"), "警", &tint);
+            btn.setToolTip(Some(&NSString::from_str(
+                "安全状态：需关注（未开启防窥与断开自动锁屏，点击配置）",
+            )));
+        }
     }
 
     /// 按顶栏当前宽度重新排版居中标题与右侧控制按钮。
@@ -420,6 +697,7 @@ impl RemoteTopBarView {
         let close_x = (bar_w - TOP_BAR_RIGHT_PAD_PT - TOP_BAR_BUTTON_SIZE_PT).max(0.0);
         let panel_x = (close_x - TOP_BAR_BUTTON_GAP_PT - TOP_BAR_BUTTON_SIZE_PT).max(0.0);
         let mute_x = (panel_x - TOP_BAR_BUTTON_GAP_PT - TOP_BAR_BUTTON_SIZE_PT).max(0.0);
+        let security_x = (mute_x - TOP_BAR_BUTTON_GAP_PT - TOP_BAR_BUTTON_SIZE_PT).max(0.0);
 
         iv.close_remote_button.setFrame(CGRect::new(
             CGPoint::new(close_x, btn_y),
@@ -433,9 +711,13 @@ impl RemoteTopBarView {
             CGPoint::new(mute_x, btn_y),
             CGSize::new(TOP_BAR_BUTTON_SIZE_PT, TOP_BAR_BUTTON_SIZE_PT),
         ));
+        iv.security_button.setFrame(CGRect::new(
+            CGPoint::new(security_x, btn_y),
+            CGSize::new(TOP_BAR_BUTTON_SIZE_PT, TOP_BAR_BUTTON_SIZE_PT),
+        ));
 
         let badge_y = (REMOTE_TOP_BAR_HEIGHT_PT - WATCH_ONLY_BADGE_H_PT) * 0.5;
-        let badge_x = (mute_x - TOP_BAR_BUTTON_GAP_PT - WATCH_ONLY_BADGE_W_PT).max(0.0);
+        let badge_x = (security_x - TOP_BAR_BUTTON_GAP_PT - WATCH_ONLY_BADGE_W_PT).max(0.0);
         iv.watch_only_badge.setFrame(CGRect::new(
             CGPoint::new(badge_x, badge_y),
             CGSize::new(WATCH_ONLY_BADGE_W_PT, WATCH_ONLY_BADGE_H_PT),
@@ -444,7 +726,7 @@ impl RemoteTopBarView {
         let right_edge = if iv.watch_only.get() {
             badge_x - 6.0
         } else {
-            mute_x - 6.0
+            security_x - 6.0
         };
         let title_x = TRAFFIC_LIGHTS_RESERVED_PT;
         let title_w = (right_edge - title_x).max(0.0);
@@ -589,6 +871,11 @@ impl ProxyContainerView {
     /// 更新顶栏标题。
     pub(crate) fn set_title(&self, title: &str) {
         self.ivars().top_bar.set_title(title);
+    }
+
+    /// 更新顶栏安全状态图标与安全菜单快照。
+    pub(crate) fn set_security_state(&self, security: &ProxySecurityState) {
+        self.ivars().top_bar.set_security_state(security);
     }
 
     /// 更新顶栏静音图标状态。

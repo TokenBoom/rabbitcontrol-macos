@@ -424,6 +424,7 @@ pub(crate) fn upsert_window_on_main(
         app_display_name,
         reconnecting,
         host_screen_locked,
+        security_state,
         normal_count,
     ) = {
         let mgr = manager.borrow();
@@ -442,6 +443,7 @@ pub(crate) fn upsert_window_on_main(
             mgr.app_display_name.clone(),
             mgr.reconnecting,
             mgr.host_screen_locked,
+            mgr.security_state.clone(),
             normal_count,
         )
     };
@@ -525,6 +527,7 @@ pub(crate) fn upsert_window_on_main(
         &app_display_name,
         audio_muted,
         watch_only,
+        &security_state,
     );
     let view = ProxyInteractiveView::new(
         mtm,
@@ -537,7 +540,11 @@ pub(crate) fn upsert_window_on_main(
     );
     view.ivars().watch_only.set(watch_only);
     view.ivars().remote_logical_size.set((video_w, video_h));
-    view.update_status_banner(reconnecting, host_screen_locked);
+    view.update_status_banner(
+        reconnecting,
+        host_screen_locked,
+        security_state.can_desktop_unlock,
+    );
 
     let container = ProxyContainerView::new(
         mtm,
@@ -724,40 +731,72 @@ pub(crate) fn handle_parent_control_on_main(
         ParentToProxyControl::SyncInitialState {
             watch_only,
             audio_muted,
+            security,
             ..
         } => {
-            let targets: Vec<(Retained<ProxyContainerView>, Retained<ProxyInteractiveView>)> = {
+            let (reconnecting, locked, targets) = {
                 let mut mgr = manager.borrow_mut();
                 mgr.watch_only = watch_only;
                 mgr.watch_only_atomic.store(watch_only, Ordering::Release);
                 mgr.audio_muted = audio_muted;
-                mgr.windows
-                    .values()
-                    .map(|w| (w.container.clone(), w.view.clone()))
-                    .collect()
+                mgr.security_state = security.clone();
+                (
+                    mgr.reconnecting,
+                    mgr.host_screen_locked,
+                    mgr.windows
+                        .values()
+                        .map(|w| (w.container.clone(), w.view.clone()))
+                        .collect::<Vec<_>>(),
+                )
             };
             for (container, view) in targets {
                 view.ivars().watch_only.set(watch_only);
                 container.set_watch_only(watch_only);
                 container.set_audio_muted(audio_muted);
+                container.set_security_state(&security);
+                view.update_status_banner(reconnecting, locked, security.can_desktop_unlock);
                 if watch_only {
                     view.release_all_pressed_inputs();
                 }
             }
         }
+        ParentToProxyControl::SetSecurityState { security } => {
+            let (reconnecting, locked, targets) = {
+                let mut mgr = manager.borrow_mut();
+                mgr.security_state = security.clone();
+                (
+                    mgr.reconnecting,
+                    mgr.host_screen_locked,
+                    mgr.windows
+                        .values()
+                        .map(|w| (w.container.clone(), w.view.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            for (container, view) in targets {
+                container.set_security_state(&security);
+                view.update_status_banner(reconnecting, locked, security.can_desktop_unlock);
+            }
+        }
         ParentToProxyControl::SetWatchOnly { watch_only } => {
-            let targets: Vec<(Retained<ProxyContainerView>, Retained<ProxyInteractiveView>)> = {
+            let (reconnecting, locked, can_unlock, targets) = {
                 let mut mgr = manager.borrow_mut();
                 mgr.watch_only = watch_only;
                 mgr.watch_only_atomic.store(watch_only, Ordering::Release);
-                mgr.windows
-                    .values()
-                    .map(|w| (w.container.clone(), w.view.clone()))
-                    .collect()
+                (
+                    mgr.reconnecting,
+                    mgr.host_screen_locked,
+                    mgr.security_state.can_desktop_unlock,
+                    mgr.windows
+                        .values()
+                        .map(|w| (w.container.clone(), w.view.clone()))
+                        .collect::<Vec<_>>(),
+                )
             };
             for (container, view) in targets {
                 view.ivars().watch_only.set(watch_only);
                 container.set_watch_only(watch_only);
+                view.update_status_banner(reconnecting, locked, can_unlock);
                 if watch_only {
                     view.release_all_pressed_inputs();
                 }
@@ -778,7 +817,7 @@ pub(crate) fn handle_parent_control_on_main(
             attempt,
             max_attempts,
         } => {
-            let (reconnecting, locked, views) = {
+            let (reconnecting, locked, can_unlock, views) = {
                 let mut mgr = manager.borrow_mut();
                 mgr.reconnecting = if active {
                     Some((attempt, max_attempts))
@@ -788,6 +827,7 @@ pub(crate) fn handle_parent_control_on_main(
                 (
                     mgr.reconnecting,
                     mgr.host_screen_locked,
+                    mgr.security_state.can_desktop_unlock,
                     mgr.windows
                         .values()
                         .map(|w| w.view.clone())
@@ -795,15 +835,16 @@ pub(crate) fn handle_parent_control_on_main(
                 )
             };
             for view in views {
-                view.update_status_banner(reconnecting, locked);
+                view.update_status_banner(reconnecting, locked, can_unlock);
             }
         }
         ParentToProxyControl::SetHostScreenLocked { locked } => {
-            let (reconnecting, views) = {
+            let (reconnecting, can_unlock, views) = {
                 let mut mgr = manager.borrow_mut();
                 mgr.host_screen_locked = locked;
                 (
                     mgr.reconnecting,
+                    mgr.security_state.can_desktop_unlock,
                     mgr.windows
                         .values()
                         .map(|w| w.view.clone())
@@ -811,7 +852,7 @@ pub(crate) fn handle_parent_control_on_main(
                 )
             };
             for view in views {
-                view.update_status_banner(reconnecting, locked);
+                view.update_status_banner(reconnecting, locked, can_unlock);
             }
         }
         ParentToProxyControl::WindowTopologyItem { spec } => {

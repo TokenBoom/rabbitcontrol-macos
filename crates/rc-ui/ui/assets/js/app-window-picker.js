@@ -39,6 +39,11 @@
     apps: [], icons: {}, activeApps: [], desiredApps: [], topology: [],
     audioEnabled: true, muteHost: true, audioMode: "shared_apps_only",
     displayScheme: "physical_screen", badges: {}, watchOnly: false,
+    hostScreenLocked: false, hostLoginWindow: false, hostLockUsername: "",
+    supportsDesktopUnlock: false, canDesktopUnlock: false,
+    privacyMode: "off", privacyPreset: "preset-1", privacySupported: true,
+    hostSystemMuted: false, hostRestoreAudioOnExit: true, lockOnExit: false,
+    transportLabel: "", peerFingerprint: "",
     settingsOpen: false, lastError: "", bannerError: "", bannerKind: "error", bannerAction: null
   };
 
@@ -51,6 +56,7 @@
   var keepPickerOpenForMultiApp = false;
   var awaitingAppsTimer = null;
   var previousFocusEl = null;
+  var lastWireCtx = null;
 
   function renderIfAvailable(ctx) {
     if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
@@ -333,6 +339,7 @@
     pickerState.connecting = false;
     pickerState.loading = false;
     pickerState.settingsOpen = false;
+    if (ns._pickerSecurity) ns._pickerSecurity.resetOnClose();
     clearBannerFields();
     pickerState.icons = {};
     renderIfAvailable(ctx);
@@ -365,6 +372,7 @@
     pickerState.watchOnly = false;
     pickerState.sessionId = null;
     pickerState.activeDeviceKey = "";
+    if (ns._pickerSecurity) ns._pickerSecurity.clearFields(pickerState);
   }
 
   function resetAppWindowPicker(ctx, opts) {
@@ -509,6 +517,11 @@
       pickerState.badges = nextBadges;
     }
     if (typeof snap.watchOnly === "boolean") pickerState.watchOnly = snap.watchOnly;
+    var secDelta = ns._pickerSecurity ? ns._pickerSecurity.applySnapshot(pickerState, snap) : null;
+    result.justUnlocked = Boolean(secDelta && secDelta.justUnlocked);
+    if (pickerState.open && secDelta && secDelta.justLocked && ns._pickerSecurity) {
+      ns._pickerSecurity.loadConfig(lastWireCtx);
+    }
 
     if (
       pickerState.apps.length > 0 ||
@@ -948,22 +961,24 @@
     if (!pickerState.open && document.activeElement instanceof HTMLElement) {
       previousFocusEl = document.activeElement;
     }
+    var wasOpen = Boolean(pickerState.open);
     var gen = bumpPickerEpoch();
     var nextDeviceKey = computeDeviceKey(ctx, device);
-    if (pickerState.targetDeviceKey && nextDeviceKey && !sameDeviceKey(pickerState.targetDeviceKey, nextDeviceKey)) {
-      clearSessionSnapshotFields();
-    }
+    var switchingDevice = Boolean(pickerState.targetDeviceKey && nextDeviceKey && !sameDeviceKey(pickerState.targetDeviceKey, nextDeviceKey));
+    if (switchingDevice) clearSessionSnapshotFields();
 
     pickerState.open = true;
     pickerState.targetDevice = device;
     pickerState.targetDeviceId = device.id || device.deviceId || null;
     pickerState.targetDeviceKey = nextDeviceKey;
     pickerState.settingsOpen = false;
+    if ((!wasOpen || switchingDevice) && ns._pickerSecurity) ns._pickerSecurity.resetOnClose();
     clearBannerFields();
     syncPickerOpenToBackend(ctx, true);
 
     if (hasReadyConnection(ctx, device)) {
       pickerState.connecting = false;
+      if (ns._pickerSecurity) ns._pickerSecurity.loadConfig(ctx);
       refreshStateAndApps(ctx);
       return;
     }
@@ -978,6 +993,7 @@
       return;
     }
     pickerState.connecting = false;
+    if (ns._pickerSecurity) ns._pickerSecurity.loadConfig(ctx);
     refreshStateAndApps(ctx);
   }
 
@@ -1046,9 +1062,11 @@
   }
 
   function wireAppWindowPicker(ctx) {
+    lastWireCtx = ctx;
     if (ns._pickerRender && typeof ns._pickerRender.ensureContainerListeners === "function") {
       ns._pickerRender.ensureContainerListeners(ctx);
     }
+    if (ns._pickerSecurity) ns._pickerSecurity.wireEvents(ctx);
     var Bridge = ctx.Bridge;
     if (!ctx.IS_TAURI || !Bridge) return;
 
@@ -1060,6 +1078,9 @@
         var res = applySnapshot(snap);
         syncExternalBadges(ctx);
         if (maybeAutoCloseAfterOpen(ctx, res)) return;
+        if (res.justUnlocked && pickerState.open && pickerState.apps.length === 0) {
+          refreshStateAndApps(ctx);
+        }
         if (pickerState.open) renderIfAvailable(ctx);
       });
     }

@@ -473,6 +473,20 @@ pub fn is_screen_locked() -> bool {
     }
 }
 
+/// 查询当前进程是否处于 macOS 登录前会话（`LoginWindow`）。
+///
+/// 非 macOS 平台固定返回 `false`。
+pub fn is_login_window_session() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::system_auth::is_login_window_session()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// macOS IOKit 显示器唤醒用户活动声明的 RAII 守卫（`IOPMAssertionDeclareUserActivity`）。
 ///
 /// 持有期间维持唤醒声明，`Drop` 时自动调用 `IOPMAssertionRelease` 释放，确保断开后系统可恢复正常熄屏策略。

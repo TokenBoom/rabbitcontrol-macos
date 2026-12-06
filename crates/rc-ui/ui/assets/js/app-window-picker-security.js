@@ -1,0 +1,1051 @@
+/* app-window-picker-security.js —— 应用窗口安全状态气泡（对齐远程桌面）与本人锁屏密码直接解锁卡片 */
+(() => {
+  "use strict";
+
+  var ns = (globalThis.__rcApp = globalThis.__rcApp || {});
+
+  var PRIVACY_PRESETS = [
+    { id: "preset-1", label: "守护深蓝", bg: "linear-gradient(135deg, #122447, #1d3c78)" },
+    { id: "preset-2", label: "深邃星空", bg: "linear-gradient(135deg, #171c29, #27314a)" },
+    { id: "preset-3", label: "静谧森绿", bg: "linear-gradient(135deg, #0f2621, #19453b)" },
+    { id: "preset-4", label: "极光紫夜", bg: "linear-gradient(135deg, #241a38, #3d2a63)" },
+    { id: "preset-5", label: "极简石墨", bg: "linear-gradient(135deg, #212124, #36363b)" },
+    { id: "preset-6", label: "纯黑防窥", bg: "linear-gradient(135deg, #050508, #141418)" }
+  ];
+
+  var secState = {
+    popoverOpen: false,
+    stylePanelOpen: false,
+    savedPrivacyMode: "off",
+    savedPrivacyPreset: "preset-1",
+    customImageDataUrl: "",
+    hasSavedPassword: false,
+    unlockPrivacyDefaultInit: false,
+    unlockEnablePrivacyAfter: false,
+    unlockRemember: false,
+    unlockSubmitting: false,
+    unlockError: "",
+    unlockCooldownUntil: 0,
+    unlockCooldownTimer: null,
+    pendingFocusPassword: false,
+    pendingOpenStylePanel: false,
+    loadConfigSeq: 0
+  };
+
+  function pickerCore() {
+    return ns._picker;
+  }
+
+  function normPrivacyMode(raw) {
+    return raw === "privacy" || raw === "black" ? raw : "off";
+  }
+
+  function normPrivacyPreset(raw) {
+    var s = String(raw || "").trim();
+    if (s === "custom") return "custom";
+    for (var i = 0; i < PRIVACY_PRESETS.length; i += 1) {
+      if (PRIVACY_PRESETS[i].id === s) return s;
+    }
+    return "preset-1";
+  }
+
+  function clearCooldownTimer() {
+    if (secState.unlockCooldownTimer !== null) {
+      window.clearInterval(secState.unlockCooldownTimer);
+      secState.unlockCooldownTimer = null;
+    }
+  }
+
+  function remainingCooldownSecs() {
+    var rem = Math.ceil((secState.unlockCooldownUntil - Date.now()) / 1000);
+    return rem > 0 ? rem : 0;
+  }
+
+  function startCooldown(ctx, secs) {
+    clearCooldownTimer();
+    var s = Number(secs || 0);
+    if (!Number.isFinite(s) || s <= 0) {
+      secState.unlockCooldownUntil = 0;
+      return;
+    }
+    secState.unlockCooldownUntil = Date.now() + s * 1000;
+    secState.unlockCooldownTimer = window.setInterval(function () {
+      if (remainingCooldownSecs() <= 0) {
+        clearCooldownTimer();
+        secState.unlockCooldownUntil = 0;
+      }
+      if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+        ns._pickerRender.renderPicker(ctx);
+      }
+    }, 500);
+  }
+
+  function compressImageFileToDataUrl(file, cb) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var img = new Image();
+      img.onload = function () {
+        var maxW = 1280;
+        var maxH = 720;
+        var scale = Math.min(1, maxW / Math.max(1, img.width), maxH / Math.max(1, img.height));
+        var w = Math.max(2, Math.round(img.width * scale));
+        var h = Math.max(2, Math.round(img.height * scale));
+        var canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        var ctx2d = canvas.getContext("2d");
+        ctx2d.drawImage(img, 0, 0, w, h);
+        var quality = 0.78;
+        var out = canvas.toDataURL("image/jpeg", quality);
+        while (out.length > 220000 && quality > 0.25) {
+          quality -= 0.1;
+          out = canvas.toDataURL("image/jpeg", quality);
+        }
+        cb(null, out);
+      };
+      img.onerror = function () { cb("无法解析所选图片文件"); };
+      img.src = String(reader.result || "");
+    };
+    reader.onerror = function () { cb("读取图片文件失败"); };
+    reader.readAsDataURL(file);
+  }
+
+  function loadSecurityConfig(ctx) {
+    if (!ctx || !ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.windowModeGetSecurityConfig !== "function") {
+      return;
+    }
+    secState.loadConfigSeq += 1;
+    var reqSeq = secState.loadConfigSeq;
+    ctx.Bridge.windowModeGetSecurityConfig()
+      .then(function (cfg) {
+        if (reqSeq !== secState.loadConfigSeq) return;
+        if (!cfg || typeof cfg !== "object") return;
+        secState.savedPrivacyMode = normPrivacyMode(cfg.savedPrivacyMode);
+        secState.savedPrivacyPreset = normPrivacyPreset(cfg.savedPrivacyPreset);
+        secState.customImageDataUrl = typeof cfg.customImageDataUrl === "string" ? cfg.customImageDataUrl : "";
+        secState.hasSavedPassword = Boolean(cfg.hasSavedPassword);
+        if (!secState.unlockPrivacyDefaultInit) {
+          secState.unlockPrivacyDefaultInit = true;
+          secState.unlockEnablePrivacyAfter = secState.savedPrivacyMode !== "off";
+        }
+        var c = pickerCore();
+        if (c && c.state) {
+          if (typeof cfg.savedLockOnExit === "boolean") c.state.lockOnExit = cfg.savedLockOnExit;
+          if (typeof cfg.savedRestoreAudioOnExit === "boolean") {
+            c.state.hostRestoreAudioOnExit = cfg.savedRestoreAudioOnExit;
+          }
+          if (c.state.open && ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+            ns._pickerRender.renderPicker(ctx);
+          }
+        }
+      })
+      .catch(function () {});
+  }
+
+  function applyPrivacyModeFromPicker(ctx, mode, preset, customDataUrl) {
+    var c = pickerCore();
+    if (!c) return;
+    if (c.isReadOnly(ctx)) {
+      ns.toast(ctx, "观看模式下不可修改被控端防窥隐私设置");
+      return;
+    }
+    var normMode = normPrivacyMode(mode);
+    var effPreset = normPrivacyPreset(preset || c.state.privacyPreset || secState.savedPrivacyPreset);
+    var prevMode = c.state.privacyMode;
+    var prevPreset = c.state.privacyPreset;
+    var prevSavedMode = secState.savedPrivacyMode;
+    var prevSavedPreset = secState.savedPrivacyPreset;
+    var prevUnlockPrivAfter = secState.unlockEnablePrivacyAfter;
+    var prevCustomImage = secState.customImageDataUrl;
+    c.state.privacyMode = normMode;
+    c.state.privacyPreset = effPreset;
+    secState.savedPrivacyMode = normMode;
+    secState.savedPrivacyPreset = effPreset;
+    secState.unlockEnablePrivacyAfter = normMode !== "off";
+    if (customDataUrl) secState.customImageDataUrl = customDataUrl;
+    if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+      ns._pickerRender.renderPicker(ctx);
+    }
+    if (!ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.setSessionPrivacyMode !== "function") {
+      ns.toast(ctx, normMode === "privacy" ? "已开启隐私屏保" : normMode === "black" ? "已开启黑屏防窥" : "已关闭防窥模式");
+      return;
+    }
+    ctx.Bridge.setSessionPrivacyMode(
+      normMode,
+      effPreset,
+      effPreset === "custom" ? (customDataUrl || secState.customImageDataUrl || null) : null,
+      true
+    )
+      .then(function () {
+        ns.toast(
+          ctx,
+          normMode === "privacy"
+            ? "已开启被控端隐私屏保"
+            : normMode === "black"
+              ? "已开启被控端黑屏防窥"
+              : "已关闭被控端防窥模式"
+        );
+      })
+      .catch(function (err) {
+        c.state.privacyMode = prevMode;
+        c.state.privacyPreset = prevPreset;
+        secState.savedPrivacyMode = prevSavedMode;
+        secState.savedPrivacyPreset = prevSavedPreset;
+        secState.unlockEnablePrivacyAfter = prevUnlockPrivAfter;
+        secState.customImageDataUrl = prevCustomImage;
+        if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+          ns._pickerRender.renderPicker(ctx);
+        }
+        ns.toast(ctx, "设置防窥模式失败：" + String(err || "未知错误"));
+      });
+  }
+
+  function applyHostMuteFromPicker(ctx, muted) {
+    var c = pickerCore();
+    if (!c) return;
+    if (c.isReadOnly(ctx)) {
+      ns.toast(ctx, "观看模式下不可修改被控端静音状态");
+      return;
+    }
+    var prev = Boolean(c.state.hostSystemMuted);
+    c.state.hostSystemMuted = Boolean(muted);
+    if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+      ns._pickerRender.renderPicker(ctx);
+    }
+    if (!ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.setSessionHostMute !== "function") {
+      ns.toast(ctx, muted ? "已开启被控端静音运行" : "已恢复被控端本机外放");
+      return;
+    }
+    ctx.Bridge.setSessionHostMute(Boolean(muted), Boolean(c.state.hostRestoreAudioOnExit), true)
+      .then(function () {
+        ns.toast(ctx, muted ? "已开启被控端静音运行" : "已恢复被控端本机外放");
+      })
+      .catch(function (err) {
+        c.state.hostSystemMuted = prev;
+        if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+          ns._pickerRender.renderPicker(ctx);
+        }
+        ns.toast(ctx, "设置被控端静音失败：" + String(err || "未知错误"));
+      });
+  }
+
+  function applyLockOnExitFromPicker(ctx, enabled) {
+    var c = pickerCore();
+    if (!c) return;
+    if (c.isReadOnly(ctx)) {
+      ns.toast(ctx, "观看模式下不可修改断开自动锁屏设置");
+      return;
+    }
+    var prev = Boolean(c.state.lockOnExit);
+    c.state.lockOnExit = Boolean(enabled);
+    if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+      ns._pickerRender.renderPicker(ctx);
+    }
+    if (!ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.windowModeSetLockOnExit !== "function") {
+      ns.toast(ctx, enabled ? "已开启断开后自动锁屏" : "已关闭断开后自动锁屏");
+      return;
+    }
+    ctx.Bridge.windowModeSetLockOnExit(Boolean(enabled))
+      .then(function () {
+        ns.toast(ctx, enabled ? "已开启远程结束后被控端自动锁屏" : "已关闭远程结束后被控端自动锁屏");
+      })
+      .catch(function (err) {
+        c.state.lockOnExit = prev;
+        if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+          ns._pickerRender.renderPicker(ctx);
+        }
+        ns.toast(ctx, "保存断开自动锁屏设置失败：" + String(err || "未知错误"));
+      });
+  }
+
+  function lockRemoteNowFromPicker(ctx) {
+    var c = pickerCore();
+    if (!c) return;
+    if (c.isReadOnly(ctx)) {
+      ns.toast(ctx, "观看模式下无法锁定被控端");
+      return;
+    }
+    if (!ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.sessionCommand !== "function") {
+      ns.toast(ctx, "锁屏指令将在远控连接后生效");
+      return;
+    }
+    ctx.Bridge.sessionCommand({ type: "lock_remote_screen" })
+      .then(function () {
+        secState.popoverOpen = false;
+        ns.toast(ctx, "已发送锁屏指令至被控端");
+        if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
+          ns._pickerRender.renderPicker(ctx);
+        }
+      })
+      .catch(function (err) {
+        ns.toast(ctx, "发送锁屏指令失败：" + String(err || "未知错误"));
+      });
+  }
+
+  function submitDesktopUnlock(ctx, password, username) {
+    var c = pickerCore();
+    if (!c || secState.unlockSubmitting) return;
+    if (remainingCooldownSecs() > 0) {
+      secState.unlockError = "请等待 " + remainingCooldownSecs() + " 秒后再试";
+      if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+      return;
+    }
+    if (!password) {
+      secState.unlockError = "请输入被控端系统登录密码";
+      if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+      return;
+    }
+    if (!ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.windowModeUnlockDesktop !== "function") {
+      ns.toast(ctx, "浏览器预览模式：已模拟解锁桌面");
+      c.state.hostScreenLocked = false;
+      c.state.hostLoginWindow = false;
+      if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+      return;
+    }
+    secState.unlockSubmitting = true;
+    secState.unlockError = "";
+    if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+
+    var targetMode = secState.savedPrivacyMode === "black" ? "black" : "privacy";
+    ctx.Bridge.windowModeUnlockDesktop(
+      password,
+      username || null,
+      Boolean(secState.unlockRemember),
+      Boolean(secState.unlockEnablePrivacyAfter),
+      secState.unlockEnablePrivacyAfter ? targetMode : null
+    ).catch(function (err) {
+      secState.unlockSubmitting = false;
+      secState.unlockError = String(err || "提交解锁请求失败");
+      if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+    });
+  }
+
+  function submitSavedPasswordUnlock(ctx, username) {
+    var c = pickerCore();
+    if (!c || secState.unlockSubmitting) return;
+    if (!ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.windowModeUnlockDesktopWithSavedPassword !== "function") {
+      return;
+    }
+    secState.unlockSubmitting = true;
+    secState.unlockError = "";
+    if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+
+    var targetMode = secState.savedPrivacyMode === "black" ? "black" : "privacy";
+    ctx.Bridge.windowModeUnlockDesktopWithSavedPassword(
+      username || null,
+      Boolean(secState.unlockEnablePrivacyAfter),
+      secState.unlockEnablePrivacyAfter ? targetMode : null
+    )
+      .then(function (submitted) {
+        if (!submitted) {
+          secState.unlockSubmitting = false;
+          secState.hasSavedPassword = false;
+          secState.unlockError = "本机钥匙串中暂无此设备的已保存密码，请手动输入";
+          if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+        }
+      })
+      .catch(function (err) {
+        secState.unlockSubmitting = false;
+        secState.unlockError = String(err || "读取钥匙串密码失败");
+        if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+      });
+  }
+
+  /* ── 1:1 对齐远程桌面的「安全状态」盾按钮与弹层 ── */
+  function buildSecurityHeaderControl(refs, getCtx) {
+    var wrap = ns.el("div", "app-picker__sec-wrap");
+    var btn = ns.el("button", "rc-btn rc-btn--secondary app-picker__sec-btn");
+    btn.type = "button";
+    btn.setAttribute("aria-haspopup", "dialog");
+    btn.setAttribute("aria-expanded", "false");
+    btn.title = "安全状态（防窥模式 / 被控静音 / 断开自动锁屏）";
+    var ico = ns.useIcon("shield", 15);
+    var dot = ns.el("span", "app-picker__sec-dot");
+    var lbl = ns.el("span", "app-picker__sec-btn-label", "安全状态");
+    btn.appendChild(ico);
+    btn.appendChild(lbl);
+    btn.appendChild(dot);
+
+    btn.addEventListener("click", function (e) {
+      e.stopPropagation();
+      secState.popoverOpen = !secState.popoverOpen;
+      if (!secState.popoverOpen) secState.stylePanelOpen = false;
+      var ctx = getCtx();
+      if (ctx) {
+        if (secState.popoverOpen) loadSecurityConfig(ctx);
+        if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+      }
+    });
+
+    var pop = ns.el("section", "app-picker__sec-popover");
+    pop.setAttribute("role", "dialog");
+    pop.setAttribute("aria-label", "安全状态");
+    pop.hidden = true;
+    pop.addEventListener("click", function (e) { e.stopPropagation(); });
+
+    wrap.appendChild(btn);
+    wrap.appendChild(pop);
+    refs.secWrap = wrap;
+    refs.secBtn = btn;
+    refs.secDot = dot;
+    refs.secBtnLabel = lbl;
+    refs.secPopover = pop;
+    return wrap;
+  }
+
+  function renderSecurityPopoverContent(ctx, pop) {
+    var c = pickerCore();
+    if (!c) return;
+    var st = c.state;
+    var readOnly = c.isReadOnly(ctx);
+    var pMode = normPrivacyMode(st.privacyMode);
+    var lockOn = Boolean(st.lockOnExit);
+    var hostMuted = Boolean(st.hostSystemMuted);
+    var popSig = [
+      readOnly ? "1" : "0",
+      st.connecting ? "1" : "0",
+      pMode,
+      normPrivacyPreset(st.privacyPreset || secState.savedPrivacyPreset),
+      lockOn ? "1" : "0",
+      hostMuted ? "1" : "0",
+      st.hostRestoreAudioOnExit ? "1" : "0",
+      String(st.transportLabel || ""),
+      String(st.peerFingerprint || ""),
+      secState.stylePanelOpen ? "1" : "0",
+      String(secState.customImageDataUrl ? secState.customImageDataUrl.length : 0)
+    ].join("|");
+    if (pop.getAttribute("data-sec-pop-sig") === popSig && pop.childElementCount > 0) {
+      return;
+    }
+    pop.setAttribute("data-sec-pop-sig", popSig);
+    while (pop.firstChild) pop.removeChild(pop.firstChild);
+    var needsAttention = pMode === "off" && !lockOn;
+
+    var head = ns.el("div", "app-picker__sec-head");
+    head.appendChild(ns.el("h4", "app-picker__sec-title", "安全状态"));
+    if (needsAttention) {
+      head.appendChild(ns.el("span", "app-picker__sec-warn", "需关注"));
+    }
+    pop.appendChild(head);
+    pop.appendChild(ns.el("div", "app-picker__sec-divider"));
+
+    /* 1. 防窥模式（隐私屏保 / 黑屏 / 关闭 + 配置样式） */
+    var rowPriv = ns.el("div", "app-picker__sec-row");
+    rowPriv.appendChild(ns.el("span", "app-picker__sec-label", "防窥模式"));
+    var sel = document.createElement("select");
+    sel.className = "app-picker__sec-select";
+    sel.setAttribute("aria-label", "防窥模式");
+    sel.disabled = readOnly || Boolean(st.connecting);
+    [
+      ["privacy", "隐私屏保"],
+      ["black", "黑屏"],
+      ["off", "关闭"]
+    ].forEach(function (pair) {
+      var opt = document.createElement("option");
+      opt.value = pair[0];
+      opt.textContent = pair[1];
+      if (pair[0] === pMode) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.addEventListener("change", function () {
+      applyPrivacyModeFromPicker(ctx, sel.value, st.privacyPreset || secState.savedPrivacyPreset, null);
+    });
+    rowPriv.appendChild(sel);
+    pop.appendChild(rowPriv);
+
+    var descText =
+      pMode === "privacy"
+        ? "被控端屏幕已防护，遮挡屏幕内容"
+        : pMode === "black"
+          ? "被控端已黑屏，防止周围窥视"
+          : "被控端屏幕内容当前可见";
+    var privDescRow = ns.el("div", "app-picker__sec-desc-row");
+    privDescRow.appendChild(ns.el("span", "app-picker__sec-desc", descText));
+    var styleToggle = ns.el(
+      "button",
+      "app-picker__sec-link",
+      secState.stylePanelOpen ? "收起样式" : "屏保样式…"
+    );
+    styleToggle.type = "button";
+    styleToggle.disabled = readOnly || Boolean(st.connecting);
+    styleToggle.addEventListener("click", function () {
+      secState.stylePanelOpen = !secState.stylePanelOpen;
+      renderSecurityPopoverContent(ctx, pop);
+    });
+    privDescRow.appendChild(styleToggle);
+    pop.appendChild(privDescRow);
+
+    if (secState.stylePanelOpen) {
+      var styleBox = ns.el("div", "app-picker__sec-styles");
+      var curPreset = normPrivacyPreset(st.privacyPreset || secState.savedPrivacyPreset);
+      var swatchGrid = ns.el("div", "app-picker__sec-swatches");
+      PRIVACY_PRESETS.forEach(function (item) {
+        var sw = ns.el(
+          "button",
+          "app-picker__sec-swatch" + (curPreset === item.id ? " is-selected" : ""),
+          item.label
+        );
+        sw.type = "button";
+        sw.style.background = item.bg;
+        sw.disabled = readOnly;
+        sw.addEventListener("click", function () {
+          applyPrivacyModeFromPicker(ctx, "privacy", item.id, null);
+        });
+        swatchGrid.appendChild(sw);
+      });
+      styleBox.appendChild(swatchGrid);
+
+      var customRow = ns.el("div", "app-picker__sec-custom-row");
+      var fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = "image/png,image/jpeg,image/webp";
+      fileInput.hidden = true;
+      fileInput.addEventListener("change", function () {
+        var file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        compressImageFileToDataUrl(file, function (err, dataUrl) {
+          if (err || !dataUrl) {
+            ns.toast(ctx, err || "处理自定义屏保图片失败");
+            return;
+          }
+          secState.customImageDataUrl = dataUrl;
+          applyPrivacyModeFromPicker(ctx, "privacy", "custom", dataUrl);
+        });
+      });
+      var uploadBtn = ns.el("button", "rc-btn rc-btn--secondary app-picker__sec-mini-btn", "上传自定义屏保图片");
+      uploadBtn.type = "button";
+      uploadBtn.disabled = readOnly;
+      uploadBtn.addEventListener("click", function () {
+        fileInput.value = "";
+        fileInput.click();
+      });
+      customRow.appendChild(uploadBtn);
+      if (secState.customImageDataUrl) {
+        var useCustomBtn = ns.el(
+          "button",
+          "rc-btn rc-btn--secondary app-picker__sec-mini-btn" + (curPreset === "custom" ? " is-active" : ""),
+          "使用已存图片"
+        );
+        useCustomBtn.type = "button";
+        useCustomBtn.disabled = readOnly;
+        useCustomBtn.addEventListener("click", function () {
+          applyPrivacyModeFromPicker(ctx, "privacy", "custom", secState.customImageDataUrl);
+        });
+        customRow.appendChild(useCustomBtn);
+      }
+      customRow.appendChild(fileInput);
+      styleBox.appendChild(customRow);
+      pop.appendChild(styleBox);
+    }
+
+    /* 2. 被控静音 */
+    var rowMute = ns.el("div", "app-picker__sec-row");
+    rowMute.appendChild(ns.el("span", "app-picker__sec-label", "被控静音"));
+    var muteRight = ns.el("label", "app-picker__sec-switch");
+    muteRight.appendChild(ns.el("span", "app-picker__sec-val", hostMuted ? "已静音" : "已外放"));
+    var chkMute = document.createElement("input");
+    chkMute.type = "checkbox";
+    chkMute.checked = hostMuted;
+    chkMute.disabled = readOnly || Boolean(st.connecting);
+    chkMute.addEventListener("change", function () {
+      applyHostMuteFromPicker(ctx, Boolean(chkMute.checked));
+    });
+    muteRight.appendChild(chkMute);
+    rowMute.appendChild(muteRight);
+    pop.appendChild(rowMute);
+
+    /* 3. 断开自动锁屏 + 立即锁屏 */
+    var rowLock = ns.el("div", "app-picker__sec-row");
+    rowLock.appendChild(ns.el("span", "app-picker__sec-label", "自动锁屏"));
+    var lockRight = ns.el("label", "app-picker__sec-switch");
+    lockRight.appendChild(ns.el("span", "app-picker__sec-val", lockOn ? "已开启" : "未开启"));
+    var chkLock = document.createElement("input");
+    chkLock.type = "checkbox";
+    chkLock.checked = lockOn;
+    chkLock.disabled = readOnly || Boolean(st.connecting);
+    chkLock.addEventListener("change", function () {
+      applyLockOnExitFromPicker(ctx, Boolean(chkLock.checked));
+    });
+    lockRight.appendChild(chkLock);
+    rowLock.appendChild(lockRight);
+    pop.appendChild(rowLock);
+
+    var rowLockNow = ns.el("div", "app-picker__sec-actions");
+    var btnLockNow = ns.el("button", "rc-btn rc-btn--secondary app-picker__sec-mini-btn", "立即锁定被控端");
+    btnLockNow.type = "button";
+    btnLockNow.disabled = readOnly || Boolean(st.connecting);
+    btnLockNow.addEventListener("click", function () {
+      lockRemoteNowFromPicker(ctx);
+    });
+    rowLockNow.appendChild(btnLockNow);
+    pop.appendChild(rowLockNow);
+
+    /* 4. 链路加密信息（对齐远程桌面 S2） */
+    pop.appendChild(ns.el("div", "app-picker__sec-divider"));
+    var linkBox = ns.el("div", "app-picker__sec-link-box");
+    var linkHead = ns.el("div", "app-picker__sec-link-head");
+    linkHead.appendChild(ns.el("span", "app-picker__sec-label", "链路加密"));
+    linkHead.appendChild(ns.el("span", "app-picker__sec-badge", st.transportLabel || "mTLS 1.3"));
+    linkBox.appendChild(linkHead);
+    linkBox.appendChild(ns.el("div", "app-picker__sec-desc", "mTLS 1.3 双向证书已验证"));
+    if (st.peerFingerprint) {
+      linkBox.appendChild(
+        ns.el("div", "app-picker__sec-fp", "对端指纹：" + String(st.peerFingerprint).slice(0, 24))
+      );
+    }
+    pop.appendChild(linkBox);
+  }
+
+  function patchSecurityHeaderControl(ctx, refs) {
+    if (!refs || !refs.secWrap || !refs.secBtn || !refs.secPopover) return;
+    var c = pickerCore();
+    if (!c) return;
+    var st = c.state;
+    var device = c.currentDeviceForPicker(ctx);
+    var ready = c.hasReadyConnection(ctx, device) || !ctx.IS_TAURI;
+    refs.secWrap.hidden = !ready;
+    if (!ready) {
+      secState.popoverOpen = false;
+      refs.secPopover.hidden = true;
+      return;
+    }
+    var pMode = normPrivacyMode(st.privacyMode);
+    var lockOn = Boolean(st.lockOnExit);
+    var needsAttention = pMode === "off" && !lockOn;
+
+    refs.secBtn.classList.toggle("is-protected", pMode !== "off");
+    refs.secBtn.classList.toggle("is-warn", needsAttention);
+    refs.secBtn.setAttribute("aria-expanded", secState.popoverOpen ? "true" : "false");
+    refs.secBtnLabel.textContent =
+      pMode === "privacy"
+        ? "隐私屏保中"
+        : pMode === "black"
+          ? "黑屏防窥中"
+          : lockOn
+            ? "安全状态"
+            : "安全 · 需关注";
+    refs.secDot.className =
+      "app-picker__sec-dot " +
+      (pMode !== "off"
+        ? "app-picker__sec-dot--active"
+        : needsAttention
+          ? "app-picker__sec-dot--warn"
+          : "app-picker__sec-dot--ok");
+
+    if (secState.pendingOpenStylePanel) {
+      secState.pendingOpenStylePanel = false;
+      secState.popoverOpen = true;
+      secState.stylePanelOpen = true;
+    }
+    refs.secPopover.hidden = !secState.popoverOpen;
+    if (secState.popoverOpen) {
+      renderSecurityPopoverContent(ctx, refs.secPopover);
+    } else {
+      refs.secPopover.removeAttribute("data-sec-pop-sig");
+    }
+  }
+
+  /* ── 锁屏内联密码解锁卡片（仅限本人账号自控） ── */
+  function renderUnlockCard(ctx, mainSlot) {
+    var c = pickerCore();
+    if (!c) return;
+    var st = c.state;
+    var device = c.currentDeviceForPicker(ctx);
+    var card = ns.el("div", "app-picker__unlock-card");
+
+    card.setAttribute(
+      "data-unlock-sig",
+      String(Boolean(st.hostLoginWindow)) +
+        "|" +
+        String(Boolean(st.canDesktopUnlock && !c.isReadOnly(ctx))) +
+        "|" +
+        String(st.hostLockUsername || "")
+    );
+    var badge = ns.el("div", "app-picker__unlock-badge");
+    badge.appendChild(ns.useIcon("lock", 18));
+    card.appendChild(badge);
+
+    var title = st.hostLoginWindow
+      ? "被控端处于登录前界面（LoginWindow）"
+      : "被控端已锁屏 · 输入系统密码解锁";
+    card.appendChild(ns.el("h4", "app-picker__unlock-title", title));
+
+    if (st.hostLoginWindow || !st.canDesktopUnlock || c.isReadOnly(ctx)) {
+      var reason = st.hostLoginWindow
+        ? "被控端当前处于重启/注销后的登录前界面，为确保密码安全请点击下方「进入完整桌面」完成登录，登录后可无缝切回应用窗口。"
+        : c.isReadOnly(ctx)
+          ? "当前为只读观看模式，无法远程解锁被控端桌面。"
+          : "远程密码解锁桌面仅限本人账号自控且被控端已授权辅助功能时使用，请点击下方「进入完整桌面」手动解锁。";
+      card.appendChild(ns.el("p", "app-picker__unlock-desc", reason));
+      var actRow = ns.el("div", "app-picker__unlock-actions");
+      var desktopBtn = ns.el("button", "rc-btn rc-btn--primary", "进入完整桌面");
+      desktopBtn.type = "button";
+      desktopBtn.addEventListener("click", function () {
+        c.handleEnterFullDesktop(ctx, device);
+      });
+      actRow.appendChild(desktopBtn);
+      card.appendChild(actRow);
+      mainSlot.appendChild(card);
+      return;
+    }
+
+    if (remainingCooldownSecs() > 0 && secState.unlockCooldownTimer === null) {
+      startCooldown(ctx, remainingCooldownSecs());
+    }
+
+    var userHint = st.hostLockUsername
+      ? "目标系统账号：" + st.hostLockUsername + "（仅限本人账号自控，验证通过后自动加载应用列表）"
+      : "请输入被控端 macOS 登录用户名与系统密码（验证通过后自动加载应用列表）";
+    card.appendChild(ns.el("p", "app-picker__unlock-desc", userHint));
+
+    var form = document.createElement("form");
+    form.className = "app-picker__unlock-form";
+
+    var userInput = null;
+    if (st.hostLoginWindow && !st.hostLockUsername) {
+      userInput = document.createElement("input");
+      userInput.type = "text";
+      userInput.className = "app-picker__unlock-input";
+      userInput.placeholder = "被控端 macOS 用户名";
+      userInput.autocomplete = "username";
+      form.appendChild(userInput);
+    }
+
+    var pwWrap = ns.el("div", "app-picker__unlock-pw-wrap");
+    var pwInput = document.createElement("input");
+    pwInput.type = "password";
+    pwInput.className = "app-picker__unlock-input app-picker__unlock-pw";
+    pwInput.placeholder = "请输入被控端系统登录密码";
+    pwInput.autocomplete = "current-password";
+    pwInput.disabled = secState.unlockSubmitting;
+    var eyeBtn = ns.el("button", "app-picker__unlock-eye", "显示");
+    eyeBtn.type = "button";
+    eyeBtn.addEventListener("click", function () {
+      var show = pwInput.type === "password";
+      pwInput.type = show ? "text" : "password";
+      eyeBtn.textContent = show ? "隐藏" : "显示";
+      pwInput.focus();
+    });
+    pwWrap.appendChild(pwInput);
+    pwWrap.appendChild(eyeBtn);
+    form.appendChild(pwWrap);
+
+    var optsWrap = ns.el("div", "app-picker__unlock-opts");
+    var privOptLabel = ns.el("label", "app-picker__check");
+    var chkPrivAfter = document.createElement("input");
+    chkPrivAfter.type = "checkbox";
+    chkPrivAfter.className = "app-picker__unlock-priv-chk";
+    chkPrivAfter.checked = Boolean(secState.unlockEnablePrivacyAfter);
+    chkPrivAfter.disabled = secState.unlockSubmitting;
+    chkPrivAfter.addEventListener("change", function () {
+      secState.unlockEnablePrivacyAfter = Boolean(chkPrivAfter.checked);
+    });
+    privOptLabel.appendChild(chkPrivAfter);
+    privOptLabel.appendChild(
+      ns.el(
+        "span",
+        "app-picker__unlock-priv-text",
+        secState.savedPrivacyMode === "black"
+          ? "解锁后立即开启黑屏防窥（防周围窥视）"
+          : "解锁后立即开启隐私屏保（防周围窥视）"
+      )
+    );
+    optsWrap.appendChild(privOptLabel);
+
+    var rememberLabel = ns.el("label", "app-picker__check");
+    var chkRemember = document.createElement("input");
+    chkRemember.type = "checkbox";
+    chkRemember.className = "app-picker__unlock-rem-chk";
+    chkRemember.checked = Boolean(secState.unlockRemember);
+    chkRemember.disabled = secState.unlockSubmitting;
+    chkRemember.addEventListener("change", function () {
+      secState.unlockRemember = Boolean(chkRemember.checked);
+    });
+    rememberLabel.appendChild(chkRemember);
+    rememberLabel.appendChild(document.createTextNode("记住本设备系统密码（仅存本机登录钥匙串）"));
+    optsWrap.appendChild(rememberLabel);
+    form.appendChild(optsWrap);
+
+    var errEl = ns.el("div", "app-picker__unlock-error", secState.unlockError || "");
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = !secState.unlockError;
+    form.appendChild(errEl);
+
+    var coolSecs = remainingCooldownSecs();
+    var actions = ns.el("div", "app-picker__unlock-actions");
+    var submitBtn = ns.el(
+      "button",
+      "rc-btn rc-btn--primary app-picker__unlock-submit",
+      secState.unlockSubmitting
+        ? "正在解锁桌面…"
+        : coolSecs > 0
+          ? "请等待 " + coolSecs + " 秒"
+          : "解锁并加载应用"
+    );
+    submitBtn.type = "submit";
+    submitBtn.disabled = secState.unlockSubmitting || coolSecs > 0;
+    actions.appendChild(submitBtn);
+
+    var savedBtn = ns.el(
+      "button",
+      "rc-btn rc-btn--secondary app-picker__unlock-saved",
+      "使用钥匙串密码一键解锁"
+    );
+    savedBtn.type = "button";
+    savedBtn.hidden = !secState.hasSavedPassword;
+    savedBtn.disabled = secState.unlockSubmitting || coolSecs > 0;
+    savedBtn.addEventListener("click", function () {
+      var u = userInput ? userInput.value.trim() : st.hostLockUsername || "";
+      submitSavedPasswordUnlock(ctx, u);
+    });
+    actions.appendChild(savedBtn);
+
+    var fullDesktopBtn = ns.el("button", "rc-btn rc-btn--ghost", "进入完整桌面");
+    fullDesktopBtn.type = "button";
+    fullDesktopBtn.addEventListener("click", function () {
+      c.handleEnterFullDesktop(ctx, device);
+    });
+    actions.appendChild(fullDesktopBtn);
+    form.appendChild(actions);
+
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var u = userInput ? userInput.value.trim() : st.hostLockUsername || "";
+      submitDesktopUnlock(ctx, pwInput.value || "", u);
+    });
+
+    card.appendChild(form);
+    mainSlot.appendChild(card);
+
+    if (secState.pendingFocusPassword || !secState.unlockSubmitting) {
+      secState.pendingFocusPassword = false;
+      window.setTimeout(function () {
+        if (document.contains(pwInput) && !pwInput.disabled) {
+          pwInput.focus();
+        }
+      }, 20);
+    }
+  }
+
+  function closeSecurityPopover(ctx) {
+    if (!secState.popoverOpen && !secState.stylePanelOpen) return;
+    secState.popoverOpen = false;
+    secState.stylePanelOpen = false;
+    if (ctx && ns._pickerRender) ns._pickerRender.renderPicker(ctx);
+  }
+
+  function resetOnClose() {
+    secState.popoverOpen = false;
+    secState.stylePanelOpen = false;
+    secState.unlockSubmitting = false;
+    secState.unlockError = "";
+    secState.unlockPrivacyDefaultInit = false;
+    clearCooldownTimer();
+  }
+
+  function wireSecurityEvents(ctx) {
+    if (!ctx || !ctx.IS_TAURI || !ctx.Bridge) return;
+    var Bridge = ctx.Bridge;
+
+    if (typeof Bridge.onWindowModeDesktopUnlockResult === "function") {
+      Bridge.onWindowModeDesktopUnlockResult(function (res) {
+        if (!res || typeof res !== "object") return;
+        secState.unlockSubmitting = false;
+        if (res.ok) {
+          secState.unlockError = "";
+          startCooldown(ctx, 0);
+          ns.toast(
+            ctx,
+            res.alreadyUnlocked ? "被控端桌面已处于解锁状态" : "被控端桌面已解锁，正在加载应用列表…"
+          );
+          loadSecurityConfig(ctx);
+        } else {
+          secState.unlockError = String(res.error || "解锁失败，请重试");
+          if (Number(res.retryAfterSecs || 0) > 0) {
+            startCooldown(ctx, Number(res.retryAfterSecs));
+          }
+          if (res.invalidPassword) {
+            loadSecurityConfig(ctx);
+          }
+        }
+        var c = pickerCore();
+        if (c && c.state && c.state.open && ns._pickerRender) {
+          ns._pickerRender.renderPicker(ctx);
+        }
+      });
+    }
+
+    if (typeof Bridge.onWindowModeOpenPrivacyStyle === "function") {
+      Bridge.onWindowModeOpenPrivacyStyle(function () {
+        secState.pendingOpenStylePanel = true;
+        if (typeof ns.openAppWindowPicker === "function") {
+          ns.openAppWindowPicker(ctx, null, { useActiveSession: true, forceOpen: true });
+        }
+      });
+    }
+
+    if (typeof Bridge.onWindowModeOpenDesktopUnlock === "function") {
+      Bridge.onWindowModeOpenDesktopUnlock(function () {
+        secState.pendingFocusPassword = true;
+        secState.unlockError = "";
+        if (typeof ns.openAppWindowPicker === "function") {
+          ns.openAppWindowPicker(ctx, null, { useActiveSession: true, forceOpen: true });
+        }
+      });
+    }
+  }
+
+  function clearSecurityFields(st) {
+    secState.popoverOpen = false;
+    secState.stylePanelOpen = false;
+    secState.unlockSubmitting = false;
+    secState.unlockError = "";
+    secState.hasSavedPassword = false;
+    secState.unlockCooldownUntil = 0;
+    secState.unlockPrivacyDefaultInit = false;
+    secState.loadConfigSeq += 1;
+    clearCooldownTimer();
+    if (!st) return;
+    st.hostScreenLocked = false;
+    st.hostLoginWindow = false;
+    st.hostLockUsername = "";
+    st.supportsDesktopUnlock = false;
+    st.canDesktopUnlock = false;
+    st.privacyMode = "off";
+    st.privacyPreset = "preset-1";
+    st.privacySupported = true;
+    st.hostSystemMuted = false;
+    st.hostRestoreAudioOnExit = true;
+    st.lockOnExit = false;
+    st.transportLabel = "";
+    st.peerFingerprint = "";
+  }
+
+  function applySecuritySnapshot(st, snap) {
+    if (!st || !snap || typeof snap !== "object") return false;
+    var wasLocked = Boolean(st.hostScreenLocked || st.hostLoginWindow);
+    if (typeof snap.hostScreenLocked === "boolean") st.hostScreenLocked = snap.hostScreenLocked;
+    if (typeof snap.hostLoginWindow === "boolean") st.hostLoginWindow = snap.hostLoginWindow;
+    if (typeof snap.hostLockUsername === "string") {
+      st.hostLockUsername = snap.hostLockUsername;
+    } else if (snap.hostLockUsername === null) {
+      st.hostLockUsername = "";
+    }
+    if (typeof snap.supportsDesktopUnlock === "boolean") {
+      st.supportsDesktopUnlock = snap.supportsDesktopUnlock;
+    }
+    if (typeof snap.canDesktopUnlock === "boolean") {
+      st.canDesktopUnlock = snap.canDesktopUnlock;
+    }
+    if (typeof snap.privacyMode === "string") st.privacyMode = normPrivacyMode(snap.privacyMode);
+    if (typeof snap.privacyPreset === "string" && snap.privacyPreset) {
+      st.privacyPreset = normPrivacyPreset(snap.privacyPreset);
+    }
+    if (typeof snap.privacySupported === "boolean") st.privacySupported = snap.privacySupported;
+    if (typeof snap.hostSystemMuted === "boolean") st.hostSystemMuted = snap.hostSystemMuted;
+    if (typeof snap.hostRestoreAudioOnExit === "boolean") {
+      st.hostRestoreAudioOnExit = snap.hostRestoreAudioOnExit;
+    }
+    if (typeof snap.lockOnExit === "boolean") st.lockOnExit = snap.lockOnExit;
+    if (typeof snap.transportLabel === "string") st.transportLabel = snap.transportLabel;
+    if (typeof snap.peerFingerprint === "string") {
+      st.peerFingerprint = snap.peerFingerprint;
+    } else if (snap.peerFingerprint === null) {
+      st.peerFingerprint = "";
+    }
+    var nowLocked = Boolean(st.hostScreenLocked || st.hostLoginWindow);
+    var justUnlocked = wasLocked && !nowLocked;
+    if (justUnlocked) {
+      secState.unlockSubmitting = false;
+      secState.unlockError = "";
+      secState.unlockCooldownUntil = 0;
+      clearCooldownTimer();
+    }
+    return { justUnlocked: justUnlocked, justLocked: !wasLocked && nowLocked };
+  }
+
+  function tryPatchUnlockCardInPlace(ctx, mainSlot) {
+    var c = pickerCore();
+    if (!c || !mainSlot) return false;
+    var st = c.state;
+    var card = mainSlot.querySelector(".app-picker__unlock-card");
+    if (!card) return false;
+    var expectedSig =
+      String(Boolean(st.hostLoginWindow)) +
+      "|" +
+      String(Boolean(st.canDesktopUnlock && !c.isReadOnly(ctx))) +
+      "|" +
+      String(st.hostLockUsername || "");
+    if (card.getAttribute("data-unlock-sig") !== expectedSig) return false;
+
+    if (remainingCooldownSecs() > 0 && secState.unlockCooldownTimer === null) {
+      startCooldown(ctx, remainingCooldownSecs());
+    }
+    var inputs = card.querySelectorAll(".app-picker__unlock-input");
+    for (var i = 0; i < inputs.length; i += 1) {
+      inputs[i].disabled = Boolean(secState.unlockSubmitting);
+    }
+    var privChk = card.querySelector(".app-picker__unlock-priv-chk");
+    if (privChk) {
+      privChk.checked = Boolean(secState.unlockEnablePrivacyAfter);
+      privChk.disabled = Boolean(secState.unlockSubmitting);
+    }
+    var privText = card.querySelector(".app-picker__unlock-priv-text");
+    if (privText) {
+      var expectedPrivText =
+        secState.savedPrivacyMode === "black"
+          ? "解锁后立即开启黑屏防窥（防周围窥视）"
+          : "解锁后立即开启隐私屏保（防周围窥视）";
+      if (privText.textContent !== expectedPrivText) {
+        privText.textContent = expectedPrivText;
+      }
+    }
+    var remChk = card.querySelector(".app-picker__unlock-rem-chk");
+    if (remChk) {
+      remChk.checked = Boolean(secState.unlockRemember);
+      remChk.disabled = Boolean(secState.unlockSubmitting);
+    }
+    var pwInput = card.querySelector(".app-picker__unlock-pw");
+    var errEl = card.querySelector(".app-picker__unlock-error");
+    if (errEl) {
+      errEl.hidden = !secState.unlockError;
+      if (errEl.textContent !== (secState.unlockError || "")) {
+        errEl.textContent = secState.unlockError || "";
+      }
+    }
+    var coolSecs = remainingCooldownSecs();
+    var submitBtn = card.querySelector(".app-picker__unlock-submit");
+    if (submitBtn) {
+      submitBtn.disabled = Boolean(secState.unlockSubmitting || coolSecs > 0);
+      submitBtn.textContent = secState.unlockSubmitting
+        ? "正在解锁桌面…"
+        : coolSecs > 0
+          ? "请等待 " + coolSecs + " 秒"
+          : "解锁并加载应用";
+    }
+    var savedBtn = card.querySelector(".app-picker__unlock-saved");
+    if (savedBtn) {
+      savedBtn.hidden = !secState.hasSavedPassword;
+      savedBtn.disabled = Boolean(secState.unlockSubmitting || coolSecs > 0);
+    }
+    if (secState.pendingFocusPassword && pwInput && !pwInput.disabled) {
+      secState.pendingFocusPassword = false;
+      pwInput.focus();
+    }
+    return true;
+  }
+
+  ns._pickerSecurity = {
+    state: secState,
+    clearFields: clearSecurityFields,
+    applySnapshot: applySecuritySnapshot,
+    loadConfig: loadSecurityConfig,
+    buildHeaderControl: buildSecurityHeaderControl,
+    patchHeaderControl: patchSecurityHeaderControl,
+    renderUnlockCard: renderUnlockCard,
+    tryPatchUnlockCardInPlace: tryPatchUnlockCardInPlace,
+    closePopover: closeSecurityPopover,
+    resetOnClose: resetOnClose,
+    wireEvents: wireSecurityEvents
+  };
+})();

@@ -84,12 +84,12 @@ pub use ipc::{
     sweep_default_temp_artifacts, sweep_stale_socket_files, sweep_stale_temp_artifacts,
     verify_peer_credentials, ChannelQueue, ClientTxQueue, DockProxyIpcClient, DockProxyIpcServer,
     EncodedVideoPacket, IpcClientCallbacks, IpcServerCallbacks, ParentToProxyControl,
-    ParentToProxyWindowSpec, PendingBuffer, ProxyInputPayload, ProxyToParentControl,
-    VideoChainBrokenCb, VideoEnqueueOutcome, VideoForwardOutcome, CHILD_CONTROL_QUEUE_CAP,
-    CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN, IPC_PROTOCOL_VERSION, MAX_CHILD_READ_BYTES,
-    MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP, PENDING_VIDEO_FRAMES_PER_WINDOW,
-    PRE_HELLO_READ_TIMEOUT, RC_DOCK_PROXY_AUTH_TOKEN_ENV, SOCKET_BUF_BYTES, VIDEO_FLAG_KEYFRAME,
-    VIDEO_FRAME_KIND, VIDEO_HEADER_LEN,
+    ParentToProxyWindowSpec, PendingBuffer, ProxyInputPayload, ProxySecurityState,
+    ProxyToParentControl, VideoChainBrokenCb, VideoEnqueueOutcome, VideoForwardOutcome,
+    CHILD_CONTROL_QUEUE_CAP, CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN, IPC_PROTOCOL_VERSION,
+    MAX_CHILD_READ_BYTES, MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP,
+    PENDING_VIDEO_FRAMES_PER_WINDOW, PRE_HELLO_READ_TIMEOUT, RC_DOCK_PROXY_AUTH_TOKEN_ENV,
+    SOCKET_BUF_BYTES, VIDEO_FLAG_KEYFRAME, VIDEO_FRAME_KIND, VIDEO_HEADER_LEN,
 };
 pub use manager::{
     build_proxy_app_wrapper, compute_file_sha256, current_exe_sha256,

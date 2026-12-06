@@ -280,6 +280,7 @@ fn real_macos_dock_proxy_receives_clicks_and_typing() {
             watch_only: false,
             audio_muted: true,
             debug_hud: false,
+            security: Default::default(),
         },
     );
     server.send_control(

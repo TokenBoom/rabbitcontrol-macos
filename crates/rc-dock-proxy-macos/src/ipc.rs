@@ -27,10 +27,10 @@ pub use crate::ipc_proto::{
     codec_from_wire, codec_to_wire, decode_control_payload, decode_video_payload,
     encode_control_frame, encode_frame, encode_video_frame, encode_video_frame_parts,
     EncodedVideoPacket, ParentToProxyControl, ParentToProxyWindowSpec, PendingBuffer,
-    ProxyInputPayload, ProxyToParentControl, CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN,
-    IPC_PROTOCOL_VERSION, MAX_CHILD_READ_BYTES, MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP,
-    PENDING_VIDEO_FRAMES_PER_WINDOW, SOCKET_BUF_BYTES, VIDEO_FLAG_KEYFRAME, VIDEO_FRAME_KIND,
-    VIDEO_HEADER_LEN, WIRE_CODEC_AV1, WIRE_CODEC_H264, WIRE_CODEC_HEVC,
+    ProxyInputPayload, ProxySecurityState, ProxyToParentControl, CONTROL_FRAME_KIND,
+    IPC_FRAME_HEADER_LEN, IPC_PROTOCOL_VERSION, MAX_CHILD_READ_BYTES, MAX_PARENT_READ_BYTES,
+    PENDING_CONTROL_CAP, PENDING_VIDEO_FRAMES_PER_WINDOW, SOCKET_BUF_BYTES, VIDEO_FLAG_KEYFRAME,
+    VIDEO_FRAME_KIND, VIDEO_HEADER_LEN, WIRE_CODEC_AV1, WIRE_CODEC_H264, WIRE_CODEC_HEVC,
 };
 use crate::ipc_queue::ChildChannel;
 pub use crate::ipc_queue::{

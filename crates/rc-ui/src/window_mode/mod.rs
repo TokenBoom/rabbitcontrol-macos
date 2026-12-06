@@ -12,6 +12,7 @@
 
 pub(crate) mod commands;
 pub(crate) mod events;
+pub(crate) mod security;
 pub(crate) mod sink;
 
 use std::collections::HashMap;
@@ -73,6 +74,32 @@ pub struct WindowModeStateSnapshot {
     pub topology: Vec<WindowTopologyItem>,
     /// 当前是否处于观看只读模式。
     pub watch_only: bool,
+    /// 被控端当前是否处于系统锁屏界面。
+    pub host_screen_locked: bool,
+    /// 被控端当前是否处于登录前界面（`LoginWindow`）。
+    pub host_login_window: bool,
+    /// 当前被控端锁屏系统登录用户名（仅本人账号自控时由被控端提供）。
+    pub host_lock_username: Option<String>,
+    /// 被控端是否具备通过密码直接解锁物理桌面的平台能力。
+    pub supports_desktop_unlock: bool,
+    /// 本会话当前是否允许直接输入密码解锁被控端桌面（本人自控且非只读观看）。
+    pub can_desktop_unlock: bool,
+    /// 当前生效防窥模式（`"off"` | `"privacy"` | `"black"`）。
+    pub privacy_mode: String,
+    /// 当前生效防窥预设 ID（`"preset-1"`..`"preset-6"` | `"custom"`）。
+    pub privacy_preset: String,
+    /// 被控端是否支持物理隐私幕布。
+    pub privacy_supported: bool,
+    /// 被控端本机扬声器是否静音运行。
+    pub host_system_muted: bool,
+    /// 远控结束时是否恢复被控端原声音设置。
+    pub host_restore_audio_on_exit: bool,
+    /// 远控结束时是否自动锁定被控端屏幕。
+    pub lock_on_exit: bool,
+    /// 当前链路传输模式展示文案（如 `"UDP LAN"` / `"UDP P2P"` / `"mTLS 中继"`）。
+    pub transport_label: String,
+    /// 对端设备证书指纹摘要（可选）。
+    pub peer_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +122,18 @@ pub(crate) struct WindowModeCache {
     pub(crate) replayed_for_sid: Option<u64>,
     pub(crate) cursor_kind_by_shape_id: HashMap<u64, &'static str>,
     pub(crate) last_forwarded_cursor_kind: Option<&'static str>,
+    pub(crate) host_screen_locked: bool,
+    pub(crate) host_login_window: bool,
+    pub(crate) host_lock_username: Option<String>,
+    pub(crate) supports_desktop_unlock: bool,
+    pub(crate) privacy_mode: String,
+    pub(crate) privacy_preset: String,
+    pub(crate) privacy_supported: bool,
+    pub(crate) host_system_muted: bool,
+    pub(crate) host_restore_audio_on_exit: bool,
+    pub(crate) lock_on_exit: bool,
+    pub(crate) transport_label: String,
+    pub(crate) peer_fingerprint: Option<String>,
 }
 
 impl Default for WindowModeCache {
@@ -118,6 +157,18 @@ impl Default for WindowModeCache {
             replayed_for_sid: None,
             cursor_kind_by_shape_id: HashMap::new(),
             last_forwarded_cursor_kind: None,
+            host_screen_locked: false,
+            host_login_window: false,
+            host_lock_username: None,
+            supports_desktop_unlock: false,
+            privacy_mode: "off".to_string(),
+            privacy_preset: "preset-1".to_string(),
+            privacy_supported: true,
+            host_system_muted: false,
+            host_restore_audio_on_exit: true,
+            lock_on_exit: false,
+            transport_label: String::new(),
+            peer_fingerprint: None,
         }
     }
 }
@@ -245,6 +296,19 @@ impl WindowModeRuntime {
             badges: cache.badges.clone(),
             topology: cache.topology.clone(),
             watch_only,
+            host_screen_locked: cache.host_screen_locked,
+            host_login_window: cache.host_login_window,
+            host_lock_username: cache.host_lock_username.clone(),
+            supports_desktop_unlock: cache.supports_desktop_unlock,
+            can_desktop_unlock: cache.supports_desktop_unlock && !watch_only,
+            privacy_mode: cache.privacy_mode.clone(),
+            privacy_preset: cache.privacy_preset.clone(),
+            privacy_supported: cache.privacy_supported,
+            host_system_muted: cache.host_system_muted,
+            host_restore_audio_on_exit: cache.host_restore_audio_on_exit,
+            lock_on_exit: cache.lock_on_exit,
+            transport_label: cache.transport_label.clone(),
+            peer_fingerprint: cache.peer_fingerprint.clone(),
         }
     }
 
@@ -328,17 +392,39 @@ impl WindowModeRuntime {
         cache.replayed_for_sid = None;
         cache.cursor_kind_by_shape_id.clear();
         cache.last_forwarded_cursor_kind = None;
+        cache.host_screen_locked = false;
+        cache.host_login_window = false;
+        cache.host_lock_username = None;
+        cache.supports_desktop_unlock = false;
+        cache.privacy_mode = "off".to_string();
+        cache.host_system_muted = false;
+        cache.transport_label.clear();
+        cache.peer_fingerprint = None;
     }
 
     /// 重置重连重放标记（保留 `desired_open_apps` 与音频/显示方案供新会话自动重放）。
-    pub(crate) fn prepare_for_new_session_replay(&self) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+    /// 仅清空与旧会话强绑定的瞬态拓扑/能力/光标/安全缓存字段（调用方已持有 `cache` 锁）。
+    pub(crate) fn reset_cache_for_new_session(cache: &mut WindowModeCache) {
         cache.capabilities_received = false;
         cache.replayed_for_sid = None;
         cache.topology.clear();
         cache.detached_window_ids.clear();
         cache.cursor_kind_by_shape_id.clear();
         cache.last_forwarded_cursor_kind = None;
+        cache.host_screen_locked = false;
+        cache.host_login_window = false;
+        cache.host_lock_username = None;
+        cache.supports_desktop_unlock = false;
+        cache.privacy_mode = "off".to_string();
+        cache.host_system_muted = false;
+        cache.transport_label.clear();
+        cache.peer_fingerprint = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_for_new_session_replay(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        Self::reset_cache_for_new_session(&mut cache);
     }
 }
 

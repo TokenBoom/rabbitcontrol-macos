@@ -669,6 +669,7 @@ pub async fn save_stream_prefs(
     state_gate.require_unlocked()?;
     state_gate.require_authenticated()?;
     let still_refine_patch = patch.still_refinement_enabled;
+    let lock_on_exit_patch = patch.lock_on_exit;
     let app_for_blocking = app.clone();
     let saved = tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_blocking.state::<AppState>();
@@ -681,6 +682,10 @@ pub async fn save_stream_prefs(
         let st = app.state::<AppState>();
         let _ = sync_live_still_refinement(&st, enabled);
         let _ = app.emit("session://still-refinement-pref", enabled);
+    }
+    if lock_on_exit_patch.is_some() {
+        let st = app.state::<AppState>();
+        crate::window_mode::security::sync_security_state_everywhere(&app, &st);
     }
     Ok(saved)
 }

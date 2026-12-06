@@ -51,6 +51,7 @@ pub(crate) fn is_cacheable_session_snapshot(upd: &SessionUpdate) -> bool {
             | SessionUpdate::ToolPermissionDenied { .. }
             | SessionUpdate::TerminalLockState { .. }
             | SessionUpdate::TerminalUnlockResult { .. }
+            | SessionUpdate::DesktopUnlockResult { .. }
             | SessionUpdate::Disconnected { .. }
     )
 }
@@ -101,6 +102,7 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                 let mut restore_portmaps_req: Option<(u64, String)> = None;
                 let mut wallpaper_updates: Vec<(String, String, String)> = Vec::new();
                 let mut keychain_sync_op: Option<rc_ui::keychain::KeychainSyncOp> = None;
+                let mut desktop_unlock_interrupted_by_reconnect = false;
                 let mut ended_session = None;
                 let mut auto_reconnect_req: Option<(u64, String)> = None;
 
@@ -252,6 +254,16 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                     active.terminal_unlock_seq =
                                         active.terminal_unlock_seq.wrapping_add(1);
                                     active.clear_pending_terminal_remember();
+                                    if active.desktop_unlock_in_flight
+                                        || active.desktop_unlock_auto_in_flight
+                                    {
+                                        desktop_unlock_interrupted_by_reconnect = true;
+                                    }
+                                    active.desktop_unlock_in_flight = false;
+                                    active.desktop_unlock_auto_in_flight = false;
+                                    active.desktop_unlock_seq =
+                                        active.desktop_unlock_seq.wrapping_add(1);
+                                    active.clear_pending_desktop_remember();
                                     active.terminal_lock_state.required = false;
                                     active.terminal_lock_state.unlocked = false;
                                     active.terminal_lock_state.username = None;
@@ -324,8 +336,18 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                 SessionUpdate::HostScreenState {
                                     locked,
                                     capture_suspended,
+                                    login_window,
+                                    ref username,
+                                    supports_desktop_unlock,
                                 } => {
-                                    active.host_screen_state = Some((locked, capture_suspended));
+                                    active.host_screen_state =
+                                        Some(state::CachedHostScreenState {
+                                            locked,
+                                            capture_suspended,
+                                            login_window,
+                                            username: username.clone(),
+                                            supports_desktop_unlock,
+                                        });
                                 }
                                 SessionUpdate::ToolPermissionsUpdated(perms) => {
                                     active.meta.tool_permissions = perms.into();
@@ -393,6 +415,47 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                         );
                                         active.clear_pending_terminal_remember();
                                         if was_auto && !dk.is_empty() {
+                                            rc_ui::keychain::KeychainSyncOp::set_latest(
+                                                &mut keychain_sync_op,
+                                                rc_ui::keychain::KeychainSyncOp::Delete(dk),
+                                            );
+                                        }
+                                    }
+                                }
+                                SessionUpdate::DesktopUnlockResult {
+                                    ok,
+                                    already_unlocked,
+                                    invalid_password,
+                                    ref error,
+                                    retry_after_secs,
+                                } => {
+                                    let _ = (error, retry_after_secs);
+                                    active.desktop_unlock_in_flight = false;
+                                    let was_auto = std::mem::replace(
+                                        &mut active.desktop_unlock_auto_in_flight,
+                                        false,
+                                    );
+                                    let dk = if !active.meta.device_key.trim().is_empty() {
+                                        active.meta.device_key.trim().to_string()
+                                    } else {
+                                        active.meta.target.trim().to_string()
+                                    };
+                                    if ok && !already_unlocked {
+                                        if let Some((save_dk, pw)) =
+                                            active.pending_desktop_remember.take()
+                                        {
+                                            rc_ui::keychain::KeychainSyncOp::set_latest(
+                                                &mut keychain_sync_op,
+                                                rc_ui::keychain::KeychainSyncOp::Save(
+                                                    save_dk.as_str().to_string(),
+                                                    pw,
+                                                ),
+                                            );
+                                        }
+                                    } else {
+                                        active.clear_pending_desktop_remember();
+                                        // P1-2：仅当系统认证明确判定密码错误时才删除过期钥匙串密码，避免焦点超时/权限缺失误删有效凭据。
+                                        if !ok && was_auto && invalid_password && !dk.is_empty() {
                                             rc_ui::keychain::KeychainSyncOp::set_latest(
                                                 &mut keychain_sync_op,
                                                 rc_ui::keychain::KeychainSyncOp::Delete(dk),
@@ -564,6 +627,8 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                     );
                     if should_emit {
                         let client_supports_av1 = local_client_supports_hardware_av1_decode();
+                        // P2-4：合并单批次 poller 内多次安全态变更（Negotiated/Privacy/Mute/Screen），批末统一广播一次。
+                        let mut security_dirty = false;
                         for upd in updates {
                             // PERF-P1-3：单应用窗口模式事件已由专用频道下发，跳过冗余 `"session://update"` 序列化与广播。
                             if crate::window_mode::handle_window_session_update(
@@ -571,9 +636,94 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                             ) {
                                 continue;
                             }
-                            // NOTIF-P1-1：同步被控端主机锁屏状态至活跃单应用代理横幅。
-                            if let SessionUpdate::HostScreenState { locked, .. } = &upd {
-                                st.dock_proxies.set_host_screen_locked(*locked);
+                            // NOTIF-P1-1：同步被控端主机锁屏状态、防窥状态、静音与链路加密至单应用窗口与代理。
+                            match &upd {
+                                SessionUpdate::HostScreenState {
+                                    locked,
+                                    login_window,
+                                    username,
+                                    supports_desktop_unlock,
+                                    ..
+                                } => {
+                                    {
+                                        let mut cache = st
+                                            .window_mode
+                                            .cache
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        cache.host_screen_locked = *locked;
+                                        cache.host_login_window = *login_window;
+                                        cache.host_lock_username = username.clone();
+                                        cache.supports_desktop_unlock = *supports_desktop_unlock;
+                                    }
+                                    st.dock_proxies
+                                        .set_host_screen_locked(*locked || *login_window);
+                                    security_dirty = true;
+                                }
+                                SessionUpdate::PrivacyState {
+                                    mode,
+                                    preset,
+                                    supported,
+                                } => {
+                                    {
+                                        let mut cache = st
+                                            .window_mode
+                                            .cache
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        cache.privacy_mode = mode.clone();
+                                        cache.privacy_preset = preset.clone();
+                                        cache.privacy_supported = *supported;
+                                    }
+                                    security_dirty = true;
+                                }
+                                SessionUpdate::HostMuteState { muted, .. } => {
+                                    {
+                                        let mut cache = st
+                                            .window_mode
+                                            .cache
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        cache.host_system_muted = *muted;
+                                    }
+                                    security_dirty = true;
+                                }
+                                SessionUpdate::Negotiated {
+                                    transport,
+                                    peer_cert_fingerprint,
+                                    ..
+                                } => {
+                                    {
+                                        let mut cache = st
+                                            .window_mode
+                                            .cache
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        cache.transport_label = transport.clone();
+                                        cache.peer_fingerprint = peer_cert_fingerprint.clone();
+                                    }
+                                    security_dirty = true;
+                                }
+                                SessionUpdate::DesktopUnlockResult {
+                                    ok,
+                                    already_unlocked,
+                                    invalid_password,
+                                    error,
+                                    retry_after_secs,
+                                } => {
+                                    let _ = app.emit_to(
+                                        "main",
+                                        "window-mode://desktop-unlock-result",
+                                        serde_json::json!({
+                                            "ok": ok,
+                                            "alreadyUnlocked": already_unlocked,
+                                            "invalidPassword": invalid_password,
+                                            "error": error,
+                                            "retryAfterSecs": retry_after_secs,
+                                        }),
+                                    );
+                                }
+                                _ => {}
                             }
                             // P2-1：同步纯 IP 底层重连与协商恢复状态至活跃单应用代理重连横幅。
                             match &upd {
@@ -605,6 +755,22 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                             } else {
                                 let _ = app.emit("session://update", &upd);
                             }
+                        }
+                        if security_dirty {
+                            crate::window_mode::security::sync_security_state_everywhere(&app, &st);
+                        }
+                        if desktop_unlock_interrupted_by_reconnect {
+                            let _ = app.emit_to(
+                                "main",
+                                "window-mode://desktop-unlock-result",
+                                serde_json::json!({
+                                    "ok": false,
+                                    "alreadyUnlocked": false,
+                                    "invalidPassword": false,
+                                    "error": "连接中断正在重连，请重连后重试",
+                                    "retryAfterSecs": 0,
+                                }),
+                            );
                         }
                         if polled_saw_ended && auto_reconnect_req.is_none() {
                             crate::window_mode::on_session_ended_terminal(&app, &st);

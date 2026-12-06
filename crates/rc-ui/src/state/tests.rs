@@ -586,7 +586,11 @@ fn current_session_snapshot_and_screen_state_atomic_guards() {
     );
 
     let mut active = ActiveSession::new(7, FakeSessionHandle::default(), false);
-    active.host_screen_state = Some((true, true));
+    active.host_screen_state = Some(CachedHostScreenState {
+        locked: true,
+        capture_suspended: true,
+        ..CachedHostScreenState::default()
+    });
     *session_slot.lock().unwrap() = Some(active);
 
     let connecting = SessionUpdate::Connecting {
@@ -608,7 +612,7 @@ fn current_session_snapshot_and_screen_state_atomic_guards() {
 
     // Non-locked & non-suspended state returns None for replay screen_state.
     let mut active2 = ActiveSession::new(8, FakeSessionHandle::default(), false);
-    active2.host_screen_state = Some((false, false));
+    active2.host_screen_state = Some(CachedHostScreenState::default());
     *session_slot.lock().unwrap() = Some(active2);
     record_session_update_locked(&snap_slot, 8, connecting.clone());
     assert_eq!(

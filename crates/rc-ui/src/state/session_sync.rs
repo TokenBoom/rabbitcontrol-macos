@@ -98,6 +98,21 @@ impl From<rc_session::ToolPermissions> for ToolPermissionsSnapshot {
     }
 }
 
+/// 缓存的被控端锁屏、采集挂起与远程密码解锁能力状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CachedHostScreenState {
+    /// 被控端当前是否处于系统锁屏界面。
+    pub locked: bool,
+    /// 被控端屏幕采集当前是否处于挂起/待恢复态。
+    pub capture_suspended: bool,
+    /// 被控端当前是否处于登录前界面（macOS `LoginWindow`）。
+    pub login_window: bool,
+    /// 当前被控端系统登录用户名（Aqua 锁屏展示用）。
+    pub username: Option<String>,
+    /// 被控端当前是否具备通过密码直接解锁物理桌面的平台能力。
+    pub supports_desktop_unlock: bool,
+}
+
 /// W3 远程终端锁屏验证状态快照（IPC `camelCase`）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -295,8 +310,16 @@ pub struct ActiveSession<H = Arc<SessionHandle>> {
     pub video_size_packed: Arc<AtomicU64>,
     /// 当前活动会话是否已触发过 W4 持久化端口映射自动恢复。
     pub portmaps_restored: bool,
-    /// 最近一次收到的被控端锁屏与采集挂起状态 `(locked, capture_suspended)`（供晚挂载 S1 窗口同步）。
-    pub host_screen_state: Option<(bool, bool)>,
+    /// 最近一次收到的被控端锁屏、采集挂起与桌面解锁能力快照（供晚挂载 S1 与单应用窗口同步）。
+    pub host_screen_state: Option<CachedHostScreenState>,
+    /// 待在 `DesktopUnlockResult { ok: true, already_unlocked: false }` 确认后才写入钥匙串的 `(device_key, password)`。
+    pub pending_desktop_remember: Option<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)>,
+    /// 当前是否有一笔桌面密码解锁请求（手动或钥匙串一键）正在进行中，防并发覆盖 `pending_desktop_remember`。
+    pub desktop_unlock_in_flight: bool,
+    /// 当前是否有一笔钥匙串静默桌面解锁正在进行中。
+    pub desktop_unlock_auto_in_flight: bool,
+    /// 单调递增桌面解锁操作代际号（防自动解锁读钥匙串间隙竞态）。
+    pub desktop_unlock_seq: u64,
     /// W3 远程终端锁屏密码验证状态快照。
     pub terminal_lock_state: TerminalLockStateSnapshot,
     /// 若失败次数触发冷却退避，记录本地单调截止时刻（每次查询按当前时刻动态计算剩余秒数）。
@@ -344,6 +367,10 @@ impl<H> ActiveSession<H> {
             video_size_packed: Arc::new(AtomicU64::new(0)),
             portmaps_restored: false,
             host_screen_state: None,
+            pending_desktop_remember: None,
+            desktop_unlock_in_flight: false,
+            desktop_unlock_auto_in_flight: false,
+            desktop_unlock_seq: 0,
             terminal_lock_state: TerminalLockStateSnapshot::default(),
             terminal_cooldown_until: None,
             pending_terminal_remember: None,
@@ -360,6 +387,11 @@ impl<H> ActiveSession<H> {
             last_cursor_shape_rgba: Vec::new(),
             meta: ActiveSessionMeta::default(),
         }
+    }
+
+    /// 清理待确认记住的桌面解锁密码（Drop 时经 `Zeroizing` 自动擦除内存）。
+    pub fn clear_pending_desktop_remember(&mut self) {
+        self.pending_desktop_remember = None;
     }
 
     /// 设置或清除终端密码防爆破冷却截止时刻。
@@ -966,7 +998,7 @@ pub fn current_session_snapshot<H>(
 #[derive(Debug, Clone, Default)]
 pub struct CachedSessionAuxUpdates {
     /// 最近一次屏幕锁定/挂起状态（仅当为锁定或挂起时有值）。
-    pub screen_state: Option<(bool, bool)>,
+    pub screen_state: Option<CachedHostScreenState>,
     /// 最近一次协商成功状态（含 `local_ip`/`remote_ip`/`backend`）。
     pub negotiated: Option<SessionUpdate>,
     /// 最近一次低频网络与 NAT 诊断快照。
@@ -1023,7 +1055,8 @@ pub fn current_session_snapshot_and_aux<H>(
     let aux = CachedSessionAuxUpdates {
         screen_state: active
             .host_screen_state
-            .filter(|(locked, suspended)| *locked || *suspended),
+            .clone()
+            .filter(|s| s.locked || s.capture_suspended || s.login_window),
         negotiated: active.last_negotiated.clone(),
         network_diagnostics: active.last_network_diagnostics.clone(),
         display_config: active.last_display_config.clone(),
@@ -1045,7 +1078,10 @@ pub fn current_session_snapshot_and_screen_state<H>(
     snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
 ) -> (Option<SessionUpdate>, Option<(bool, bool)>) {
     let (snap, aux) = current_session_snapshot_and_aux(session_slot, snapshot_slot);
-    (snap, aux.screen_state)
+    (
+        snap,
+        aux.screen_state.map(|s| (s.locked, s.capture_suspended)),
+    )
 }
 
 /// 轮询器发射 `"session://update"` 与 W2/W3/W4 工具事件前复核代际号（U-H3 + H11）：

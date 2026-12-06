@@ -58,6 +58,57 @@ define_class!(
                 .send_control(&ProxyToParentControl::ToggleAudioMute);
         }
 
+        #[unsafe(method(onEnablePrivacyScreen:))]
+        fn on_enable_privacy_screen(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.load(Ordering::Acquire) {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::SetPrivacyMode {
+                        mode: "privacy".to_string(),
+                    });
+            }
+        }
+
+        #[unsafe(method(onEnableBlackPrivacy:))]
+        fn on_enable_black_privacy(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.load(Ordering::Acquire) {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::SetPrivacyMode {
+                        mode: "black".to_string(),
+                    });
+            }
+        }
+
+        #[unsafe(method(onDisablePrivacy:))]
+        fn on_disable_privacy(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.load(Ordering::Acquire) {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::SetPrivacyMode {
+                        mode: "off".to_string(),
+                    });
+            }
+        }
+
+        #[unsafe(method(onToggleLockOnExit:))]
+        fn on_toggle_lock_on_exit(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.load(Ordering::Acquire) {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::ToggleLockOnExit);
+            }
+        }
+
+        #[unsafe(method(onLockRemoteScreenNow:))]
+        fn on_lock_remote_screen_now(&self, _sender: Option<&AnyObject>) {
+            if !self.ivars().watch_only.load(Ordering::Acquire) {
+                self.ivars()
+                    .ipc
+                    .send_control(&ProxyToParentControl::LockRemoteScreenNow);
+            }
+        }
+
         #[unsafe(method(onDetachProxyApp:))]
         fn on_detach_proxy_app(&self, _sender: Option<&AnyObject>) {
             // Cmd+Q 仅断开本地镜像代理进程，绝不向远端下发退出应用指令。
@@ -168,6 +219,52 @@ pub(crate) fn install_proxy_main_menu(
         None,
         Some(target_obj),
     ));
+    let sec_menu_item = NSMenuItem::new(mtm);
+    sec_menu_item.setTitle(&NSString::from_str("被控端安全设置"));
+    let sec_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("被控端安全设置"));
+    sec_menu.addItem(&make_menu_item(
+        mtm,
+        "开启隐私屏保",
+        Some(sel!(onEnablePrivacyScreen:)),
+        "",
+        None,
+        Some(target_obj),
+    ));
+    sec_menu.addItem(&make_menu_item(
+        mtm,
+        "开启黑屏防窥",
+        Some(sel!(onEnableBlackPrivacy:)),
+        "",
+        None,
+        Some(target_obj),
+    ));
+    sec_menu.addItem(&make_menu_item(
+        mtm,
+        "关闭防窥模式",
+        Some(sel!(onDisablePrivacy:)),
+        "",
+        None,
+        Some(target_obj),
+    ));
+    sec_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    sec_menu.addItem(&make_menu_item(
+        mtm,
+        "切换断开后自动锁屏",
+        Some(sel!(onToggleLockOnExit:)),
+        "",
+        None,
+        Some(target_obj),
+    ));
+    sec_menu.addItem(&make_menu_item(
+        mtm,
+        "立即锁定被控端屏幕",
+        Some(sel!(onLockRemoteScreenNow:)),
+        "",
+        None,
+        Some(target_obj),
+    ));
+    sec_menu_item.setSubmenu(Some(&sec_menu));
+    app_menu.addItem(&sec_menu_item);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     app_menu.addItem(&make_menu_item(
         mtm,

@@ -175,6 +175,20 @@ fn cgsession_username() -> Option<String> {
     filter_valid_login_username(&cf_str.to_string())
 }
 
+/// 判断当前进程是否运行在 macOS 登录前会话（`LoginWindow` LaunchAgent，即 `euid == 0` 或显式环境标记）。
+pub(crate) fn is_login_window_session() -> bool {
+    if let Ok(forced) = std::env::var("RC_FORCE_SESSION_TYPE") {
+        match forced.trim().to_ascii_lowercase().as_str() {
+            "login_window" | "loginwindow" => return true,
+            "aqua" | "standalone" => return false,
+            _ => {}
+        }
+    }
+    // SAFETY: POSIX 纯查询当前有效 UID。
+    let euid = unsafe { raw::geteuid() };
+    euid == 0 && cgsession_username().is_none()
+}
+
 /// 获取当前 macOS 桌面会话用户名：
 /// - 普通 Aqua 会话优先取 `NSUserName()`，回退 `CGSessionCopyCurrentDictionary`；
 /// - `root` 进程（如 LoginWindow 阶段 LaunchAgent）仅采信 `CGSessionCopyCurrentDictionary`，

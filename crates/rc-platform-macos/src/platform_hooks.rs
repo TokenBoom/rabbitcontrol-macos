@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use rc_client_core::platform::{
-    ClientPlatformHooks, DeviceHardwareInfo, DisplayModeSessionGuard, HardwareRendererOutput,
-    PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
+    ClientPlatformHooks, DesktopUnlockOutcome, DeviceHardwareInfo, DisplayModeSessionGuard,
+    HardwareRendererOutput, PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
 };
 use rc_client_core::proxy::ProxyConfig;
 use rc_input::InputInjector;
@@ -194,6 +194,17 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         }
     }
 
+    fn is_login_window_session(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            rc_capture_macos::is_login_window_session()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     fn current_system_username(&self) -> Option<String> {
         #[cfg(target_os = "macos")]
         {
@@ -202,6 +213,17 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         #[cfg(not(target_os = "macos"))]
         {
             None
+        }
+    }
+
+    fn supports_desktop_unlock(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            rc_input_macos::is_accessibility_trusted()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
         }
     }
 
@@ -218,6 +240,100 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         {
             let _ = (username, password);
             Err("system password verification is only supported on macOS".to_string())
+        }
+    }
+
+    fn unlock_desktop_screen(
+        &self,
+        username: Option<&str>,
+        password: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> DesktopUnlockOutcome {
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::Ordering;
+            use std::time::Duration;
+
+            if cancel.load(Ordering::Acquire) {
+                return DesktopUnlockOutcome::Failed("解锁已取消".to_string());
+            }
+            if rc_capture_macos::is_login_window_session() {
+                // P0-1：LoginWindow 阶段可能聚焦在明文用户名输入框或头像列表，严禁盲注密码。
+                return DesktopUnlockOutcome::Failed(
+                    "当前处于系统登录前界面（LoginWindow），请点击「进入完整桌面」手动登录"
+                        .to_string(),
+                );
+            }
+            let is_locked = rc_capture_macos::is_screen_locked;
+            if !is_locked() {
+                return DesktopUnlockOutcome::AlreadyUnlocked;
+            }
+            if !rc_input_macos::is_accessibility_trusted() {
+                return DesktopUnlockOutcome::Failed(
+                    "被控端缺少辅助功能权限，无法远程输入密码解锁".to_string(),
+                );
+            }
+            // Stage 1: 先经原生 OpenDirectory 校验系统密码，密码错误绝不触碰键盘或触发锁屏惩罚。
+            match rc_capture_macos::verify_system_password(username, password) {
+                Ok(true) => {}
+                Ok(false) => return DesktopUnlockOutcome::InvalidPassword,
+                Err(err) => return DesktopUnlockOutcome::Failed(err),
+            }
+            if cancel.load(Ordering::Acquire) {
+                return DesktopUnlockOutcome::Failed("解锁已取消".to_string());
+            }
+            if !is_locked() {
+                return DesktopUnlockOutcome::AlreadyUnlocked;
+            }
+
+            // Stage 2: 唤醒可能熄屏的显示器（持有 RAII 断言直到解锁流程退出）。
+            let _wake_guard = rc_capture_macos::wake_display_if_asleep(
+                "RabbitControl 远程密码解锁桌面",
+                Duration::from_millis(2000),
+            );
+            if cancel.load(Ordering::Acquire) {
+                return DesktopUnlockOutcome::Failed("解锁已取消".to_string());
+            }
+            if !is_locked() {
+                return DesktopUnlockOutcome::AlreadyUnlocked;
+            }
+
+            // Stage 3: 向 Aqua 锁屏界面投递唤醒键 + 清空残留 + 密码 + Return。
+            match rc_input_macos::type_password_into_lock_screen(password, cancel, is_locked) {
+                Ok(rc_input_macos::LockScreenTypeOutcome::AlreadyUnlocked) => {
+                    return DesktopUnlockOutcome::AlreadyUnlocked;
+                }
+                Ok(rc_input_macos::LockScreenTypeOutcome::Cancelled) => {
+                    return DesktopUnlockOutcome::Failed("解锁已取消".to_string());
+                }
+                Ok(rc_input_macos::LockScreenTypeOutcome::Submitted) => {}
+                Err(err) => return DesktopUnlockOutcome::Failed(err),
+            }
+
+            // Stage 4: 轮询确认物理桌面解锁完成（上限 4.5s，每 100ms 复检一次）。
+            let deadline = Instant::now() + Duration::from_millis(4500);
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::Acquire) {
+                    return DesktopUnlockOutcome::Failed("解锁已取消".to_string());
+                }
+                if !is_locked() {
+                    return DesktopUnlockOutcome::Unlocked;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !is_locked() {
+                DesktopUnlockOutcome::Unlocked
+            } else {
+                DesktopUnlockOutcome::Failed(
+                    "密码已核验，但未能自动聚焦锁屏输入框，请点击「进入完整桌面」手动解锁"
+                        .to_string(),
+                )
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (username, password, cancel);
+            DesktopUnlockOutcome::Failed("desktop unlock is only supported on macOS".to_string())
         }
     }
 

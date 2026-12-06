@@ -35,7 +35,12 @@ pub(crate) fn is_window_mode_update(upd: &SessionUpdate) -> bool {
     )
 }
 
-/// 在新建或重连会话激活时绑定零主线程视频帧接收回调、同步远端设备名与只读/会话身份状态。
+/// 新建或重连会话在持 `state.session` 锁期原子绑定视频帧接收器、复位单应用缓存并同步代理协调器。
+///
+/// 锁顺序保证：调用方须在获取 `state.session` 锁之前读取 `state.prefs` 并经参数传入，
+/// 本函数严禁再次获取 `state.prefs` 锁，从而严格保持 `L_prefs -> L_session -> L_wm_cache / L_dp_inner`，
+/// 同时与 `poller` 和并发会话切换完全串行化。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn on_session_attached(
     st: &AppState,
     handle: &SessionHandle,
@@ -43,26 +48,44 @@ pub(crate) fn on_session_attached(
     sid: u64,
     device_key: &str,
     device_name: &str,
+    pref_lock_on_exit: bool,
+    pref_restore_audio: bool,
+    pref_privacy_preset: String,
 ) {
     handle.set_window_frame_sink(Some(DockProxyCoordinator::make_window_frame_sink(
         Arc::clone(&st.dock_proxies),
     )));
+    let proxy_sec = {
+        let mut cache = st
+            .window_mode
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        super::WindowModeRuntime::reset_cache_for_new_session(&mut cache);
+        cache.session_id = Some(sid);
+        cache.device_key = (!device_key.trim().is_empty()).then(|| device_key.trim().to_string());
+        cache.lock_on_exit = pref_lock_on_exit;
+        cache.host_restore_audio_on_exit = pref_restore_audio;
+        cache.privacy_preset = pref_privacy_preset;
+        rc_dock_proxy_macos::ProxySecurityState {
+            privacy_mode: cache.privacy_mode.clone(),
+            privacy_preset: cache.privacy_preset.clone(),
+            privacy_supported: cache.privacy_supported,
+            host_muted: cache.host_system_muted,
+            restore_audio_on_exit: pref_restore_audio,
+            lock_on_exit: pref_lock_on_exit,
+            transport_label: cache.transport_label.clone(),
+            peer_fingerprint: cache.peer_fingerprint.clone(),
+            can_desktop_unlock: cache.supports_desktop_unlock && !watch_only,
+        }
+    };
     st.dock_proxies.set_watch_only(watch_only);
     st.dock_proxies.set_remote_device_name(
         (!device_name.trim().is_empty()).then(|| device_name.trim().to_string()),
     );
     st.dock_proxies.set_reconnecting(false, 0, 0);
     st.dock_proxies.set_host_screen_locked(false);
-    st.window_mode.prepare_for_new_session_replay();
-    {
-        let mut cache = st
-            .window_mode
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.session_id = Some(sid);
-        cache.device_key = (!device_key.trim().is_empty()).then(|| device_key.trim().to_string());
-    }
+    st.dock_proxies.set_security_state(proxy_sec);
 }
 
 /// 会话终态结束时的纯状态清理逻辑（便于离线单测验证 `LIFE-P0-3`：在途连接期间绝不误清 `picker_open`）。

@@ -529,6 +529,10 @@ pub async fn set_session_watch_only(
     })
     .await;
     let _ = app.emit("session://active-state", &info);
+    {
+        let st = app.state::<AppState>();
+        crate::window_mode::security::sync_security_state_everywhere(&app, &st);
+    }
     Ok(info)
 }
 
@@ -815,7 +819,10 @@ pub(crate) fn resolve_session_snapshot(
     state: &AppState,
 ) -> (Option<SessionUpdate>, Option<(bool, bool)>) {
     let (snap, aux) = resolve_session_snapshot_with_aux(state);
-    (snap, aux.screen_state)
+    (
+        snap,
+        aux.screen_state.map(|s| (s.locked, s.capture_suspended)),
+    )
 }
 
 /// 判定晚挂载 S1 窗口拉取 `session_snapshot` 时，是否需要先于 `aux` 辅助状态发射主生命周期快照，
@@ -870,13 +877,16 @@ pub fn session_snapshot(app: AppHandle, state: State<'_, AppState>) -> Option<Se
     {
         let _ = app.emit_to("session", "session://update", cached);
     }
-    if let Some((locked, capture_suspended)) = aux.screen_state {
+    if let Some(screen) = aux.screen_state {
         let _ = app.emit_to(
             "session",
             "session://update",
             &SessionUpdate::HostScreenState {
-                locked,
-                capture_suspended,
+                locked: screen.locked,
+                capture_suspended: screen.capture_suspended,
+                login_window: screen.login_window,
+                username: screen.username,
+                supports_desktop_unlock: screen.supports_desktop_unlock,
             },
         );
     }

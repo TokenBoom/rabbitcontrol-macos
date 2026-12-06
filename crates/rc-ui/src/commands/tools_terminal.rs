@@ -366,6 +366,13 @@ pub async fn terminal_clear_saved_password(
             {
                 active.clear_pending_terminal_remember();
             }
+            if active
+                .pending_desktop_remember
+                .as_ref()
+                .is_some_and(|(pending_dk, _)| pending_dk.as_str() == target_dk.as_str())
+            {
+                active.clear_pending_desktop_remember();
+            }
         }
         (res, kc)
     };

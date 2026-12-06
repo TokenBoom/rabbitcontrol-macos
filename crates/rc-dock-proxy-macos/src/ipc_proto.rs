@@ -252,6 +252,56 @@ pub struct ParentToProxyWindowSpec {
     pub z_order: i32,
 }
 
+/// 同步给独立代理进程的安全状态摘要（驱动顶栏安全盾按钮、下拉菜单与锁屏解锁入口）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProxySecurityState {
+    /// 当前生效防窥模式（`"off"` | `"privacy"` | `"black"`）。
+    #[serde(default)]
+    pub privacy_mode: String,
+    /// 当前防窥预设 ID（`"preset-1"`..`"preset-6"` | `"custom"`）。
+    #[serde(default)]
+    pub privacy_preset: String,
+    /// 被控端是否支持物理隐私幕布。
+    #[serde(default)]
+    pub privacy_supported: bool,
+    /// 被控端本机扬声器是否处于静音运行状态。
+    #[serde(default)]
+    pub host_muted: bool,
+    /// 远控结束时是否自动恢复被控端声音设置。
+    #[serde(default)]
+    pub restore_audio_on_exit: bool,
+    /// 远控结束时是否自动锁定被控端屏幕。
+    #[serde(default)]
+    pub lock_on_exit: bool,
+    /// 链路传输模式展示文案（如 `"UDP LAN"` / `"UDP P2P"` / `"mTLS 中继"`）。
+    #[serde(default)]
+    pub transport_label: String,
+    /// 对端设备证书指纹摘要（可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_fingerprint: Option<String>,
+    /// 本会话是否允许在被控端锁屏时直接输入密码解锁（仅本人账号自控且被控端具备权限时为 `true`）。
+    #[serde(default)]
+    pub can_desktop_unlock: bool,
+}
+
+impl ProxySecurityState {
+    /// 规范化防窥模式字符串（仅接受 `"privacy"` / `"black"`，其余回退 `"off"`）。
+    #[must_use]
+    pub fn normalized_privacy_mode(&self) -> &'static str {
+        match self.privacy_mode.as_str() {
+            "privacy" => "privacy",
+            "black" => "black",
+            _ => "off",
+        }
+    }
+
+    /// 对齐远程桌面「需关注」规则：防窥模式为关闭且未开启断开自动锁屏。
+    #[must_use]
+    pub fn needs_attention(&self) -> bool {
+        self.normalized_privacy_mode() == "off" && !self.lock_on_exit
+    }
+}
+
 /// 父进程（`rc-ui`）发往 `--dock-proxy` 子进程的控制消息。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -264,6 +314,9 @@ pub enum ParentToProxyControl {
         audio_muted: bool,
         /// 是否显示调试 HUD。
         debug_hud: bool,
+        /// 当前安全状态摘要（防窥模式 / 被控静音 / 断开自动锁屏 / 链路加密 / 本人解锁能力）。
+        #[serde(default)]
+        security: ProxySecurityState,
     },
     /// 新增或更新单个共享窗口的拓扑规格。
     WindowTopologyItem {
@@ -368,6 +421,11 @@ pub enum ParentToProxyControl {
     SetHostScreenLocked {
         /// 被控端是否锁屏。
         locked: bool,
+    },
+    /// 同步最新安全状态摘要（防窥模式 / 被控静音 / 断开自动锁屏 / 链路加密 / 本人解锁能力）。
+    SetSecurityState {
+        /// 最新安全状态快照。
+        security: ProxySecurityState,
     },
     /// 命令代理进程立即释放键鼠并优雅退出。
     Terminate,
@@ -588,6 +646,21 @@ pub enum ProxyToParentControl {
     },
     /// 请求退出对应的远端应用（受 `client_locked` 与 `watch_only` 门禁控制）。
     QuitRemoteApp,
+    /// 从代理顶栏安全菜单或系统菜单切换被控端防窥模式（`"off"` | `"privacy"` | `"black"`）。
+    SetPrivacyMode {
+        /// 目标防窥模式。
+        mode: String,
+    },
+    /// 请求唤起主面板并打开隐私屏保样式配置（内置预设/自定义图片）。
+    OpenPrivacyStyleConfig,
+    /// 从代理安全菜单切换被控端本机静音运行。
+    ToggleHostMute,
+    /// 从代理安全菜单切换远控结束后自动锁屏。
+    ToggleLockOnExit,
+    /// 从代理安全菜单请求立即锁定被控端屏幕。
+    LockRemoteScreenNow,
+    /// 点击锁屏横幅「输入密码解锁」：唤起主面板聚焦本人密码解锁输入框（密码绝不经过代理 UDS）。
+    OpenDesktopUnlock,
     /// 代理进程即将退出。
     WillTerminate,
 }
@@ -608,6 +681,12 @@ impl ProxyToParentControl {
                 | Self::CancelIncomingDrop { .. }
                 | Self::BeforePasteShortcut
                 | Self::QuitRemoteApp
+                | Self::SetPrivacyMode { .. }
+                | Self::OpenPrivacyStyleConfig
+                | Self::ToggleHostMute
+                | Self::ToggleLockOnExit
+                | Self::LockRemoteScreenNow
+                | Self::OpenDesktopUnlock
         )
     }
 }

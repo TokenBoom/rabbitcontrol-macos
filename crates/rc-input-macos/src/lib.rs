@@ -39,6 +39,7 @@
 pub mod error;
 pub mod event;
 pub mod keymap;
+pub mod lock_screen_unlock;
 pub mod plan;
 pub mod scancode;
 
@@ -83,7 +84,19 @@ pub use ffi::{normalize_shortcut_id, CgPoster, InterceptedShortcutEvent, SystemS
 #[cfg(target_os = "macos")]
 pub use injector::Injector;
 #[cfg(target_os = "macos")]
+pub use lock_screen_unlock::type_password_into_lock_screen;
+pub use lock_screen_unlock::{
+    ascii_to_macos_keycode, type_password_with_poster, LockScreenTypeOutcome, LockScreenTypeTiming,
+};
+#[cfg(target_os = "macos")]
 pub use window_router::{
     map_window_normalized_point, MacosDragOutMonitor, MacosWindowInputRouter, WindowContentInset,
     WindowDragOutFile, WindowRect, WindowTargetInfo,
 };
+
+/// 只读检查当前进程是否已获得 macOS 辅助功能权限（`AXIsProcessTrusted`，绝不弹窗）。
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn is_accessibility_trusted() -> bool {
+    ffi::ax_is_process_trusted()
+}

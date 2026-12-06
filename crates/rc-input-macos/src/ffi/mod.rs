@@ -639,6 +639,8 @@ impl EventPoster for CgPoster {
             .map_err(|_| InputError::EventCreateFailed("unicode_key_down"))?;
         let up = CGEvent::new_keyboard_event(self.source.clone(), 0, false)
             .map_err(|_| InputError::EventCreateFailed("unicode_key_up"))?;
+        down.set_flags(CGEventFlags::empty());
+        up.set_flags(CGEventFlags::empty());
         down.set_string_from_utf16_unchecked(utf16_chunk);
         up.set_string_from_utf16_unchecked(utf16_chunk);
         down.post(CGEventTapLocation::HID);

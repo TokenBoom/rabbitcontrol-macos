@@ -359,6 +359,18 @@ pub(super) fn activate_session_with_cfg(
 
     // 锁顺序约定：在获取 `state.session` 锁之前读取 `state.prefs`，杜绝锁顺序反转。
     let still_refine_cmd = still_refinement_command_for_desktop_open(state, ui_cfg.tools_only);
+    let (pref_lock_on_exit, pref_restore_audio, pref_privacy_preset) = {
+        let p = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            p.lock_on_exit,
+            p.host_restore_audio_on_exit,
+            if p.privacy_preset.trim().is_empty() {
+                "preset-1".to_string()
+            } else {
+                p.privacy_preset.clone()
+            },
+        )
+    };
 
     let preallocated_layer = match preallocated_override {
         Some(layer) => layer,
@@ -397,6 +409,9 @@ pub(super) fn activate_session_with_cfg(
             sid,
             &meta.device_key,
             &meta.device_name,
+            pref_lock_on_exit,
+            pref_restore_audio,
+            pref_privacy_preset,
         );
         if let Some(cmd) = still_refine_cmd {
             handle.send(cmd);

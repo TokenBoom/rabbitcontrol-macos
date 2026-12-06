@@ -1,0 +1,621 @@
+//! 单应用窗口模式安全控制（防窥模式 / 被控静音 / 断开自动锁屏 / 立即锁屏 / 本人密码解锁桌面）
+//! 与独立代理窗口的单一真相源同步逻辑。
+
+#![deny(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::time::Duration;
+
+use rc_dock_proxy_macos::ProxySecurityState;
+use rc_ui::app_prefs::{self, PrivacyPrefsPatch};
+use rc_ui::config_paths;
+use rc_ui::display_ctrl::{DesktopUnlockPrivacyConfig, DisplayControlMsg};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::commands;
+use crate::state::AppState;
+
+/// 前端查询的单应用安全面板初始配置快照（含已保存的自定义防窥屏保 Data URL）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowModeSecurityConfig {
+    /// 持久化保存的防窥模式（`"off"` | `"privacy"` | `"black"`）。
+    pub saved_privacy_mode: String,
+    /// 持久化保存的防窥预设 ID（`"preset-1"`..`"preset-6"` | `"custom"`）。
+    pub saved_privacy_preset: String,
+    /// 已保存的自定义隐私屏保图片 Data URL（若存在）。
+    pub custom_image_data_url: Option<String>,
+    /// 持久化保存的被控端静音运行开关。
+    pub saved_host_muted: bool,
+    /// 持久化保存的远控结束后恢复被控端声音开关。
+    pub saved_restore_audio_on_exit: bool,
+    /// 持久化保存的断开自动锁屏开关。
+    pub saved_lock_on_exit: bool,
+    /// 当前会话对应的设备是否已在登录钥匙串记住系统登录密码。
+    pub has_saved_password: bool,
+}
+
+/// 根据 `window_mode` 缓存与本地 `prefs` 构造广播给代理进程的安全状态摘要。
+#[must_use]
+pub(crate) fn build_proxy_security_state(st: &AppState) -> ProxySecurityState {
+    let (prefs_lock, prefs_restore) = {
+        let p = st.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        (p.lock_on_exit, p.host_restore_audio_on_exit)
+    };
+    let watch_only = st.dock_proxies.is_watch_only();
+    let cache = st
+        .window_mode
+        .cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ProxySecurityState {
+        privacy_mode: cache.privacy_mode.clone(),
+        privacy_preset: cache.privacy_preset.clone(),
+        privacy_supported: cache.privacy_supported,
+        host_muted: cache.host_system_muted,
+        restore_audio_on_exit: prefs_restore,
+        lock_on_exit: prefs_lock,
+        transport_label: cache.transport_label.clone(),
+        peer_fingerprint: cache.peer_fingerprint.clone(),
+        can_desktop_unlock: cache.supports_desktop_unlock && !watch_only,
+    }
+}
+
+/// 将最新的安全配置（防窥/静音/断开自动锁屏/链路加密/解锁能力）同步到 `window_mode` 缓存、
+/// 全部活跃独立代理窗口以及主前端 `"window-mode://state"`。
+pub(crate) fn sync_security_state_everywhere(app: &AppHandle, st: &AppState) {
+    let (lock_on_exit, restore_audio) = {
+        let p = st.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        (p.lock_on_exit, p.host_restore_audio_on_exit)
+    };
+    {
+        let mut cache = st
+            .window_mode
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.lock_on_exit = lock_on_exit;
+        cache.host_restore_audio_on_exit = restore_audio;
+    }
+    let proxy_sec = build_proxy_security_state(st);
+    st.dock_proxies.set_security_state(proxy_sec);
+    let _ = app.emit_to("session", "session://lock-on-exit-pref", lock_on_exit);
+    let snap = st.window_mode.snapshot_incremental(&st.dock_proxies);
+    let _ = app.emit("window-mode://state", &snap);
+}
+
+/// 代理进程点击安全菜单切换防窥模式时由后台线程池执行（复用全屏一致的持久化与下发逻辑）。
+pub(crate) fn handle_proxy_set_privacy_mode(app: &AppHandle, mode: String) {
+    let st = app.state::<AppState>();
+    if st.is_client_locked() || st.dock_proxies.is_watch_only() {
+        return;
+    }
+    let norm_mode = match mode.trim() {
+        "privacy" => "privacy".to_string(),
+        "black" => "black".to_string(),
+        _ => "off".to_string(),
+    };
+    let preset = {
+        let p = st.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if p.privacy_preset.trim().is_empty() {
+            "preset-1".to_string()
+        } else {
+            p.privacy_preset.clone()
+        }
+    };
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = commands::session_controls::set_session_privacy_mode(
+            norm_mode,
+            Some(preset),
+            None,
+            Some(true),
+            app_bg,
+        )
+        .await
+        {
+            eprintln!("[rc-ui] 代理安全菜单切换防窥模式失败: {err}");
+        }
+    });
+}
+
+/// 代理进程点击安全菜单切换被控端静音运行。
+pub(crate) fn handle_proxy_toggle_host_mute(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.is_client_locked() || st.dock_proxies.is_watch_only() {
+        return;
+    }
+    let (next_muted, restore_on_exit) = {
+        let cur_muted = st
+            .window_mode
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_system_muted;
+        let restore = st
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_restore_audio_on_exit;
+        (!cur_muted, restore)
+    };
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = commands::session_controls::set_session_host_mute(
+            next_muted,
+            Some(restore_on_exit),
+            Some(true),
+            app_bg,
+        )
+        .await
+        {
+            eprintln!("[rc-ui] 代理安全菜单切换被控端静音失败: {err}");
+        }
+    });
+}
+
+/// 代理进程点击安全菜单切换「断开后自动锁屏」。
+pub(crate) fn handle_proxy_toggle_lock_on_exit(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.require_unlocked().is_err()
+        || st.require_authenticated().is_err()
+        || st.dock_proxies.is_watch_only()
+    {
+        return;
+    }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        {
+            let prefs_path = app_prefs::default_prefs_path();
+            let _io = state
+                .prefs_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.require_unlocked().is_err()
+                || state.require_authenticated().is_err()
+                || state.dock_proxies.is_watch_only()
+                || crate::commands::session_controls::ensure_active_session_not_watch_only(
+                    &state,
+                    "修改断开自动锁屏设置",
+                )
+                .is_err()
+            {
+                return;
+            }
+            let _fl = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let mut next = if state.is_service_proxy() && prefs_path.exists() {
+                app_prefs::load_from_path(&prefs_path)
+            } else {
+                state
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            // P1-6：在 `prefs_io_lock` + 文件锁内就地翻转，消除并发双击或外部配置更新引起的 RMW 丢更新。
+            next.lock_on_exit = !next.lock_on_exit;
+            if let Err(err) = app_prefs::save_to_path(&prefs_path, &next) {
+                eprintln!("[rc-ui] 代理安全菜单保存断开自动锁屏失败: {err}");
+                return;
+            }
+            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        }
+        sync_security_state_everywhere(&app_bg, &state);
+    });
+}
+
+/// 代理进程点击安全菜单「立即锁定被控端屏幕」。
+pub(crate) fn handle_proxy_lock_remote_screen(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    if st.is_client_locked() || st.dock_proxies.is_watch_only() {
+        return;
+    }
+    let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting && !a.watch_only) {
+        active
+            .handle
+            .send_display_ctrl(DisplayControlMsg::LockScreen);
+    }
+}
+
+/// 代理进程点击「配置隐私屏保样式…」或锁屏横幅「输入密码解锁」：前置主窗并发射专用前端导航事件。
+pub(crate) fn handle_proxy_open_main_prompt(app: &AppHandle, event_name: &'static str) {
+    let st = app.state::<AppState>();
+    if st.is_client_locked() || st.dock_proxies.is_watch_only() {
+        return;
+    }
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st_ui = app_ui.state::<AppState>();
+        if st_ui.is_client_locked() || st_ui.dock_proxies.is_watch_only() {
+            return;
+        }
+        commands::show_and_focus_main_window(&app_ui);
+        let _ = app_ui.emit_to("main", event_name, ());
+    });
+}
+
+fn build_privacy_after_unlock_config(
+    state: &AppState,
+    enable_privacy_after: bool,
+    requested_mode: Option<&str>,
+) -> Option<DesktopUnlockPrivacyConfig> {
+    if !enable_privacy_after {
+        return None;
+    }
+    let (saved_mode, saved_preset, custom_fname) = {
+        let p = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            p.privacy_mode.clone(),
+            p.privacy_preset.clone(),
+            p.privacy_custom_image.clone(),
+        )
+    };
+    let mode = match requested_mode.map(str::trim) {
+        Some("privacy") => "privacy".to_string(),
+        Some("black") => "black".to_string(),
+        _ => match saved_mode.as_str() {
+            "black" => "black".to_string(),
+            _ => "privacy".to_string(),
+        },
+    };
+    let preset = if saved_preset.trim().is_empty() {
+        "preset-1".to_string()
+    } else {
+        saved_preset
+    };
+    let custom_image_base64 = if mode == "privacy" && preset == "custom" {
+        let dir = app_prefs::default_privacy_dir();
+        custom_fname
+            .and_then(|f| app_prefs::load_privacy_custom_image(&dir, &f))
+            .map(|raw| rc_client_core::display_ctrl::base64_encode(&raw))
+    } else {
+        None
+    };
+    Some(DesktopUnlockPrivacyConfig {
+        mode,
+        preset,
+        custom_image_base64,
+    })
+}
+
+fn active_device_key_if_desktop_unlock_allowed(state: &AppState) -> Option<String> {
+    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    let active = guard
+        .as_ref()
+        .filter(|a| !a.disconnecting && !a.watch_only)?;
+    let allowed = active
+        .host_screen_state
+        .as_ref()
+        .is_some_and(|s| s.supports_desktop_unlock && !s.login_window);
+    if !allowed {
+        return None;
+    }
+    let dk = if !active.meta.device_key.trim().is_empty() {
+        active.meta.device_key.trim().to_string()
+    } else {
+        active.meta.target.trim().to_string()
+    };
+    (!dk.is_empty()).then_some(dk)
+}
+
+/// IPC 命令：读取应用窗口安全面板所需的偏好设置、自定义屏保缩略图与钥匙串记忆状态。
+#[tauri::command]
+pub async fn window_mode_get_security_config(
+    app: AppHandle,
+) -> Result<WindowModeSecurityConfig, String> {
+    {
+        let st = app.state::<AppState>();
+        st.require_unlocked()?;
+        st.require_authenticated()?;
+    }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let (
+            saved_privacy_mode,
+            saved_privacy_preset,
+            custom_fname,
+            saved_host_muted,
+            saved_restore_audio_on_exit,
+            saved_lock_on_exit,
+        ) = {
+            let p = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                p.privacy_mode.clone(),
+                p.privacy_preset.clone(),
+                p.privacy_custom_image.clone(),
+                p.host_mute_on_connect,
+                p.host_restore_audio_on_exit,
+                p.lock_on_exit,
+            )
+        };
+        let custom_image_data_url = custom_fname.and_then(|fname| {
+            let dir = app_prefs::default_privacy_dir();
+            let raw = app_prefs::load_privacy_custom_image(&dir, &fname)?;
+            let mime = if fname.ends_with(".png") {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            let b64 = rc_client_core::display_ctrl::base64_encode(&raw);
+            Some(format!("data:{mime};base64,{b64}"))
+        });
+        let has_saved_password = active_device_key_if_desktop_unlock_allowed(&state)
+            .is_some_and(|dk| state.keychain.has_password(dk));
+        Ok(WindowModeSecurityConfig {
+            saved_privacy_mode,
+            saved_privacy_preset,
+            custom_image_data_url,
+            saved_host_muted,
+            saved_restore_audio_on_exit,
+            saved_lock_on_exit,
+            has_saved_password,
+        })
+    })
+    .await
+    .map_err(|e| format!("读取安全配置任务异常：{e}"))?
+}
+
+/// IPC 命令：在应用窗口界面提交被控端系统密码直接解锁物理桌面（仅限本人账号自控）。
+#[tauri::command]
+pub async fn window_mode_unlock_desktop(
+    password: String,
+    username: Option<String>,
+    remember: bool,
+    enable_privacy_after: bool,
+    privacy_mode_after: Option<String>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let mut password = zeroize::Zeroizing::new(password);
+    {
+        let st = app.state::<AppState>();
+        st.require_unlocked()?;
+        st.require_authenticated()?;
+    }
+    if password.is_empty() || password.len() > 512 {
+        return Err("系统密码不能为空且长度不能超过 512 字节".to_string());
+    }
+    let clean_username = username
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let privacy_cfg = build_privacy_after_unlock_config(
+            &state,
+            enable_privacy_after,
+            privacy_mode_after.as_deref(),
+        );
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_mut() else {
+            return Err("请先建立远控会话".to_string());
+        };
+        if active.disconnecting || !active.handle.is_running() {
+            return Err("请先建立远控会话".to_string());
+        }
+        if active.watch_only {
+            return Err("当前为只读观看模式，无法远程解锁桌面".to_string());
+        }
+        // P0-1/P0-2：提交系统密码前严格校验本会话具备本人自控解锁能力且非 LoginWindow，严禁向非本人对端泄漏凭据。
+        let can_unlock = active
+            .host_screen_state
+            .as_ref()
+            .is_some_and(|s| s.supports_desktop_unlock && !s.login_window);
+        if !can_unlock {
+            return Err(
+                "当前会话不支持远程密码解锁桌面（仅限本人账号自控且非登录前界面）".to_string(),
+            );
+        }
+        if active.desktop_unlock_in_flight || active.desktop_unlock_auto_in_flight {
+            return Err("正在解锁被控端桌面，请稍候".to_string());
+        }
+
+        let dk = if !active.meta.device_key.trim().is_empty() {
+            active.meta.device_key.trim().to_string()
+        } else {
+            active.meta.target.trim().to_string()
+        };
+        if remember && !dk.is_empty() {
+            active.pending_desktop_remember = Some((
+                zeroize::Zeroizing::new(dk),
+                zeroize::Zeroizing::new((*password).clone()),
+            ));
+        } else {
+            active.clear_pending_desktop_remember();
+        }
+        active.desktop_unlock_in_flight = true;
+        active.desktop_unlock_auto_in_flight = false;
+        active.desktop_unlock_seq = active.desktop_unlock_seq.wrapping_add(1);
+        if let Err(err) = active.handle.submit_desktop_unlock(
+            std::mem::take(&mut *password),
+            clean_username,
+            privacy_cfg,
+        ) {
+            active.desktop_unlock_in_flight = false;
+            active.clear_pending_desktop_remember();
+            return Err(err);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("提交桌面解锁任务异常：{e}"))?
+}
+
+/// IPC 命令：使用本机登录钥匙串中已保存的设备系统密码一键解锁被控端桌面（密码绝不暴露给前端）。
+#[tauri::command]
+pub async fn window_mode_unlock_desktop_with_saved_password(
+    username: Option<String>,
+    enable_privacy_after: bool,
+    privacy_mode_after: Option<String>,
+    app: AppHandle,
+) -> Result<bool, String> {
+    {
+        let st = app.state::<AppState>();
+        st.require_unlocked()?;
+        st.require_authenticated()?;
+    }
+    let clean_username = username
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+
+    let (sid, seq, device_key, fallback_user, keychain) = {
+        let state = app.state::<AppState>();
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_mut() else {
+            return Err("请先建立远控会话".to_string());
+        };
+        if active.disconnecting || !active.handle.is_running() {
+            return Err("请先建立远控会话".to_string());
+        }
+        if active.watch_only {
+            return Err("当前为只读观看模式，无法远程解锁桌面".to_string());
+        }
+        // P0-2：读取本地钥匙串密码前严格校验本会话具备本人自控解锁能力，严禁向非本人对端泄漏凭据。
+        let can_unlock = active
+            .host_screen_state
+            .as_ref()
+            .is_some_and(|s| s.supports_desktop_unlock && !s.login_window);
+        if !can_unlock {
+            return Err(
+                "当前会话不支持远程密码解锁桌面（仅限本人账号自控且非登录前界面）".to_string(),
+            );
+        }
+        if active.desktop_unlock_in_flight || active.desktop_unlock_auto_in_flight {
+            return Err("正在解锁被控端桌面，请稍候".to_string());
+        }
+        let dk = if !active.meta.device_key.trim().is_empty() {
+            active.meta.device_key.trim().to_string()
+        } else {
+            active.meta.target.trim().to_string()
+        };
+        if dk.is_empty() {
+            return Ok(false);
+        }
+        active.clear_pending_desktop_remember();
+        active.desktop_unlock_seq = active.desktop_unlock_seq.wrapping_add(1);
+        active.desktop_unlock_in_flight = true;
+        active.desktop_unlock_auto_in_flight = true;
+        (
+            active.id,
+            active.desktop_unlock_seq,
+            dk,
+            active
+                .host_screen_state
+                .as_ref()
+                .and_then(|s| s.username.clone()),
+            state.keychain.clone(),
+        )
+    };
+
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let loaded = keychain.load_password(device_key);
+        let state = app_bg.state::<AppState>();
+        let privacy_cfg = build_privacy_after_unlock_config(
+            &state,
+            enable_privacy_after,
+            privacy_mode_after.as_deref(),
+        );
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if active.id != sid
+            || active.desktop_unlock_seq != seq
+            || !active.desktop_unlock_auto_in_flight
+        {
+            return Ok(false);
+        }
+        let still_can_unlock = active
+            .host_screen_state
+            .as_ref()
+            .is_some_and(|s| s.locked && s.supports_desktop_unlock && !s.login_window);
+        if active.disconnecting
+            || !active.handle.is_running()
+            || active.watch_only
+            || !still_can_unlock
+        {
+            active.desktop_unlock_in_flight = false;
+            active.desktop_unlock_auto_in_flight = false;
+            return Ok(false);
+        }
+        match loaded {
+            Ok(Some(pw)) => {
+                if let Err(err) = active.handle.submit_desktop_unlock(
+                    (*pw).clone(),
+                    clean_username.or(fallback_user),
+                    privacy_cfg,
+                ) {
+                    active.desktop_unlock_in_flight = false;
+                    active.desktop_unlock_auto_in_flight = false;
+                    return Err(err);
+                }
+                Ok(true)
+            }
+            Ok(None) => {
+                active.desktop_unlock_in_flight = false;
+                active.desktop_unlock_auto_in_flight = false;
+                Ok(false)
+            }
+            Err(err) => {
+                active.desktop_unlock_in_flight = false;
+                active.desktop_unlock_auto_in_flight = false;
+                Err(format!("读取钥匙串密码失败：{err}"))
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("钥匙串解锁任务异常：{e}"))?
+}
+
+/// IPC 命令：保存「断开后自动锁屏」偏好并同步更新全屏窗、应用选择器与全部独立代理窗口。
+#[tauri::command]
+pub async fn window_mode_set_lock_on_exit(enabled: bool, app: AppHandle) -> Result<bool, String> {
+    {
+        let st = app.state::<AppState>();
+        st.require_unlocked()?;
+        st.require_authenticated()?;
+        commands::session_controls::ensure_active_session_not_watch_only(&st, "断开自动锁屏设置")?;
+    }
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        commands::session_controls::ensure_active_session_not_watch_only(
+            &state,
+            "断开自动锁屏设置",
+        )?;
+        {
+            let prefs_path = app_prefs::default_prefs_path();
+            let _io = state
+                .prefs_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _fl = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let mut next = if state.is_service_proxy() && prefs_path.exists() {
+                app_prefs::load_from_path(&prefs_path)
+            } else {
+                state
+                    .prefs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            next.lock_on_exit = enabled;
+            let _ = next.apply_privacy_patch(PrivacyPrefsPatch {
+                privacy_mode: None,
+                privacy_preset: None,
+                host_mute_on_connect: None,
+                host_restore_audio_on_exit: None,
+            });
+            app_prefs::save_to_path(&prefs_path, &next)?;
+            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        }
+        sync_security_state_everywhere(&app_bg, &state);
+        Ok(enabled)
+    })
+    .await
+    .map_err(|e| format!("保存断开自动锁屏设置任务异常：{e}"))?
+}

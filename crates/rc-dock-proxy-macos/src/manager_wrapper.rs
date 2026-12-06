@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::ipc::{ParentToProxyControl, ProxyToParentControl};
+use crate::ipc::{ParentToProxyControl, ProxySecurityState, ProxyToParentControl};
 use crate::ipc_security::current_uid;
 use rc_client_core::display_ctrl::DisplayControlMsg;
 use rc_input::InputEvent;
@@ -90,6 +90,18 @@ pub trait DockProxyActionSink: Send + Sync {
     fn on_detach_window(&self, _window_id: u32) {}
     /// 用户请求退出当前代理对应的远端应用。
     fn on_quit_remote_app(&self, _app_id: &str) {}
+    /// 用户从代理安全菜单切换被控端防窥模式（`"off"` | `"privacy"` | `"black"`）。
+    fn on_set_privacy_mode(&self, _mode: String) {}
+    /// 用户请求唤起主面板并打开隐私屏保样式配置。
+    fn on_open_privacy_style_config(&self) {}
+    /// 用户从代理安全菜单切换被控端本机静音运行。
+    fn on_toggle_host_mute(&self) {}
+    /// 用户从代理安全菜单切换远控结束自动锁屏。
+    fn on_toggle_lock_on_exit(&self) {}
+    /// 用户从代理安全菜单请求立即锁定被控端屏幕。
+    fn on_lock_remote_screen(&self) {}
+    /// 用户点击锁屏横幅「输入密码解锁」：唤起主面板并聚焦本人桌面解锁密码框。
+    fn on_open_desktop_unlock(&self) {}
     /// 用户主动关闭或退出代理进程（如 `Cmd+Q` / Dock 退出）时回调，严格早于 `on_proxy_list_changed`。
     fn on_proxy_closed_by_user(&self, _app_id: &str) {}
     /// 活跃代理应用列表发生变化时通知 UI。
@@ -594,6 +606,24 @@ pub(crate) fn dispatch_child_control_to_sink(
         ProxyToParentControl::QuitRemoteApp => {
             sink.on_quit_remote_app(app_key);
         }
+        ProxyToParentControl::SetPrivacyMode { mode } => {
+            sink.on_set_privacy_mode(mode);
+        }
+        ProxyToParentControl::OpenPrivacyStyleConfig => {
+            sink.on_open_privacy_style_config();
+        }
+        ProxyToParentControl::ToggleHostMute => {
+            sink.on_toggle_host_mute();
+        }
+        ProxyToParentControl::ToggleLockOnExit => {
+            sink.on_toggle_lock_on_exit();
+        }
+        ProxyToParentControl::LockRemoteScreenNow => {
+            sink.on_lock_remote_screen();
+        }
+        ProxyToParentControl::OpenDesktopUnlock => {
+            sink.on_open_desktop_unlock();
+        }
         ProxyToParentControl::Hello { .. }
         | ProxyToParentControl::ReopenRequested
         | ProxyToParentControl::FirstWindowShown { .. }
@@ -629,6 +659,13 @@ impl crate::manager::DockProxyCoordinator {
     /// 解除单个窗口的 UDS 本地路由与视频待发队列（`DetachWindow` 本地分离单窗时防帧堆积）。
     pub fn unbind_local_window(&self, window_id: u32) {
         self.ipc_server().unbind_window_route(window_id);
+    }
+
+    /// 同步最新安全状态摘要至缓存并广播至全部活跃代理进程（防窥 / 被控静音 / 自动锁屏 / 链路加密 / 本人解锁能力）。
+    pub fn set_security_state(&self, security: ProxySecurityState) {
+        self.update_cached_security_state(security.clone());
+        self.ipc_server()
+            .broadcast_control(&ParentToProxyControl::SetSecurityState { security });
     }
 
     /// 将远端光标形状同步转发至活跃单应用代理进程（锁屏态或无活跃代理时静默跳过，UX-P0-6）。

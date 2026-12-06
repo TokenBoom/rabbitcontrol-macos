@@ -808,6 +808,56 @@
     windowModeSetPickerOpen: function (open) {
       return invoke("window_mode_set_picker_open", { open: Boolean(open) });
     },
+    windowModeGetSecurityConfig: function () {
+      return invoke("window_mode_get_security_config");
+    },
+    windowModeUnlockDesktop: function (password, username, remember, enablePrivacyAfter, privacyModeAfter) {
+      return invoke("window_mode_unlock_desktop", {
+        password: String(password || ""),
+        username: username ? String(username) : null,
+        remember: Boolean(remember),
+        enablePrivacyAfter: Boolean(enablePrivacyAfter),
+        privacyModeAfter: privacyModeAfter ? String(privacyModeAfter) : null
+      });
+    },
+    windowModeUnlockDesktopWithSavedPassword: function (username, enablePrivacyAfter, privacyModeAfter) {
+      return invoke("window_mode_unlock_desktop_with_saved_password", {
+        username: username ? String(username) : null,
+        enablePrivacyAfter: Boolean(enablePrivacyAfter),
+        privacyModeAfter: privacyModeAfter ? String(privacyModeAfter) : null
+      });
+    },
+    windowModeSetLockOnExit: function (enabled) {
+      return invoke("window_mode_set_lock_on_exit", { enabled: Boolean(enabled) });
+    },
+    onLockOnExitPref: function (cb) {
+      return listen("session://lock-on-exit-pref", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeDesktopUnlockResult: function (cb) {
+      return listen("window-mode://desktop-unlock-result", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeOpenPrivacyStyle: function (cb) {
+      return listen("window-mode://open-privacy-style", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeOpenDesktopUnlock: function (cb) {
+      return listen("window-mode://open-desktop-unlock", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
     onWindowModeState: function (cb) {
       return listen("window-mode://state", function (ev) {
         if (typeof cb === "function") {

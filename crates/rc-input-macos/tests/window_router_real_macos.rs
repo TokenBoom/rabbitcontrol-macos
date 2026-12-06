@@ -60,6 +60,7 @@ let args = CommandLine.arguments
 let startBackground = args.contains("--bg")
 let noPreFocus = args.contains("--no-focus")
 let isCover = args.contains("--cover")
+let isPrivacyCurtain = args.contains("--privacy-curtain")
 
 class ProbeAppDelegate: NSObject, NSApplicationDelegate {
     var win: NSWindow!
@@ -68,6 +69,32 @@ class ProbeAppDelegate: NSObject, NSApplicationDelegate {
     var btn: NSButton!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if isPrivacyCurtain {
+            let screenFrame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            win = NSWindow(
+                contentRect: screenFrame,
+                styleMask: [],
+                backing: .buffered,
+                defer: false
+            )
+            win.isOpaque = true
+            win.hasShadow = false
+            win.ignoresMouseEvents = true
+            win.sharingType = .none
+            win.level = NSWindow.Level(rawValue: 1000)
+            win.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+            win.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.08, blue: 0.12, alpha: 1.0)
+            win.orderFrontRegardless()
+            let wid = win.windowNumber
+            let pid = ProcessInfo.processInfo.processIdentifier
+            print("READY pid=\(pid) wid=\(wid)")
+            fflush(stdout)
+            Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { _ in
+                NSApp.terminate(nil)
+            }
+            return
+        }
+
         let frame = NSRect(x: 200, y: 200, width: 420, height: 220)
         win = NSWindow(
             contentRect: frame,
@@ -499,4 +526,54 @@ fn real_macos_window_router_background_typing_cocoa_and_webview() {
         eprintln!("[real-bg-webview] front={last_front} text={last_text:?}");
         assert_eq!(last_text, "web你好a");
     }
+}
+
+#[test]
+#[ignore = "真机测试：验证 NSScreenSaverWindowLevel=1000 隐私屏保幕布开启时，单应用窗口仍可精确点击与键盘输入"]
+fn real_macos_privacy_curtain_level_1000_allows_single_app_click_and_type() {
+    let _serial = REAL_MACHINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        rc_input_macos::is_accessibility_trusted(),
+        "真机验收需已授予 RabbitControlDev.app 辅助功能权限"
+    );
+
+    let tmp = TempProbeDir::new("privacy");
+    let cocoa_bin = compile_swift_probe(tmp.path(), "cocoa_probe", COCOA_PROBE_SWIFT);
+
+    let (_target_guard, mut target_reader, _t_pid, target_wid) =
+        spawn_and_wait_ready(&cocoa_bin, &["--no-focus"]);
+    std::thread::sleep(Duration::from_millis(250));
+
+    // 启动与 rc-capture-macos 隐私屏保同规格（level=1000, ignoresMouseEvents=true, sharingType=.none）的覆盖幕布。
+    // 进程退出或 ChildGuard Drop 时自动销毁，绝不残留遮挡屏幕。
+    let (_curtain_guard, _curtain_reader, _c_pid, curtain_wid) =
+        spawn_and_wait_ready(&cocoa_bin, &["--privacy-curtain"]);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut router = MacosWindowInputRouter::new().expect("router");
+    // 点击目标按钮 CLICK_ME（y≈30% 处）
+    click_normalized(&mut router, target_wid, 32768, 20000);
+    std::thread::sleep(Duration::from_millis(250));
+    // 点击文本输入框并注入中英文字符
+    click_normalized(&mut router, target_wid, 32768, 50000);
+    std::thread::sleep(Duration::from_millis(250));
+    router
+        .inject_window_unicode_text(target_wid, "隐私ok")
+        .expect("unicode under privacy curtain");
+
+    let (t_clicks, t_text, t_front) =
+        collect_cocoa_state(&mut target_reader, Duration::from_secs(2), |c, t| {
+            c >= 1 && t == "隐私ok"
+        });
+    eprintln!(
+        "[real-privacy-curtain] curtain_wid={curtain_wid} target(clicks={t_clicks}, text={t_text:?}, front={t_front})"
+    );
+    assert!(
+        t_clicks >= 1,
+        "隐私屏保幕布(level=1000, ignoresMouseEvents=true)覆盖下未能命中单应用窗口按钮！t_clicks={t_clicks}"
+    );
+    assert_eq!(
+        t_text, "隐私ok",
+        "隐私屏保幕布覆盖下单应用窗口键盘/文本输入失败！t_text={t_text:?}"
+    );
 }

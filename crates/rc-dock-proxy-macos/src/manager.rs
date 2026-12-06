@@ -22,8 +22,8 @@ use rc_session::{WindowEncodedFrame, WindowFrameSink};
 use crate::icon_compositor::{composite_dock_icon_base64, composite_dock_icon_png};
 use crate::ipc::{
     generate_auth_token, resolve_socket_path, sweep_default_temp_artifacts, DockProxyIpcServer,
-    IpcServerCallbacks, ParentToProxyControl, ParentToProxyWindowSpec, ProxyToParentControl,
-    RC_DOCK_PROXY_AUTH_TOKEN_ENV,
+    IpcServerCallbacks, ParentToProxyControl, ParentToProxyWindowSpec, ProxySecurityState,
+    ProxyToParentControl, RC_DOCK_PROXY_AUTH_TOKEN_ENV,
 };
 use crate::ipc_security::remove_regular_file_only;
 use crate::manager_wrapper::{
@@ -74,6 +74,7 @@ struct CoordinatorInner {
     remote_device_name: Option<String>,
     audio_muted: bool,
     debug_hud: bool,
+    security_state: ProxySecurityState,
     last_revision: u64,
 }
 
@@ -89,6 +90,7 @@ impl Default for CoordinatorInner {
             remote_device_name: None,
             audio_muted: false,
             debug_hud: false,
+            security_state: ProxySecurityState::default(),
             last_revision: 0,
         }
     }
@@ -345,6 +347,11 @@ impl DockProxyCoordinator {
                 attempt,
                 max_attempts,
             });
+    }
+
+    pub(crate) fn update_cached_security_state(&self, security: ProxySecurityState) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.security_state = security;
     }
 
     /// 广播被控端主机锁屏提示横幅状态至全部活跃代理进程。
@@ -715,6 +722,7 @@ impl DockProxyCoordinator {
                             watch_only: self.watch_only.load(Ordering::Acquire),
                             audio_muted: inner.audio_muted,
                             debug_hud: inner.debug_hud,
+                            security: inner.security_state.clone(),
                         },
                     );
                     (None, false, is_user_open)

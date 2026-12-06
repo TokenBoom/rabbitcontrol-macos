@@ -98,7 +98,7 @@ impl ProxyInteractiveView {
         loading_label.setHidden(is_floating_popover);
 
         let drop_overlay = FileDropOverlayView::new(mtm);
-        let status_banner = StatusBannerView::new(mtm);
+        let status_banner = StatusBannerView::new(mtm, Arc::clone(&ipc));
         let preedit_pill = ImePreEditPillView::new(mtm);
 
         let ivars = InteractiveViewIvars {
@@ -236,14 +236,16 @@ impl ProxyInteractiveView {
         &self,
         reconnecting: Option<(u32, u32)>,
         host_screen_locked: bool,
+        can_desktop_unlock: bool,
     ) {
         if self.ivars().is_floating_popover.get() {
             self.ivars().status_banner.setHidden(true);
             return;
         }
+        let allow_unlock = can_desktop_unlock && !self.ivars().watch_only.get();
         self.ivars()
             .status_banner
-            .update_state(reconnecting, host_screen_locked);
+            .update_state(reconnecting, host_screen_locked, allow_unlock);
         self.ivars()
             .status_banner
             .layout_in_parent(self.bounds().size);

@@ -63,6 +63,9 @@
         }
         var target = e.target;
         if (!target || typeof target.closest !== "function") return;
+        if (!target.closest(".app-picker__sec-wrap") && ns._pickerSecurity) {
+          ns._pickerSecurity.closePopover(activePickerCtx);
+        }
         if (target.closest(".app-picker__error-close")) {
           c.clearBannerError(activePickerCtx);
           return;
@@ -104,6 +107,10 @@
       if (hasBlockingTopModal()) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        if (ns._pickerSecurity && ns._pickerSecurity.state.popoverOpen) {
+          ns._pickerSecurity.closePopover(activePickerCtx);
+          return;
+        }
         c.closePicker(activePickerCtx);
         return;
       }
@@ -146,6 +153,11 @@
     head.appendChild(titleWrap);
 
     var actions = ns.el("div", "app-picker__head-actions");
+    if (ns._pickerSecurity) {
+      actions.appendChild(
+        ns._pickerSecurity.buildHeaderControl(refs, function () { return activePickerCtx; })
+      );
+    }
     var btnRefresh = makeBtn("rc-btn rc-btn--secondary", "刷新列表", function () {
       if (activePickerCtx) core().handleRefreshClick(activePickerCtx);
     });
@@ -198,11 +210,21 @@
       refs.devPill.removeAttribute("title");
     }
 
+    var hostLocked = Boolean(
+      c.hasReadyConnection(ctx, device) && (st.hostScreenLocked || st.hostLoginWindow)
+    );
     var unsupported =
+      !hostLocked &&
       c.hasReadyConnection(ctx, device) &&
       ((st.capabilitiesReceived && !st.capabilities.supports_window_mode) ||
         st.capabilitiesTimedOut);
-    if (st.activeApps.length > 0) {
+    if (hostLocked) {
+      var lockText = st.hostLoginWindow ? "对端处于登录界面" : "对端已锁屏";
+      refs.statusPill.hidden = false;
+      refs.statusPill.classList.add("app-picker__pill--warn");
+      if (refs.statusPill.textContent !== lockText) refs.statusPill.textContent = lockText;
+      refs.statusPill.title = lockText;
+    } else if (st.activeApps.length > 0) {
       var openText = "已开 " + st.activeApps.length + " 个独立窗口";
       refs.statusPill.hidden = false;
       refs.statusPill.classList.remove("app-picker__pill--warn");
@@ -223,6 +245,9 @@
     var hasAnyOpen = st.activeApps.length > 0 || st.desiredApps.length > 0;
     refs.btnCloseAll.hidden = !hasAnyOpen;
     refs.btnCloseAll.disabled = Boolean(st.connecting || st.watchOnly);
+    if (ns._pickerSecurity) {
+      ns._pickerSecurity.patchHeaderControl(ctx, refs);
+    }
   }
 
   function buildControlsShell(refs) {
@@ -756,9 +781,16 @@
     });
   }
 
+  function isHostLockedState(ctx, device) {
+    var c = core();
+    var st = c.state;
+    return Boolean(c.hasReadyConnection(ctx, device) && (st.hostScreenLocked || st.hostLoginWindow));
+  }
+
   function isUnsupportedState(ctx, device) {
     var c = core();
     var st = c.state;
+    if (isHostLockedState(ctx, device)) return false;
     if (!ctx.IS_TAURI || !c.hasReadyConnection(ctx, device) || st.apps.length > 0) return false;
     return Boolean(
       (st.capabilitiesReceived && !st.capabilities.supports_window_mode) ||
@@ -772,6 +804,7 @@
     var device = c.currentDeviceForPicker(ctx);
     if (st.connecting && !c.hasReadyConnection(ctx, device)) return false;
     if (st.lastError) return false;
+    if (isHostLockedState(ctx, device)) return false;
     if (isUnsupportedState(ctx, device)) return false;
     if (
       (ctx.IS_TAURI &&
@@ -834,6 +867,11 @@
       mainSlot.appendChild(buildStatusBox(st.lastError, retryBtn));
       return;
     }
+    if (isHostLockedState(ctx, device) && ns._pickerSecurity) {
+      renderedGridQuery = null;
+      ns._pickerSecurity.renderUnlockCard(ctx, mainSlot);
+      return;
+    }
     if (isUnsupportedState(ctx, device)) {
       renderedGridQuery = null;
       var desktopBtn = makeBtn("rc-btn rc-btn--primary", "进入完整桌面", function () {
@@ -890,6 +928,14 @@
       return;
     }
     patchActiveWindowsBar(refs.activeSlot);
+    var device = core().currentDeviceForPicker(ctx);
+    if (
+      isHostLockedState(ctx, device) &&
+      ns._pickerSecurity &&
+      ns._pickerSecurity.tryPatchUnlockCardInPlace(ctx, refs.mainSlot)
+    ) {
+      return;
+    }
     if (!tryPatchGridInPlace(ctx, refs.mainSlot)) {
       clearNode(refs.mainSlot);
       fillMainSlot(ctx, refs.mainSlot);
@@ -952,7 +998,12 @@
       fillMainSlot(ctx, refs.mainSlot);
 
       window.requestAnimationFrame(function () {
-        if (core().state.open && refs.searchInput && document.contains(refs.searchInput)) {
+        if (
+          core().state.open &&
+          !isHostLockedState(ctx, core().currentDeviceForPicker(ctx)) &&
+          refs.searchInput &&
+          document.contains(refs.searchInput)
+        ) {
           refs.searchInput.focus();
         }
       });
@@ -963,6 +1014,14 @@
     patchControlsInPlace(ctx, refs);
     renderBannerErrorSlot(ctx);
     patchActiveWindowsBar(refs.activeSlot);
+    var device = core().currentDeviceForPicker(ctx);
+    if (
+      isHostLockedState(ctx, device) &&
+      ns._pickerSecurity &&
+      ns._pickerSecurity.tryPatchUnlockCardInPlace(ctx, refs.mainSlot)
+    ) {
+      return;
+    }
     if (!tryPatchGridInPlace(ctx, refs.mainSlot)) {
       clearNode(refs.mainSlot);
       fillMainSlot(ctx, refs.mainSlot);

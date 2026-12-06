@@ -5,17 +5,23 @@
 
 #![cfg(target_os = "macos")]
 
+use std::cell::Cell;
+use std::sync::Arc;
+
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
-use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{
+    define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
 use objc2_app_kit::{
-    NSColor, NSFont, NSLineBreakMode, NSTextAlignment, NSTextField, NSUnderlineStyle,
+    NSButton, NSColor, NSFont, NSLineBreakMode, NSTextAlignment, NSTextField, NSUnderlineStyle,
     NSUnderlineStyleAttributeName, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber, NSPoint, NSString};
 
 use crate::ime_view::{compute_preedit_pill_frame, format_status_banner};
+use crate::ipc::{DockProxyIpcClient, ProxyToParentControl};
 
 /// 文件拖入高亮浮层内部状态。
 pub(crate) struct FileDropOverlayIvars {
@@ -114,9 +120,12 @@ impl FileDropOverlayView {
     }
 }
 
-/// 视频区顶部非阻塞状态横幅（断线自动重连 / 远端主机已锁屏）。
+/// 视频区顶部状态横幅（断线自动重连 / 远端主机已锁屏；锁屏且允许本人解锁时仅「输入密码解锁」按钮响应点击）。
 pub(crate) struct StatusBannerIvars {
+    ipc: Arc<DockProxyIpcClient>,
     label: Retained<NSTextField>,
+    unlock_btn: Retained<NSButton>,
+    show_unlock_btn: Cell<bool>,
 }
 
 define_class!(
@@ -130,16 +139,30 @@ define_class!(
 
     impl StatusBannerView {
         #[unsafe(method_id(hitTest:))]
-        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
-            None
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            if self.isHidden() || !self.ivars().show_unlock_btn.get() {
+                None
+            } else {
+                // SAFETY: 仅当锁屏解锁按钮可见时委托父类判定，且仅放行命中解锁按钮的事件，绝不拦截普通点击。
+                let hit: Option<Retained<NSView>> =
+                    unsafe { msg_send![super(self), hitTest: point] };
+                hit.filter(|v| v.isDescendantOf(&self.ivars().unlock_btn))
+            }
+        }
+
+        #[unsafe(method(onUnlockClicked:))]
+        fn on_unlock_clicked(&self, _sender: Option<&AnyObject>) {
+            self.ivars()
+                .ipc
+                .send_control(&ProxyToParentControl::OpenDesktopUnlock);
         }
     }
 );
 
 impl StatusBannerView {
-    /// 构造默认隐藏的状态提示横幅。
-    pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let init_frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 28.0));
+    /// 构造默认隐藏的状态提示横幅（带可选「输入密码解锁」交互按钮）。
+    pub(crate) fn new(mtm: MainThreadMarker, ipc: Arc<DockProxyIpcClient>) -> Retained<Self> {
+        let init_frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(360.0, 30.0));
         let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
@@ -150,8 +173,31 @@ impl StatusBannerView {
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         label.setMaximumNumberOfLines(1);
 
+        let unlock_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(92.0, 22.0)),
+        );
+        unlock_btn.setBordered(false);
+        unlock_btn.setTitle(&NSString::from_str("输入密码解锁"));
+        unlock_btn.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        unlock_btn.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            1.0, 1.0, 1.0, 0.98,
+        )));
+        unlock_btn.setRefusesFirstResponder(true);
+        unlock_btn.setWantsLayer(true);
+        if let Some(layer) = unlock_btn.layer() {
+            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.20, 0.49, 0.96, 0.92);
+            layer.setBackgroundColor(Some(&bg.CGColor()));
+            layer.setCornerRadius(6.0);
+            layer.setMasksToBounds(true);
+        }
+        unlock_btn.setHidden(true);
+
         let ivars = StatusBannerIvars {
+            ipc,
             label: label.clone(),
+            unlock_btn: unlock_btn.clone(),
+            show_unlock_btn: Cell::new(false),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: 主线程调用 `NSView::initWithFrame:` 初始化状态横幅。
@@ -167,39 +213,80 @@ impl StatusBannerView {
             layer.setMasksToBounds(true);
             layer.setZPosition(4.5);
         }
+        // SAFETY: `view` 强持有 `unlock_btn` 并实现 `onUnlockClicked:`。
+        unsafe {
+            unlock_btn.setTarget(Some(&view));
+            unlock_btn.setAction(Some(sel!(onUnlockClicked:)));
+        }
         view.addSubview(&label);
+        view.addSubview(&unlock_btn);
         view.setHidden(true);
         view
     }
 
-    /// 按重连与锁屏状态刷新文案与显隐。
-    pub(crate) fn update_state(&self, reconnecting: Option<(u32, u32)>, host_screen_locked: bool) {
+    /// 按重连、锁屏与本人解锁能力刷新文案、按钮显隐与排版。
+    pub(crate) fn update_state(
+        &self,
+        reconnecting: Option<(u32, u32)>,
+        host_screen_locked: bool,
+        can_desktop_unlock: bool,
+    ) {
         if let Some(text) = format_status_banner(reconnecting, host_screen_locked) {
+            let show_unlock = reconnecting.is_none() && host_screen_locked && can_desktop_unlock;
+            self.ivars().show_unlock_btn.set(show_unlock);
+            self.ivars().unlock_btn.setHidden(!show_unlock);
+            let display_text = if show_unlock {
+                "远端主机已锁屏".to_string()
+            } else {
+                text
+            };
             self.ivars()
                 .label
-                .setStringValue(&NSString::from_str(&text));
+                .setStringValue(&NSString::from_str(&display_text));
             self.setHidden(false);
         } else {
+            self.ivars().show_unlock_btn.set(false);
+            self.ivars().unlock_btn.setHidden(true);
             self.setHidden(true);
         }
     }
 
-    /// 排版至视频区域顶部居中（非阻塞浮层）。
+    /// 排版至视频区域顶部居中。
     pub(crate) fn layout_in_parent(&self, parent_size: CGSize) {
         let w = parent_size.width.max(0.0);
         let h = parent_size.height.max(0.0);
-        let banner_h = 28.0;
-        let banner_w = (w - 24.0).clamp(160.0, 440.0).min(w.max(0.0));
+        let show_unlock = self.ivars().show_unlock_btn.get();
+        let banner_h = 30.0;
+        let max_w = if show_unlock { 320.0 } else { 440.0 };
+        let banner_w = (w - 24.0).clamp(180.0, max_w).min(w.max(0.0));
         let x = ((w - banner_w) * 0.5).max(0.0);
         let y = (h - banner_h - 8.0).max(0.0);
         self.setFrame(CGRect::new(
             CGPoint::new(x, y),
             CGSize::new(banner_w, banner_h),
         ));
-        self.ivars().label.setFrame(CGRect::new(
-            CGPoint::new(10.0, (banner_h - 16.0) * 0.5),
-            CGSize::new((banner_w - 20.0).max(0.0), 16.0),
-        ));
+        if show_unlock {
+            let btn_w = 92.0f64.min((banner_w - 24.0).max(60.0));
+            let btn_h = 22.0;
+            let btn_x = (banner_w - btn_w - 6.0).max(6.0);
+            let btn_y = (banner_h - btn_h) * 0.5;
+            self.ivars().unlock_btn.setFrame(CGRect::new(
+                CGPoint::new(btn_x, btn_y),
+                CGSize::new(btn_w, btn_h),
+            ));
+            let label_w = (btn_x - 14.0).max(0.0);
+            self.ivars().label.setAlignment(NSTextAlignment::Left);
+            self.ivars().label.setFrame(CGRect::new(
+                CGPoint::new(10.0, (banner_h - 16.0) * 0.5),
+                CGSize::new(label_w, 16.0),
+            ));
+        } else {
+            self.ivars().label.setAlignment(NSTextAlignment::Center);
+            self.ivars().label.setFrame(CGRect::new(
+                CGPoint::new(10.0, (banner_h - 16.0) * 0.5),
+                CGSize::new((banner_w - 20.0).max(0.0), 16.0),
+            ));
+        }
     }
 }
 
