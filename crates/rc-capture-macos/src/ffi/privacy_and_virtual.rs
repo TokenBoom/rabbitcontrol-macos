@@ -5,11 +5,18 @@
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
+
+use super::display_power::{
+    copy_all_display_modes, duplicate_low_res_modes_options, mode_metrics, CfOwned,
+    K_CG_CONFIGURE_FOR_SESSION,
+};
+use super::raw;
 
 /// 在线显示器信息（物理屏或虚拟屏）。
 #[derive(Debug, Clone, PartialEq)]
@@ -522,6 +529,202 @@ pub(crate) fn create_virtual_display(
     create_virtual_display_with_refresh(width, height, hidpi, None)
 }
 
+/// 虚拟显示器 HiDPI 模式候选决策结果（纯逻辑，跨平台可测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VirtualDisplayModeChoice {
+    /// 命中目标逻辑尺寸的 2× HiDPI 模式（索引，刷新率 Hz）。
+    HiDpi2x { index: usize, refresh_hz: u32 },
+    /// 系统未生成 2× 模式时，回退至目标逻辑尺寸的 1× 模式（防止停留在 `max_w×max_h @ 1×` 极小 UI）。
+    Logical1xFallback { index: usize, refresh_hz: u32 },
+}
+
+/// 纯函数：从 `CGDisplayCopyAllDisplayModes` 指标列表 `(w, h, pw, ph, refresh_hz)` 中为虚拟屏择优模式：
+/// - 优先选择精确匹配 `w == logical_w && h == logical_h && pw == logical_w*2 && ph == logical_h*2` 的 2× HiDPI 模式
+///   （优先命中 `preferred_hz`，否则选最高刷新率）；
+/// - 若不存在 2× 模式，则选择精确匹配 `(logical_w, logical_h, logical_w, logical_h)` 的 1× 回退模式。
+pub(crate) fn select_virtual_display_target_mode(
+    candidates: &[(u32, u32, u32, u32, u32)],
+    logical_w: u32,
+    logical_h: u32,
+    preferred_hz: f64,
+) -> Option<VirtualDisplayModeChoice> {
+    let target_pw = logical_w.saturating_mul(2);
+    let target_ph = logical_h.saturating_mul(2);
+    let matches_pref = |hz: u32| -> bool {
+        hz > 0 && preferred_hz.is_finite() && (f64::from(hz) - preferred_hz).abs() <= 2.0
+    };
+
+    let mut best_2x: Option<(usize, u32, bool)> = None;
+    let mut best_1x: Option<(usize, u32, bool)> = None;
+
+    for (idx, &(w, h, pw, ph, hz)) in candidates.iter().enumerate() {
+        if w != logical_w || h != logical_h {
+            continue;
+        }
+        let pref = matches_pref(hz);
+        if pw == target_pw && ph == target_ph {
+            match best_2x {
+                Some((_, best_hz, best_pref)) if (best_pref, best_hz) >= (pref, hz) => {}
+                _ => best_2x = Some((idx, hz, pref)),
+            }
+        } else if pw == logical_w && ph == logical_h {
+            match best_1x {
+                Some((_, best_hz, best_pref)) if (best_pref, best_hz) >= (pref, hz) => {}
+                _ => best_1x = Some((idx, hz, pref)),
+            }
+        }
+    }
+
+    if let Some((index, refresh_hz, _)) = best_2x {
+        Some(VirtualDisplayModeChoice::HiDpi2x { index, refresh_hz })
+    } else {
+        best_1x.map(
+            |(index, refresh_hz, _)| VirtualDisplayModeChoice::Logical1xFallback {
+                index,
+                refresh_hz,
+            },
+        )
+    }
+}
+
+/// 通过事务式 CoreGraphics Display Configuration API 将指定显示器切换至目标 `CGDisplayModeRef`。
+///
+/// 仅对本登录会话生效（`kCGConfigureForSession`），失败时调用 `CGCancelDisplayConfiguration` 释放事务。
+unsafe fn apply_cg_display_mode_for_session(
+    display_id: u32,
+    target_mode: *const c_void,
+) -> Result<(), i32> {
+    let mut config: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `config` 为栈上合法出参指针。
+    let begin_status = unsafe { raw::CGBeginDisplayConfiguration(&mut config) };
+    if begin_status != 0 || config.is_null() {
+        return Err(begin_status);
+    }
+    // SAFETY: `config` 为有效事务句柄，`target_mode` 由调用方持有的 `CFArray` 保活。
+    let cfg_status = unsafe {
+        raw::CGConfigureDisplayWithDisplayMode(config, display_id, target_mode, std::ptr::null())
+    };
+    if cfg_status != 0 {
+        // SAFETY: 事务配置失败必须取消释放 `CGDisplayConfigRef`。
+        let _ = unsafe { raw::CGCancelDisplayConfiguration(config) };
+        return Err(cfg_status);
+    }
+    // SAFETY: 事务已配置完成，仅当前会话生效。
+    let complete_status =
+        unsafe { raw::CGCompleteDisplayConfiguration(config, K_CG_CONFIGURE_FOR_SESSION) };
+    if complete_status != 0 {
+        return Err(complete_status);
+    }
+    Ok(())
+}
+
+/// 在 `CGVirtualDisplay::applySettings:` 成功后，通过有界短重试（最多 5 次 × 30ms）枚举并激活
+/// 真正的 `logical_w × logical_h @ 2×` HiDPI 显示模式；若系统极端不支持 2× 且默认落在了
+/// `max_w × max_h @ 1×`，则显式回退至 `logical_w × logical_h @ 1×` 防止极小 UI。
+///
+/// 返回实际激活的刷新率（若发生了模式切换且模式上报了正刷新率）。
+fn activate_virtual_display_hidpi_mode(
+    display_id: u32,
+    logical_w: u32,
+    logical_h: u32,
+    preferred_hz: f64,
+) -> Option<f64> {
+    const MAX_ATTEMPTS: usize = 5;
+    const RETRY_DELAY: Duration = Duration::from_millis(30);
+    let target_pw = logical_w.saturating_mul(2);
+    let target_ph = logical_h.saturating_mul(2);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        // 读取当前生效显示模式，若已是精确 2× HiDPI 且刷新率吻合则幂等短路。
+        // SAFETY: 纯只读查询当前显示模式，返回 +1 引用由 `CfOwned` 配对释放。
+        let cur_metrics = CfOwned::from_raw(unsafe { raw::CGDisplayCopyDisplayMode(display_id) })
+            .and_then(|cur| mode_metrics(cur.as_ptr()));
+        if let Some((cw, ch, cpw, cph, chz, _)) = cur_metrics {
+            let hz_ok = chz == 0
+                || !preferred_hz.is_finite()
+                || (f64::from(chz) - preferred_hz).abs() <= 2.0;
+            if cw == logical_w && ch == logical_h && cpw == target_pw && cph == target_ph && hz_ok {
+                return (chz > 0).then_some(f64::from(chz));
+            }
+        }
+
+        let opts = duplicate_low_res_modes_options();
+        if let Some(modes) = copy_all_display_modes(display_id, opts.as_deref()) {
+            let count = modes.count();
+            let mut raw_modes: Vec<*const c_void> = Vec::with_capacity(count.max(0) as usize);
+            let mut candidates: Vec<(u32, u32, u32, u32, u32)> =
+                Vec::with_capacity(count.max(0) as usize);
+            for i in 0..count {
+                // SAFETY: `i < count`，`modes` 在本作用域内全程保活。
+                let raw_mode = unsafe { modes.value_at_index(i) };
+                if raw_mode.is_null() {
+                    continue;
+                }
+                if let Some((w, h, pw, ph, hz, _)) = mode_metrics(raw_mode) {
+                    raw_modes.push(raw_mode);
+                    candidates.push((w, h, pw, ph, hz));
+                }
+            }
+
+            match select_virtual_display_target_mode(
+                &candidates,
+                logical_w,
+                logical_h,
+                preferred_hz,
+            ) {
+                Some(VirtualDisplayModeChoice::HiDpi2x { index, refresh_hz }) => {
+                    // 若当前已是同分辨率同刷新率的 2× 模式则直接完成。
+                    if cur_metrics.is_some_and(|(cw, ch, cpw, cph, chz, _)| {
+                        cw == logical_w
+                            && ch == logical_h
+                            && cpw == target_pw
+                            && cph == target_ph
+                            && (refresh_hz == 0 || chz == refresh_hz)
+                    }) {
+                        return (refresh_hz > 0).then_some(f64::from(refresh_hz));
+                    }
+                    // SAFETY: `index < raw_modes.len()`，`modes` CFArray 在调用期间保活。
+                    match unsafe { apply_cg_display_mode_for_session(display_id, raw_modes[index]) }
+                    {
+                        Ok(()) => return (refresh_hz > 0).then_some(f64::from(refresh_hz)),
+                        Err(status) => {
+                            eprintln!(
+                                "[rc-capture-macos] 虚拟屏 {display_id} 激活 {logical_w}x{logical_h}@2x 模式失败 (attempt {attempt}): CGError {status}"
+                            );
+                        }
+                    }
+                }
+                Some(VirtualDisplayModeChoice::Logical1xFallback { index, refresh_hz })
+                    if attempt + 1 == MAX_ATTEMPTS =>
+                {
+                    // 最终尝试仍未发现 2× 模式：若当前落在了 3840x2160@1x（尺寸 != logical），显式回退至 logical@1x。
+                    let needs_fallback = cur_metrics.map_or(true, |(cw, ch, _, _, _, _)| {
+                        cw != logical_w || ch != logical_h
+                    });
+                    if needs_fallback {
+                        // SAFETY: `index < raw_modes.len()`，`modes` CFArray 在调用期间保活。
+                        if let Err(status) = unsafe {
+                            apply_cg_display_mode_for_session(display_id, raw_modes[index])
+                        } {
+                            eprintln!(
+                                "[rc-capture-macos] 虚拟屏 {display_id} 回退 {logical_w}x{logical_h}@1x 模式失败: CGError {status}"
+                            );
+                        } else {
+                            return (refresh_hz > 0).then_some(f64::from(refresh_hz));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(RETRY_DELAY);
+        }
+    }
+    None
+}
+
 /// 创建一个指定目标刷新率的 macOS 虚拟显示器（若高刷模式被系统拒绝则自动回退 `60.0Hz`）。
 pub(crate) fn create_virtual_display_with_refresh(
     width: u32,
@@ -577,7 +780,7 @@ pub(crate) fn create_virtual_display_with_refresh(
 
     // SAFETY: 以下 ObjC 消息调用均针对 Apple CoreGraphics `CGVirtualDisplay*` 运行时类；
     // 整体包裹在 `autoreleasepool` 中，且所有 alloc/init 返回的 +1 对象均配对 release，绝不泄漏。
-    let (vdisp_obj, activated_refresh_hz): (*mut AnyObject, f64) =
+    let (vdisp_obj, mut activated_refresh_hz, hidpi_applied): (*mut AnyObject, f64, bool) =
         objc2::rc::autoreleasepool(|_| unsafe {
             let ns_name = NSString::from_str(&vname);
             let desc_alloc: *mut AnyObject = msg_send![desc_cls, alloc];
@@ -601,19 +804,37 @@ pub(crate) fn create_virtual_display_with_refresh(
                 return Err("系统拒绝创建 CGVirtualDisplay（可能受当前会话/权限限制）".to_string());
             }
 
-            let modes_arr: *mut AnyObject =
-                msg_send![ns_mut_array_cls, arrayWithCapacity: refresh_modes.len()];
+            // Apple `CGVirtualDisplayMode` 声明的是物理像素维度，开 `hiDPI = 1` 时由系统减半合成 2× 逻辑模式；
+            // 因此 `hidpi == true` 必须声明 `(max_w, max_h)`（如 `3840×2160`）以产出 `1920×1080@2×`，
+            // 同时附带 `(w, h, 60.0)` 兜底模式防止不支持 HiDPI 的极端环境陷入 `3840×2160@1×`。
+            let primary_mode_w = if hidpi { max_w } else { w };
+            let primary_mode_h = if hidpi { max_h } else { h };
+            let cap = refresh_modes.len() + usize::from(hidpi);
+            let modes_arr: *mut AnyObject = msg_send![ns_mut_array_cls, arrayWithCapacity: cap];
             for hz in &refresh_modes {
                 let mode_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
                 let mode: *mut AnyObject = msg_send![
                     mode_alloc,
-                    initWithWidth: w,
-                    height: h,
+                    initWithWidth: primary_mode_w,
+                    height: primary_mode_h,
                     refreshRate: *hz
                 ];
                 if !mode.is_null() {
                     let _: () = msg_send![modes_arr, addObject: mode];
                     let _: () = msg_send![mode, release];
+                }
+            }
+            if hidpi && (max_w != w || max_h != h) {
+                let fb_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+                let fb_mode: *mut AnyObject = msg_send![
+                    fb_alloc,
+                    initWithWidth: w,
+                    height: h,
+                    refreshRate: 60.0f64
+                ];
+                if !fb_mode.is_null() {
+                    let _: () = msg_send![modes_arr, addObject: fb_mode];
+                    let _: () = msg_send![fb_mode, release];
                 }
             }
             let mode_count: usize = msg_send![modes_arr, count];
@@ -632,8 +853,32 @@ pub(crate) fn create_virtual_display_with_refresh(
             let _: () = msg_send![settings, setModes: modes_arr];
             let mut applied: Bool = msg_send![vd, applySettings: settings];
             let mut applied_hz: f64 = refresh_modes.first().copied().unwrap_or(60.0);
-            if !applied.as_bool() && refresh_modes.len() > 1 {
-                // 若系统或 GPU 拒绝自定义/高刷模式，回退单一 60.0Hz 模式重试。
+            let mut used_hidpi = hidpi;
+
+            // 回退梯队 1（HiDPI）：若系统/GPU 仅拒绝高刷或多模式，先重试单一 `(max_w, max_h, 60.0)` 保留 2× HiDPI。
+            if !applied.as_bool() && hidpi {
+                let hi_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+                let hi_mode: *mut AnyObject = msg_send![
+                    hi_alloc,
+                    initWithWidth: max_w,
+                    height: max_h,
+                    refreshRate: 60.0f64
+                ];
+                if !hi_mode.is_null() {
+                    let hi_arr: *mut AnyObject = msg_send![ns_array_cls, arrayWithObject: hi_mode];
+                    let _: () = msg_send![settings, setHiDPI: 1u32];
+                    let _: () = msg_send![settings, setModes: hi_arr];
+                    applied = msg_send![vd, applySettings: settings];
+                    if applied.as_bool() {
+                        applied_hz = 60.0;
+                        used_hidpi = true;
+                    }
+                    let _: () = msg_send![hi_mode, release];
+                }
+            }
+
+            // 回退梯队 2：兜底单一 `(w, h, 60.0)` 1× 模式（保证虚拟屏在低规格 GPU 下仍可正常创建）。
+            if !applied.as_bool() && (hidpi || refresh_modes.len() > 1) {
                 let fb_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
                 let fb_mode: *mut AnyObject = msg_send![
                     fb_alloc,
@@ -643,24 +888,24 @@ pub(crate) fn create_virtual_display_with_refresh(
                 ];
                 if !fb_mode.is_null() {
                     let fb_arr: *mut AnyObject = msg_send![ns_array_cls, arrayWithObject: fb_mode];
+                    let _: () = msg_send![settings, setHiDPI: 0u32];
                     let _: () = msg_send![settings, setModes: fb_arr];
                     applied = msg_send![vd, applySettings: settings];
                     if applied.as_bool() {
                         applied_hz = 60.0;
+                        used_hidpi = false;
                     }
                     let _: () = msg_send![fb_mode, release];
                 }
             }
+
             let _: () = msg_send![settings, release];
             if !applied.as_bool() {
                 let _: () = msg_send![vd, release];
                 return Err("应用虚拟显示器分辨率配置失败".to_string());
             }
-            Ok((vd, applied_hz))
+            Ok((vd, applied_hz, used_hidpi))
         })?;
-
-    let recorded_refresh_hz = crate::refresh_rate::normalize_refresh_hz_f64(activated_refresh_hz)
-        .unwrap_or(crate::refresh_rate::SAFE_FALLBACK_REFRESH_HZ);
 
     // SAFETY: `vdisp_obj` 非空且为有效 `CGVirtualDisplay*`。
     let display_id: u32 = unsafe { msg_send![vdisp_obj, displayID] };
@@ -672,12 +917,34 @@ pub(crate) fn create_virtual_display_with_refresh(
         return Err("虚拟显示器未分配有效 CGDirectDisplayID".to_string());
     }
 
+    if hidpi_applied && (max_w != w || max_h != h) {
+        if let Some(switched_hz) =
+            activate_virtual_display_hidpi_mode(display_id, w, h, activated_refresh_hz)
+        {
+            activated_refresh_hz = switched_hz;
+        }
+    }
+
+    let recorded_refresh_hz = crate::refresh_rate::normalize_refresh_hz_f64(activated_refresh_hz)
+        .unwrap_or(crate::refresh_rate::SAFE_FALLBACK_REFRESH_HZ);
+
+    // 全部模式激活结束后再读取最终 `CGDisplay::bounds()`，确保 `OnlineDisplayInfo` 与系统真实逻辑边界 100% 一致。
     let bounds = core_graphics::display::CGDisplay::new(display_id).bounds();
+    let final_w = if bounds.size.width.is_finite() && bounds.size.width >= 2.0 {
+        (bounds.size.width.round() as u32) & !1
+    } else {
+        w
+    };
+    let final_h = if bounds.size.height.is_finite() && bounds.size.height >= 2.0 {
+        (bounds.size.height.round() as u32) & !1
+    } else {
+        h
+    };
     let info = OnlineDisplayInfo {
         id: display_id,
         name: vname.clone(),
-        width: w,
-        height: h,
+        width: final_w,
+        height: final_h,
         origin_x: bounds.origin.x,
         origin_y: bounds.origin.y,
         is_main: false,
@@ -690,8 +957,8 @@ pub(crate) fn create_virtual_display_with_refresh(
         .push(HeldVirtualDisplay {
             display_id,
             name: vname,
-            width: w,
-            height: h,
+            width: final_w,
+            height: final_h,
             refresh_hz: recorded_refresh_hz,
             obj: vdisp_obj,
             _queue: queue,

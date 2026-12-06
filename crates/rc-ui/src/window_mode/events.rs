@@ -51,19 +51,27 @@ pub(crate) fn on_session_attached(
     pref_lock_on_exit: bool,
     pref_restore_audio: bool,
     pref_privacy_preset: String,
+    pref_window_display_scheme: WindowDisplaySchemeMode,
 ) {
     handle.set_window_frame_sink(Some(DockProxyCoordinator::make_window_frame_sink(
         Arc::clone(&st.dock_proxies),
     )));
+    let next_device_key = (!device_key.trim().is_empty()).then(|| device_key.trim().to_string());
     let proxy_sec = {
         let mut cache = st
             .window_mode
             .cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let is_same_device_reconnect = cache.session_id.is_some()
+            && cache.device_key == next_device_key
+            && !cache.desired_open_apps.is_empty();
         super::WindowModeRuntime::reset_cache_for_new_session(&mut cache);
         cache.session_id = Some(sid);
-        cache.device_key = (!device_key.trim().is_empty()).then(|| device_key.trim().to_string());
+        cache.device_key = next_device_key;
+        if !is_same_device_reconnect {
+            cache.display_scheme = pref_window_display_scheme;
+        }
         cache.lock_on_exit = pref_lock_on_exit;
         cache.host_restore_audio_on_exit = pref_restore_audio;
         cache.privacy_preset = pref_privacy_preset;
@@ -158,6 +166,69 @@ pub(crate) fn active_session_device_key_if_sid(st: &AppState, sid: u64) -> Optio
         .map(|a| {
             (!a.meta.device_key.trim().is_empty()).then(|| a.meta.device_key.trim().to_string())
         })
+}
+
+/// 纯状态回退逻辑：收到对端 `SessionUpdate::VirtualDisplayError` 时校验当前活动会话 `sid`，
+/// 仅当窗口模式处于 `VirtualDisplay` 且本会话确曾由窗口模式显式请求过虚拟屏（`window_mode_vd_requested`）时，
+/// 原子回退 `cache.display_scheme = PhysicalScreen`、清零 `window_mode_vd_requested`
+/// 并通过共用原子意图槽登记 `"physical_screen"` 回滚代次，返回 `(device_key, pref_seq, snapshot)`。
+///
+/// 当处于全屏模式（即便持久化偏好为 `VirtualDisplay` 但本会话未由窗口模式发起过虚拟屏请求）或会话已替换/断开时
+/// 返回 `None`，零误报、零偏好污染。
+pub(crate) fn apply_virtual_display_error_state(
+    st: &AppState,
+    sid: u64,
+) -> Option<(Option<String>, u64, super::WindowModeStateSnapshot)> {
+    let device_key = active_session_device_key_if_sid(st, sid)?;
+    let rollback_seq = {
+        let mut cache = st
+            .window_mode
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.session_id == Some(sid)
+            && cache.display_scheme == WindowDisplaySchemeMode::VirtualDisplay
+            && cache.window_mode_vd_requested
+        {
+            cache.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+            cache.window_mode_vd_requested = false;
+            // 在持 `cache` 锁期间原子登记回滚意图代次，与 `window_mode_set_display_scheme` 严格全序串行化。
+            Some(
+                st.window_mode
+                    .record_display_scheme_pref_intent(WindowDisplaySchemeMode::PhysicalScreen),
+            )
+        } else {
+            None
+        }
+    }?;
+    let snap = st.window_mode.snapshot_incremental(&st.dock_proxies);
+    Some((device_key, rollback_seq, snap))
+}
+
+/// 处理 `poller` 收到的 `SessionUpdate::VirtualDisplayError`：
+/// 保留 `"session://update"` 给全屏分支透传的同时，若单应用窗口模式正处于 `VirtualDisplay`，
+/// 则回退为 `PhysicalScreen`、经共用原子意图槽回滚持久化偏好并向前端广播状态与结构化错误。
+pub(crate) fn handle_virtual_display_error(
+    app: &AppHandle,
+    st: &AppState,
+    sid: u64,
+    message: &str,
+) {
+    let Some((device_key, seq, snap)) = apply_virtual_display_error_state(st, sid) else {
+        return;
+    };
+    super::persist_window_display_scheme_async_with_seq(app, seq);
+    let _ = app.emit("window-mode://state", &snap);
+    let _ = app.emit(
+        "window-mode://error",
+        serde_json::json!({
+            "sessionId": sid,
+            "deviceKey": device_key,
+            "message": message,
+            "restartRequired": false,
+            "virtualDisplayFallback": true,
+        }),
+    );
 }
 
 /// 仅由 `open_session` 在替换前序会话/切换设备时调用：清理旧单应用代理与缓存，保留 `picker_open` 且绝不自毁新连接。
@@ -348,6 +419,19 @@ fn replay_open_apps_after_capabilities(st: &AppState, sid: u64) {
                 app_id,
                 display_scheme,
             });
+    }
+    if display_scheme == WindowDisplaySchemeMode::VirtualDisplay {
+        // 遵守标准 `L_session -> L_wm_cache` 锁序，在持 `slot` 期间原子标记本会话已由窗口模式请求虚拟屏。
+        let mut cache = st
+            .window_mode
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.session_id == Some(sid)
+            && cache.display_scheme == WindowDisplaySchemeMode::VirtualDisplay
+        {
+            cache.window_mode_vd_requested = true;
+        }
     }
 }
 
@@ -733,6 +817,14 @@ pub(crate) fn handle_unopened_app_notification_click(app: &AppHandle, app_id: &s
                     app_id: trimmed.to_string(),
                     display_scheme: scheme,
                 });
+            if scheme == WindowDisplaySchemeMode::VirtualDisplay {
+                let mut cache = st
+                    .window_mode
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.window_mode_vd_requested = true;
+            }
             true
         } else {
             false

@@ -607,6 +607,57 @@ fn min_allowed_frame_qp_tiers_cover_weak_net_and_boundary() {
 }
 
 #[test]
+fn min_allowed_frame_qp_for_stream_rational_scaling_and_fullscreen_unchanged() {
+    // 1. 全屏路径（is_window_stream == false）在任何分辨率下与原档位完全一致
+    for &(bps, w, h) in &[
+        (1_500_000, 1024, 768),
+        (14_000_000, 1024, 768),
+        (14_000_000, 2048, 1536),
+        (30_000_000, 2048, 1536),
+        (30_000_000, 3024, 1964),
+    ] {
+        assert_eq!(
+            min_allowed_frame_qp_for_stream(bps, w, h, false),
+            min_allowed_frame_qp_for_ceiling(bps),
+            "fullscreen path must remain identical for {w}x{h} @ {bps}"
+        );
+    }
+
+    // 2. 单窗路径（is_window_stream == true）：先乘后除纯整数有理数缩放，避免 REF/pixels 截断悬崖
+    // 2048×1536 (3.15M px) @ 30M -> eq = 52.45M > 40M -> QP 16（原 21）
+    assert_eq!(
+        min_allowed_frame_qp_for_stream(30_000_000, 2048, 1536, true),
+        16
+    );
+    // 2048×1536 (3.15M px) @ 14M -> eq = 24.48M > 24M -> QP 21（原 24）
+    assert_eq!(
+        min_allowed_frame_qp_for_stream(14_000_000, 2048, 1536, true),
+        21
+    );
+    // 1024×768 (0.79M px) @ 14M -> clamped 4× = 56M > 40M -> QP 16（原 24）
+    assert_eq!(
+        min_allowed_frame_qp_for_stream(14_000_000, 1024, 768, true),
+        16
+    );
+    // 弱网 1024×768 @ 1.5M -> clamped 4× = 6M (<= 10M) -> QP 27（绝不越界下探 16）
+    assert_eq!(
+        min_allowed_frame_qp_for_stream(1_500_000, 1024, 768, true),
+        27
+    );
+    // 超大窗口 3840×2160 (8.29M > 5.5M) @ 30M -> 下界 clamp = 30M -> QP 21（不劣于全屏）
+    assert_eq!(
+        min_allowed_frame_qp_for_stream(30_000_000, 3840, 2160, true),
+        21
+    );
+    // 极端边界：0 宽高不除零、u32::MAX 不溢出
+    assert_eq!(min_allowed_frame_qp_for_stream(1_500_000, 0, 0, true), 27);
+    assert_eq!(
+        min_allowed_frame_qp_for_stream(u32::MAX, 1024, 768, true),
+        16
+    );
+}
+
+#[test]
 fn optional_min_allowed_frame_qp_symbol_resolves_on_macos() {
     let min_qp = optional_min_allowed_frame_qp_key();
     let saqp = optional_spatial_adaptive_qp_level_key();
@@ -641,6 +692,7 @@ fn optional_open_gop_hevc_session_initializes() {
         fps: 120,
         gop_len: 0,
         speed_over_quality: true,
+        is_window_stream: false,
     });
     assert!(
         hevc_sess.is_ok(),

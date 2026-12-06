@@ -18,7 +18,9 @@ use super::WindowModeStateSnapshot;
 pub(crate) fn parse_display_scheme(raw: Option<&str>) -> WindowDisplaySchemeMode {
     match raw.map(str::trim) {
         Some(s)
-            if s.eq_ignore_ascii_case("virtual_display") || s.eq_ignore_ascii_case("virtual") =>
+            if s.eq_ignore_ascii_case("virtual_display")
+                || s.eq_ignore_ascii_case("virtual-display")
+                || s.eq_ignore_ascii_case("virtual") =>
         {
             WindowDisplaySchemeMode::VirtualDisplay
         }
@@ -156,6 +158,30 @@ fn send_ctrl_to_active_session(
     Ok(())
 }
 
+/// 在标准 `L_session -> L_wm_cache` 锁序内原子校验可写活动会话、发送窗口控制帧并同步更新本地缓存，
+/// 彻底消除发包与写缓存间隙被 `poller` 抢先消费 `VirtualDisplayError` 引发的回退覆盖竞态。
+fn send_ctrl_and_update_cache<R>(
+    state: &AppState,
+    msg: DisplayControlMsg,
+    require_writable: bool,
+    on_sent: impl FnOnce(&mut super::WindowModeCache) -> R,
+) -> Result<R, String> {
+    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) else {
+        return Err("当前无活动远控会话".to_string());
+    };
+    if require_writable && active.watch_only {
+        return Err("观看模式为只读，无法执行单应用窗口控制操作".to_string());
+    }
+    active.handle.send_window_ctrl(msg);
+    let mut cache = state
+        .window_mode
+        .cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Ok(on_sent(&mut cache))
+}
+
 /// IPC 命令：查询当前单应用窗口模式完整状态快照（能力、应用列表、缓存图标、已开代理与音频/显示配置）。
 #[tauri::command]
 pub fn window_mode_get_state(
@@ -251,25 +277,25 @@ pub fn window_mode_open_app(
     send_session_audio_muted(&state, !audio_enabled);
     state.dock_proxies.set_audio_muted(!audio_enabled);
     state.dock_proxies.mark_user_initiated_open(&trimmed);
-    if let Err(err) = send_ctrl_to_active_session(
+    if let Err(err) = send_ctrl_and_update_cache(
         &state,
         DisplayControlMsg::WindowOpenAppReq {
             app_id: trimmed.clone(),
             display_scheme: scheme,
         },
         true,
+        |cache| {
+            cache.detached_window_ids.retain(|_, aid| aid != &trimmed);
+            if display_scheme.is_some() {
+                cache.display_scheme = scheme;
+            }
+            if scheme == WindowDisplaySchemeMode::VirtualDisplay {
+                cache.window_mode_vd_requested = true;
+            }
+        },
     ) {
         state.window_mode.untrack_desired_app(&trimmed);
         return Err(err);
-    }
-    state.window_mode.clear_detached_windows_for_app(&trimmed);
-    if display_scheme.is_some() {
-        let mut cache = state
-            .window_mode
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.display_scheme = scheme;
     }
     let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
@@ -395,22 +421,32 @@ pub fn window_mode_set_display_scheme(
     } else {
         parse_display_scheme(Some(scheme.as_str()))
     };
-    // 先校验并发送控制帧，发送成功后再更新本地缓存，避免只读或无会话失败时污染缓存。
-    send_ctrl_to_active_session(
+    // 在 `L_session -> L_wm_cache` 锁序内原子发包、更新缓存并记录持久化原子意图代次（仅 `!rescue`），
+    // 消除与 `poller` 处理 `VirtualDisplayError` 或并发双击之间的状态/意图倒挂竞态。
+    let persist_seq = send_ctrl_and_update_cache(
         &state,
         DisplayControlMsg::WindowDisplayScheme {
             scheme: parsed_scheme,
             rescue_to_main: rescue,
         },
         true,
+        |cache| {
+            cache.display_scheme = parsed_scheme;
+            cache.window_mode_vd_requested =
+                !rescue && parsed_scheme == WindowDisplaySchemeMode::VirtualDisplay;
+            if !rescue {
+                Some(
+                    state
+                        .window_mode
+                        .record_display_scheme_pref_intent(parsed_scheme),
+                )
+            } else {
+                None
+            }
+        },
     )?;
-    {
-        let mut cache = state
-            .window_mode
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.display_scheme = parsed_scheme;
+    if let Some(seq) = persist_seq {
+        super::persist_window_display_scheme_async_with_seq(&app, seq);
     }
     let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);

@@ -228,6 +228,8 @@ pub(crate) struct SessionParams {
     pub gop_len: u32,
     /// 预设微调：由 `speed_over_quality_for` 按编解码器与 [`rc_encode::Preset`] 映射得到。
     pub speed_over_quality: bool,
+    /// 是否为单应用窗口流（仅影响像素密度感知 `MinAllowedFrameQP`，不动 `ExpectedFrameRate` / LLRC）。
+    pub is_window_stream: bool,
 }
 
 /// 启用 VideoToolbox `EnableLowLatencyRateControl` 的像素上限（2.6M 像素）。
@@ -268,6 +270,9 @@ pub(crate) const QP_TIER_ULTRA: i32 = 16;
 /// `kVTQPModulationLevel_Disable`（VideoToolbox `VTCompressionProperties.h`，macOS 15.0+）。
 pub(crate) const VT_QP_MODULATION_LEVEL_DISABLE: i32 = 0;
 
+/// 全屏参考像素数（约 3K 级别 `~5.5M px`），用于窗口流单位像素等效码率归一化。
+pub(crate) const REF_FULLSCREEN_PIXELS: u64 = 5_500_000;
+
 /// 按码率上限选择 5 档 VideoToolbox `MinAllowedFrameQP` 感知底线：
 /// - `<= 5M` (4M): `30`
 /// - `<= 10M` (8M): `27`
@@ -286,6 +291,47 @@ pub(crate) const fn min_allowed_frame_qp_for_ceiling(ceiling_bps: u32) -> i32 {
     } else {
         QP_TIER_ULTRA
     }
+}
+
+/// 按流形态与分辨率计算 `MinAllowedFrameQP` 感知底线：
+/// - `is_window_stream == false`（全屏路径）：100% 沿用 [`min_allowed_frame_qp_for_ceiling`]，零行为变化；
+/// - `is_window_stream == true`（单窗路径）：采用先乘后除纯整数有理数归一化至 [`REF_FULLSCREEN_PIXELS`]
+///   （上限 `4× ceiling_bps`，下限 `1× ceiling_bps`），使小/中单应用窗口在单位像素高码率密度下自然解锁
+///   更低 QP（最低 16）提升文本锐利度，同时在弱网低码率下仍保持码率受控（且始终受 `AverageBitRate` / `DataRateLimits` 封顶）。
+pub(crate) const fn min_allowed_frame_qp_for_stream(
+    ceiling_bps: u32,
+    width: u32,
+    height: u32,
+    is_window_stream: bool,
+) -> i32 {
+    if !is_window_stream {
+        return min_allowed_frame_qp_for_ceiling(ceiling_bps);
+    }
+    let w = if width == 0 { 1u64 } else { width as u64 };
+    let h = if height == 0 { 1u64 } else { height as u64 };
+    let frame_pixels = w.saturating_mul(h);
+    let base = ceiling_bps as u64;
+    let max_eq = base.saturating_mul(4);
+    let scaled = match base
+        .saturating_mul(REF_FULLSCREEN_PIXELS)
+        .checked_div(frame_pixels)
+    {
+        Some(v) => v,
+        None => base,
+    };
+    let clamped = if scaled < base {
+        base
+    } else if scaled > max_eq {
+        max_eq
+    } else {
+        scaled
+    };
+    let eq_bps = if clamped > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        clamped as u32
+    };
+    min_allowed_frame_qp_for_ceiling(eq_bps)
 }
 
 /// 真实 VFR PTS 微秒时间基准（`1_000_000` ticks/sec）。
@@ -541,7 +587,13 @@ impl CompressionSession {
                 params.bitrate_bps
             );
         }
-        s.apply_min_allowed_frame_qp_if_changed(params.bitrate_bps);
+        let init_qp = min_allowed_frame_qp_for_stream(
+            params.bitrate_bps,
+            params.width,
+            params.height,
+            params.is_window_stream,
+        );
+        let _ = s.set_min_allowed_frame_qp_value(init_qp);
         if !low_latency_rc {
             // macOS 15+ 默认启用 SpatialAdaptiveQPLevel=Default 帧级空间 QP 预分析，
             // 在 3024×1964@120 HEVC 下会把单帧编码 P50 拖到 ~25ms；关闭后降至 ~13ms (-47%) 且画质基本持平。
@@ -741,11 +793,6 @@ impl CompressionSession {
         }
     }
 
-    fn apply_min_allowed_frame_qp_if_changed(&mut self, ceiling_bps: u32) {
-        let target_qp = min_allowed_frame_qp_for_ceiling(ceiling_bps);
-        let _ = self.set_min_allowed_frame_qp_value(target_qp);
-    }
-
     /// 按需更新 `MinAllowedFrameQP`（精确值），仅在 FFI 实际接受（或编码器不支持 `-12900`）时落盘 `last_min_qp`。
     pub(crate) fn set_min_allowed_frame_qp_value(&mut self, target_qp: i32) -> bool {
         if target_qp == self.last_min_qp {
@@ -815,6 +862,11 @@ impl CompressionSession {
     }
 
     #[cfg(test)]
+    pub(crate) fn debug_last_min_qp(&self) -> i32 {
+        self.last_min_qp
+    }
+
+    #[cfg(test)]
     pub(crate) fn debug_set_min_allowed_frame_qp_status(
         &mut self,
         ceiling_bps: u32,
@@ -839,26 +891,13 @@ impl CompressionSession {
         Ok(())
     }
 
-    /// 动态调整目标码率与外部 `ceiling_bps` 对应的硬峰值上限（自适应码率与外部 BWE 入口）。
+    /// 动态调整目标码率、硬峰值上限与显式 `target_qp`（自适应码率、外部 BWE 与手动切档统一入口）。
     ///
     /// 升天花板时先放宽 `DataRateLimits` 再抬高 `AverageBitRate`，降天花板时先降 `AverageBitRate` 再收紧
     /// `DataRateLimits`，避免出现瞬态 `AverageBitRate > DataRateLimits` 倒挂；
     /// 当仅 `avg_bps` 低于 `ceiling_bps`（内容自适应降载）时，`DataRateLimits` 仍锚定 `ceiling_bps`。
     /// `last_ceiling_bps` / `last_min_qp` 仅在 FFI 实际接受（或编码器明确不支持 `-12900`）时更新，
     /// 拒绝时保留旧值并记录日志，杜绝状态脱节。
-    pub(crate) fn set_bitrate_with_ceiling(
-        &mut self,
-        avg_bps: u32,
-        ceiling_bps: u32,
-    ) -> Result<(), String> {
-        self.set_bitrate_with_ceiling_and_qp(
-            avg_bps,
-            ceiling_bps,
-            min_allowed_frame_qp_for_ceiling(ceiling_bps),
-        )
-    }
-
-    /// 动态调整目标码率、硬峰值上限与显式 `target_qp`（避免 BWE 切档时把自适应 QP `+3` 先降后升产生震荡）。
     pub(crate) fn set_bitrate_with_ceiling_and_qp(
         &mut self,
         avg_bps: u32,

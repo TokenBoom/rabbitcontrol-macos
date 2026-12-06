@@ -359,7 +359,7 @@ pub(super) fn activate_session_with_cfg(
 
     // 锁顺序约定：在获取 `state.session` 锁之前读取 `state.prefs`，杜绝锁顺序反转。
     let still_refine_cmd = still_refinement_command_for_desktop_open(state, ui_cfg.tools_only);
-    let (pref_lock_on_exit, pref_restore_audio, pref_privacy_preset) = {
+    let (pref_lock_on_exit, pref_restore_audio, pref_privacy_preset, pref_window_display_scheme) = {
         let p = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
         (
             p.lock_on_exit,
@@ -369,6 +369,11 @@ pub(super) fn activate_session_with_cfg(
             } else {
                 p.privacy_preset.clone()
             },
+            state.window_mode.resolve_persisted_display_scheme(
+                crate::window_mode::commands::parse_display_scheme(Some(
+                    p.window_display_scheme.as_str(),
+                )),
+            ),
         )
     };
 
@@ -412,6 +417,7 @@ pub(super) fn activate_session_with_cfg(
             pref_lock_on_exit,
             pref_restore_audio,
             pref_privacy_preset,
+            pref_window_display_scheme,
         );
         if let Some(cmd) = still_refine_cmd {
             handle.send(cmd);

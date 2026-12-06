@@ -41,10 +41,10 @@ use crate::ffi::{
 #[cfg(target_os = "macos")]
 use self::shadow_crop::{
     compute_window_encode_resolution, ensure_minimum_encode_dimensions_capped,
-    select_geometry_poll_interval, select_window_dispatch_qos, should_accept_window_frame,
-    should_trigger_scale_change, should_trigger_window_resize, AlphaTrimDecision, IdleRefineState,
-    PixelCropRect, ScreenshotFallbackState, WindowCaptureKind, WindowDispatchQos,
-    INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS,
+    evaluate_window_geometry_action, select_geometry_poll_interval, select_window_dispatch_qos,
+    should_accept_window_frame, should_query_display_scale, should_trigger_window_resize,
+    AlphaTrimDecision, IdleRefineState, PixelCropRect, ScreenshotFallbackState, WindowCaptureKind,
+    WindowDispatchQos, WindowGeometryAction, INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS,
 };
 
 /// 创建单应用窗口级 ScreenCaptureKit 采集后端的工厂入口。
@@ -79,6 +79,12 @@ pub struct WindowSckBackend {
     kind: WindowCaptureKind,
     /// 从 `SCContentFilter::pointPixelScale` 读得的真实 backing 缩放倍率（`>= 1.0`）。
     point_pixel_scale: f32,
+    /// 最近追踪的窗口逻辑原点坐标（点，锚点式推进以防慢速拖拽漏检跨屏）。
+    last_window_origin: (f64, f64),
+    /// 最近观测到的窗口所在在线显示器 backing scale（建流即种子化，防 1.5s 内首迁被 `None` 吞掉）。
+    last_observed_display_scale: Option<f32>,
+    /// 上一次执行在线显示器 backing scale 查询的时刻。
+    last_display_scale_check: Instant,
     /// 最近追踪的窗口逻辑尺寸（点）。
     logical_size: (f64, f64),
     /// 生效窗口层级。
@@ -153,6 +159,9 @@ impl WindowSckBackend {
             live: None,
             kind: initial_kind,
             point_pixel_scale: 1.0,
+            last_window_origin: (0.0, 0.0),
+            last_observed_display_scale: None,
+            last_display_scale_check: now,
             logical_size: (128.0, 128.0),
             window_layer: cfg.window_layer,
             capture_resolution: Resolution::new(128, 128),
@@ -178,7 +187,7 @@ impl WindowSckBackend {
             invalidation_msg: String::new(),
             diag_counters: Arc::new(rc_capture::CaptureDiagCounters::default()),
         };
-        backend.establish()?;
+        backend.establish(false)?;
         Ok(backend)
     }
 
@@ -246,8 +255,8 @@ impl WindowSckBackend {
         self.apply_resize(logical_width, logical_height)
     }
 
-    /// 打开全新单窗 `SCStream`（`new` 与流死亡后的 `rebuild` 共用）。
-    fn establish(&mut self) -> Result<()> {
+    /// 打开全新单窗 `SCStream`（`new` 与流死亡/跨屏后的 `rebuild` 共用；`force_refresh = true` 绕过 400ms 缓存获取新鲜 2× `SCContentFilter`）。
+    fn establish(&mut self, force_refresh: bool) -> Result<()> {
         let opened = window_stream::open_window_stream(
             self.window_id,
             self.cfg.target_fps,
@@ -255,13 +264,39 @@ impl WindowSckBackend {
             self.cfg.is_floating_popover,
             self.cfg.window_layer,
             self.is_focused,
+            force_refresh,
             Arc::clone(&self.diag_counters),
         );
         match opened {
             Ok((handles, mailbox, gate, meta)) => {
                 let now = Instant::now();
+                // 优先读取同源 CoreGraphics 坐标与当前所在在线显示器 backing scale 并立即种子化，
+                // 杜绝建流后 1.5s 内首次跨屏迁移因 `last_observed_display_scale == None` 被吞掉。
+                let cg_info = window_stream::query_cg_window_info(self.window_id);
+                let seeded_origin = cg_info
+                    .map(|info| (info.origin_x, info.origin_y))
+                    .unwrap_or(meta.origin);
+                let seeded_w = cg_info
+                    .map(|info| info.logical_width)
+                    .filter(|w| w.is_finite() && *w >= 2.0)
+                    .unwrap_or(meta.logical_size.0);
+                let seeded_h = cg_info
+                    .map(|info| info.logical_height)
+                    .filter(|h| h.is_finite() && *h >= 2.0)
+                    .unwrap_or(meta.logical_size.1);
+                let initial_cg_scale = ffi::display_backing_scale_for_rect(
+                    seeded_origin.0,
+                    seeded_origin.1,
+                    seeded_w,
+                    seeded_h,
+                )
+                .unwrap_or(meta.point_pixel_scale);
+
                 self.live = Some((handles, mailbox, gate));
                 self.point_pixel_scale = meta.point_pixel_scale;
+                self.last_window_origin = seeded_origin;
+                self.last_observed_display_scale = Some(initial_cg_scale);
+                self.last_display_scale_check = now;
                 self.logical_size = meta.logical_size;
                 self.window_layer = meta.window_layer;
                 self.kind = meta.kind;
@@ -419,37 +454,72 @@ impl WindowSckBackend {
             );
         }
         if !self.minimized {
-            let latest_scale = self
+            let latest_filter_scale = self
                 .live
                 .as_ref()
                 .map(|(handles, _, _)| handles.current_point_pixel_scale());
-            let scale_changed = latest_scale
-                .is_some_and(|next| should_trigger_scale_change(self.point_pixel_scale, next));
             let size_changed = should_trigger_window_resize(
                 self.logical_size,
                 (info.logical_width, info.logical_height),
                 self.kind.is_floating_popover(),
             );
-            if scale_changed || size_changed {
-                if let Some(next_scale) = latest_scale {
-                    if scale_changed {
-                        self.point_pixel_scale = next_scale;
+            let next_origin = (info.origin_x, info.origin_y);
+            let queried_cg_scale = if should_query_display_scale(
+                self.last_window_origin,
+                next_origin,
+                size_changed,
+                self.last_display_scale_check.elapsed(),
+            ) {
+                self.last_display_scale_check = Instant::now();
+                if next_origin.0.is_finite() && next_origin.1.is_finite() {
+                    self.last_window_origin = next_origin;
+                }
+                ffi::display_backing_scale_for_rect(
+                    info.origin_x,
+                    info.origin_y,
+                    info.logical_width,
+                    info.logical_height,
+                )
+            } else {
+                None
+            };
+
+            match evaluate_window_geometry_action(
+                self.point_pixel_scale,
+                latest_filter_scale,
+                &mut self.last_observed_display_scale,
+                queried_cg_scale,
+                size_changed,
+            ) {
+                WindowGeometryAction::RebuildForScaleChange { next_scale } => {
+                    // 跨 1×↔2× 显示器时 `scale_changed` 严格优先于 `size_changed`：
+                    // 必须拆除 `self.live` 以在 `rebuild()` 经 `force_refresh = true` 重建新鲜 `SCContentFilter`。
+                    return Err(self.invalidate(
+                        InvalidationReason::ResolutionChanged,
+                        format!(
+                            "单窗 {} 跨屏或缩放倍率变化 ({:.2}x -> {:.2}x)，重建 SCContentFilter",
+                            self.window_id, self.point_pixel_scale, next_scale
+                        ),
+                    ));
+                }
+                WindowGeometryAction::InPlaceResize => {
+                    let target_w = if info.logical_width.is_finite() && info.logical_width >= 2.0 {
+                        info.logical_width
+                    } else {
+                        self.logical_size.0
+                    };
+                    let target_h = if info.logical_height.is_finite() && info.logical_height >= 2.0
+                    {
+                        info.logical_height
+                    } else {
+                        self.logical_size.1
+                    };
+                    if self.apply_resize(target_w, target_h)? {
+                        return Err(InvalidationReason::ResolutionChanged
+                            .to_capture_error(self.invalidation_msg.clone()));
                     }
                 }
-                let target_w = if info.logical_width.is_finite() && info.logical_width >= 2.0 {
-                    info.logical_width
-                } else {
-                    self.logical_size.0
-                };
-                let target_h = if info.logical_height.is_finite() && info.logical_height >= 2.0 {
-                    info.logical_height
-                } else {
-                    self.logical_size.1
-                };
-                if self.apply_resize(target_w, target_h)? {
-                    return Err(InvalidationReason::ResolutionChanged
-                        .to_capture_error(self.invalidation_msg.clone()));
-                }
+                WindowGeometryAction::None => {}
             }
         }
         Ok(())
@@ -855,7 +925,7 @@ impl CaptureBackend for WindowSckBackend {
         self.bgra_crop_pool = None;
         self.gpu_crop_active = false;
         self.idle_refine.cancel();
-        self.establish()
+        self.establish(true)
     }
 
     fn display_info(&self) -> DisplayInfo {

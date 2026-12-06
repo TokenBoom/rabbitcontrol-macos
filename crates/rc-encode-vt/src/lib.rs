@@ -338,7 +338,10 @@ fn e6_window_profile_insert(profile: E6ProfileKey) {
 #[cfg(target_os = "macos")]
 impl VtEncoder {
     /// 创建新 `CompressionSession`（用于构造期与全孤儿卡死后的有界会话重建）。
-    fn create_session_from_cfg(cfg: &EncoderConfig) -> Result<ffi::CompressionSession> {
+    fn create_session_from_cfg(
+        cfg: &EncoderConfig,
+        is_window_stream: bool,
+    ) -> Result<ffi::CompressionSession> {
         let speed_over_quality = speed_over_quality_for(cfg);
         ffi::CompressionSession::new(&ffi::SessionParams {
             codec: cfg.codec,
@@ -348,8 +351,19 @@ impl VtEncoder {
             fps: cfg.fps,
             gop_len: cfg.gop_len,
             speed_over_quality,
+            is_window_stream,
         })
         .map_err(Error::Encoder)
+    }
+
+    /// 计算当前编码器形态下（全屏 vs 窗口流）在给定码率与分辨率的基础 `MinAllowedFrameQP`。
+    fn base_min_qp_for(&self, bps: u32, res: Resolution) -> i32 {
+        ffi::min_allowed_frame_qp_for_stream(
+            bps,
+            res.width,
+            res.height,
+            self.dynamic_window_resolution,
+        )
     }
 
     /// 同步执行一次 `set_bitrate` 的 VT 属性写入与内部控制器状态提交。
@@ -371,13 +385,13 @@ impl VtEncoder {
 
     /// 同步执行一次手动 `set_bitrate_manual` 的 VT 属性写入与控制器重置（仅在 `in_flight == 0` 调用）。
     fn apply_manual_bitrate_update_now(&mut self, bps: u32) -> Result<()> {
-        let target_qp = ffi::min_allowed_frame_qp_for_ceiling(bps);
+        let target_qp = self.base_min_qp_for(bps, self.cfg.resolution);
         let matches_live = bps == self.cfg.bitrate_bps
             && self.rate_ctrl.active_bps() == bps
             && target_qp == self.motion_qp.target_qp();
         if !matches_live {
             self.session
-                .set_bitrate_with_ceiling(bps, bps)
+                .set_bitrate_with_ceiling_and_qp(bps, bps, target_qp)
                 .map_err(Error::Encoder)?;
         }
         self.cfg.bitrate_bps = bps;
@@ -430,10 +444,14 @@ impl VtEncoder {
             next_cfg.bitrate_bps = p.bps;
         }
         // 先成功创建新会话，再提交任何 pending/cfg/rate_ctrl/motion_qp 状态变更，防止失败时状态与旧硬件会话脱节。
-        let mut fresh = Self::create_session_from_cfg(&next_cfg)?;
+        let mut fresh = Self::create_session_from_cfg(&next_cfg, self.dynamic_window_resolution)?;
         let (ceiling_bps, avg_bps, target_qp) = if let Some(p) = pending {
             if p.manual {
-                (p.bps, p.bps, ffi::min_allowed_frame_qp_for_ceiling(p.bps))
+                (
+                    p.bps,
+                    p.bps,
+                    self.base_min_qp_for(p.bps, next_cfg.resolution),
+                )
             } else {
                 let (next_active, _) = self.rate_ctrl.plan_ceiling_change(p.bps);
                 let qp = self.motion_qp.preview_target_qp_for_ceiling(p.bps);
@@ -447,7 +465,7 @@ impl VtEncoder {
                 self.motion_qp.preview_target_qp_for_ceiling(c),
             )
         };
-        let default_qp = ffi::min_allowed_frame_qp_for_ceiling(ceiling_bps);
+        let default_qp = self.base_min_qp_for(ceiling_bps, next_cfg.resolution);
         if ceiling_bps != next_cfg.bitrate_bps || avg_bps != ceiling_bps || target_qp != default_qp
         {
             let _ = fresh.set_bitrate_with_ceiling_and_qp(avg_bps, ceiling_bps, target_qp);
@@ -487,7 +505,7 @@ impl VtEncoder {
     /// 任何一步失败都返回 `Err`（花屏问题在构造期暴露，而不是运行期）。
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
         validate_supported(&cfg)?;
-        let session = Self::create_session_from_cfg(&cfg)?;
+        let session = Self::create_session_from_cfg(&cfg, false)?;
         let rate_ctrl = ContentAdaptiveRateController::new(&cfg);
         let motion_qp = MotionAdaptiveQpController::new(&cfg);
         let mut encoder = Self {
@@ -521,9 +539,9 @@ impl VtEncoder {
     /// 重建硬件会话，避免动态 Resize / 阴影裁剪 / `<128×128` 弹窗触发 `InvalidFrame` 永久断流。
     pub fn new_for_window(cfg: EncoderConfig) -> Result<Self> {
         validate_supported(&cfg)?;
-        let session = Self::create_session_from_cfg(&cfg)?;
+        let session = Self::create_session_from_cfg(&cfg, true)?;
         let rate_ctrl = ContentAdaptiveRateController::new(&cfg);
-        let motion_qp = MotionAdaptiveQpController::new(&cfg);
+        let motion_qp = MotionAdaptiveQpController::new_for_window(&cfg);
         let mut encoder = Self {
             cfg,
             session,
@@ -681,7 +699,7 @@ impl VtEncoder {
         if let Some(p) = pending {
             next_cfg.bitrate_bps = p.bps;
         }
-        let mut fresh = Self::create_session_from_cfg(&next_cfg)?;
+        let mut fresh = Self::create_session_from_cfg(&next_cfg, self.dynamic_window_resolution)?;
         let profile_key = e6_profile_key(&next_cfg);
         if !e6_window_profile_verified(profile_key) {
             Self::self_check_session(next_cfg.codec, next_cfg.resolution, &mut fresh)?;
@@ -709,12 +727,13 @@ impl VtEncoder {
             ));
         }
 
+        // 严格以新尺寸 `new_res` 计算 `target_qp` 与 `default_qp`，再更新 `motion_qp` 分辨率，防止 Resize 状态倒挂。
         let (ceiling_bps, avg_bps, target_qp) = if let Some(p) = pending {
             if p.manual {
-                (p.bps, p.bps, ffi::min_allowed_frame_qp_for_ceiling(p.bps))
+                (p.bps, p.bps, self.base_min_qp_for(p.bps, new_res))
             } else {
                 let (next_active, _) = self.rate_ctrl.plan_ceiling_change(p.bps);
-                let qp = self.motion_qp.preview_target_qp_for_ceiling(p.bps);
+                let qp = self.motion_qp.preview_target_qp_for(p.bps, new_res);
                 (p.bps, next_active, qp)
             }
         } else {
@@ -722,10 +741,10 @@ impl VtEncoder {
             (
                 c,
                 self.rate_ctrl.active_bps(),
-                self.motion_qp.preview_target_qp_for_ceiling(c),
+                self.motion_qp.preview_target_qp_for(c, new_res),
             )
         };
-        let default_qp = ffi::min_allowed_frame_qp_for_ceiling(ceiling_bps);
+        let default_qp = self.base_min_qp_for(ceiling_bps, new_res);
         if ceiling_bps != next_cfg.bitrate_bps || avg_bps != ceiling_bps || target_qp != default_qp
         {
             let _ = fresh.set_bitrate_with_ceiling_and_qp(avg_bps, ceiling_bps, target_qp);
@@ -1006,7 +1025,7 @@ impl Encoder for VtEncoder {
                 "rc-encode-vt: bitrate must be > 0".to_string(),
             ));
         }
-        let target_qp = ffi::min_allowed_frame_qp_for_ceiling(bps);
+        let target_qp = self.base_min_qp_for(bps, self.cfg.resolution);
         let matches_live = bps == self.cfg.bitrate_bps
             && self.rate_ctrl.active_bps() == bps
             && target_qp == self.motion_qp.target_qp();

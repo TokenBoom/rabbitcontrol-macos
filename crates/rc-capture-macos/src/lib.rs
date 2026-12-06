@@ -709,6 +709,16 @@ pub fn destroy_all_virtual_displays() {
     }
 }
 
+/// 立即清空单窗采集流复用的 400ms `SCShareableContent` 缓存（窗口跨物理屏/虚拟屏迁移后调用，防止命中旧 1× 快照）。
+///
+/// 非 macOS 平台为零开销空操作。
+pub fn invalidate_window_shareable_content_cache() {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::window_stream::invalidate_shareable_content_cache();
+    }
+}
+
 /// 从已采集的 `CVPixelBuffer` 读取左上角最多 `max_w × max_h` 像素的 Y 平面亮度切片（仅 `bench-metrics`）。
 ///
 /// 返回 `(实际宽, 实际高, 连续 Y 字节)`；非 `CVPixelBuffer` 纹理返回显式错误。

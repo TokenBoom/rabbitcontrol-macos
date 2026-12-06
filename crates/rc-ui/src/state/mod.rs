@@ -274,9 +274,13 @@ impl AppState {
             cert_mgr,
         ));
         let initial_locked = initial_prefs.client_lock_enabled;
+        let initial_display_scheme = crate::window_mode::commands::parse_display_scheme(Some(
+            initial_prefs.window_display_scheme.as_str(),
+        ));
         let (window_mode, dock_proxies) =
             crate::window_mode::WindowModeRuntime::new_with_coordinator(
                 initial_locked,
+                initial_display_scheme,
                 test_temp_dir.as_deref(),
             );
         let initial_gate_ok = initial_server_cfg.is_configured()
@@ -443,14 +447,20 @@ impl AppState {
             rt.last_status = rt.config.disabled_snapshot();
         }
 
-        {
+        let loaded_display_scheme = {
             let _io = self.prefs_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             let loaded_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
             rc_ui::proxy::set_global_proxy_config(loaded_prefs.proxy.clone());
             let custom_pw = loaded_prefs.custom_host_password.clone();
             let allow_assist = loaded_prefs.allow_remote_assist;
             let locked = loaded_prefs.client_lock_enabled;
+            let scheme = crate::window_mode::commands::parse_display_scheme(Some(
+                loaded_prefs.window_display_scheme.as_str(),
+            ));
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded_prefs;
+            // 在 `prefs_io_lock` 内刷新原子意图槽，立即作废重绑前仍在排队等待 `prefs_io_lock` 的旧路径写盘任务，
+            // 且不干扰重绑释放锁之后发起的新用户偏好切换。
+            let _ = self.window_mode.record_display_scheme_pref_intent(scheme);
             self.set_app_client_locked(locked);
             let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
             if host.handle.is_none() {
@@ -462,7 +472,10 @@ impl AppState {
                     host.custom_password = false;
                 }
             }
-        }
+            scheme
+        };
+        self.window_mode
+            .sync_idle_display_scheme_cache(loaded_display_scheme);
         self.sync_input_gates();
     }
 

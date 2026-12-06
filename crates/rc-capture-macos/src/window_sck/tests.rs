@@ -272,6 +272,9 @@ fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() 
         live: None,
         kind: WindowCaptureKind::CustomPopover,
         point_pixel_scale: 2.0,
+        last_window_origin: (0.0, 0.0),
+        last_observed_display_scale: Some(2.0),
+        last_display_scale_check: now,
         logical_size: (100.0, 80.0),
         window_layer: 3,
         capture_resolution: Resolution::new(200, 160),
@@ -339,4 +342,199 @@ fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() 
         .expect("finalize ok")
         .expect("stashed first frame emitted");
     assert_eq!(delivered.seq, CaptureSeq(1));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn virtual_display_target_mode_prefers_2x_hidpi_and_falls_back_to_logical_1x() {
+    use crate::ffi::privacy_and_virtual::{
+        select_virtual_display_target_mode, VirtualDisplayModeChoice,
+    };
+
+    // 1. 典型 HiDPI 虚拟屏模式列表（含 3840x2160@1x、960x540@2x、1920x1080@1x 与 1920x1080@2x 60/120Hz）
+    let modes = vec![
+        (3840, 2160, 3840, 2160, 60),
+        (960, 540, 1920, 1080, 60),
+        (1920, 1080, 1920, 1080, 60),
+        (1920, 1080, 3840, 2160, 60),
+        (1920, 1080, 3840, 2160, 120),
+    ];
+    assert_eq!(
+        select_virtual_display_target_mode(&modes, 1920, 1080, 120.0),
+        Some(VirtualDisplayModeChoice::HiDpi2x {
+            index: 4,
+            refresh_hz: 120
+        })
+    );
+    assert_eq!(
+        select_virtual_display_target_mode(&modes, 1920, 1080, 60.0),
+        Some(VirtualDisplayModeChoice::HiDpi2x {
+            index: 3,
+            refresh_hz: 60
+        })
+    );
+
+    // 2. 极端系统未生成 2× 模式，只剩 3840x2160@1x 与 1920x1080@1x -> 回退 1920x1080@1x，绝不停在 3840x2160@1x
+    let no_hidpi_modes = vec![(3840, 2160, 3840, 2160, 60), (1920, 1080, 1920, 1080, 60)];
+    assert_eq!(
+        select_virtual_display_target_mode(&no_hidpi_modes, 1920, 1080, 60.0),
+        Some(VirtualDisplayModeChoice::Logical1xFallback {
+            index: 1,
+            refresh_hz: 60
+        })
+    );
+
+    // 3. 无匹配目标逻辑尺寸时返回 None
+    let unrelated = vec![(3840, 2160, 3840, 2160, 60)];
+    assert_eq!(
+        select_virtual_display_target_mode(&unrelated, 1920, 1080, 60.0),
+        None
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn select_display_scale_for_window_tracks_1x_primary_to_2x_virtual_migration() {
+    // 主物理屏 LC34G55T (3440x1440 @ 1x) + 虚拟屏 (1920x1080 @ 2x) 位于右侧 (3440, 0)
+    let displays = [
+        (0.0, 0.0, 3440.0, 1440.0, 1.0f32),
+        (3440.0, 0.0, 1920.0, 1080.0, 2.0f32),
+    ];
+    // 窗口位于主屏
+    assert_eq!(
+        ffi::select_display_scale_for_window(&displays, 1523.0, 310.0, 1024.0, 768.0),
+        Some(1.0)
+    );
+    // 窗口迁入虚拟屏
+    assert_eq!(
+        ffi::select_display_scale_for_window(&displays, 3500.0, 80.0, 1024.0, 768.0),
+        Some(2.0)
+    );
+    // 跨屏骑缝但中心位于虚拟屏右侧 -> 优先中心点所在 2× 屏
+    assert_eq!(
+        ffi::select_display_scale_for_window(&displays, 3100.0, 100.0, 1000.0, 600.0),
+        Some(2.0)
+    );
+    // 中心越过右侧边界但仍与虚拟屏有交集 -> 按最大交集命中 2× 屏
+    assert_eq!(
+        ffi::select_display_scale_for_window(&displays, 5100.0, 100.0, 1000.0, 600.0),
+        Some(2.0)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shareable_content_cache_invalidate_clears_fresh_entry_and_blocks_stale_writeback() {
+    let mut cache = window_stream::ShareableContentCache::new(Duration::from_millis(400));
+    let t0 = Instant::now();
+    let epoch0 = cache.epoch();
+    assert!(cache.insert_if_epoch(epoch0, 42u32, t0));
+    assert_eq!(
+        cache.get_if_fresh(t0 + Duration::from_millis(100)),
+        Some(42)
+    );
+
+    // 模拟锁外 XPC 发起前记录 epoch_before，期间并发发生迁窗 invalidate()
+    let inflight_epoch = cache.epoch();
+    cache.invalidate();
+    assert_ne!(cache.epoch(), inflight_epoch);
+    assert_eq!(cache.get_if_fresh(t0 + Duration::from_millis(100)), None);
+
+    // 旧在途 XPC 完成并尝试回写：因 epoch 失配必须被拒绝，绝不污染 400ms 缓存
+    assert!(!cache.insert_if_epoch(inflight_epoch, 100u32, t0 + Duration::from_millis(120)));
+    assert_eq!(cache.get_if_fresh(t0 + Duration::from_millis(130)), None);
+
+    // 新一轮在 invalidate 之后发起的 XPC 携带新 epoch 正常写入
+    let fresh_epoch = cache.epoch();
+    assert!(cache.insert_if_epoch(fresh_epoch, 200u32, t0 + Duration::from_millis(140)));
+    assert_eq!(
+        cache.get_if_fresh(t0 + Duration::from_millis(200)),
+        Some(200)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cross_display_scale_edge_detection_avoids_storms_and_prioritizes_rebuild_over_resize() {
+    use shadow_crop::{
+        evaluate_window_geometry_action, should_query_display_scale, WindowGeometryAction,
+        DISPLAY_SCALE_POLL_FALLBACK_INTERVAL,
+    };
+
+    // 1. 建流种子化 observed = Some(1.0) 后，在 <1.5s 内首次移动 >2pt 到 2× 虚拟屏必须立即触发查询与 Rebuild
+    assert!(!should_query_display_scale(
+        (100.0, 100.0),
+        (101.0, 100.5),
+        false,
+        Duration::from_millis(100)
+    ));
+    assert!(should_query_display_scale(
+        (100.0, 100.0),
+        (3500.0, 80.0),
+        false,
+        Duration::from_millis(75)
+    ));
+    // 静止满 1500ms 兜底触发（捕获原地显示器设置切 1×↔2×）
+    assert!(should_query_display_scale(
+        (100.0, 100.0),
+        (100.0, 100.0),
+        false,
+        DISPLAY_SCALE_POLL_FALLBACK_INTERVAL
+    ));
+
+    // 2. 同拍同时命中 scale_changed (1.0 -> 2.0) 与 size_changed：scale_changed 严格优先走 RebuildForScaleChange
+    let mut observed = Some(1.0f32);
+    let action = evaluate_window_geometry_action(1.0, Some(1.0), &mut observed, Some(2.0), true);
+    assert_eq!(
+        action,
+        WindowGeometryAction::RebuildForScaleChange { next_scale: 2.0 }
+    );
+    assert_eq!(observed, Some(2.0));
+
+    // 3. 边沿防风暴：若某旧应用在 2× 屏上仍报 filter_scale = 1.0，下一拍 observed 已为 Some(2.0)，绝不重复 Rebuild
+    let steady = evaluate_window_geometry_action(1.0, Some(1.0), &mut observed, Some(2.0), false);
+    assert_eq!(steady, WindowGeometryAction::None);
+
+    // 4. 仅尺寸变化（无缩放边沿跳变）走原地 InPlaceResize 零拆流
+    let resize_only =
+        evaluate_window_geometry_action(2.0, Some(2.0), &mut observed, Some(2.0), true);
+    assert_eq!(resize_only, WindowGeometryAction::InPlaceResize);
+
+    // 5. 同屏系统原地切换 filter.pointPixelScale（2.0 -> 1.0）即使未查询 CG 也立即触发 Rebuild
+    let filter_edge = evaluate_window_geometry_action(2.0, Some(1.0), &mut observed, None, false);
+    assert_eq!(
+        filter_edge,
+        WindowGeometryAction::RebuildForScaleChange { next_scale: 1.0 }
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires macOS WindowServer（真机验证 CGVirtualDisplay 2x HiDPI 3840x2160 backing）"]
+fn real_virtual_display_hidpi_activates_2x_backing_resolution() {
+    let info = crate::create_virtual_display(1920, 1080, true)
+        .expect("create_virtual_display(1920, 1080, true) 应成功");
+    let backing = crate::display_backing_resolution(info.id);
+    let scale = ffi::display_backing_scale_for_rect(
+        info.origin_x,
+        info.origin_y,
+        f64::from(info.width),
+        f64::from(info.height),
+    );
+    let destroyed = crate::destroy_virtual_display(info.id);
+    assert!(destroyed, "虚拟屏销毁必须成功");
+    assert_eq!(
+        (info.width, info.height),
+        (1920, 1080),
+        "逻辑边界必须为 1920x1080"
+    );
+    assert_eq!(
+        backing,
+        Some(Resolution::new(3840, 2160)),
+        "HiDPI 虚拟屏物理像素必须为 3840x2160（2x Retina）"
+    );
+    assert!(
+        scale.is_some_and(|s| (s - 2.0).abs() < 0.05),
+        "HiDPI 虚拟屏实测 backing scale 必须为 2.0，实际 {scale:?}"
+    );
 }

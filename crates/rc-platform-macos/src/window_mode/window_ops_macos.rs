@@ -60,6 +60,13 @@ fn persist_migrated_journal(map: &HashMap<u32, MigratedWindowRecord>) {
     }
 }
 
+/// 同步清空 `rc-capture-macos`（400ms）与 `rc-platform-macos`（500ms）两套 `SCShareableContent` 缓存，
+/// 杜绝窗口迁入/救出虚拟屏后立即开流或拓扑轮询命中旧 1× 快照；全程零 `sleep`、不持有 `MIGRATED_WINDOWS` 锁。
+fn invalidate_all_sck_window_caches() {
+    rc_capture_macos::invalidate_window_shareable_content_cache();
+    crate::window_mode::sck_cache::invalidate_shareable_content_cache();
+}
+
 fn post_key_combo(keycode: u16, flags: u64) -> bool {
     // SAFETY: 公开 CoreGraphics 键盘事件 API；创建非空后配对 `CFRelease`。
     unsafe {
@@ -447,6 +454,9 @@ pub fn move_app_windows_to_virtual_display(app_id: &str, display_id: u32) -> Res
         }
         persist_migrated_journal(&lock);
     }
+    if moved > 0 {
+        invalidate_all_sck_window_caches();
+    }
     Ok(moved)
 }
 
@@ -537,9 +547,11 @@ pub fn rescue_app_windows_to_main(app_id: &str) -> Result<usize, String> {
         }
     }
 
-    Ok(rescue_targets_with_verification(
-        targets, &physical, main_rect, &live_ids,
-    ))
+    let rescued = rescue_targets_with_verification(targets, &physical, main_rect, &live_ids);
+    if rescued > 0 {
+        invalidate_all_sck_window_caches();
+    }
+    Ok(rescued)
 }
 
 /// 仅将位于指定虚拟显示器 `display_id`（或已登记至该虚拟屏）的窗口救回主物理显示器安全区，
@@ -591,9 +603,11 @@ pub fn rescue_windows_from_virtual_display(display_id: u32) -> Result<usize, Str
         }
     }
 
-    Ok(rescue_targets_with_verification(
-        targets, &physical, main_rect, &live_ids,
-    ))
+    let rescued = rescue_targets_with_verification(targets, &physical, main_rect, &live_ids);
+    if rescued > 0 {
+        invalidate_all_sck_window_caches();
+    }
+    Ok(rescued)
 }
 
 /// 无条件将全部已迁入虚拟屏或落于虚拟屏的窗口救回主物理显示器安全区（退场清理前必调，验证成功才移除）。
@@ -643,9 +657,11 @@ pub fn rescue_all_windows_to_main() -> Result<usize, String> {
         }
     }
 
-    Ok(rescue_targets_with_verification(
-        targets, &physical, main_rect, &live_ids,
-    ))
+    let rescued = rescue_targets_with_verification(targets, &physical, main_rect, &live_ids);
+    if rescued > 0 {
+        invalidate_all_sck_window_caches();
+    }
+    Ok(rescued)
 }
 
 /// 进程启动时读取原子崩溃恢复日志，将上次异常退出滞留在屏外/虚拟屏的窗口救回主物理显示器安全区（Host P1-6）。
@@ -675,5 +691,9 @@ pub(crate) fn rescue_offscreen_window_to_physical(
     anchor_display: AxRect,
     cascade_idx: usize,
 ) -> bool {
-    move_single_window_to_rect(pid, wid, frame, anchor_display, cascade_idx, false)
+    let ok = move_single_window_to_rect(pid, wid, frame, anchor_display, cascade_idx, false);
+    if ok {
+        invalidate_all_sck_window_caches();
+    }
+    ok
 }

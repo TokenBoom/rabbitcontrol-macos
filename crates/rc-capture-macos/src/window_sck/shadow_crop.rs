@@ -279,6 +279,77 @@ pub fn should_trigger_scale_change(prev_scale: f32, next_scale: f32) -> bool {
         && (next_scale - prev_scale).abs() > POINT_PIXEL_SCALE_CHANGE_THRESHOLD
 }
 
+/// 窗口跨屏缩放检测的周期性兜底检查间隔（1500ms；窗口移动或尺寸变化 `> 2pt` 时立即触发）。
+pub const DISPLAY_SCALE_POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// 判断本拍几何轮询是否需要查询窗口所在在线显示器的真实 backing scale：
+/// - 窗口原点坐标相对锚点移动 `> 2pt`（含跨屏拖拽/虚拟屏迁移，且未达阈值前不前移锚点以捕获慢速拖拽）；
+/// - 窗口逻辑尺寸变化 `> 2pt`；
+/// - 或距上次检查已满 `1500ms` 兜底周期（捕获系统「显示器设置」原地切换 1×↔2×）。
+#[must_use]
+pub fn should_query_display_scale(
+    prev_origin: (f64, f64),
+    next_origin: (f64, f64),
+    size_changed: bool,
+    elapsed_since_last_check: Duration,
+) -> bool {
+    let dx = (next_origin.0 - prev_origin.0).abs();
+    let dy = (next_origin.1 - prev_origin.1).abs();
+    let origin_moved = dx.is_finite()
+        && dy.is_finite()
+        && (dx > RESIZE_DELTA_THRESHOLD_PT || dy > RESIZE_DELTA_THRESHOLD_PT);
+    origin_moved || size_changed || elapsed_since_last_check >= DISPLAY_SCALE_POLL_FALLBACK_INTERVAL
+}
+
+/// 单窗几何与跨屏缩放轮询的边沿动作决策。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowGeometryAction {
+    /// 无变化，不触发任何重配置或流重建。
+    None,
+    /// 仅逻辑尺寸变化，走原地 `SCStream::updateConfiguration` 零拆流热更新。
+    InPlaceResize,
+    /// 检测到跨 1×↔2× 屏或 `pointPixelScale` 边沿跳变：严格优先拆除旧流并全量重建 `SCContentFilter`。
+    RebuildForScaleChange {
+        /// 触发重建的新缩放倍率（供日志记录）。
+        next_scale: f32,
+    },
+}
+
+/// 综合评估 `SCContentFilter::pointPixelScale` 与在线显示器 backing scale 的边沿变化：
+/// - `scale_changed` 严格优先于 `size_changed`（同拍两者同时命中时必须走 `RebuildForScaleChange`，
+///   禁止原地 `updateConfiguration` 吞掉旧 1× `SCContentFilter`）；
+/// - 仅在边沿跳变时触发并同步刷新 `observed_display_scale`，杜绝同屏或 1× 兼容应用上的持续重建风暴。
+#[must_use]
+pub fn evaluate_window_geometry_action(
+    stream_scale: f32,
+    filter_scale: Option<f32>,
+    observed_display_scale: &mut Option<f32>,
+    queried_display_scale: Option<f32>,
+    size_changed: bool,
+) -> WindowGeometryAction {
+    let filter_scale_changed =
+        filter_scale.is_some_and(|next| should_trigger_scale_change(stream_scale, next));
+    let cg_scale_changed = match queried_display_scale {
+        Some(cg_scale) => {
+            let prev = *observed_display_scale;
+            *observed_display_scale = Some(cg_scale);
+            prev.is_some_and(|p| should_trigger_scale_change(p, cg_scale))
+        }
+        None => false,
+    };
+    if cg_scale_changed || filter_scale_changed {
+        let next_scale = queried_display_scale
+            .filter(|_| cg_scale_changed)
+            .or(filter_scale)
+            .unwrap_or(stream_scale);
+        WindowGeometryAction::RebuildForScaleChange { next_scale }
+    } else if size_changed {
+        WindowGeometryAction::InPlaceResize
+    } else {
+        WindowGeometryAction::None
+    }
+}
+
 /// 按窗口最小化状态与距上次收到帧的静默时长选择 CoreGraphics 几何轮询间隔：
 /// - 最小化挂起态：`500ms`；
 /// - 静态窗口（`>= 500ms` 无新帧）：退避至 `300ms`；

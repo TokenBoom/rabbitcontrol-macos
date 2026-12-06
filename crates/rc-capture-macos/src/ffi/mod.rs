@@ -42,20 +42,20 @@ use dirty_rects::{
     MAX_DIRTY_RECTS,
 };
 
-pub(crate) use display_power::display_backing_resolution;
-#[cfg(test)]
-pub(crate) use display_power::has_lock_screen_symbol;
 #[cfg(test)]
 use display_power::{
     dict_bool_flag, evaluate_displays_asleep, sanitize_wake_reason, DEFAULT_WAKE_REASON,
     MAX_WAKE_REASON_UTF16_LEN,
 };
+pub(crate) use display_power::{display_backing_resolution, display_backing_scale_for_rect};
 pub(crate) use display_power::{
     display_max_refresh_hz, display_native_resolution, is_display_asleep, is_screen_locked,
     list_main_display_modes, lock_screen_now, main_display_backing_resolution, main_display_id,
     main_display_logical_resolution, main_display_wallpaper_jpeg, promote_current_thread_qos,
     wake_display_if_asleep, DisplayModeGuard, DisplayWakeAssertion, LatencyCriticalActivity,
 };
+#[cfg(test)]
+pub(crate) use display_power::{has_lock_screen_symbol, select_display_scale_for_window};
 
 #[cfg(test)]
 use stream_handler::{frame_status, ControlEvent};

@@ -43,6 +43,7 @@ pub struct ScWindowInfo {
 /// 纯 Rust 缓存决策器（供核心缓存与外置确定性单测复用）。
 #[derive(Debug, Default)]
 pub struct SckCachePolicy {
+    epoch: u64,
     last_fetched: Option<Instant>,
     last_on_screen_only: bool,
     windows: Vec<ScWindowInfo>,
@@ -53,6 +54,12 @@ impl SckCachePolicy {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 返回当前缓存代次（每次 [`Self::invalidate`] 单调递增，用于拒绝失效前在途 XPC 的陈旧回填）。
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// 尝试在 `now` 时刻命中有效缓存；若 `force_refresh` 为真或已超 500ms 或需求更宽（需全 Space 但缓存仅含 on-screen），返回 `None`。
@@ -94,8 +101,25 @@ impl SckCachePolicy {
         self.windows = windows;
     }
 
-    /// 清空缓存（供会话停止或单元测试重置）。
+    /// 仅当当前代次仍等于 `expected_epoch` 时写入快照，避免无锁 XPC 期间发生 `invalidate()` 后
+    /// 将迁移前 1× 旧坐标快照反写进 500ms 缓存。
+    pub fn store_if_epoch(
+        &mut self,
+        expected_epoch: u64,
+        now: Instant,
+        on_screen_only: bool,
+        windows: Vec<ScWindowInfo>,
+    ) -> bool {
+        if self.epoch != expected_epoch {
+            return false;
+        }
+        self.store(now, on_screen_only, windows);
+        true
+    }
+
+    /// 清空缓存并递增代次（供窗口迁移/救回、会话停止或单元测试重置）。
     pub fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.last_fetched = None;
         self.windows.clear();
     }
@@ -119,11 +143,19 @@ mod imp {
     use super::*;
 
     static GLOBAL_CACHE: OnceLock<Mutex<SckCachePolicy>> = OnceLock::new();
+    /// 单飞窗口枚举 XPC 串行锁：保留红队 M-P1-2 单点串行语义，但与 `GLOBAL_CACHE` 严格拆离，
+    /// 确保 `GLOBAL_CACHE` 绝不跨 2.5s XPC 持锁，且 `invalidate_shareable_content_cache()` 恒为 O(1) 无阻塞。
+    /// 锁序：`FETCH_SERIAL_LOCK -> GLOBAL_CACHE`（`invalidate_shareable_content_cache` 仅取 `GLOBAL_CACHE`）。
+    static FETCH_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     /// 独立截屏串行锁（P1-9）：与窗口列表缓存锁彻底拆分，避免 4s 截屏 XPC 阻塞拓扑 `get_shareable_windows`。
     static SCREENSHOT_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     fn cache_lock() -> &'static Mutex<SckCachePolicy> {
         GLOBAL_CACHE.get_or_init(|| Mutex::new(SckCachePolicy::new()))
+    }
+
+    fn fetch_serial_lock() -> &'static Mutex<()> {
+        FETCH_SERIAL_LOCK.get_or_init(|| Mutex::new(()))
     }
 
     fn screenshot_lock() -> &'static Mutex<()> {
@@ -329,25 +361,79 @@ mod imp {
     }
 
     /// 经由 500ms 全局单点串行缓存获取共享窗口列表。
+    ///
+    /// 并发与低延迟不变量：
+    /// - 命中缓存时仅短暂读取 `GLOBAL_CACHE`，无需等待在途 XPC；
+    /// - 未命中时经 `FETCH_SERIAL_LOCK` 串行化 XPC（M-P1-2），并在发起 `fetch_raw_content` 前释放 `GLOBAL_CACHE`；
+    /// - 回填时通过 `store_if_epoch` 校验代次，防止在途 1× 旧快照覆盖窗口迁移/救回期间触发的 `invalidate()`。
     pub fn get_shareable_windows(
         on_screen_only: bool,
         force_refresh: bool,
     ) -> Result<Vec<ScWindowInfo>, String> {
-        let mut guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if let Some(hit) = guard.try_get(now, on_screen_only, force_refresh) {
-            return Ok(hit);
+        {
+            let guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.try_get(Instant::now(), on_screen_only, force_refresh) {
+                return Ok(hit);
+            }
         }
+        let _fetch_guard = fetch_serial_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch_before = {
+            let guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = guard.try_get(Instant::now(), on_screen_only, force_refresh) {
+                return Ok(hit);
+            }
+            guard.epoch()
+        };
         let content = fetch_raw_content(true, on_screen_only)?;
         let windows = extract_windows(&content);
-        guard.store(Instant::now(), on_screen_only, windows.clone());
+        {
+            let mut guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.store_if_epoch(
+                epoch_before,
+                Instant::now(),
+                on_screen_only,
+                windows.clone(),
+            );
+        }
         Ok(windows)
     }
 
-    /// 主动失效全局 `SCShareableContent` 缓存。
+    /// 主动失效全局 `SCShareableContent` 缓存（仅短暂持有 `GLOBAL_CACHE`，绝不等待 2.5s XPC）。
     pub fn invalidate_shareable_content_cache() {
         let mut guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
         guard.invalidate();
+    }
+
+    /// 供单元测试验证：`FETCH_SERIAL_LOCK` 持有期间（模拟在途 2.5s XPC），
+    /// `invalidate_shareable_content_cache()` 仍可立即无阻塞递增缓存代次并阻断陈旧回填。
+    #[cfg(test)]
+    pub(crate) fn verify_invalidate_nonblocking_during_xpc_fetch() -> Result<(), String> {
+        let _fetch_guard = fetch_serial_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch_before = {
+            let mut guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+            guard.store(Instant::now(), false, Vec::new());
+            guard.epoch()
+        };
+        invalidate_shareable_content_cache();
+        let mut guard = cache_lock()
+            .try_lock()
+            .map_err(|_| "cache_lock blocked while fetch_serial_lock was held".to_string())?;
+        if guard.epoch() == epoch_before {
+            return Err("invalidate_shareable_content_cache did not bump epoch".to_string());
+        }
+        if guard.store_if_epoch(epoch_before, Instant::now(), false, Vec::new()) {
+            return Err("stale pre-invalidation snapshot unexpectedly wrote back".to_string());
+        }
+        if guard.try_get(Instant::now(), false, false).is_some() {
+            return Err(
+                "cache unexpectedly returned stale snapshot after invalidation".to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// 使用 `SCScreenshotManager`（macOS 14+）按需单并发截取 Dock Tile 区域为预乘 RGBA8 像素缓冲。
@@ -522,11 +608,13 @@ mod imp {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) use imp::verify_owned_cg_image_drop_and_lock_split;
 #[cfg(target_os = "macos")]
 pub use imp::{
     capture_dock_tile_premultiplied_rgba, get_shareable_windows, invalidate_shareable_content_cache,
+};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use imp::{
+    verify_invalidate_nonblocking_during_xpc_fetch, verify_owned_cg_image_drop_and_lock_split,
 };
 
 #[cfg(not(target_os = "macos"))]

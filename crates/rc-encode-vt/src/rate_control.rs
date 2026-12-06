@@ -339,6 +339,8 @@ pub(crate) struct MotionQpPlan {
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
 pub(crate) struct MotionAdaptiveQpController {
+    resolution: rc_types::Resolution,
+    is_window_stream: bool,
     frame_pixels: u64,
     ceiling_bps: u32,
     large_motion_streak: u32,
@@ -354,13 +356,32 @@ impl MotionAdaptiveQpController {
     const MOTION_QP_BOOST: i32 = 3;
 
     pub(crate) fn new(cfg: &EncoderConfig) -> Self {
+        Self::new_for_stream(cfg, false)
+    }
+
+    pub(crate) fn new_for_window(cfg: &EncoderConfig) -> Self {
+        Self::new_for_stream(cfg, true)
+    }
+
+    fn new_for_stream(cfg: &EncoderConfig, is_window_stream: bool) -> Self {
         Self {
+            resolution: cfg.resolution,
+            is_window_stream,
             frame_pixels: u64::from(cfg.resolution.width.max(1))
                 .saturating_mul(u64::from(cfg.resolution.height.max(1))),
             ceiling_bps: cfg.bitrate_bps.max(1),
             large_motion_streak: 0,
             active_offset: 0,
         }
+    }
+
+    fn base_qp_for(&self, ceiling_bps: u32, resolution: rc_types::Resolution) -> i32 {
+        ffi::min_allowed_frame_qp_for_stream(
+            ceiling_bps,
+            resolution.width,
+            resolution.height,
+            self.is_window_stream,
+        )
     }
 
     pub(crate) fn plan_frame(
@@ -391,7 +412,8 @@ impl MotionAdaptiveQpController {
         };
         let target_qp = if next_offset != self.active_offset {
             Some(
-                ffi::min_allowed_frame_qp_for_ceiling(self.ceiling_bps).saturating_add(next_offset),
+                self.base_qp_for(self.ceiling_bps, self.resolution)
+                    .saturating_add(next_offset),
             )
         } else {
             None
@@ -411,6 +433,7 @@ impl MotionAdaptiveQpController {
     }
 
     pub(crate) fn update_resolution(&mut self, resolution: rc_types::Resolution) {
+        self.resolution = resolution;
         self.frame_pixels =
             u64::from(resolution.width.max(1)).saturating_mul(u64::from(resolution.height.max(1)));
     }
@@ -430,17 +453,26 @@ impl MotionAdaptiveQpController {
     }
 
     pub(crate) fn target_qp(&self) -> i32 {
-        ffi::min_allowed_frame_qp_for_ceiling(self.ceiling_bps).saturating_add(self.active_offset)
+        self.base_qp_for(self.ceiling_bps, self.resolution)
+            .saturating_add(self.active_offset)
     }
 
     pub(crate) fn preview_target_qp_for_ceiling(&self, ceiling_bps: u32) -> i32 {
+        self.preview_target_qp_for(ceiling_bps, self.resolution)
+    }
+
+    pub(crate) fn preview_target_qp_for(
+        &self,
+        ceiling_bps: u32,
+        resolution: rc_types::Resolution,
+    ) -> i32 {
         let c = ceiling_bps.max(1);
         let offset = if c <= Self::HIGH_BITRATE_THRESHOLD_BPS {
             0
         } else {
             self.active_offset
         };
-        ffi::min_allowed_frame_qp_for_ceiling(c).saturating_add(offset)
+        self.base_qp_for(c, resolution).saturating_add(offset)
     }
 
     #[cfg(test)]

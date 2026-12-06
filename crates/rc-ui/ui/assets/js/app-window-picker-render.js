@@ -357,7 +357,7 @@
     var noteVirtual = ns.el(
       "span",
       "app-picker__scheme-note",
-      "虚拟屏隔离：将共享窗口移至独立虚拟屏，不打扰远端屏幕使用；断开时自动移回主屏"
+      "虚拟屏隔离（2× HiDPI）：在独立 2× Retina 虚拟屏运行共享窗口，1× 外接屏/无屏主机也可获得锐利文字；断开自动移回主屏"
     );
     schemeNotes.appendChild(notePhysical);
     schemeNotes.appendChild(noteVirtual);
@@ -373,7 +373,7 @@
         core().syncDisplayScheme(activePickerCtx, "physical_screen", "切换物理屏直采失败：");
       }
     });
-    var btnVirtual = makeBtn("app-picker__scheme-btn", "虚拟屏隔离", function () {
+    var btnVirtual = makeBtn("app-picker__scheme-btn", "虚拟屏隔离（2× HiDPI）", function () {
       if (activePickerCtx) {
         core().syncDisplayScheme(activePickerCtx, "virtual_display", "切换虚拟屏隔离失败：");
       }
@@ -401,7 +401,29 @@
   }
 
   function patchControlsInPlace(ctx, refs) {
-    var st = core().state;
+    var c = core();
+    var st = c.state;
+    var device = c.currentDeviceForPicker(ctx);
+    var hostLocked = isHostLockedState(ctx, device);
+    if (refs.controlsSlot) {
+      refs.controlsSlot.hidden = hostLocked;
+    }
+    if (hostLocked && st.settingsOpen) {
+      st.settingsOpen = false;
+    }
+    if (refs.wasHostLocked && !hostLocked) {
+      window.requestAnimationFrame(function () {
+        if (!core().state.open || hasBlockingTopModal()) return;
+        if (ns._pickerSecurity && ns._pickerSecurity.state.popoverOpen) return;
+        if (refs.searchInput && document.contains(refs.searchInput) && !refs.searchInput.disabled && !refs.controlsSlot.hidden) {
+          refs.searchInput.focus();
+        } else if (refs.dialog && document.contains(refs.dialog)) {
+          refs.dialog.focus();
+        }
+      });
+    }
+    refs.wasHostLocked = hostLocked;
+
     var isVirtual = st.displayScheme === "virtual_display";
     var readOnly = Boolean(
       st.watchOnly || (ctx.state.activeSession && ctx.state.activeSession.watchOnly)
@@ -918,6 +940,89 @@
     mainSlot.appendChild(grid);
   }
 
+  function hasActive1xNormalWindow(topology) {
+    if (!Array.isArray(topology) || topology.length === 0) return false;
+    for (var i = 0; i < topology.length; i += 1) {
+      var w = topology[i];
+      if (!w || typeof w !== "object") continue;
+      if (String(w.state || "").toLowerCase() !== "normal") continue;
+      if (typeof w.scale_factor === "number" && w.scale_factor > 0 && w.scale_factor <= 110) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function patchHiDpiHintSlot(ctx, slot) {
+    if (!slot) return;
+    var c = core();
+    var st = c.state;
+    var device = c.currentDeviceForPicker(ctx);
+    var dpr = Number(window.devicePixelRatio || 1);
+    var hintKey = c.currentHintKey(st);
+    var shouldShow = Boolean(
+      dpr >= 1.5 &&
+        st.displayScheme === "physical_screen" &&
+        !c.isReadOnly(ctx) &&
+        !st.connecting &&
+        !st.lastError &&
+        !isHostLockedState(ctx, device) &&
+        hasActive1xNormalWindow(st.topology) &&
+        st.dismissed1xHintKey !== hintKey
+    );
+    if (!shouldShow) {
+      if (!slot.hidden) {
+        slot.hidden = true;
+        slot.removeAttribute("data-hidpi-sig");
+        clearNode(slot);
+      }
+      return;
+    }
+    slot.hidden = false;
+    var sig = hintKey + "|" + (st.connecting ? "1" : "0");
+    if (slot.getAttribute("data-hidpi-sig") === sig && slot.childElementCount > 0) {
+      return;
+    }
+    slot.setAttribute("data-hidpi-sig", sig);
+    clearNode(slot);
+
+    var lead = ns.el("div", "app-picker__hidpi-lead");
+    var ico = ns.useIcon("monitor", 16);
+    ico.classList.add("app-picker__hidpi-icon");
+    lead.appendChild(ico);
+    lead.appendChild(
+      ns.el(
+        "span",
+        "app-picker__hidpi-text",
+        "被控端当前为 1× 非 HiDPI 显示器，切换 2× 虚拟屏可显著提升文字清晰度"
+      )
+    );
+    slot.appendChild(lead);
+
+    var actions = ns.el("div", "app-picker__hidpi-actions");
+    var switchBtn = makeBtn(
+      "rc-btn rc-btn--secondary app-picker__hidpi-btn",
+      "一键切换 2× 清晰模式",
+      function () {
+        if (activePickerCtx) {
+          core().syncDisplayScheme(activePickerCtx, "virtual_display", "切换虚拟屏隔离失败：");
+        }
+      }
+    );
+    actions.appendChild(switchBtn);
+
+    var dismissBtn = ns.el("button", "rc-btn rc-btn--ghost app-picker__hidpi-close");
+    dismissBtn.type = "button";
+    dismissBtn.setAttribute("aria-label", "关闭提示");
+    dismissBtn.title = "暂不提示";
+    dismissBtn.appendChild(ns.useIcon("x", 14));
+    dismissBtn.addEventListener("click", function () {
+      if (activePickerCtx) core().dismiss1xHiDpiHint(activePickerCtx);
+    });
+    actions.appendChild(dismissBtn);
+    slot.appendChild(actions);
+  }
+
   function renderAppBodyOnly(ctx) {
     var container = getContainer();
     if (!container || !core().state.open) return;
@@ -927,6 +1032,7 @@
       renderPicker(ctx);
       return;
     }
+    patchHiDpiHintSlot(ctx, refs.hidpiHintSlot);
     patchActiveWindowsBar(refs.activeSlot);
     var device = core().currentDeviceForPicker(ctx);
     if (
@@ -980,13 +1086,21 @@
       dialog.appendChild(errorSlot);
 
       var bodyEl = ns.el("div", "app-picker__body");
+      var hidpiHintSlot = ns.el("div", "app-picker__hidpi-hint");
+      hidpiHintSlot.setAttribute("role", "status");
+      hidpiHintSlot.hidden = true;
       var activeSlot = ns.el("div", "app-picker__active-slot");
       activeSlot.hidden = true;
       var mainSlot = ns.el("div", "app-picker__main-slot");
+      bodyEl.appendChild(hidpiHintSlot);
       bodyEl.appendChild(activeSlot);
       bodyEl.appendChild(mainSlot);
       dialog.appendChild(bodyEl);
 
+      refs.dialog = dialog;
+      refs.controlsSlot = controlsSlot;
+      refs.wasHostLocked = false;
+      refs.hidpiHintSlot = hidpiHintSlot;
       refs.activeSlot = activeSlot;
       refs.mainSlot = mainSlot;
       container.appendChild(dialog);
@@ -994,6 +1108,7 @@
       patchHeaderInPlace(ctx, refs);
       patchControlsInPlace(ctx, refs);
       renderBannerErrorSlot(ctx);
+      patchHiDpiHintSlot(ctx, refs.hidpiHintSlot);
       patchActiveWindowsBar(refs.activeSlot);
       fillMainSlot(ctx, refs.mainSlot);
 
@@ -1013,6 +1128,7 @@
     patchHeaderInPlace(ctx, refs);
     patchControlsInPlace(ctx, refs);
     renderBannerErrorSlot(ctx);
+    patchHiDpiHintSlot(ctx, refs.hidpiHintSlot);
     patchActiveWindowsBar(refs.activeSlot);
     var device = core().currentDeviceForPicker(ctx);
     if (

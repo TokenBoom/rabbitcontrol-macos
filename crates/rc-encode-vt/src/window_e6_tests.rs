@@ -8,6 +8,14 @@ use rc_encode::{Codec, Encoder, EncoderConfig, Preset};
 use rc_types::{Error, Resolution};
 
 #[cfg(target_os = "macos")]
+static E6_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
+fn lock_e6_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    E6_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(target_os = "macos")]
 fn snapshot_fullscreen_cache_keys() -> Vec<E6CacheKey> {
     let cache = E6_VERIFIED_KEYS.get_or_init(|| Mutex::new(Vec::new()));
     cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -86,6 +94,7 @@ fn e6_profile_key_ignores_window_size_but_distinguishes_encoder_profile() {
 #[cfg(target_os = "macos")]
 #[test]
 fn fullscreen_e6_entry_warms_window_profile_without_mutating_fullscreen_cache() {
+    let _guard = lock_e6_test_guard();
     let fs_cfg = EncoderConfig {
         codec: Codec::Hevc,
         resolution: Resolution::new(1920, 1080),
@@ -122,6 +131,7 @@ fn fullscreen_e6_entry_warms_window_profile_without_mutating_fullscreen_cache() 
 #[cfg(target_os = "macos")]
 #[test]
 fn new_for_window_never_pollutes_or_evicts_fullscreen_e6_cache() {
+    let _guard = lock_e6_test_guard();
     // 预先填满全屏缓存的哨兵分辨率条目，确保随后动态窗口构造绝不会将其挤出。
     let sentinel_cfg = EncoderConfig {
         codec: Codec::H264,
@@ -170,6 +180,7 @@ fn new_for_window_never_pollutes_or_evicts_fullscreen_e6_cache() {
 #[cfg(target_os = "macos")]
 #[test]
 fn window_encoder_dynamically_reconfigures_on_resize_and_pipelined_submit() {
+    let _guard = lock_e6_test_guard();
     let before = snapshot_fullscreen_cache_keys();
     let cfg = EncoderConfig {
         codec: Codec::H264,
@@ -261,9 +272,10 @@ fn window_encoder_dynamically_reconfigures_on_resize_and_pipelined_submit() {
 #[cfg(target_os = "macos")]
 #[test]
 fn fullscreen_encoder_still_rejects_mismatched_pixel_buffer_m9() {
+    let _guard = lock_e6_test_guard();
     let cfg = EncoderConfig {
         codec: Codec::H264,
-        resolution: Resolution::new(640, 480),
+        resolution: Resolution::new(644, 484),
         fps: 60,
         preset: Preset::Fast,
         ..EncoderConfig::default()
@@ -280,4 +292,68 @@ fn fullscreen_encoder_still_rejects_mismatched_pixel_buffer_m9() {
     };
     let err = enc.encode(&frame, false, Timestamp(500_000)).unwrap_err();
     assert!(matches!(err, Error::InvalidFrame(ref msg) if msg.contains("M9")));
+}
+
+/// B2 像素密度感知 `MinAllowedFrameQP` 全链路测试：
+/// 1. 窗口流 `new_for_window` 初始化、手动/自动切码率与动态 Resize（含活跃运动 QP +3 偏置）均严格按新尺寸计算；
+/// 2. 全屏 `VtEncoder::new` 保持原有 3K 参考档位完全不变。
+#[cfg(target_os = "macos")]
+#[test]
+fn window_encoder_uses_pixel_density_min_qp_across_init_bitrate_and_resize() {
+    let _guard = lock_e6_test_guard();
+    let win_cfg = EncoderConfig {
+        codec: Codec::H264,
+        resolution: Resolution::new(2048, 1536),
+        fps: 60,
+        bitrate_bps: 14_000_000,
+        preset: Preset::Fast,
+        ..EncoderConfig::default()
+    };
+    let mut win_enc = VtEncoder::new_for_window(win_cfg).expect("new_for_window(2048x1536@14M)");
+    // 2048x1536 @ 14M -> eq 24.48M -> QP 21（全屏同码率为 24）
+    assert_eq!(win_enc.motion_qp.target_qp(), 21);
+    assert_eq!(win_enc.session.debug_last_min_qp(), 21);
+
+    // 手动切至 30M -> 2048x1536 @ 30M -> eq 52.45M -> QP 16
+    win_enc.set_bitrate_manual(30_000_000).expect("manual 30M");
+    assert_eq!(win_enc.motion_qp.target_qp(), 16);
+    assert_eq!(win_enc.session.debug_last_min_qp(), 16);
+
+    // 触发运动自适应 +3 偏置（16 -> 19），随后动态 Resize 到 3840x2160（base=21，带偏置=24），
+    // 验证 reconfigure_window_resolution 严格以 new_res 计算 QP，不倒挂旧尺寸。
+    for _ in 0..4 {
+        let plan = win_enc.motion_qp.plan_frame(None, false);
+        win_enc.motion_qp.commit_frame(plan, true);
+    }
+    assert_eq!(win_enc.motion_qp.active_offset(), 3);
+    assert_eq!(win_enc.motion_qp.target_qp(), 19);
+
+    win_enc
+        .reconfigure_window_resolution(Resolution::new(3840, 2160))
+        .expect("reconfigure to 3840x2160");
+    assert_eq!(win_enc.motion_qp.target_qp(), 24);
+    assert_eq!(win_enc.session.debug_last_min_qp(), 24);
+
+    // 切回 14M 并缩小至 1024x768 -> eq 56M -> QP 16（14M 顺带清零 motion offset）
+    win_enc.set_bitrate(14_000_000).expect("auto 14M");
+    assert_eq!(win_enc.motion_qp.target_qp(), 24);
+    assert_eq!(win_enc.session.debug_last_min_qp(), 24);
+    win_enc
+        .reconfigure_window_resolution(Resolution::new(1024, 768))
+        .expect("reconfigure to 1024x768");
+    assert_eq!(win_enc.motion_qp.target_qp(), 16);
+    assert_eq!(win_enc.session.debug_last_min_qp(), 16);
+
+    // 对照：全屏 VtEncoder::new 在 1024x768 @ 14M 下仍严格保持原全屏 QP 24
+    let fs_cfg = EncoderConfig {
+        codec: Codec::H264,
+        resolution: Resolution::new(1024, 768),
+        fps: 60,
+        bitrate_bps: 14_000_000,
+        preset: Preset::Fast,
+        ..EncoderConfig::default()
+    };
+    let fs_enc = VtEncoder::new(fs_cfg).expect("fullscreen VtEncoder::new(1024x768@14M)");
+    assert_eq!(fs_enc.motion_qp.target_qp(), 24);
+    assert_eq!(fs_enc.session.debug_last_min_qp(), 24);
 }

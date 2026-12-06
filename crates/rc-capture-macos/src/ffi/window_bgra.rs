@@ -50,6 +50,10 @@ mod cg_raw {
 /// CoreGraphics 查询到的单窗元数据快照（零 AppKit 主线程依赖）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CgWindowInfo {
+    /// 窗口逻辑原点 X（全局 CoreGraphics 点坐标）。
+    pub origin_x: f64,
+    /// 窗口逻辑原点 Y（全局 CoreGraphics 点坐标）。
+    pub origin_y: f64,
     /// 窗口逻辑宽度（点）。
     pub logical_width: f64,
     /// 窗口逻辑高度（点）。
@@ -132,6 +136,8 @@ pub(crate) fn query_cg_window_info(window_id: u32) -> Option<CgWindowInfo> {
     }
 
     Some(CgWindowInfo {
+        origin_x: rect.origin.x,
+        origin_y: rect.origin.y,
         logical_width: rect.size.width,
         logical_height: rect.size.height,
         layer,

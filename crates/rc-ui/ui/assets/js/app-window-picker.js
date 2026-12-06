@@ -44,6 +44,7 @@
     privacyMode: "off", privacyPreset: "preset-1", privacySupported: true,
     hostSystemMuted: false, hostRestoreAudioOnExit: true, lockOnExit: false,
     transportLabel: "", peerFingerprint: "",
+    dismissed1xHintKey: "",
     settingsOpen: false, lastError: "", bannerError: "", bannerKind: "error", bannerAction: null
   };
 
@@ -372,7 +373,18 @@
     pickerState.watchOnly = false;
     pickerState.sessionId = null;
     pickerState.activeDeviceKey = "";
+    pickerState.dismissed1xHintKey = "";
     if (ns._pickerSecurity) ns._pickerSecurity.clearFields(pickerState);
+  }
+
+  function currentHintKey(st) {
+    var s = st || pickerState;
+    return s.sessionId != null ? "sid:" + s.sessionId : "dev:" + (s.targetDeviceKey || "preview");
+  }
+
+  function dismiss1xHiDpiHint(ctx) {
+    pickerState.dismissed1xHintKey = currentHintKey(pickerState);
+    if (pickerState.open) renderIfAvailable(ctx);
   }
 
   function resetAppWindowPicker(ctx, opts) {
@@ -740,6 +752,9 @@
       .catch(function (err) {
         if (gen !== pickerGen) return;
         pickerState.displayScheme = scheme === "virtual_display" ? "physical_screen" : prevScheme || "physical_screen";
+        if (scheme === "virtual_display") {
+          pickerState.dismissed1xHintKey = currentHintKey(pickerState);
+        }
         showBannerMessage(ctx, errPrefix + localizeWindowModeError(err));
         renderIfAvailable(ctx);
       });
@@ -1133,10 +1148,23 @@
         var meta = eventMeta(err);
         if (!matchesEventScope(ctx, meta.dk, meta.sid)) return;
         var restartReq = Boolean(err.restartRequired || err.restart_required);
-        showBannerMessage(ctx, localizeWindowModeError(err.message), {
-          kind: "error",
+        var vdFallback = Boolean(err.virtualDisplayFallback || err.virtual_display_fallback);
+        var localized = localizeWindowModeError(err.message);
+        if (vdFallback) {
+          if (pickerState.sessionId == null && meta.sid != null) {
+            pickerState.sessionId = Number(meta.sid);
+          }
+          pickerState.displayScheme = "physical_screen";
+          pickerState.dismissed1xHintKey = currentHintKey(pickerState);
+          if (localized.indexOf("已回退") === -1) {
+            localized = "隔离虚拟屏创建失败（" + localized + "），已回退为物理屏直采";
+          }
+        }
+        showBannerMessage(ctx, localized, {
+          kind: vdFallback ? "notice" : "error",
           action: restartReq ? { label: "立即重启", kind: "restart" } : null
         });
+        if (vdFallback && pickerState.open) renderIfAvailable(ctx);
       });
     }
 
@@ -1178,6 +1206,8 @@
     handleCloseAppClick: handleCloseAppClick,
     syncAudioConfig: syncAudioConfig,
     syncDisplayScheme: syncDisplayScheme,
+    currentHintKey: currentHintKey,
+    dismiss1xHiDpiHint: dismiss1xHiDpiHint,
     getActiveAppWindowCountForDevice: getActiveAppWindowCountForDevice
   };
 

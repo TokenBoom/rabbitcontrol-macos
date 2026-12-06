@@ -679,3 +679,33 @@ fn sck_cache_owned_cg_image_releases_on_closed_channel_and_locks_are_split() {
     window_mode::sck_cache::verify_owned_cg_image_drop_and_lock_split()
         .expect("P1-9: OwnedCgImage 超时后发送失败必须立即 CGImageRelease 且截屏锁不得阻塞缓存锁");
 }
+
+#[test]
+fn sck_cache_policy_epoch_rejects_stale_writeback_and_invalidate_is_nonblocking_during_xpc() {
+    use window_mode::sck_cache::SckCachePolicy;
+
+    let mut policy = SckCachePolicy::new();
+    let e0 = policy.epoch();
+    let t0 = Instant::now();
+    assert!(policy.store_if_epoch(e0, t0, false, Vec::new()));
+    assert!(policy.try_get(t0, false, false).is_some());
+
+    // 模拟在途 XPC 读取 e0 后，另一线程在窗口迁移/救回时调用 invalidate()
+    policy.invalidate();
+    let e1 = policy.epoch();
+    assert_ne!(e0, e1);
+    assert!(policy.try_get(t0, false, false).is_none());
+
+    // 迟到的旧 XPC 快照携带 e0 回填必须被拒绝
+    assert!(!policy.store_if_epoch(e0, Instant::now(), false, Vec::new()));
+    assert!(policy.try_get(Instant::now(), false, false).is_none());
+
+    // 携带最新 e1 的新 XPC 快照可以正常回填
+    assert!(policy.store_if_epoch(e1, Instant::now(), false, Vec::new()));
+    assert!(policy.try_get(Instant::now(), false, false).is_some());
+
+    #[cfg(target_os = "macos")]
+    window_mode::sck_cache::verify_invalidate_nonblocking_during_xpc_fetch().expect(
+        "P1-1: FETCH_SERIAL_LOCK 持锁（在途 2.5s XPC）期间 invalidate 必须无阻塞且递增代次",
+    );
+}

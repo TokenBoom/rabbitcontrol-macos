@@ -23,6 +23,10 @@ fn parse_display_scheme_and_audio_mode_cover_aliases() {
         WindowDisplaySchemeMode::VirtualDisplay
     );
     assert_eq!(
+        parse_display_scheme(Some("virtual-display")),
+        WindowDisplaySchemeMode::VirtualDisplay
+    );
+    assert_eq!(
         parse_display_scheme(Some("virtual")),
         WindowDisplaySchemeMode::VirtualDisplay
     );
@@ -59,7 +63,11 @@ fn window_mode_runtime_tracks_desired_apps_and_clears_on_terminal_end() {
             .as_nanos()
     ));
     let _ = std::fs::create_dir_all(&dir);
-    let (rt, coord) = WindowModeRuntime::new_with_coordinator(false, Some(&dir));
+    let (rt, coord) = WindowModeRuntime::new_with_coordinator(
+        false,
+        WindowDisplaySchemeMode::PhysicalScreen,
+        Some(&dir),
+    );
 
     rt.track_desired_app("com.apple.TextEdit");
     rt.track_desired_app("com.apple.TextEdit");
@@ -235,7 +243,11 @@ fn picker_open_state_and_topology_reconcile_clear_closed_desired_apps() {
             .as_nanos()
     ));
     let _ = std::fs::create_dir_all(&dir);
-    let (rt, _coord) = WindowModeRuntime::new_with_coordinator(false, Some(&dir));
+    let (rt, _coord) = WindowModeRuntime::new_with_coordinator(
+        false,
+        WindowDisplaySchemeMode::PhysicalScreen,
+        Some(&dir),
+    );
 
     assert!(!rt.is_picker_open());
     assert!(!rt.has_desired_apps());
@@ -947,4 +959,360 @@ fn p1_2_desktop_set_audio_muted_syncs_window_mode_cache_and_promotes_muted_mode(
         assert!(cache.audio_enabled);
         assert_eq!(cache.audio_mode, WindowAudioMode::SharedAppsOnly);
     }
+}
+
+#[test]
+fn b4_display_scheme_persistence_atomic_intent_prevents_clobber_and_preserves_service_prefs() {
+    use super::persist_window_display_scheme_blocking;
+    use rc_ui::app_prefs::{self, AppPrefs};
+
+    let state = AppState::new_for_test();
+    let dir = std::env::temp_dir().join(format!(
+        "rc-ui-b4-prefs-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let prefs_path = dir.join("prefs.json");
+
+    // 模拟 service-managed 磁盘上已有其他字段变更（lock_on_exit = true）
+    let disk_seed = AppPrefs {
+        lock_on_exit: true,
+        window_display_scheme: "physical_screen".to_string(),
+        ..AppPrefs::default()
+    };
+    app_prefs::save_to_path(&prefs_path, &disk_seed).expect("seed disk prefs");
+    state.set_service_proxy(true);
+
+    // 1. 并发双击：先记录 seq1 (VirtualDisplay)，紧接着记录 seq2 (PhysicalScreen)
+    let seq1 = state
+        .window_mode
+        .record_display_scheme_pref_intent(WindowDisplaySchemeMode::VirtualDisplay);
+    let seq2 = state
+        .window_mode
+        .record_display_scheme_pref_intent(WindowDisplaySchemeMode::PhysicalScreen);
+    assert!(seq2 > seq1);
+
+    // 2. 新任务 seq2 先落盘 -> 成功写入 "physical_screen" 且保留磁盘 lock_on_exit = true
+    assert!(persist_window_display_scheme_blocking(
+        &state,
+        &prefs_path,
+        seq2
+    ));
+    // 3. 迟到旧任务 seq1 后到达 -> 因 latest_seq != seq1 必须被跳过，绝不反写 "virtual_display"
+    assert!(!persist_window_display_scheme_blocking(
+        &state,
+        &prefs_path,
+        seq1
+    ));
+
+    let loaded = app_prefs::load_from_path(&prefs_path);
+    assert_eq!(loaded.window_display_scheme, "physical_screen");
+    assert!(
+        loaded.lock_on_exit,
+        "service-managed 重载合并必须保留磁盘上其他并发字段"
+    );
+
+    // 4. 显式切至 VirtualDisplay 正常持久化并同步内存 state.prefs
+    let seq3 = state
+        .window_mode
+        .record_display_scheme_pref_intent(WindowDisplaySchemeMode::VirtualDisplay);
+    assert!(persist_window_display_scheme_blocking(
+        &state,
+        &prefs_path,
+        seq3
+    ));
+    assert_eq!(
+        app_prefs::load_from_path(&prefs_path).window_display_scheme,
+        "virtual_display"
+    );
+    assert_eq!(
+        state.prefs.lock().unwrap().window_display_scheme,
+        "virtual_display"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b3_4_virtual_display_error_reverts_window_mode_and_rolls_back_pref_without_blocking_fullscreen()
+{
+    use super::events::apply_virtual_display_error_state;
+    use super::persist_window_display_scheme_blocking;
+    use crate::state::ActiveSession;
+    use rc_ui::app_prefs;
+    use rc_ui::session_bridge::{SessionHandle, UiSessionConfig};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    // 1. VirtualDisplayError 严禁进入 is_window_mode_update，确保全屏 session://update 透传不变
+    assert!(!is_window_mode_update(
+        &SessionUpdate::VirtualDisplayError {
+            message: "quota exceeded".to_string()
+        }
+    ));
+
+    let state = AppState::new_for_test();
+    let handle = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    }));
+    let mut active = ActiveSession::new(88, handle, false);
+    active.set_meta(ActiveSessionMeta {
+        device_key: "mac-mini-1".to_string(),
+        ..Default::default()
+    });
+    *state.session.lock().unwrap() = Some(active);
+
+    // 2. 当窗口模式处于 PhysicalScreen（全屏自建虚拟屏失败场景）-> 返回 None，绝不误触发窗口回退
+    {
+        let mut cache = state.window_mode.cache.lock().unwrap();
+        cache.session_id = Some(88);
+        cache.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+    }
+    assert!(apply_virtual_display_error_state(&state, 88).is_none());
+
+    // 3. 当窗口模式处于 VirtualDisplay 且确已显式发起窗口模式虚拟屏请求 -> 收到错误后立即回退 PhysicalScreen 并作废 seq_virt
+    let seq_virt = state
+        .window_mode
+        .record_display_scheme_pref_intent(WindowDisplaySchemeMode::VirtualDisplay);
+    {
+        let mut cache = state.window_mode.cache.lock().unwrap();
+        cache.display_scheme = WindowDisplaySchemeMode::VirtualDisplay;
+        cache.window_mode_vd_requested = true;
+    }
+    // 过期 sid 必须被忽略
+    assert!(apply_virtual_display_error_state(&state, 87).is_none());
+    assert_eq!(
+        state.window_mode.cache.lock().unwrap().display_scheme,
+        WindowDisplaySchemeMode::VirtualDisplay
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "rc-ui-b3-4-rollback-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let prefs_path = dir.join("prefs.json");
+    // 种子化磁盘与内存均为 "virtual_display"，确保回滚路径真实执行覆盖写盘而非命中无改动短路。
+    let mut seed_prefs = rc_ui::app_prefs::AppPrefs {
+        window_display_scheme: "virtual_display".to_string(),
+        ..Default::default()
+    };
+    app_prefs::save_to_path(&prefs_path, &seed_prefs).expect("seed virtual_display on disk");
+    *state.prefs.lock().unwrap() = seed_prefs.clone();
+
+    let (dev_key, rollback_seq, snap) =
+        apply_virtual_display_error_state(&state, 88).expect("should revert virtual display");
+    assert_eq!(dev_key.as_deref(), Some("mac-mini-1"));
+    assert_eq!(snap.display_scheme, WindowDisplaySchemeMode::PhysicalScreen);
+    assert!(
+        !state
+            .window_mode
+            .cache
+            .lock()
+            .unwrap()
+            .window_mode_vd_requested
+    );
+    assert!(rollback_seq > seq_virt);
+    // 在异步落盘尚未完成前，resolve_persisted_display_scheme 仍应立即返回最新的 PhysicalScreen 回滚意图（P1-4）。
+    assert_eq!(
+        state
+            .window_mode
+            .resolve_persisted_display_scheme(WindowDisplaySchemeMode::VirtualDisplay),
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+
+    assert!(persist_window_display_scheme_blocking(
+        &state,
+        &prefs_path,
+        rollback_seq
+    ));
+    assert!(!persist_window_display_scheme_blocking(
+        &state,
+        &prefs_path,
+        seq_virt
+    ));
+    assert_eq!(
+        app_prefs::load_from_path(&prefs_path).window_display_scheme,
+        "physical_screen"
+    );
+    assert_eq!(
+        state.prefs.lock().unwrap().window_display_scheme,
+        "physical_screen"
+    );
+
+    // 验证 service_proxy 早返回路径也会同步磁盘上其他并发字段至 state.prefs（P2-2）
+    seed_prefs.window_display_scheme = "physical_screen".to_string();
+    seed_prefs.lock_on_exit = true;
+    app_prefs::save_to_path(&prefs_path, &seed_prefs).expect("update disk lock_on_exit");
+    state.set_service_proxy(true);
+    let seq_noop = state
+        .window_mode
+        .record_display_scheme_pref_intent(WindowDisplaySchemeMode::PhysicalScreen);
+    assert!(persist_window_display_scheme_blocking(
+        &state,
+        &prefs_path,
+        seq_noop
+    ));
+    assert!(state.prefs.lock().unwrap().lock_on_exit);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b4_on_session_attached_applies_saved_display_scheme_and_preserves_same_device_rescue_on_reconnect(
+) {
+    use super::events::on_session_attached;
+    use rc_ui::session_bridge::{SessionHandle, UiSessionConfig};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    let state = AppState::new_for_test();
+    let handle = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    }));
+
+    // 1. 新会话连接：注入持久化偏好 VirtualDisplay
+    on_session_attached(
+        &state,
+        &handle,
+        false,
+        10,
+        "dev-a",
+        "Mac mini",
+        false,
+        true,
+        "preset-1".to_string(),
+        WindowDisplaySchemeMode::VirtualDisplay,
+    );
+    assert_eq!(
+        state.window_mode.cache.lock().unwrap().display_scheme,
+        WindowDisplaySchemeMode::VirtualDisplay
+    );
+
+    // 2. 用户在本会话打开应用后点击紧急救窗（rescue_to_main = true：仅改本次 cache 为 PhysicalScreen，不改 prefs）
+    state.window_mode.track_desired_app("com.apple.Safari");
+    state.window_mode.cache.lock().unwrap().display_scheme =
+        WindowDisplaySchemeMode::PhysicalScreen;
+
+    // 3. 同设备自动重连：保留本次救窗后的 PhysicalScreen，避免重连把救回的窗口再次拉进虚拟屏
+    on_session_attached(
+        &state,
+        &handle,
+        false,
+        11,
+        "dev-a",
+        "Mac mini",
+        false,
+        true,
+        "preset-1".to_string(),
+        WindowDisplaySchemeMode::VirtualDisplay,
+    );
+    assert_eq!(
+        state.window_mode.cache.lock().unwrap().display_scheme,
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+
+    // 4. 切换至新设备（清空旧运行时后）：重新读取持久化的 VirtualDisplay 偏好
+    let _ = reset_window_mode_for_new_connect_state(&state);
+    on_session_attached(
+        &state,
+        &handle,
+        false,
+        12,
+        "dev-b",
+        "Mac Studio",
+        false,
+        true,
+        "preset-1".to_string(),
+        WindowDisplaySchemeMode::VirtualDisplay,
+    );
+    assert_eq!(
+        state.window_mode.cache.lock().unwrap().display_scheme,
+        WindowDisplaySchemeMode::VirtualDisplay
+    );
+}
+
+#[test]
+fn fullscreen_virtual_display_error_does_not_clobber_persisted_window_display_scheme() {
+    use super::events::{apply_virtual_display_error_state, on_session_attached};
+    use crate::state::ActiveSession;
+    use rc_ui::app_prefs;
+    use rc_ui::session_bridge::{SessionHandle, UiSessionConfig};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    let state = AppState::new_for_test();
+    let dir = std::env::temp_dir().join(format!(
+        "rc-ui-fs-vd-err-guard-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let prefs_path = dir.join("prefs.json");
+    let seed_prefs = rc_ui::app_prefs::AppPrefs {
+        window_display_scheme: "virtual_display".to_string(),
+        ..Default::default()
+    };
+    app_prefs::save_to_path(&prefs_path, &seed_prefs).expect("seed virtual_display");
+    *state.prefs.lock().unwrap() = seed_prefs;
+    let seq_before = state
+        .window_mode
+        .record_display_scheme_pref_intent(WindowDisplaySchemeMode::VirtualDisplay);
+
+    // 模拟全屏桌面会话（tools_only = false），on_session_attached 注入持久化偏好 VirtualDisplay，
+    // 但全程未通过窗口模式发起过 VirtualDisplay 请求。
+    let handle = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: false,
+        ..Default::default()
+    }));
+    on_session_attached(
+        &state,
+        &handle,
+        false,
+        55,
+        "dev-fs",
+        "Mac mini",
+        false,
+        true,
+        "preset-1".to_string(),
+        WindowDisplaySchemeMode::VirtualDisplay,
+    );
+    let mut active = ActiveSession::new(55, handle, false);
+    active.set_meta(ActiveSessionMeta {
+        device_key: "dev-fs".to_string(),
+        tools_only: false,
+        ..Default::default()
+    });
+    *state.session.lock().unwrap() = Some(active);
+
+    // 全屏会话收到 CreateVirtualDisplay 失败错误时，必须返回 None，绝不回滚窗口模式偏好或发误报 toast。
+    assert!(
+        apply_virtual_display_error_state(&state, 55).is_none(),
+        "fullscreen VirtualDisplayError must not trigger window-mode fallback"
+    );
+    assert_eq!(
+        state.window_mode.cache.lock().unwrap().display_scheme,
+        WindowDisplaySchemeMode::VirtualDisplay
+    );
+    assert_eq!(
+        state.window_mode.latest_display_scheme_pref_intent(),
+        (seq_before, WindowDisplaySchemeMode::VirtualDisplay)
+    );
+    assert_eq!(
+        app_prefs::load_from_path(&prefs_path).window_display_scheme,
+        "virtual_display"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

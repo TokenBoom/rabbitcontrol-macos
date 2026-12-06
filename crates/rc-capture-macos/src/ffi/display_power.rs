@@ -42,7 +42,7 @@ pub(super) const DEFAULT_WAKE_REASON: &str = "RabbitControl Display Wake";
 pub(super) const MAX_WAKE_REASON_UTF16_LEN: usize = 128;
 
 /// `kCGConfigureForSession`（CGDisplayConfiguration.h = 1）：仅当前登录会话生效。
-const K_CG_CONFIGURE_FOR_SESSION: u32 = 1;
+pub(super) const K_CG_CONFIGURE_FOR_SESSION: u32 = 1;
 
 const NS_ACTIVITY_IDLE_DISPLAY_SLEEP_DISABLED: u64 = 1 << 40;
 const NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED: u64 = 1 << 20;
@@ -98,19 +98,102 @@ pub(crate) fn main_display_backing_resolution() -> Option<Resolution> {
     (res.width >= 2 && res.height >= 2).then_some(res)
 }
 
+/// 纯函数：从在线显示器 `(origin_x, origin_y, width, height, backing_scale)` 列表中选出包含窗口中心点
+/// 或与窗口相交面积最大的显示器缩放倍率（供跨 1×↔2× 屏边沿重建与单测共用）。
+pub(crate) fn select_display_scale_for_window(
+    displays: &[(f64, f64, f64, f64, f32)],
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+) -> Option<f32> {
+    if !origin_x.is_finite() || !origin_y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let cx = origin_x + w * 0.5;
+    let cy = origin_y + h * 0.5;
+    let win_right = origin_x + w;
+    let win_bottom = origin_y + h;
+
+    let mut best_overlap: Option<(f64, f32)> = None;
+    for &(dx, dy, dw, dh, scale) in displays {
+        if !dx.is_finite()
+            || !dy.is_finite()
+            || !dw.is_finite()
+            || !dh.is_finite()
+            || dw < 2.0
+            || dh < 2.0
+            || !scale.is_finite()
+            || scale < 1.0
+        {
+            continue;
+        }
+        let d_right = dx + dw;
+        let d_bottom = dy + dh;
+        // 优先命中包含窗口中心点的显示器，避免贴边时被邻屏干扰。
+        if cx >= dx && cx < d_right && cy >= dy && cy < d_bottom {
+            return Some(scale);
+        }
+        let ix = (win_right.min(d_right) - origin_x.max(dx)).max(0.0);
+        let iy = (win_bottom.min(d_bottom) - origin_y.max(dy)).max(0.0);
+        let overlap = ix * iy;
+        if overlap > 0.0 && best_overlap.map_or(true, |(best, _)| overlap > best) {
+            best_overlap = Some((overlap, scale));
+        }
+    }
+    best_overlap.map(|(_, s)| s)
+}
+
+/// 同步查询指定窗口矩形所在在线显示器的真实 backing 缩放倍率（纯 CoreGraphics 查询，零 AppKit / 零 XPC）。
+pub(crate) fn display_backing_scale_for_rect(
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+) -> Option<f32> {
+    let active_ids = match core_graphics::display::CGDisplay::active_displays() {
+        Ok(ids) if !ids.is_empty() => ids,
+        _ => vec![core_graphics::display::CGDisplay::main().id],
+    };
+    let mut displays = Vec::with_capacity(active_ids.len());
+    for id in active_ids {
+        let disp = core_graphics::display::CGDisplay::new(id);
+        let bounds = disp.bounds();
+        let lw = bounds.size.width;
+        let lh = bounds.size.height;
+        if !lw.is_finite() || !lh.is_finite() || lw < 2.0 || lh < 2.0 {
+            continue;
+        }
+        let pw = match disp.display_mode() {
+            Some(mode) if mode.pixel_width() >= 2 => mode.pixel_width(),
+            _ => disp.pixels_wide(),
+        };
+        if pw < 2 {
+            continue;
+        }
+        let scale = (pw as f64 / lw) as f32;
+        if scale.is_finite() && scale >= 1.0 {
+            displays.push((bounds.origin.x, bounds.origin.y, lw, lh, scale));
+        }
+    }
+    select_display_scale_for_window(&displays, origin_x, origin_y, width, height)
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 显示模式枚举与动态切换（Item #4）+ 桌面壁纸缩略图（Item #6）
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// 通用 +1 所有权 CF 对象 RAII 包装，确保任何分支退出都释放 CFRelease。
-struct CfOwned(NonNull<c_void>);
+pub(super) struct CfOwned(NonNull<c_void>);
 
 impl CfOwned {
-    fn from_raw(ptr: *mut c_void) -> Option<Self> {
+    pub(super) fn from_raw(ptr: *mut c_void) -> Option<Self> {
         NonNull::new(ptr).map(Self)
     }
 
-    fn as_ptr(&self) -> *mut c_void {
+    pub(super) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 }
@@ -247,7 +330,7 @@ pub(crate) fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
 }
 
 /// 构造 `{ kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue }` 选项字典。
-fn duplicate_low_res_modes_options() -> Option<CFRetained<CFDictionary>> {
+pub(super) fn duplicate_low_res_modes_options() -> Option<CFRetained<CFDictionary>> {
     // SAFETY: 读取框架导出的只读 extern static CFString 常量指针。
     let key = unsafe { raw::kCGDisplayShowDuplicateLowResolutionModes }?;
     let val = CFBoolean::new(true);
@@ -266,7 +349,7 @@ fn duplicate_low_res_modes_options() -> Option<CFRetained<CFDictionary>> {
     }
 }
 
-fn copy_all_display_modes(
+pub(super) fn copy_all_display_modes(
     display_id: u32,
     opts: Option<&CFDictionary>,
 ) -> Option<CFRetained<CFArray>> {
@@ -279,9 +362,9 @@ fn copy_all_display_modes(
     NonNull::new(ptr).map(|nn| unsafe { CFRetained::from_raw(nn) })
 }
 
-type DisplayModeMetrics = (u32, u32, u32, u32, u32, bool);
+pub(super) type DisplayModeMetrics = (u32, u32, u32, u32, u32, bool);
 
-fn mode_metrics(mode: *const c_void) -> Option<DisplayModeMetrics> {
+pub(super) fn mode_metrics(mode: *const c_void) -> Option<DisplayModeMetrics> {
     // SAFETY: mode 为有效 CGDisplayModeRef，以下均为纯只读属性查询。
     let usable = unsafe { raw::CGDisplayModeIsUsableForDesktopGUI(mode) };
     if !usable {

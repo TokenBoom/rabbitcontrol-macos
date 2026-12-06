@@ -412,6 +412,8 @@ pub(crate) enum WindowOpenError {
 pub(crate) struct OpenedWindowMeta {
     /// `SCContentFilter::pointPixelScale` 读出的窗口缩放倍数（`>= 1.0`）。
     pub point_pixel_scale: f32,
+    /// 窗口逻辑原点坐标（全局点坐标）。
+    pub origin: (f64, f64),
     /// 窗口逻辑尺寸（点）。
     pub logical_size: (f64, f64),
     /// 生效窗口层级。
@@ -782,14 +784,26 @@ fn read_filter_point_pixel_scale(filter: &SCContentFilter) -> f32 {
 pub(crate) const SHAREABLE_CONTENT_CACHE_TTL: Duration = Duration::from_millis(400);
 
 /// 轻量短 TTL 缓存容器（用于多窗并发打开复用 `SCShareableContent`，避免重复 WindowServer IPC）。
+///
+/// 附带 `epoch` 写入代数守卫：若锁外 XPC 执行期间并发发生了 [`Self::invalidate`]，
+/// 旧请求返回后经 [`Self::insert_if_epoch`] 拒绝脏回写，防止把迁窗前的旧 1× 快照写回污染 400ms 缓存。
 pub(crate) struct ShareableContentCache<T> {
     ttl: Duration,
+    epoch: u64,
     entry: Option<(T, Instant)>,
 }
 
 impl<T: Clone> ShareableContentCache<T> {
     pub(crate) fn new(ttl: Duration) -> Self {
-        Self { ttl, entry: None }
+        Self {
+            ttl,
+            epoch: 0,
+            entry: None,
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub(crate) fn get_if_fresh(&self, now: Instant) -> Option<T> {
@@ -801,8 +815,24 @@ impl<T: Clone> ShareableContentCache<T> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, value: T, now: Instant) {
         self.entry = Some((value, now));
+    }
+
+    /// 仅当当前代数仍等于请求发起前的 `expected_epoch` 时才落盘缓存，防并发 `invalidate()` 后脏回写。
+    pub(crate) fn insert_if_epoch(&mut self, expected_epoch: u64, value: T, now: Instant) -> bool {
+        if self.epoch == expected_epoch {
+            self.entry = Some((value, now));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entry = None;
     }
 
     /// 获取未过期缓存或在未命中 / `force_refresh == true` 时调用 `fetch` 刷新。
@@ -832,23 +862,44 @@ struct SendShareableContent(Retained<SCShareableContent>);
 // 与只读 `windows()`/`displays()` 属性读取均线程安全，由外部 `Mutex` 串行化缓存访问。
 unsafe impl Send for SendShareableContent {}
 
+static SHAREABLE_CONTENT_CACHE: OnceLock<Mutex<ShareableContentCache<SendShareableContent>>> =
+    OnceLock::new();
+
+fn shareable_content_cache_lock() -> &'static Mutex<ShareableContentCache<SendShareableContent>> {
+    SHAREABLE_CONTENT_CACHE
+        .get_or_init(|| Mutex::new(ShareableContentCache::new(SHAREABLE_CONTENT_CACHE_TTL)))
+}
+
+/// 立即清空单窗建流复用的 400ms `SCShareableContent` 缓存（窗口跨物理屏/虚拟屏迁移后必调，防止命中旧 1× 快照）。
+pub(crate) fn invalidate_shareable_content_cache() {
+    if let Some(cache) = SHAREABLE_CONTENT_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+    }
+}
+
 fn fetch_shareable_content_cached(
     timeout: Duration,
     force_refresh: bool,
 ) -> Result<(Retained<SCShareableContent>, bool), String> {
-    static CACHE: OnceLock<Mutex<ShareableContentCache<SendShareableContent>>> = OnceLock::new();
-    let cache =
-        CACHE.get_or_init(|| Mutex::new(ShareableContentCache::new(SHAREABLE_CONTENT_CACHE_TTL)));
-    if !force_refresh {
+    let cache = shareable_content_cache_lock();
+    let epoch_before = {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(val) = guard.get_if_fresh(Instant::now()) {
-            return Ok((val.0, true));
+        if !force_refresh {
+            if let Some(val) = guard.get_if_fresh(Instant::now()) {
+                return Ok((val.0, true));
+            }
         }
-    }
-    // 锁外执行同步等待的 SCShareableContent IPC，避免阻塞同进程其余窗口建流线程。
+        guard.epoch()
+    };
+    // 锁外执行同步等待的 SCShareableContent IPC，避免阻塞同进程其余窗口建流线程；
+    // 回写前校验 `epoch_before`，若期间并发发生了 `invalidate_shareable_content_cache()` 则丢弃脏回写。
     let fresh = fetch_shareable_content(timeout)?;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(SendShareableContent(fresh.clone()), Instant::now());
+    let _ = guard.insert_if_epoch(
+        epoch_before,
+        SendShareableContent(fresh.clone()),
+        Instant::now(),
+    );
     Ok((fresh, false))
 }
 
@@ -872,6 +923,7 @@ pub(crate) fn open_window_stream(
     cfg_is_floating_popover: bool,
     cfg_window_layer: i32,
     is_focused: bool,
+    force_refresh: bool,
     diag: Arc<rc_capture::CaptureDiagCounters>,
 ) -> Result<
     (
@@ -882,8 +934,8 @@ pub(crate) fn open_window_stream(
     ),
     WindowOpenError,
 > {
-    let (content, from_cache) = fetch_shareable_content_cached(Duration::from_secs(3), false)
-        .map_err(|msg| {
+    let (content, from_cache) =
+        fetch_shareable_content_cached(Duration::from_secs(3), force_refresh).map_err(|msg| {
             if query_cg_window_info(window_id).is_none() {
                 WindowOpenError::Closed(format!("窗口 {window_id} 已关闭且枚举失败: {msg}"))
             } else {
@@ -1012,6 +1064,7 @@ pub(crate) fn open_window_stream(
     };
     let meta = OpenedWindowMeta {
         point_pixel_scale,
+        origin: (frame_rect.origin.x, frame_rect.origin.y),
         logical_size: (logical_w, logical_h),
         window_layer: effective_layer,
         kind,

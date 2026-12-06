@@ -723,6 +723,13 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                         }),
                                     );
                                 }
+                                SessionUpdate::VirtualDisplayError { message } => {
+                                    // 保留 `"session://update"` 给全屏分支透传，同时在窗口模式处于 `VirtualDisplay` 时
+                                    // 同步回退状态、回滚持久化偏好并发射带 `virtualDisplayFallback: true` 的错误事件。
+                                    crate::window_mode::handle_virtual_display_error(
+                                        &app, &st, sid, message,
+                                    );
+                                }
                                 _ => {}
                             }
                             // P2-1：同步纯 IP 底层重连与协商恢复状态至活跃单应用代理重连横幅。

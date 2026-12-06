@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rc_dock_proxy_macos::{
     DockProxyActionSink, DockProxyConfig, DockProxyCoordinator, NoopActionSink,
@@ -27,13 +28,48 @@ use rc_ui::display_ctrl::{
     RemoteAppInfo, WindowAudioMode, WindowDisplaySchemeMode, WindowModeCapabilities,
     WindowTopologyItem,
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 pub(crate) use events::{
-    handle_window_session_update, is_window_mode_update, on_session_attached,
-    on_session_ended_terminal, on_session_replaced_for_new_connect,
+    handle_virtual_display_error, handle_window_session_update, is_window_mode_update,
+    on_session_attached, on_session_ended_terminal, on_session_replaced_for_new_connect,
 };
 pub(crate) use sink::UiDockProxyActionSink;
+
+/// 将 `WindowDisplaySchemeMode` 映射为 `AppPrefs::window_display_scheme` 规范化字符串。
+#[must_use]
+pub(crate) fn display_scheme_to_pref_str(mode: WindowDisplaySchemeMode) -> &'static str {
+    match mode {
+        WindowDisplaySchemeMode::VirtualDisplay => "virtual_display",
+        WindowDisplaySchemeMode::PhysicalScreen => "physical_screen",
+    }
+}
+
+/// 63 位意图代次掩码（最高 1 位保留给 `mode` 位打包，且显式写回绕跳过 `0` 以区分启动初态）。
+const DISPLAY_SCHEME_INTENT_SEQ_MASK: u64 = u64::MAX >> 1;
+
+fn encode_display_scheme_bit(mode: WindowDisplaySchemeMode) -> u64 {
+    u64::from(matches!(mode, WindowDisplaySchemeMode::VirtualDisplay))
+}
+
+fn next_display_scheme_intent_seq(cur_seq: u64) -> u64 {
+    let next = (cur_seq.wrapping_add(1)) & DISPLAY_SCHEME_INTENT_SEQ_MASK;
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+fn decode_display_scheme_intent(packed: u64) -> (u64, WindowDisplaySchemeMode) {
+    let seq = (packed >> 1) & DISPLAY_SCHEME_INTENT_SEQ_MASK;
+    let mode = if (packed & 1) == 1 {
+        WindowDisplaySchemeMode::VirtualDisplay
+    } else {
+        WindowDisplaySchemeMode::PhysicalScreen
+    };
+    (seq, mode)
+}
 
 /// 内置 RabbitControl 品牌角标 PNG 字节，用于合成独立 Dock 代理图标右下角角标。
 const BRAND_ICON_PNG: &[u8] = include_bytes!("../../icons/128x128.png");
@@ -119,6 +155,9 @@ pub(crate) struct WindowModeCache {
     pub(crate) mute_host: bool,
     pub(crate) audio_mode: WindowAudioMode,
     pub(crate) display_scheme: WindowDisplaySchemeMode,
+    /// 本次活动会话内是否曾由单应用窗口模式显式向宿主机发起过 `VirtualDisplay` 请求
+    ///（用于区分窗口模式隔离虚拟屏失败与全屏桌面自建虚拟屏失败，防止全屏错误误回滚窗口偏好）。
+    pub(crate) window_mode_vd_requested: bool,
     pub(crate) replayed_for_sid: Option<u64>,
     pub(crate) cursor_kind_by_shape_id: HashMap<u64, &'static str>,
     pub(crate) last_forwarded_cursor_kind: Option<&'static str>,
@@ -154,6 +193,7 @@ impl Default for WindowModeCache {
             mute_host: true,
             audio_mode: WindowAudioMode::SharedAppsOnly,
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            window_mode_vd_requested: false,
             replayed_for_sid: None,
             cursor_kind_by_shape_id: HashMap::new(),
             last_forwarded_cursor_kind: None,
@@ -178,6 +218,10 @@ pub struct WindowModeRuntime {
     pub(crate) app_handle: Arc<OnceLock<AppHandle>>,
     pub(crate) cache: Mutex<WindowModeCache>,
     pub(crate) picker_open: AtomicBool,
+    /// 单一原子槽打包 `(seq << 1) | bit`（bit: `0 = PhysicalScreen`, `1 = VirtualDisplay`），
+    /// 由 `window_mode_set_display_scheme`（仅 `!rescue`）与 `poller` 的 `VirtualDisplayError` 回退共用，
+    /// 彻底消除并发 `spawn_blocking` 写盘反写竞态与双原子撕裂。
+    pub(crate) display_scheme_pref_intent: AtomicU64,
 }
 
 impl WindowModeRuntime {
@@ -188,6 +232,7 @@ impl WindowModeRuntime {
     /// - 生产环境绑定默认 UDS 并携带内置品牌角标 PNG 供合成独立 Dock 图标。
     pub fn new_with_coordinator(
         initial_locked: bool,
+        initial_display_scheme: WindowDisplaySchemeMode,
         test_temp_dir: Option<&Path>,
     ) -> (Self, Arc<DockProxyCoordinator>) {
         let app_handle = Arc::new(OnceLock::new());
@@ -246,11 +291,19 @@ impl WindowModeRuntime {
             coordinator.set_client_locked(true);
         }
 
+        let initial_cache = WindowModeCache {
+            display_scheme: initial_display_scheme,
+            ..WindowModeCache::default()
+        };
+
         (
             Self {
                 app_handle,
-                cache: Mutex::new(WindowModeCache::default()),
+                cache: Mutex::new(initial_cache),
                 picker_open: AtomicBool::new(false),
+                display_scheme_pref_intent: AtomicU64::new(encode_display_scheme_bit(
+                    initial_display_scheme,
+                )),
             },
             coordinator,
         )
@@ -334,6 +387,50 @@ impl WindowModeRuntime {
         cache.audio_enabled
     }
 
+    /// 原子记录最新一次应持久化的显示方案意图并返回单调非零写入代次 `seq`。
+    pub(crate) fn record_display_scheme_pref_intent(&self, mode: WindowDisplaySchemeMode) -> u64 {
+        let bit = encode_display_scheme_bit(mode);
+        let prev = self
+            .display_scheme_pref_intent
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_seq = next_display_scheme_intent_seq(cur >> 1);
+                Some((next_seq << 1) | bit)
+            })
+            .unwrap_or_else(|e| e);
+        next_display_scheme_intent_seq(prev >> 1)
+    }
+
+    /// 读取最新一次显示方案持久化意图 `(seq, mode)`。
+    #[must_use]
+    pub(crate) fn latest_display_scheme_pref_intent(&self) -> (u64, WindowDisplaySchemeMode) {
+        decode_display_scheme_intent(self.display_scheme_pref_intent.load(Ordering::Acquire))
+    }
+
+    /// 解析当前生效的持久化显示方案偏好：
+    /// 若存在已提交或仍在途的非救窗显式意图（`seq > 0`），直接采用最新原子意图，
+    /// 避免在 `spawn_blocking` 写盘完成前新建/重连会话读到 `state.prefs` 旧值发生回滚覆盖；
+    /// 启动初态（`seq == 0`）回退至 `state.prefs` 解析结果。
+    #[must_use]
+    pub(crate) fn resolve_persisted_display_scheme(
+        &self,
+        fallback_from_prefs: WindowDisplaySchemeMode,
+    ) -> WindowDisplaySchemeMode {
+        let (seq, mode) = self.latest_display_scheme_pref_intent();
+        if seq > 0 {
+            mode
+        } else {
+            fallback_from_prefs
+        }
+    }
+
+    /// 在切换配置存储目录并已在 `prefs_io_lock` 内刷新意图槽后，仅在无活动会话时同步空闲缓存显示方案。
+    pub(crate) fn sync_idle_display_scheme_cache(&self, mode: WindowDisplaySchemeMode) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.session_id.is_none() {
+            cache.display_scheme = mode;
+        }
+    }
+
     /// 更新前端应用窗口选择器模态框的开合状态。
     pub(crate) fn set_picker_open(&self, open: bool) {
         self.picker_open.store(open, Ordering::Release);
@@ -389,6 +486,7 @@ impl WindowModeRuntime {
         cache.topology.clear();
         cache.detached_window_ids.clear();
         cache.desired_open_apps.clear();
+        cache.window_mode_vd_requested = false;
         cache.replayed_for_sid = None;
         cache.cursor_kind_by_shape_id.clear();
         cache.last_forwarded_cursor_kind = None;
@@ -406,6 +504,7 @@ impl WindowModeRuntime {
     /// 仅清空与旧会话强绑定的瞬态拓扑/能力/光标/安全缓存字段（调用方已持有 `cache` 锁）。
     pub(crate) fn reset_cache_for_new_session(cache: &mut WindowModeCache) {
         cache.capabilities_received = false;
+        cache.window_mode_vd_requested = false;
         cache.replayed_for_sid = None;
         cache.topology.clear();
         cache.detached_window_ids.clear();
@@ -426,6 +525,63 @@ impl WindowModeRuntime {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         Self::reset_cache_for_new_session(&mut cache);
     }
+}
+
+/// 同步在 `prefs_io_lock -> file_lock -> prefs` 锁序内持久化 `window_display_scheme`（防双击乱序与 `service-managed` 覆写）。
+///
+/// 若在取得 `prefs_io_lock` 时已有更新的 `seq` 进入原子意图槽，本旧任务立即跳过（返回 `false`），
+/// 严禁把旧值反写覆盖新意图；仅当 `latest_seq == expected_seq` 时落盘并更新 `state.prefs`。
+pub(crate) fn persist_window_display_scheme_blocking(
+    state: &crate::state::AppState,
+    prefs_path: &Path,
+    expected_seq: u64,
+) -> bool {
+    let _io = state
+        .prefs_io_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (latest_seq, latest_mode) = state.window_mode.latest_display_scheme_pref_intent();
+    if latest_seq != expected_seq {
+        return false;
+    }
+    let target_str = display_scheme_to_pref_str(latest_mode);
+    let _fl = rc_ui::config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
+    let is_proxy_reload = state.is_service_proxy() && prefs_path.exists();
+    let mut next = if is_proxy_reload {
+        rc_ui::app_prefs::load_from_path(prefs_path)
+    } else {
+        state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
+    if next.window_display_scheme == target_str {
+        let mut prefs_guard = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        if is_proxy_reload {
+            *prefs_guard = next;
+        } else if prefs_guard.window_display_scheme != target_str {
+            prefs_guard.window_display_scheme = target_str.to_string();
+        }
+        return true;
+    }
+    next.window_display_scheme = target_str.to_string();
+    if let Err(err) = rc_ui::app_prefs::save_to_path(prefs_path, &next) {
+        eprintln!("[rc-ui] 保存窗口显示方案偏好失败: {err}");
+        return false;
+    }
+    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    true
+}
+
+/// 按已在 `window_mode.cache` 锁内原子记录的意图代次 `seq` 在 `spawn_blocking` 中异步写盘。
+pub(crate) fn persist_window_display_scheme_async_with_seq(app: &AppHandle, seq: u64) {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<crate::state::AppState>();
+        let prefs_path = rc_ui::app_prefs::default_prefs_path();
+        let _ = persist_window_display_scheme_blocking(&st, &prefs_path, seq);
+    });
 }
 
 #[cfg(test)]

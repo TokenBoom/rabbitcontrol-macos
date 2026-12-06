@@ -198,4 +198,12 @@
   --p1-ctrl-banner-btn-hover: #F5F8FF;
   --takeover-icon-bg: linear-gradient(180deg, #4B8BFF 0%, #2F7BFF 100%);
   --takeover-icon-shadow: 0 6px 16px rgba(47, 123, 255, 0.26);
+
+  /* ── 11. 隐私屏保 6 色预设渐变 Token ────────────────────────────── */
+  --privacy-preset-1: linear-gradient(135deg, #122447, #1d3c78);
+  --privacy-preset-2: linear-gradient(135deg, #171c29, #27314a);
+  --privacy-preset-3: linear-gradient(135deg, #0f2621, #19453b);
+  --privacy-preset-4: linear-gradient(135deg, #241a38, #3d2a63);
+  --privacy-preset-5: linear-gradient(135deg, #212124, #36363b);
+  --privacy-preset-6: linear-gradient(135deg, #050508, #141418);
 }
