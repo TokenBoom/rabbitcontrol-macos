@@ -906,12 +906,10 @@ pub(crate) fn run_proxy_appkit_session(args: &crate::proxy_main::ProxyLaunchArgs
                 let Some(mtm) = MainThreadMarker::new() else {
                     return;
                 };
-                ACTIVE_MANAGER.with(|cell| {
-                    let Some(mgr_rc) = cell.borrow().clone() else {
-                        return;
-                    };
+                let mgr_rc_opt = ACTIVE_MANAGER.with(|cell| cell.borrow().clone());
+                if let Some(mgr_rc) = mgr_rc_opt {
                     handle_parent_control_on_main(mtm, &mgr_rc, msg.clone(), &pipes);
-                });
+                }
             });
             let main_q = NSOperationQueue::mainQueue();
             // SAFETY: 控制消息在主线程执行 AppKit 状态更新。

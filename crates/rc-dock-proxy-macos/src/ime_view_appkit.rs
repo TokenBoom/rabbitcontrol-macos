@@ -110,7 +110,8 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
+            let old = self.ivars().tracking_area.borrow_mut().take();
+            if let Some(old) = old {
                 self.removeTrackingArea(&old);
             }
             let opts = NSTrackingAreaOptions::MouseEnteredAndExited
@@ -136,7 +137,8 @@ define_class!(
         fn mouse_entered(&self, event: &NSEvent) {
             self.ivars().is_mouse_inside.set(true);
             self.update_hover_bar_for_event(event);
-            if let Some(cur) = self.ivars().current_cursor.borrow().as_ref() {
+            let cur = self.ivars().current_cursor.borrow().clone();
+            if let Some(cur) = cur {
                 cur.set();
             }
         }
@@ -151,7 +153,8 @@ define_class!(
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, _event: &NSEvent) {
             if self.ivars().is_mouse_inside.get() {
-                if let Some(cur) = self.ivars().current_cursor.borrow().as_ref() {
+                let cur = self.ivars().current_cursor.borrow().clone();
+                if let Some(cur) = cur {
                     cur.set();
                 }
             }
@@ -376,21 +379,11 @@ define_class!(
                 || flags.contains(NSEventModifierFlags::Control);
             let vk = event.keyCode();
             let mods = Self::event_mods(event);
-            // 优先使用 `keyDown` 按原始 `vk` 记录的扫描码释放，杜绝 `Cmd+Keypad` 先松 `Cmd` 卡键。
-            let resolved = if let Some(recorded_sc) =
-                self.ivars().tracker.borrow_mut().release_vk_up(vk, mods)
-            {
-                Some(recorded_sc)
-            } else if let Some(sc) = macos_vk_to_set1_scancode(vk, is_shortcut) {
-                let was_tracked = self.ivars().tracker.borrow().is_key_pressed(sc);
-                if is_shortcut || crate::ime_view::is_non_text_control_vk(vk) || was_tracked {
-                    self.ivars().tracker.borrow_mut().record_key(sc, false, mods);
-                    Some(sc)
-                } else {
-                    None
-                }
-            } else {
-                None
+            // 优先使用 `keyDown` 按原始 `vk` 记录的扫描码释放，杜绝 `Cmd+Keypad` 先松 `Cmd` 卡键；
+            // 全部查询与修改收敛于单一借用作用域，避免 Rust 2021 `if let` 临时 `RefMut` 跨分支引发重入 panic。
+            let resolved = {
+                let mut tracker = self.ivars().tracker.borrow_mut();
+                crate::ime_view::resolve_key_up_scancode(&mut tracker, vk, is_shortcut, mods)
             };
             if let Some(sc) = resolved {
                 let wid = self.ivars().window_id.get();

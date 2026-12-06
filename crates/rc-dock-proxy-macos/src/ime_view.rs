@@ -470,3 +470,28 @@ impl PressedInputTracker {
         events
     }
 }
+
+/// 解析 `keyUp` 对应的 Windows Set 1 扫描码并同步清理按压追踪态。
+///
+/// - 优先使用 `keyDown` 时按原始硬件虚拟键码 `vk` 记录的扫描码释放（防止 `Cmd+Keypad` 先松 `Cmd` 卡键）；
+/// - 若未在 `vk_to_scancode` 中命中，则仅当本次为快捷键、非文本控制键或追踪器曾记录该扫描码按下时才补发抬起，
+///   普通经由系统 IME (`NSTextInputClient`) 输入的字符键在 `keyUp` 时返回 `None`；
+/// - 全部读取与修改均在单一 `&mut PressedInputTracker` 借用内完成，杜绝 `RefCell` 重入借用 panic。
+#[must_use]
+pub fn resolve_key_up_scancode(
+    tracker: &mut PressedInputTracker,
+    vk: u16,
+    is_shortcut: bool,
+    mods: u8,
+) -> Option<u16> {
+    if let Some(recorded_sc) = tracker.release_vk_up(vk, mods) {
+        return Some(recorded_sc);
+    }
+    let sc = macos_vk_to_set1_scancode(vk, is_shortcut)?;
+    if is_shortcut || is_non_text_control_vk(vk) || tracker.is_key_pressed(sc) {
+        tracker.record_key(sc, false, mods);
+        Some(sc)
+    } else {
+        None
+    }
+}

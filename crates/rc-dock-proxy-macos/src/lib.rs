@@ -58,8 +58,8 @@ pub use icon_compositor::{
 pub use ime_view::{
     compute_hover_bar_frame, compute_ime_candidate_rect, is_cmd_w_shortcut, is_non_text_control_vk,
     macos_modifiers_to_rc_bits, macos_vk_to_set1_scancode, normalize_view_point_to_u16,
-    should_bypass_ime, should_hover_bar_be_visible, PressedInputTracker, Rect2D,
-    HOVER_BAR_HEIGHT_PT, HOVER_BAR_TOP_INSET_PT, HOVER_BAR_WIDTH_PT, HOVER_KEEP_PADDING_PT,
+    resolve_key_up_scancode, should_bypass_ime, should_hover_bar_be_visible, PressedInputTracker,
+    Rect2D, HOVER_BAR_HEIGHT_PT, HOVER_BAR_TOP_INSET_PT, HOVER_BAR_WIDTH_PT, HOVER_KEEP_PADDING_PT,
     HOVER_REVEAL_CENTER_HALF_WIDTH_PT, HOVER_REVEAL_EDGE_STRIP_PT,
 };
 pub use ipc::{

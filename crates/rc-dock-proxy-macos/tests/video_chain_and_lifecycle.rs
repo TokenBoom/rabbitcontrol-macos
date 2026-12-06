@@ -704,3 +704,93 @@ fn hover_bar_mini_pill_layout_and_precision_non_occluding_reveal() {
     ));
     assert!(!should_hover_bar_be_visible(0.0, 0.0, 0.0, 0.0, bar, false));
 }
+
+#[test]
+fn resolve_key_up_scancode_handles_ime_shortcut_control_and_keypad_without_refcell_panic() {
+    use std::cell::RefCell;
+
+    use rc_dock_proxy_macos::{
+        macos_modifiers_to_rc_bits, macos_vk_to_set1_scancode, resolve_key_up_scancode,
+        PressedInputTracker,
+    };
+
+    let tracker_cell = RefCell::new(PressedInputTracker::new());
+
+    // (a) 普通字符键经由系统 IME (`NSTextInputClient`) 输入，keyDown 未写入 tracker：
+    //     keyUp 时在 RefCell 单次可变借用中解析必须返回 None 且绝不发生 RefCell 重入借用 panic。
+    for vk in [
+        0x00u16, /* A */
+        0x01,    /* S */
+        0x08,    /* C */
+        0x31,    /* Space */
+    ] {
+        let resolved = {
+            let mut tracker = tracker_cell.borrow_mut();
+            resolve_key_up_scancode(&mut tracker, vk, false, 0)
+        };
+        assert_eq!(
+            resolved, None,
+            "untracked IME character keyUp (vk={vk:#x}) must return None without panicking"
+        );
+    }
+    assert!(!tracker_cell.borrow().has_any_pressed());
+
+    // (b) 快捷键抬起（Cmd+C，vk=0x08 -> Set 1 0x2E）：无论是否预先记录均正常返回并清理按压状态。
+    let cmd_mods = macos_modifiers_to_rc_bits(false, false, false, true);
+    {
+        let mut tracker = tracker_cell.borrow_mut();
+        tracker.record_vk_down(0x08, 0x2E, cmd_mods);
+    }
+    let resolved_cmd_c = {
+        let mut tracker = tracker_cell.borrow_mut();
+        resolve_key_up_scancode(&mut tracker, 0x08, true, cmd_mods)
+    };
+    assert_eq!(resolved_cmd_c, Some(0x2E));
+    assert!(!tracker_cell.borrow().is_key_pressed(0x2E));
+
+    // 未经 record_vk_down 的快捷键抬起（例如焦点切入前已按下）同样应释放对应扫描码且不 panic。
+    let resolved_untracked_shortcut = {
+        let mut tracker = tracker_cell.borrow_mut();
+        resolve_key_up_scancode(&mut tracker, 0x08, true, cmd_mods)
+    };
+    assert_eq!(resolved_untracked_shortcut, Some(0x2E));
+
+    // (c) 非文本控制键抬起（Escape=53 -> 0x01，Return=36 -> 0x1C，Keypad Enter=76 -> 0x1C）。
+    for (vk, expected_sc) in [(53u16, 0x01u16), (36, 0x1C), (76, 0x1C)] {
+        let resolved = {
+            let mut tracker = tracker_cell.borrow_mut();
+            resolve_key_up_scancode(&mut tracker, vk, false, 0)
+        };
+        assert_eq!(resolved, Some(expected_sc));
+        assert!(!tracker_cell.borrow().is_key_pressed(expected_sc));
+    }
+
+    // (d) Cmd+Keypad 场景：按下 Cmd+Keypad1（vk=83, is_shortcut=true -> 主键盘 '1' 0x02），
+    //     随后先松开 Cmd 再松开 Keypad1（is_shortcut=false, mods=0），必须命中原记录扫描码 0x02 防卡键。
+    let keypad1_shortcut_sc = macos_vk_to_set1_scancode(83, true).expect("Cmd+Keypad1 scancode");
+    assert_eq!(keypad1_shortcut_sc, 0x02);
+    {
+        let mut tracker = tracker_cell.borrow_mut();
+        tracker.record_vk_down(83, keypad1_shortcut_sc, cmd_mods);
+        assert!(tracker.is_key_pressed(keypad1_shortcut_sc));
+    }
+    let resolved_keypad1 = {
+        let mut tracker = tracker_cell.borrow_mut();
+        resolve_key_up_scancode(&mut tracker, 83, false, 0)
+    };
+    assert_eq!(resolved_keypad1, Some(0x02));
+    assert!(!tracker_cell.borrow().is_key_pressed(0x02));
+    assert!(!tracker_cell.borrow().has_any_pressed());
+
+    // 额外校验：仅通过 record_key 记录按下的普通键（非 vk_to_scancode）同样可在 keyUp 时正确清理。
+    {
+        let mut tracker = tracker_cell.borrow_mut();
+        tracker.record_key(0x1E, true, 0);
+    }
+    let resolved_tracked_a = {
+        let mut tracker = tracker_cell.borrow_mut();
+        resolve_key_up_scancode(&mut tracker, 0x00, false, 0)
+    };
+    assert_eq!(resolved_tracked_a, Some(0x1E));
+    assert!(!tracker_cell.borrow().has_any_pressed());
+}
