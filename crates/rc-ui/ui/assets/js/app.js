@@ -236,18 +236,43 @@
           deviceId: target,
           name: name
         });
+        var skipBackendSync = Boolean(
+          alreadyActive && !(state.activeSession && state.activeSession.mediaActive)
+        );
+        if (typeof ns.resetAppWindowPicker === "function") {
+          ns.resetAppWindowPicker(ctx, {
+            skipBackendSync: skipBackendSync
+          });
+        }
         if (alreadyActive) {
           if (state.activeSession && state.activeSession.mediaActive) {
             ns.focusSessionWindow(ctx);
           } else {
-            ns.launchSessionWithTarget(
-              ctx,
-              target,
-              false,
-              null,
-              name || (state.activeSession && state.activeSession.deviceName) || null,
-              false
-            );
+            var syncedClose = false;
+            var syncClose = function () {
+              if (syncedClose || !skipBackendSync) return;
+              if (typeof ns.isAppWindowPickerOpen === "function" && ns.isAppWindowPickerOpen()) {
+                syncedClose = true;
+                return;
+              }
+              if (ctx.runtime.activeModal) return;
+              syncedClose = true;
+              if (typeof Bridge.windowModeSetPickerOpen === "function") {
+                Bridge.windowModeSetPickerOpen(false).catch(function () {});
+              }
+            };
+            Promise.resolve(
+              ns.launchSessionWithTarget(
+                ctx,
+                target,
+                false,
+                null,
+                name || (state.activeSession && state.activeSession.deviceName) || null,
+                false,
+                false,
+                skipBackendSync ? { onFlowSettled: syncClose } : null
+              )
+            ).then(syncClose, syncClose);
           }
           return;
         }

@@ -339,3 +339,51 @@ fn empty_app_audio_filter_is_rejected() {
     let res = MacOsAppAudioCapture::new(&empty);
     assert!(res.is_err());
 }
+
+#[test]
+fn empty_drain_skips_rt_ring_lock_and_nonzero_marks_sentinel_flag() {
+    let shared = AppAudioShared::new();
+    assert_eq!(shared.rt_ring_buffered_frames.load(Ordering::Acquire), 0);
+    assert_eq!(shared.pipeline_queued_frames.load(Ordering::Acquire), 0);
+    assert!(!shared.sentinel_seen_nonzero());
+
+    // Holding rt_ring lock while rt_ring_buffered_frames == 0:
+    // drain_rt_ring_to_pipeline MUST NOT touch rt_ring lock (otherwise this would deadlock).
+    {
+        let _ring_guard = shared.rt_ring.lock().unwrap();
+        shared.drain_rt_ring_to_pipeline();
+    }
+
+    // Push nonzero RT frame -> rt_ring_buffered_frames > 0 and sentinel_seen_nonzero == true.
+    let left = vec![0.25f32; FRAMES_PER_20MS_48K];
+    let right = vec![-0.25f32; FRAMES_PER_20MS_48K];
+    assert!(shared.try_ingest_stereo_f32_rt(&left, &right, 48_000.0, true));
+    assert_eq!(
+        shared.rt_ring_buffered_frames.load(Ordering::Acquire),
+        FRAMES_PER_20MS_48K
+    );
+    assert!(
+        shared.sentinel_seen_nonzero(),
+        "nonzero RT frame must set sentinel_seen_nonzero to disable 100ms output polling"
+    );
+
+    // Drain updates both atomic counters accurately.
+    shared.drain_rt_ring_to_pipeline();
+    assert_eq!(shared.rt_ring_buffered_frames.load(Ordering::Acquire), 0);
+    assert_eq!(shared.pipeline_queued_frames.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn sysctl_build_parent_pid_map_contains_current_process() {
+    let map = super::hal_helpers::build_parent_pid_map();
+    let my_pid = std::process::id() as i32;
+    let ppid = map
+        .get(&my_pid)
+        .copied()
+        .expect("KERN_PROC_ALL sysctl map must contain current process PID");
+    assert!(ppid >= 1, "expected valid parent PID >= 1, got {ppid}");
+    assert!(
+        map.len() > 1,
+        "expected process table map to contain multiple processes"
+    );
+}

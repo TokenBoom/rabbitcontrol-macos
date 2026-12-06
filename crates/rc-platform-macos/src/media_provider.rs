@@ -263,6 +263,7 @@ impl PlatformMediaProvider for MacosMediaProvider {
                 session_start: None,
                 cursor_compositing: true,
                 async_present: true,
+                ..Default::default()
             };
             let renderer = rc_render_macos::MetalRenderer::new(mcfg)?;
             Ok((Box::new(renderer), "metal"))

@@ -474,16 +474,41 @@
     if (dom.p1BannerWrap) dom.p1BannerWrap.hidden = false;
     if (dom.p1SessionBanner) dom.p1SessionBanner.hidden = false;
 
+    var activeAppCount =
+      device && typeof ns.getActiveAppWindowCountForDevice === "function"
+        ? ns.getActiveAppWindowCountForDevice(ctx, device)
+        : 0;
+    var hasDesktopMedia = Boolean(ctx.state.activeSession && ctx.state.activeSession.mediaActive);
+
     if (hasRemoteControllers) {
       if (dom.p1BannerTag) dom.p1BannerTag.textContent = "被控中";
-      if (dom.p1BannerText) dom.p1BannerText.textContent = formatControlledBannerText(controllers);
+      if (dom.p1BannerText) {
+        dom.p1BannerText.textContent =
+          formatControlledBannerText(controllers) +
+          (hasLocalSession && activeAppCount > 0
+            ? "（含本机 " + activeAppCount + " 个应用窗口）"
+            : "");
+      }
       if (dom.p1BannerDisconnect) dom.p1BannerDisconnect.textContent = "断开所有远控";
       if (dom.p1BannerExpand) dom.p1BannerExpand.hidden = false;
       renderP1ControllersPanel(ctx, device, controllers);
     } else {
       ctx.runtime.p1ControllersExpanded = false;
-      if (dom.p1BannerTag) dom.p1BannerTag.textContent = "被控中";
-      if (dom.p1BannerText) dom.p1BannerText.textContent = "本机正在控制此电脑";
+      if (activeAppCount > 0 && !hasDesktopMedia) {
+        if (dom.p1BannerTag) dom.p1BannerTag.textContent = "窗口模式";
+        if (dom.p1BannerText) {
+          dom.p1BannerText.textContent = "本机正在共享 " + activeAppCount + " 个独立应用窗口";
+        }
+      } else if (activeAppCount > 0) {
+        if (dom.p1BannerTag) dom.p1BannerTag.textContent = "被控中";
+        if (dom.p1BannerText) {
+          dom.p1BannerText.textContent =
+            "本机正在控制此电脑（已开 " + activeAppCount + " 个独立应用窗口）";
+        }
+      } else {
+        if (dom.p1BannerTag) dom.p1BannerTag.textContent = "被控中";
+        if (dom.p1BannerText) dom.p1BannerText.textContent = "本机正在控制此电脑";
+      }
       if (dom.p1BannerDisconnect) dom.p1BannerDisconnect.textContent = "断开远控";
       if (dom.p1BannerExpand) {
         dom.p1BannerExpand.hidden = true;
@@ -578,6 +603,18 @@
       setWolButtonBusy(dom.p1WolBtn, Boolean(ctx.runtime.wolInflightIds[String(device.deviceId || "")]));
     }
     syncP1ToolPermissions(ctx);
+    var p1AppWinBtn = document.getElementById("btnP1AppWindows");
+    if (p1AppWinBtn) {
+      var winCount =
+        typeof ns.getActiveAppWindowCountForDevice === "function"
+          ? ns.getActiveAppWindowCountForDevice(ctx, device)
+          : 0;
+      var appWinLabel = p1AppWinBtn.querySelector(".p1__tool-label");
+      if (appWinLabel) {
+        appWinLabel.textContent = winCount > 0 ? "应用窗口 (" + winCount + ")" : "应用窗口";
+      }
+      p1AppWinBtn.classList.toggle("is-active-tool", winCount > 0);
+    }
   }
 
   function wireP1(ctx) {

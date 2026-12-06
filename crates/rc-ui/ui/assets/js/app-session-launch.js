@@ -4,6 +4,10 @@
 
   var ns = (globalThis.__rcApp = globalThis.__rcApp || {});
 
+  function invokeFlowSettled(cb) {
+    if (typeof cb === "function") cb();
+  }
+
   function isTargetInSessionError(err) {
     if (!err) return false;
     if (typeof err === "object") {
@@ -91,16 +95,24 @@
     if (ctx.IS_TAURI && shouldPromptTakeoverForDevice(ctx, device, extra)) {
       openTakeoverConfirmModal(ctx, {
         onConfirm: function () {
-          openSession(ctx, watchOnly, device, {
-            headless: Boolean(extra.headless),
-            openToolKind: extra.openToolKind,
-            takeover: true
-          });
+          Promise.resolve(
+            openSession(ctx, watchOnly, device, {
+              headless: Boolean(extra.headless),
+              openToolKind: extra.openToolKind,
+              pickerGen: extra.pickerGen,
+              takeover: true,
+              onFlowSettled: extra.onFlowSettled
+            })
+          ).then(
+            function () { invokeFlowSettled(extra.onFlowSettled); },
+            function () { invokeFlowSettled(extra.onFlowSettled); }
+          );
         },
         onCancel: function () {
           if (extra.openToolKind === "app-windows" && typeof ns.onAppWindowSessionCancelled === "function") {
-            ns.onAppWindowSessionCancelled(ctx);
+            ns.onAppWindowSessionCancelled(ctx, extra.pickerGen);
           }
+          invokeFlowSettled(extra.onFlowSettled);
         }
       });
       return;
@@ -120,16 +132,16 @@
           device.addr ||
           "";
         if (hotTarget) {
-          launchSessionWithTarget(
+          return launchSessionWithTarget(
             ctx,
             hotTarget,
             Boolean(watchOnly),
             null,
             device.name || (ctx.state.activeSession && ctx.state.activeSession.deviceName) || null,
             false,
-            Boolean(extra.takeover)
+            Boolean(extra.takeover),
+            extra.onFlowSettled ? { onFlowSettled: extra.onFlowSettled } : null
           );
-          return;
         }
       }
       if (device && device.isMine) {
@@ -141,26 +153,28 @@
           ns.toast(ctx, "设备「" + device.name + "」当前离线");
           return;
         }
-        connectToTarget(ctx, device.deviceId, {
+        return connectToTarget(ctx, device.deviceId, {
           watchOnly: Boolean(watchOnly),
           promptPassword: false,
           displayName: device.name,
           headless: Boolean(extra.headless),
           openToolKind: extra.openToolKind,
-          takeover: Boolean(extra.takeover)
+          pickerGen: extra.pickerGen,
+          takeover: Boolean(extra.takeover),
+          onFlowSettled: extra.onFlowSettled
         });
-        return;
       }
       if (device && device.isLan && device.addr) {
-        connectToTarget(ctx, device.addr, {
+        return connectToTarget(ctx, device.addr, {
           watchOnly: Boolean(watchOnly),
           promptPassword: Boolean(device.requiresPassword && !ns.hasActiveSessionForDevice(ctx, device)),
           displayName: device.name,
           headless: Boolean(extra.headless),
           openToolKind: extra.openToolKind,
-          takeover: Boolean(extra.takeover)
+          pickerGen: extra.pickerGen,
+          takeover: Boolean(extra.takeover),
+          onFlowSettled: extra.onFlowSettled
         });
-        return;
       }
       if (!extra.headless && !watchOnly && device && ns.hasActiveSessionForDevice(ctx, device)) {
         ns.focusSessionWindow(ctx);
@@ -251,6 +265,14 @@
     takeover,
     extraMeta
   ) {
+    if (
+      extraMeta &&
+      extraMeta.openToolKind === "app-windows" &&
+      typeof ns.isAppWindowPickerOpen === "function" &&
+      !ns.isAppWindowPickerOpen(extraMeta.pickerGen)
+    ) {
+      return Promise.resolve();
+    }
     ctx.runtime.sessionLaunchSeq += 1;
     var myLaunchSeq = ctx.runtime.sessionLaunchSeq;
     var cfg = {
@@ -282,7 +304,7 @@
         if (myLaunchSeq === ctx.runtime.sessionLaunchSeq && extraMeta && extraMeta.openToolKind) {
           if (extraMeta.openToolKind === "app-windows") {
             if (typeof ns.onAppWindowSessionReady === "function") {
-              ns.onAppWindowSessionReady(ctx);
+              ns.onAppWindowSessionReady(ctx, extraMeta.pickerGen);
             }
           } else {
             ns.openWindow(ctx, extraMeta.openToolKind);
@@ -297,15 +319,20 @@
           ns.markFailureToastShown(ctx);
           openTakeoverConfirmModal(ctx, {
             onConfirm: function () {
-              launchSessionWithTarget(
-                ctx,
-                addr,
-                watchOnly,
-                password,
-                deviceName,
-                headless,
-                true,
-                extraMeta
+              Promise.resolve(
+                launchSessionWithTarget(
+                  ctx,
+                  addr,
+                  watchOnly,
+                  password,
+                  deviceName,
+                  headless,
+                  true,
+                  extraMeta
+                )
+              ).then(
+                function () { invokeFlowSettled(extraMeta && extraMeta.onFlowSettled); },
+                function () { invokeFlowSettled(extraMeta && extraMeta.onFlowSettled); }
               );
             },
             onCancel: function () {
@@ -314,8 +341,9 @@
                 extraMeta.openToolKind === "app-windows" &&
                 typeof ns.onAppWindowSessionCancelled === "function"
               ) {
-                ns.onAppWindowSessionCancelled(ctx);
+                ns.onAppWindowSessionCancelled(ctx, extraMeta.pickerGen);
               }
+              invokeFlowSettled(extraMeta && extraMeta.onFlowSettled);
             }
           });
           return;
@@ -326,7 +354,7 @@
           extraMeta.openToolKind === "app-windows" &&
           typeof ns.onAppWindowSessionFailed === "function"
         ) {
-          ns.onAppWindowSessionFailed(ctx, err);
+          ns.onAppWindowSessionFailed(ctx, err, extraMeta.pickerGen);
         }
         if (!ns.hasRecentFailureToast(ctx)) {
           ns.markFailureToastShown(ctx);
@@ -336,10 +364,19 @@
       .then(function () {
         ctx.runtime.sessionLaunching = false;
         ns.updateConnectState(ctx);
+        invokeFlowSettled(extraMeta && extraMeta.onFlowSettled);
       });
   }
 
   function promptAndLaunchSession(ctx, target, displayTarget, targetKindLabel, options) {
+    var toolMeta =
+      options.openToolKind || typeof options.onFlowSettled === "function"
+        ? {
+            openToolKind: options.openToolKind || null,
+            pickerGen: options.pickerGen,
+            onFlowSettled: options.onFlowSettled
+          }
+        : null;
     if (options.promptPassword === false) {
       return launchSessionWithTarget(
         ctx,
@@ -349,7 +386,7 @@
         options.displayName,
         options.headless,
         options.takeover,
-        options.openToolKind ? { openToolKind: options.openToolKind } : null
+        toolMeta
       );
     }
     var field = ns.createPasswordField({
@@ -369,15 +406,20 @@
     var submit = function () {
       var pw = input.value.trim();
       ns.closeModal(ctx, true);
-      launchSessionWithTarget(
-        ctx,
-        target,
-        options.watchOnly,
-        pw,
-        options.displayName,
-        options.headless,
-        options.takeover,
-        options.openToolKind ? { openToolKind: options.openToolKind } : null
+      Promise.resolve(
+        launchSessionWithTarget(
+          ctx,
+          target,
+          options.watchOnly,
+          pw,
+          options.displayName,
+          options.headless,
+          options.takeover,
+          toolMeta
+        )
+      ).then(
+        function () { invokeFlowSettled(options.onFlowSettled); },
+        function () { invokeFlowSettled(options.onFlowSettled); }
       );
     };
 
@@ -406,14 +448,26 @@
           options.openToolKind === "app-windows" &&
           typeof ns.onAppWindowSessionCancelled === "function"
         ) {
-          ns.onAppWindowSessionCancelled(ctx);
+          ns.onAppWindowSessionCancelled(ctx, options.pickerGen);
         }
+        invokeFlowSettled(options.onFlowSettled);
       }
     });
   }
 
   function connectToTarget(ctx, rawTarget, opts) {
     var options = opts || {};
+    var targetGen =
+      options.openToolKind === "app-windows"
+        ? options.pickerGen != null
+          ? options.pickerGen
+          : typeof ns.getAppWindowPickerGen === "function"
+            ? ns.getAppWindowPickerGen()
+            : null
+        : null;
+    if (options.openToolKind === "app-windows" && options.pickerGen == null && targetGen != null) {
+      options = Object.assign({}, options, { pickerGen: targetGen });
+    }
     var trimmed = String(rawTarget || "").trim();
     if (!trimmed) {
       ns.toast(ctx, "请输入 9 位设备码或 IP:端口");
@@ -436,7 +490,7 @@
           ns.toast(ctx, "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启");
           return;
         }
-        launchSessionWithTarget(
+        return launchSessionWithTarget(
           ctx,
           deviceId,
           Boolean(options.watchOnly),
@@ -445,12 +499,17 @@
             (ownDev && ownDev.name) ||
             (ctx.state.activeSession && ctx.state.activeSession.deviceName) ||
             null,
-          false
+          false,
+          false,
+          options.onFlowSettled ? { onFlowSettled: options.onFlowSettled } : null
         );
-        return;
       }
       if (!ctx.state.serverStatus || ctx.state.serverStatus.state !== "connected") {
-        ns.toast(ctx, "请先在「设置 → 网络」配置并连接服务器");
+        var noSrvMsg = "请先在「设置 → 网络」配置并连接服务器";
+        if (options.openToolKind === "app-windows" && typeof ns.onAppWindowSessionFailed === "function") {
+          ns.onAppWindowSessionFailed(ctx, noSrvMsg, targetGen);
+        }
+        ns.toast(ctx, noSrvMsg);
         return;
       }
       if (ownDev) {
@@ -465,22 +524,30 @@
         if (shouldPromptTakeoverForDevice(ctx, ownDev, options)) {
           openTakeoverConfirmModal(ctx, {
             onConfirm: function () {
-              connectToTarget(ctx, rawTarget, {
-                watchOnly: options.watchOnly,
-                promptPassword: false,
-                displayName: options.displayName || ownDev.name,
-                headless: Boolean(options.headless),
-                openToolKind: options.openToolKind,
-                takeover: true
-              });
+              Promise.resolve(
+                connectToTarget(ctx, rawTarget, {
+                  watchOnly: options.watchOnly,
+                  promptPassword: false,
+                  displayName: options.displayName || ownDev.name,
+                  headless: Boolean(options.headless),
+                  openToolKind: options.openToolKind,
+                  pickerGen: targetGen,
+                  takeover: true,
+                  onFlowSettled: options.onFlowSettled
+                })
+              ).then(
+                function () { invokeFlowSettled(options.onFlowSettled); },
+                function () { invokeFlowSettled(options.onFlowSettled); }
+              );
             },
             onCancel: function () {
               if (
                 options.openToolKind === "app-windows" &&
                 typeof ns.onAppWindowSessionCancelled === "function"
               ) {
-                ns.onAppWindowSessionCancelled(ctx);
+                ns.onAppWindowSessionCancelled(ctx, targetGen);
               }
+              invokeFlowSettled(options.onFlowSettled);
             }
           });
           return;
@@ -491,14 +558,22 @@
           displayName: options.displayName || ownDev.name,
           headless: Boolean(options.headless),
           openToolKind: options.openToolKind,
-          takeover: Boolean(options.takeover)
+          pickerGen: targetGen,
+          takeover: Boolean(options.takeover),
+          onFlowSettled: options.onFlowSettled
         };
       }
-      promptAndLaunchSession(ctx, deviceId, ns.formatDeviceId(deviceId), "目标设备码", options);
-      return;
+      return promptAndLaunchSession(ctx, deviceId, ns.formatDeviceId(deviceId), "目标设备码", options);
     }
-    ctx.Bridge.parseConnectTarget(trimmed)
+    return ctx.Bridge.parseConnectTarget(trimmed)
       .then(function (addr) {
+        if (
+          options.openToolKind === "app-windows" &&
+          typeof ns.isAppWindowPickerOpen === "function" &&
+          !ns.isAppWindowPickerOpen(targetGen)
+        ) {
+          return;
+        }
         if (
           !options.headless &&
           ns.hasActiveSessionForDevice(ctx, {
@@ -508,7 +583,7 @@
           }) &&
           !(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
         ) {
-          launchSessionWithTarget(
+          return launchSessionWithTarget(
             ctx,
             addr,
             Boolean(options.watchOnly),
@@ -516,16 +591,25 @@
             options.displayName ||
               (ctx.state.activeSession && ctx.state.activeSession.deviceName) ||
               null,
-            false
+            false,
+            false,
+            options.onFlowSettled ? { onFlowSettled: options.onFlowSettled } : null
           );
-          return;
         }
-        promptAndLaunchSession(ctx, addr, addr, "目标地址", options);
+        return promptAndLaunchSession(ctx, addr, addr, "目标地址", options);
       })
       .catch(function (err) {
         var msg = String(err || "");
         if (!msg || msg.indexOf("暂仅支持 IP:端口直连") !== -1) {
           msg = "请输入 9 位设备码（如 604 928 235）或 IP:端口（如 192.168.1.20:9901）";
+        }
+        if (
+          options.openToolKind === "app-windows" &&
+          typeof ns.isAppWindowPickerOpen === "function" &&
+          ns.isAppWindowPickerOpen(targetGen) &&
+          typeof ns.onAppWindowSessionFailed === "function"
+        ) {
+          ns.onAppWindowSessionFailed(ctx, msg, targetGen);
         }
         ns.toast(ctx, msg);
       });

@@ -21,18 +21,26 @@
 
 mod ipc_client;
 mod ipc_proto;
+mod ipc_queue;
+mod ipc_security;
 mod manager_wrapper;
 
 #[cfg(target_os = "macos")]
+mod chrome_bar_appkit;
+#[cfg(target_os = "macos")]
 mod drag_drop_appkit;
 #[cfg(target_os = "macos")]
-mod hover_bar_appkit;
+mod drop_overlay_appkit;
 #[cfg(target_os = "macos")]
 mod ime_view_appkit;
 #[cfg(target_os = "macos")]
 mod ime_view_helpers;
 #[cfg(target_os = "macos")]
+mod proxy_menu_appkit;
+#[cfg(target_os = "macos")]
 mod proxy_window_appkit;
+#[cfg(target_os = "macos")]
+mod proxy_window_ops_appkit;
 #[cfg(target_os = "macos")]
 pub mod window_pipeline;
 
@@ -42,62 +50,83 @@ pub mod ime_view;
 pub mod ipc;
 pub mod manager;
 pub mod notifications;
+pub mod os_lock_observer;
 pub mod proxy_main;
 pub mod proxy_window;
 
 pub use drag_drop::{
-    atomic_swap_placeholder, filter_valid_drag_in_paths, resolve_unique_destination,
-    should_trigger_drag_out, DragOutCoordinatorState, DragOutItemDescriptor, DragOutPhase,
-    TransferRecord, DRAG_OUT_EDGE_INSET_PT, FINDER_CANCEL_GRACE_MS, HUD_REVEAL_DEBOUNCE_MS,
-    MAX_DRAG_IN_FILE_BYTES,
+    atomic_swap_placeholder, filter_valid_drag_in_paths, format_hud_detail_line,
+    format_speed_human, resolve_unique_destination, should_trigger_drag_out,
+    DragOutCoordinatorState, DragOutItemDescriptor, DragOutPhase, TransferRecord,
+    DRAG_OUT_EDGE_INSET_PT, FINDER_CANCEL_GRACE_MS, HUD_REVEAL_DEBOUNCE_MS, MAX_DRAG_IN_FILE_BYTES,
 };
 pub use icon_compositor::{
-    composite_dock_icon_base64, composite_dock_icon_png, write_composited_icon_file,
+    clear_composited_icon_cache, composite_dock_icon_base64, composite_dock_icon_png,
+    composited_icon_cache_len, write_composited_icon_file, COMPOSITED_ICON_CACHE_CAP,
     COMPOSITED_ICON_SIZE,
 };
 pub use ime_view::{
-    compute_hover_bar_frame, compute_ime_candidate_rect, is_cmd_w_shortcut, is_non_text_control_vk,
-    macos_modifiers_to_rc_bits, macos_vk_to_set1_scancode, normalize_view_point_to_u16,
-    resolve_key_up_scancode, should_bypass_ime, should_hover_bar_be_visible, PressedInputTracker,
-    Rect2D, HOVER_BAR_HEIGHT_PT, HOVER_BAR_TOP_INSET_PT, HOVER_BAR_WIDTH_PT, HOVER_KEEP_PADDING_PT,
-    HOVER_REVEAL_CENTER_HALF_WIDTH_PT, HOVER_REVEAL_EDGE_STRIP_PT,
+    compute_hover_bar_frame, compute_ime_candidate_rect, compute_preedit_pill_frame,
+    format_status_banner, ime_command_selector_to_set1_scancode, is_cmd_w_shortcut,
+    is_non_text_control_vk, macos_modifiers_to_rc_bits, macos_other_mouse_button_to_rc,
+    macos_raw_flags_to_rc_bits, macos_vk_to_set1_scancode, normalize_view_point_to_u16,
+    resolve_key_up_scancode, resolve_modifier_flag_change, resolve_modifier_flag_change_events,
+    should_bypass_ime, should_hover_bar_be_visible, PinchZoomAccumulator, PressedInputTracker,
+    Rect2D, RemoteCursorKind, HOVER_BAR_HEIGHT_PT, HOVER_BAR_TOP_INSET_PT, HOVER_BAR_WIDTH_PT,
+    HOVER_KEEP_PADDING_PT, HOVER_REVEAL_CENTER_HALF_WIDTH_PT, HOVER_REVEAL_EDGE_STRIP_PT,
+    PINCH_ZOOM_THRESHOLD,
 };
 pub use ipc::{
-    codec_from_wire, codec_to_wire, configure_ipc_socket_fd, decode_control_payload,
-    decode_video_payload, encode_control_frame, encode_frame, encode_video_frame, fd_has_cloexec,
-    resolve_socket_path, resolve_socket_path_in, set_fd_cloexec, ChannelQueue, DockProxyIpcClient,
-    DockProxyIpcServer, EncodedVideoPacket, IpcClientCallbacks, IpcServerCallbacks,
-    ParentToProxyControl, ParentToProxyWindowSpec, PendingBuffer, ProxyInputPayload,
-    ProxyToParentControl, VideoChainBrokenCb, VideoEnqueueOutcome, VideoForwardOutcome,
+    codec_from_wire, codec_to_wire, configure_ipc_socket_fd, constant_time_eq,
+    decode_control_payload, decode_video_payload, encode_control_frame, encode_frame,
+    encode_video_frame, encode_video_frame_parts, ensure_private_socket_dir, fd_has_cloexec,
+    generate_auth_token, resolve_socket_path, resolve_socket_path_in, set_fd_cloexec,
+    sweep_default_temp_artifacts, sweep_stale_socket_files, sweep_stale_temp_artifacts,
+    verify_peer_credentials, ChannelQueue, ClientTxQueue, DockProxyIpcClient, DockProxyIpcServer,
+    EncodedVideoPacket, IpcClientCallbacks, IpcServerCallbacks, ParentToProxyControl,
+    ParentToProxyWindowSpec, PendingBuffer, ProxyInputPayload, ProxyToParentControl,
+    VideoChainBrokenCb, VideoEnqueueOutcome, VideoForwardOutcome, CHILD_CONTROL_QUEUE_CAP,
     CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN, IPC_PROTOCOL_VERSION, MAX_CHILD_READ_BYTES,
-    MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP, PENDING_VIDEO_FRAMES_PER_WINDOW, SOCKET_BUF_BYTES,
-    VIDEO_FLAG_KEYFRAME, VIDEO_FRAME_KIND, VIDEO_HEADER_LEN,
+    MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP, PENDING_VIDEO_FRAMES_PER_WINDOW,
+    PRE_HELLO_READ_TIMEOUT, RC_DOCK_PROXY_AUTH_TOKEN_ENV, SOCKET_BUF_BYTES, VIDEO_FLAG_KEYFRAME,
+    VIDEO_FRAME_KIND, VIDEO_HEADER_LEN,
 };
 pub use manager::{
     build_proxy_app_wrapper, compute_file_sha256, current_exe_sha256,
-    default_dock_proxies_cache_root, sanitize_app_title, slot_bundle_id, sweep_stale_cache_dir,
-    BuiltProxyWrapper, DockProxyActionSink, DockProxyConfig, DockProxyCoordinator, DockProxyError,
-    ExeShaProvider, NoopActionSink, ACTIVATE_RETRY_DELAYS_MS, MAX_DOCK_PROXY_SLOTS,
-    PROXY_EXEC_NAME,
+    default_dock_proxies_cache_root, file_stat_fingerprint, sanitize_app_title, slot_bundle_id,
+    sweep_stale_cache_dir, BuiltProxyWrapper, DockProxyActionSink, DockProxyConfig,
+    DockProxyCoordinator, DockProxyError, ExeShaProvider, NoopActionSink, ACTIVATE_RETRY_DELAYS_MS,
+    MAX_APP_METADATA_ENTRIES, MAX_DOCK_PROXY_SLOTS, PRE_HELLO_HANDSHAKE_TIMEOUT, PROXY_EXEC_NAME,
 };
 pub use notifications::{
     clear_notification_reopen_suppression, configure_on_launch, configure_with_coordinator,
-    handle_notification_click_event, is_bundled_app, is_notification_reopen_suppressed,
-    is_notification_reopen_suppressed_at, mark_notification_clicked_at,
-    mark_notification_clicked_now, notifications_enabled, present_remote_notification,
-    set_notifications_enabled, NotificationClickCallback, RemoteNotificationRequest,
-    NOTIFICATION_REOPEN_SUPPRESS_MS,
+    configure_with_coordinator_and_fallback, handle_notification_click_event, is_bundled_app,
+    is_notification_reopen_suppressed, is_notification_reopen_suppressed_at,
+    mark_notification_clicked_at, mark_notification_clicked_now, notifications_enabled,
+    present_remote_notification, set_notifications_enabled, set_unopened_app_click_callback,
+    NotificationClickCallback, RemoteNotificationRequest, NOTIFICATION_REOPEN_SUPPRESS_MS,
+};
+pub use os_lock_observer::{
+    classify_os_lock_notification, resolve_os_lock_notification, OsLockCallback,
+    OsLockNotificationAction, OsLockObserver,
 };
 pub use proxy_main::{
     cleanup_wrapper_dir_safely, parse_proxy_args, run_dock_proxy_process,
     spawn_parent_exit_watchdog, try_run_dock_proxy_from_args, ParentExitWatchdog, ProxyLaunchArgs,
 };
 pub use proxy_window::{
-    compute_popover_frame, request_proxy_app_terminate, ResizeGuardState, WindowLevelKind,
-    ASPECT_SNAP_DELAY_MS, ASPECT_SNAP_RATIO_THRESHOLD, ASPECT_SNAP_TOLERANCE_PT,
-    LIVE_RESIZE_THROTTLE_MS, POPOVER_SCREEN_MARGIN_PT, POST_RESIZE_PROTECT_MS,
+    apply_popover_content_inset, clamp_normal_window_frame,
+    clamp_normal_window_frame_top_left_anchored, compute_initial_normal_window_frame,
+    compute_normal_video_size_from_content, compute_popover_frame,
+    compute_popover_frame_with_inset, format_remote_top_bar_title, request_proxy_app_terminate,
+    should_skip_redundant_normal_set_frame, ResizeGuardState, WindowLevelKind,
+    ASPECT_SNAP_DELAY_MS, ASPECT_SNAP_FALLBACK_DELAY_MS, ASPECT_SNAP_RATIO_THRESHOLD,
+    ASPECT_SNAP_TOLERANCE_PT, LIVE_RESIZE_THROTTLE_MS, NORMAL_WINDOW_MIN_CONTENT_WIDTH_PT,
+    NORMAL_WINDOW_MIN_VIDEO_HEIGHT_PT, POPOVER_MIN_SIZE_PT, POPOVER_SCREEN_MARGIN_PT,
+    POST_RESIZE_PROTECT_MS, REMOTE_TOP_BAR_HEIGHT_PT,
 };
 #[cfg(target_os = "macos")]
 pub use window_pipeline::{
-    EarlyVideoSlot, WindowDecodeQueue, EARLY_VIDEO_QUEUE_CAP, WINDOW_DECODE_QUEUE_CAP,
+    EarlyVideoCache, EarlyVideoSlot, WindowDecodeQueue, EARLY_VIDEO_MAX_WINDOWS,
+    EARLY_VIDEO_QUEUE_CAP, EARLY_VIDEO_TTL, WINDOW_DECODE_QUEUE_CAP,
 };

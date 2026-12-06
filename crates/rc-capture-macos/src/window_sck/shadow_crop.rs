@@ -18,6 +18,9 @@ pub const POPOVER_WINDOW_QUEUE_DEPTH: isize = 3;
 /// 浮动弹窗 / 菜单硬件 H.264/HEVC 编解码最低宽高（像素，偶数）。
 pub const POPOVER_MIN_ENCODE_DIM: u32 = 128;
 
+/// 单窗/浮动弹窗硬件编码允许的最大长边上限（偶对齐，覆盖 H.264 4096 硬上限，防止宽扁弹窗放大溢出）。
+pub const MAX_WINDOW_ENCODE_LONG_EDGE: u32 = 4096;
+
 /// 原生系统弹窗菜单层级阈值（`NSMenu` / `kCGPopUpMenuWindowLevel == 101`）。
 pub const NATIVE_MENU_WINDOW_LAYER: i32 = 100;
 
@@ -41,6 +44,21 @@ pub const SHADOW_TRIM_MIN_CROP_H: usize = 24;
 
 /// 触发 `SCStream::updateConfiguration` 动态缩放的逻辑尺寸变化阈值（点）。
 pub const RESIZE_DELTA_THRESHOLD_PT: f64 = 2.0;
+
+/// 触发跨显示器动态缩放重建的 `pointPixelScale` 变化阈值（如 1x ↔ 2x 屏拖动）。
+pub const POINT_PIXEL_SCALE_CHANGE_THRESHOLD: f32 = 0.05;
+
+/// 活跃窗口定期轮询 CoreGraphics 逻辑尺寸变化的最小间隔（毫秒，与控制端拖拽节流对齐）。
+pub const ACTIVE_GEOMETRY_POLL_INTERVAL_MS: u64 = 75;
+
+/// 静态窗口（近期无新帧）退避后的几何轮询间隔（毫秒）。
+pub const IDLE_GEOMETRY_POLL_INTERVAL_MS: u64 = 300;
+
+/// 最小化被动静默挂起状态下轮询窗口是否关闭或在屏恢复的间隔（毫秒）。
+pub const MINIMIZED_CLOSE_POLL_INTERVAL_MS: u64 = 500;
+
+/// 连续无新帧达到该时长后，将几何轮询从 75ms 退避至 300ms（毫秒）。
+pub const IDLE_GEOMETRY_BACKOFF_AFTER_MS: u64 = 500;
 
 /// 建流零帧时触发 `SCScreenshotManager` 首帧兜底的两档延迟（毫秒）。
 pub const INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS: [u64; 2] = [140, 450];
@@ -145,14 +163,32 @@ pub const fn select_window_dispatch_qos(
     }
 }
 
-/// 保证编码分辨率严格为偶整数（`>= 2`），且小浮动弹窗等比放大至 `>= 128×128`。
+/// 保证编码分辨率严格为偶整数（`>= 2`），且小浮动弹窗等比放大至 `>= 128×128` 并将长边夹紧在 `<= 4096`。
 ///
-/// 避免 Apple Silicon / 移动端硬件 H.264/HEVC 编解码器遇到极小弹窗尺寸时报错或花屏。
+/// 避免 Apple Silicon / 移动端硬件 H.264/HEVC 编解码器遇到极小弹窗或超宽扁条（如 `1000×24pt`）时报错或花屏。
 #[must_use]
 pub fn ensure_minimum_encode_dimensions(
     width: u32,
     height: u32,
     is_floating_popover: bool,
+) -> Resolution {
+    ensure_minimum_encode_dimensions_capped(
+        width,
+        height,
+        is_floating_popover,
+        MAX_WINDOW_ENCODE_LONG_EDGE,
+    )
+}
+
+/// 同 [`ensure_minimum_encode_dimensions`]，并在弹窗短边放大至 `>= 128` 后强制将长边偶对齐夹紧至
+/// `max_long_edge.min(4096)`（当 `max_long_edge == 0` 时夹紧至 `4096`），确保宽扁弹窗绝不溢出
+/// H.264/HEVC `4096` 硬上限（MEDIA-P0-2）。
+#[must_use]
+pub fn ensure_minimum_encode_dimensions_capped(
+    width: u32,
+    height: u32,
+    is_floating_popover: bool,
+    max_long_edge: u32,
 ) -> Resolution {
     let mut w = (width & !1).max(2);
     let mut h = (height & !1).max(2);
@@ -162,8 +198,17 @@ pub fn ensure_minimum_encode_dimensions(
         let scaled_w = (f64::from(w) * scale).ceil().max(min_dim) as u32;
         let scaled_h = (f64::from(h) * scale).ceil().max(min_dim) as u32;
         // 向上对齐至偶数并保底 >= 128，确保短边绝不因向下取偶跌回 126。
-        w = ((scaled_w + 1) & !1).max(POPOVER_MIN_ENCODE_DIM);
-        h = ((scaled_h + 1) & !1).max(POPOVER_MIN_ENCODE_DIM);
+        w = (scaled_w.saturating_add(1) & !1).max(POPOVER_MIN_ENCODE_DIM);
+        h = (scaled_h.saturating_add(1) & !1).max(POPOVER_MIN_ENCODE_DIM);
+    }
+    if is_floating_popover {
+        let effective_cap = if max_long_edge > 0 {
+            (max_long_edge.min(MAX_WINDOW_ENCODE_LONG_EDGE) & !1).max(2)
+        } else {
+            MAX_WINDOW_ENCODE_LONG_EDGE
+        };
+        w = w.min(effective_cap);
+        h = h.min(effective_cap);
     }
     Resolution::new(w, h)
 }
@@ -173,7 +218,7 @@ pub fn ensure_minimum_encode_dimensions(
 /// 输出保证：
 /// - 严格偶数（`res.is_even()`）；
 /// - 正常窗按 `max_long_edge`（`> 0` 时）等比限高/限宽；
-/// - 浮动弹窗经 [`ensure_minimum_encode_dimensions`] 保障 `>= 128×128`。
+/// - 浮动弹窗经 [`ensure_minimum_encode_dimensions_capped`] 保障短边 `>= 128` 且长边 `<= max_long_edge.min(4096)`。
 #[must_use]
 pub fn compute_window_encode_resolution(
     logical_width: f64,
@@ -222,7 +267,34 @@ pub fn compute_window_encode_resolution(
         )
     };
 
-    ensure_minimum_encode_dimensions(raw_w, raw_h, is_floating_popover)
+    ensure_minimum_encode_dimensions_capped(raw_w, raw_h, is_floating_popover, max_long_edge)
+}
+
+/// 判定 `pointPixelScale` 变化是否超过阈值（`> 0.05`），需要触发分辨率重建以保持 1x/2x 跨屏清晰度。
+#[must_use]
+pub fn should_trigger_scale_change(prev_scale: f32, next_scale: f32) -> bool {
+    prev_scale.is_finite()
+        && next_scale.is_finite()
+        && next_scale >= 1.0
+        && (next_scale - prev_scale).abs() > POINT_PIXEL_SCALE_CHANGE_THRESHOLD
+}
+
+/// 按窗口最小化状态与距上次收到帧的静默时长选择 CoreGraphics 几何轮询间隔：
+/// - 最小化挂起态：`500ms`；
+/// - 静态窗口（`>= 500ms` 无新帧）：退避至 `300ms`；
+/// - 活跃窗口：`75ms`。
+#[must_use]
+pub const fn select_geometry_poll_interval(
+    minimized: bool,
+    time_since_last_frame: Duration,
+) -> Duration {
+    if minimized {
+        Duration::from_millis(MINIMIZED_CLOSE_POLL_INTERVAL_MS)
+    } else if time_since_last_frame.as_millis() >= IDLE_GEOMETRY_BACKOFF_AFTER_MS as u128 {
+        Duration::from_millis(IDLE_GEOMETRY_POLL_INTERVAL_MS)
+    } else {
+        Duration::from_millis(ACTIVE_GEOMETRY_POLL_INTERVAL_MS)
+    }
 }
 
 /// 判定逻辑尺寸变化是否达到触发动态 `SCStream::updateConfiguration` 的门槛（变化 `> 2pt` 且新尺寸合法）。
@@ -418,12 +490,12 @@ pub fn analyze_bgra_shadow_margin(
         1.0
     };
     let scale_x = if logical_width.is_finite() && logical_width > 1.0 {
-        (width as f32 / logical_width).max(1.0)
+        (width as f32 / logical_width).max(0.01)
     } else {
         base_scale
     };
     let scale_y = if logical_height.is_finite() && logical_height > 1.0 {
-        (height as f32 / logical_height).max(1.0)
+        (height as f32 / logical_height).max(0.01)
     } else {
         base_scale
     };
@@ -512,11 +584,12 @@ pub fn crop_and_scale_bgra_into(
     true
 }
 
-/// 建流首帧 `140ms` / `450ms` `SCScreenshotManager` 兜底状态机（纯时间推进，无墙钟耦合）。
+/// 建流首帧 `140ms` / `450ms` 及恢复可见单次 `SCScreenshotManager` 兜底状态机（纯时间推进，无墙钟耦合）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScreenshotFallbackState {
     next_stage: usize,
     got_first_frame: bool,
+    one_shot_due: Option<Duration>,
 }
 
 impl ScreenshotFallbackState {
@@ -526,6 +599,7 @@ impl ScreenshotFallbackState {
         Self {
             next_stage: 0,
             got_first_frame: false,
+            one_shot_due: None,
         }
     }
 
@@ -533,35 +607,60 @@ impl ScreenshotFallbackState {
     pub fn reset(&mut self) {
         self.next_stage = 0;
         self.got_first_frame = false;
+        self.one_shot_due = None;
     }
 
-    /// 标记本流已成功产出首帧，取消后续所有截图兜底。
+    /// 挂起一次单次截图补帧（如静态窗口从最小化恢复可见时，若 `delay` 内无新帧则补拍一次）。
+    pub fn arm_one_shot(&mut self, elapsed_since_start: Duration, delay: Duration) {
+        self.one_shot_due = Some(elapsed_since_start.saturating_add(delay));
+    }
+
+    /// 标记本流已成功产出有效帧，取消后续所有首帧及恢复截图兜底。
     pub fn mark_frame_delivered(&mut self) {
         self.got_first_frame = true;
+        self.one_shot_due = None;
     }
 
-    /// 返回距离下一次截图兜底触发还需等待的时长；若已拿到首帧或两档均已执行则返回 `None`。
+    /// 返回距离下一次截图兜底触发还需等待的时长；若无待触发兜底则返回 `None`。
     #[must_use]
     pub fn time_until_next(&self, elapsed_since_start: Duration) -> Option<Duration> {
-        if self.got_first_frame || self.next_stage >= INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS.len() {
-            return None;
+        let initial_wait = if !self.got_first_frame
+            && self.next_stage < INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS.len()
+        {
+            let target =
+                Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[self.next_stage]);
+            Some(target.saturating_sub(elapsed_since_start))
+        } else {
+            None
+        };
+        let one_shot_wait = self
+            .one_shot_due
+            .map(|due| due.saturating_sub(elapsed_since_start));
+        match (initial_wait, one_shot_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
-        let target = Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[self.next_stage]);
-        Some(target.saturating_sub(elapsed_since_start))
     }
 
     /// 若当前已到达下一档兜底触发时刻，消费该档并返回 `true`（调用方立即执行一次 `SCScreenshotManager` 补帧）。
     pub fn poll_due(&mut self, elapsed_since_start: Duration) -> bool {
-        if self.got_first_frame || self.next_stage >= INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS.len() {
-            return false;
+        if !self.got_first_frame && self.next_stage < INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS.len() {
+            let target =
+                Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[self.next_stage]);
+            if elapsed_since_start >= target {
+                self.next_stage += 1;
+                return true;
+            }
         }
-        let target = Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[self.next_stage]);
-        if elapsed_since_start >= target {
-            self.next_stage += 1;
-            true
-        } else {
-            false
+        if let Some(due) = self.one_shot_due {
+            if elapsed_since_start >= due {
+                self.one_shot_due = None;
+                return true;
+            }
         }
+        false
     }
 }
 

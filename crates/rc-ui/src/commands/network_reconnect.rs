@@ -591,6 +591,21 @@ pub(crate) fn spawn_auto_reconnect_task(
     tauri::async_runtime::spawn(async move {
         let guard = guard;
         let st = app_bg.state::<AppState>();
+        struct ReconnectingBannerGuard<'a> {
+            st: &'a AppState,
+            expected_epoch: u64,
+        }
+        impl Drop for ReconnectingBannerGuard<'_> {
+            fn drop(&mut self) {
+                if self.st.session_open_epoch.load(Ordering::Acquire) == self.expected_epoch {
+                    self.st.dock_proxies.set_reconnecting(false, 0, 0);
+                }
+            }
+        }
+        let _banner_guard = ReconnectingBannerGuard {
+            st: &st,
+            expected_epoch,
+        };
         let max_attempts = AUTO_RECONNECT_MAX_ATTEMPTS;
         let start_idx = st.auto_reconnect_attempts.load(Ordering::Acquire) as usize;
         let mut last_err = initial_reason;
@@ -638,6 +653,8 @@ pub(crate) fn spawn_auto_reconnect_task(
 
             let attempt = (idx + 1) as u32;
             st.update_auto_reconnect_status(expected_epoch, attempt, last_err.clone());
+            st.dock_proxies
+                .set_reconnecting(true, attempt, max_attempts);
             let _ = app_bg.emit(
                 "session://update",
                 &SessionUpdate::Reconnecting {
@@ -818,6 +835,7 @@ pub async fn reconnect_last_session(
                 _ => None,
             };
             state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
+            crate::window_mode::on_session_ended_terminal(&app, &state);
             let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
             let _ = app.emit("session://update", &ended);
         }
@@ -841,6 +859,16 @@ impl NetworkChangeSessionTarget for rc_ui::session_bridge::SessionHandle {
 
     fn send_probe_now(&self) {
         self.send(rc_ui::session_bridge::SessionCommand::ProbeNow);
+    }
+}
+
+impl<T: NetworkChangeSessionTarget> NetworkChangeSessionTarget for Arc<T> {
+    fn notify_network_changed(&self) {
+        (**self).notify_network_changed();
+    }
+
+    fn send_probe_now(&self) {
+        (**self).send_probe_now();
     }
 }
 

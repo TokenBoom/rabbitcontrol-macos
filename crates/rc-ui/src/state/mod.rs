@@ -67,8 +67,12 @@ pub struct AppState {
     pub session: Mutex<Option<ActiveSession>>,
     /// 高频键鼠输入快路径目标（与 `AppState::session`、`prefs`、`server`、`auth` 锁解耦）。
     pub active_input: Mutex<Option<ActiveInputTarget>>,
-    /// `prefs.client_lock_enabled` 的无锁镜像，供输入快路径零锁校验安全锁定状态。
+    /// `prefs.client_lock_enabled` 的无锁镜像，供输入快路径零锁校验应用内安全锁定状态。
     pub client_locked: AtomicBool,
+    /// macOS 系统锁屏/休眠/会话切离的无锁镜像（独立于 `client_locked`，SEC-P0-3）。
+    pub os_screen_locked: AtomicBool,
+    /// macOS 系统锁屏/休眠事件监听器 RAII 句柄（退出时自动注销）。
+    pub os_lock_observer: Mutex<Option<rc_dock_proxy_macos::OsLockObserver>>,
     /// `gate_state() == Authenticated` 的无锁镜像，供输入快路径避免每次鼠标移动争用 `server`/`auth` 锁。
     pub input_gate_ok: AtomicBool,
     /// 最近一次会话状态更新快照，附带会话代际号 `sid`（Review M8 + U-H2 / U-H3：
@@ -201,6 +205,14 @@ impl Drop for AppState {
         {
             handle.stop();
         }
+        if let Some(obs) = self
+            .os_lock_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            obs.stop();
+        }
         self.dock_proxies.shutdown_all();
         self.keep_awake.stop();
         if let Some(ref dir) = self.test_temp_dir {
@@ -275,6 +287,8 @@ impl AppState {
             session: Mutex::new(None),
             active_input: Mutex::new(None),
             client_locked: AtomicBool::new(initial_locked),
+            os_screen_locked: AtomicBool::new(false),
+            os_lock_observer: Mutex::new(None),
             input_gate_ok: AtomicBool::new(initial_gate_ok),
             last_session_update: Mutex::new(None),
             last_terminal_error: Mutex::new(None),
@@ -342,9 +356,30 @@ impl AppState {
         self.service_proxy_active.store(active, Ordering::Release);
     }
 
-    /// 判断客户端当前是否处于「安全锁定」状态（无锁原子读取）。
+    /// 判断客户端当前是否处于有效「安全锁定」状态（应用安全锁定 OR macOS 系统锁屏/休眠，无锁原子读取）。
     pub fn is_client_locked(&self) -> bool {
-        self.client_locked.load(Ordering::Acquire)
+        self.client_locked.load(Ordering::Acquire) || self.os_screen_locked.load(Ordering::Acquire)
+    }
+
+    /// 更新应用安全锁定镜像位，并同步将有效锁定态（`app_lock || os_screen_locked`）下发至 `dock_proxies`。
+    pub fn set_app_client_locked(&self, locked: bool) {
+        self.client_locked.store(locked, Ordering::Release);
+        if locked {
+            self.dock_proxies.set_client_locked(true);
+        } else {
+            self.dock_proxies
+                .set_write_gate_locked(self.is_client_locked());
+        }
+    }
+
+    /// 更新 macOS 系统锁屏/休眠状态，非破坏性冻结/恢复代理写门禁（零主线程阻塞，P0-1 / SEC-P0-3）。
+    pub fn set_os_screen_locked(&self, locked: bool) {
+        if locked {
+            self.release_active_inputs();
+        }
+        self.os_screen_locked.store(locked, Ordering::Release);
+        self.dock_proxies
+            .set_write_gate_locked(self.is_client_locked());
     }
 
     /// 判断是否已触发完全退出（关闭窗口不应再隐藏到菜单栏）。
@@ -416,8 +451,7 @@ impl AppState {
             let allow_assist = loaded_prefs.allow_remote_assist;
             let locked = loaded_prefs.client_lock_enabled;
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded_prefs;
-            self.client_locked.store(locked, Ordering::Release);
-            self.dock_proxies.set_client_locked(locked);
+            self.set_app_client_locked(locked);
             let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
             if host.handle.is_none() {
                 host.allow_remote_assist = allow_assist;
@@ -479,10 +513,37 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .client_lock_enabled;
-        self.client_locked.store(locked, Ordering::Release);
-        self.dock_proxies.set_client_locked(locked);
+        self.set_app_client_locked(locked);
         let authed = self.gate_state() == AppGateState::Authenticated;
         self.input_gate_ok.store(authed, Ordering::Release);
+    }
+
+    /// 单应用窗口高频键鼠输入快路径（绕开 `AppState::session` 粗锁，PERF-P2-3）。
+    pub fn send_window_input_fast(&self, window_id: u32, event: rc_input::InputEvent) {
+        if self.is_client_locked() {
+            return;
+        }
+        let target = {
+            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(target) = target {
+            target.send_window_input(window_id, event);
+        }
+    }
+
+    /// 单应用窗口本地 IME Unicode 文本快路径（绕开 `AppState::session` 粗锁）。
+    pub fn send_window_unicode_text_fast(&self, window_id: u32, text: String) {
+        if self.is_client_locked() {
+            return;
+        }
+        let target = {
+            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(target) = target {
+            target.send_window_unicode_text(window_id, text);
+        }
     }
 
     /// 高频键鼠输入快路径：
@@ -490,7 +551,7 @@ impl AppState {
     /// 2) 仅短持独立 `active_input` 锁克隆 [`ActiveInputTarget`] 并立即放锁（与 `AppState::session` 彻底解耦）；
     /// 3) 直接投递至 [`SessionInputHandle`] 并按需计数未收录键码。
     pub fn send_input_fast(&self, ev: &UiInputEvent) -> Result<(), String> {
-        if self.client_locked.load(Ordering::Acquire) {
+        if self.is_client_locked() {
             return Err("客户端已锁定，请先输入安全密码解锁".to_string());
         }
         if !self.input_gate_ok.load(Ordering::Acquire) {

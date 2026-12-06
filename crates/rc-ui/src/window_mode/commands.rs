@@ -3,9 +3,12 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::sync::Arc;
+
 use rc_ui::display_ctrl::{
     DisplayControlMsg, WindowAudioMode, WindowDisplaySchemeMode, MAX_APP_ICONS_PER_REQUEST,
 };
+use rc_ui::session_bridge::SessionCommand;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::AppState;
@@ -37,11 +40,56 @@ pub(crate) fn parse_audio_mode(raw: Option<&str>, enabled: bool) -> WindowAudioM
 pub(crate) fn validate_audio_control_for_watch_only(
     watch_only: bool,
     mute_host: bool,
+    parsed_mode: WindowAudioMode,
 ) -> Result<(), String> {
     if watch_only && mute_host {
         return Err("观看模式为只读，禁止修改被控端宿主静音状态".to_string());
     }
+    if watch_only && parsed_mode == WindowAudioMode::SystemMix {
+        return Err("观看模式为只读，禁止切换为被控端整机混音模式".to_string());
+    }
     Ok(())
+}
+
+/// 全屏桌面控制栏切换 `SetAudioMuted` 时同步 `window_mode` 缓存、`dock_proxies` 与宿主 `WindowAudioControl`（P1-2）。
+pub(crate) fn sync_window_mode_audio_from_desktop_mute(
+    state: &AppState,
+    handle: &rc_ui::session_bridge::SessionHandle,
+    watch_only: bool,
+    muted: bool,
+) {
+    let enabled = !muted;
+    let eff_watch_only = watch_only || state.dock_proxies.is_watch_only();
+    let (mute_host, mode) = {
+        let mut cache = state
+            .window_mode
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.audio_enabled = enabled;
+        if enabled && cache.audio_mode == WindowAudioMode::Muted {
+            cache.audio_mode = WindowAudioMode::SharedAppsOnly;
+        }
+        let raw_mode = if enabled {
+            cache.audio_mode
+        } else {
+            WindowAudioMode::Muted
+        };
+        let effective_mode = if eff_watch_only && raw_mode == WindowAudioMode::SystemMix {
+            WindowAudioMode::SharedAppsOnly
+        } else {
+            raw_mode
+        };
+        let mute_host =
+            super::sink::effective_mute_host_for_toggle(eff_watch_only, cache.mute_host);
+        (mute_host, effective_mode)
+    };
+    state.dock_proxies.set_audio_muted(muted);
+    handle.send_window_ctrl(DisplayControlMsg::WindowAudioControl {
+        enabled,
+        mute_host,
+        mode,
+    });
 }
 
 fn is_active_session_watch_only(state: &AppState) -> bool {
@@ -51,6 +99,45 @@ fn is_active_session_watch_only(state: &AppState) -> bool {
     let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
     slot.as_ref()
         .is_some_and(|a| !a.disconnecting && a.watch_only)
+}
+
+pub(crate) fn send_session_audio_muted(state: &AppState, muted: bool) {
+    let next_audio_enabled = !muted;
+    let updated = {
+        let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.as_mut().filter(|a| !a.disconnecting) {
+            active.meta.audio_enabled = next_audio_enabled;
+            active.handle.send(SessionCommand::SetAudioMuted { muted });
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        let mut saved = state
+            .last_session_params
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, saved_meta)) = saved.as_mut() {
+            saved_meta.audio_enabled = next_audio_enabled;
+        }
+    }
+}
+
+pub(crate) fn apply_audio_settings_to_cache(
+    cache: &mut super::WindowModeCache,
+    watch_only: bool,
+    enabled: bool,
+    mute_host: bool,
+    parsed_mode: WindowAudioMode,
+) {
+    cache.audio_enabled = enabled;
+    if !watch_only {
+        cache.mute_host = mute_host;
+    }
+    if enabled {
+        cache.audio_mode = parsed_mode;
+    }
 }
 
 fn send_ctrl_to_active_session(
@@ -160,6 +247,10 @@ pub fn window_mode_open_app(
         state.window_mode.untrack_desired_app(&trimmed);
         return Err(err);
     }
+    // AUDIO-P0-1：同步解除/恢复底层会话音频静音，使纯单应用无头会话两端音频管线同步激活。
+    send_session_audio_muted(&state, !audio_enabled);
+    state.dock_proxies.set_audio_muted(!audio_enabled);
+    state.dock_proxies.mark_user_initiated_open(&trimmed);
     if let Err(err) = send_ctrl_to_active_session(
         &state,
         DisplayControlMsg::WindowOpenAppReq {
@@ -171,6 +262,7 @@ pub fn window_mode_open_app(
         state.window_mode.untrack_desired_app(&trimmed);
         return Err(err);
     }
+    state.window_mode.clear_detached_windows_for_app(&trimmed);
     if display_scheme.is_some() {
         let mut cache = state
             .window_mode
@@ -179,7 +271,7 @@ pub fn window_mode_open_app(
             .unwrap_or_else(|e| e.into_inner());
         cache.display_scheme = scheme;
     }
-    let snap = state.window_mode.snapshot(&state.dock_proxies);
+    let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
     Ok(snap)
 }
@@ -199,6 +291,7 @@ pub fn window_mode_close_app(
         return Err("应用标识不能为空".to_string());
     }
     state.window_mode.untrack_desired_app(&trimmed);
+    state.window_mode.clear_detached_windows_for_app(&trimmed);
     let _ = send_ctrl_to_active_session(
         &state,
         DisplayControlMsg::WindowCloseAppReq {
@@ -207,7 +300,7 @@ pub fn window_mode_close_app(
         },
         true,
     );
-    let snap = state.window_mode.snapshot(&state.dock_proxies);
+    let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
     Ok(snap)
 }
@@ -247,9 +340,14 @@ pub fn window_mode_set_audio(
 ) -> Result<WindowModeStateSnapshot, String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
-    validate_audio_control_for_watch_only(is_active_session_watch_only(&state), mute_host)?;
     let parsed_mode = parse_audio_mode(mode.as_deref(), enabled);
-    // 若活动会话处于 `watch_only` 并发切换，发送门禁仍拦截 `mute_host: true`。
+    validate_audio_control_for_watch_only(
+        is_active_session_watch_only(&state),
+        mute_host,
+        parsed_mode,
+    )?;
+    // 若活动会话处于 `watch_only` 并发切换，发送门禁仍拦截 `mute_host: true` 与 `SystemMix`。
+    let require_writable = mute_host || parsed_mode == WindowAudioMode::SystemMix;
     let send_res = send_ctrl_to_active_session(
         &state,
         DisplayControlMsg::WindowAudioControl {
@@ -257,27 +355,26 @@ pub fn window_mode_set_audio(
             mute_host,
             mode: parsed_mode,
         },
-        mute_host,
+        require_writable,
     );
     if let Err(err) = send_res {
-        if mute_host && is_active_session_watch_only(&state) {
+        if require_writable && is_active_session_watch_only(&state) {
             return Err(err);
         }
     }
+    // AUDIO-P0-1：同步下发底层会话本地扬声器静音/解静音指令（观看只读模式亦允许开关本地扬声器）。
+    send_session_audio_muted(&state, !enabled);
+    let watch_only = is_active_session_watch_only(&state);
     {
         let mut cache = state
             .window_mode
             .cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.audio_enabled = enabled;
-        cache.mute_host = mute_host;
-        if enabled {
-            cache.audio_mode = parsed_mode;
-        }
+        apply_audio_settings_to_cache(&mut cache, watch_only, enabled, mute_host, parsed_mode);
     }
     state.dock_proxies.set_audio_muted(!enabled);
-    let snap = state.window_mode.snapshot(&state.dock_proxies);
+    let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
     Ok(snap)
 }
@@ -315,7 +412,7 @@ pub fn window_mode_set_display_scheme(
             .unwrap_or_else(|e| e.into_inner());
         cache.display_scheme = parsed_scheme;
     }
-    let snap = state.window_mode.snapshot(&state.dock_proxies);
+    let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
     Ok(snap)
 }
@@ -329,9 +426,9 @@ pub fn window_mode_rescue_windows(
     window_mode_set_display_scheme("physical_screen".to_string(), Some(true), app, state)
 }
 
-/// IPC 命令：关闭当前所有已打开的单应用无缝窗口并清理本地 Dock 代理进程。
+/// IPC 命令：关闭当前所有已打开的单应用无缝窗口并清理本地 Dock 代理进程（异步阻塞池回收，避免卡顿主线程，Proxy P1-7）。
 #[tauri::command]
-pub fn window_mode_close_all(
+pub async fn window_mode_close_all(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<WindowModeStateSnapshot, String> {
@@ -343,6 +440,7 @@ pub fn window_mode_close_all(
             .cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        cache.detached_window_ids.clear();
         std::mem::take(&mut cache.desired_open_apps)
     };
     for app_id in apps {
@@ -355,10 +453,23 @@ pub fn window_mode_close_all(
             true,
         );
     }
-    state.dock_proxies.shutdown_all();
-    let snap = state.window_mode.snapshot(&state.dock_proxies);
+    let proxies = Arc::clone(&state.dock_proxies);
+    let had_proxies = tauri::async_runtime::spawn_blocking(move || proxies.shutdown_all_silent())
+        .await
+        .unwrap_or(false);
+    if had_proxies {
+        let _ = app.emit("window-mode://active-apps", &Vec::<String>::new());
+    }
+    super::events::mute_audio_if_idle_tools_only(&state);
+    let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
     let _ = app.emit("window-mode://state", &snap);
     super::events::maybe_disconnect_idle_window_mode_session(&app);
+    if had_proxies {
+        let app_fin = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            crate::main_app::finalize_after_child_window_destroyed(&app_fin, "");
+        });
+    }
     Ok(snap)
 }
 

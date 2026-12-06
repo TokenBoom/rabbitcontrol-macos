@@ -181,6 +181,16 @@ pub fn open_tool_window(
     kind: String,
 ) -> Result<(), String> {
     state.require_unlocked()?;
+    if kind.trim().eq_ignore_ascii_case("app-windows") {
+        state.require_authenticated()?;
+        crate::commands::show_and_focus_main_window(&app);
+        let _ = app.emit_to(
+            "main",
+            "window-mode://open-picker-request",
+            serde_json::json!({}),
+        );
+        return Ok(());
+    }
     let kind = ToolWindow::parse(&kind).ok_or_else(|| format!("未知窗口类型：{kind}"))?;
     if kind != ToolWindow::Settings {
         state.require_authenticated()?;
@@ -691,6 +701,7 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
     let still_refine_cmd = needs_upgrade
         .then(|| crate::commands::still_refinement_command_for_desktop_open(&st, false))
         .flatten();
+    let wm_audio_enabled = st.window_mode.is_audio_enabled();
     let (attach_req, emitted_info) = {
         let mut slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = slot.as_mut().filter(|a| a.id == sid && !a.disconnecting) {
@@ -700,6 +711,8 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
                     active.handle.send(cmd);
                 }
                 active.handle.upgrade_to_desktop(preallocated_surface);
+                // AUDIO-P0-1：从单应用无头会话升级桌面时尊重单应用静音偏好，避免静音后被盲目解静音。
+                active.meta.audio_enabled = active.meta.audio_enabled && wm_audio_enabled;
                 active.meta.media_active = true;
                 active.meta.tools_only = false;
                 *st.last_session_params
@@ -814,13 +827,44 @@ pub(crate) fn destroy_session_window_if_epoch(app: &AppHandle, expected_epoch: u
     });
 }
 
-/// IPC 命令：断开当前远控会话、异步在主线程销毁 S1 窗口并将焦点交回主窗口（避免在同步 IPC 回调中自销毁 WKWebView 触发死锁）。
+/// 纯逻辑判定：`close_session_window` 在存在其他共享工具窗/单应用代理且未显式请求锁屏断连时，
+/// 应仅销毁 `"session"` 窗口由 `WindowEvent::Destroyed` 平滑降级回 `tools_only`（MODE-P1-1）。
+#[must_use]
+pub(crate) fn should_downgrade_session_window_on_close(
+    lock_remote: Option<bool>,
+    has_other_session_or_tool_windows: bool,
+) -> bool {
+    lock_remote != Some(true) && has_other_session_or_tool_windows
+}
+
+/// IPC 命令：关闭 S1 窗口；若仍有单应用代理或工具窗共享会话且未显式请求断连锁屏则平滑降级回 `tools_only`，
+/// 否则断开当前远控会话、异步在主线程销毁 S1 窗口并将焦点交回主窗口（MODE-P1-1）。
 #[allow(dead_code)]
 #[tauri::command]
 pub fn close_session_window(lock_remote: Option<bool>, app: AppHandle) -> Result<(), String> {
     let st = app.state::<AppState>();
     st.require_unlocked()?;
     st.require_authenticated()?;
+    if should_downgrade_session_window_on_close(
+        lock_remote,
+        crate::commands::has_other_session_or_tool_windows(&app, ToolWindow::Session.label()),
+    ) {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_main.get_webview_window(ToolWindow::Session.label()) {
+                let _ = win.destroy();
+            }
+            let st_main = app_main.state::<AppState>();
+            if !st_main.is_main_hidden_to_tray() {
+                if let Some(main_win) = app_main.get_webview_window("main") {
+                    let _ = main_win.unminimize();
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            }
+        });
+        return Ok(());
+    }
     let close_epoch = crate::commands::disconnect_active_session_with_lock(&app, lock_remote);
     destroy_session_window_if_epoch(&app, close_epoch);
     Ok(())

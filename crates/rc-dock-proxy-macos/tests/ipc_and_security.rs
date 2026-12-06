@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use rc_dock_proxy_macos::ipc::{
     decode_video_payload, encode_control_frame, encode_video_frame, fd_has_cloexec,
-    resolve_socket_path_in, DockProxyIpcClient, DockProxyIpcServer, EncodedVideoPacket,
-    IpcClientCallbacks, IpcServerCallbacks, ParentToProxyControl, PendingBuffer, ProxyInputPayload,
-    ProxyToParentControl, CHILD_VIDEO_QUEUE_PER_WINDOW_CAP, IPC_PROTOCOL_VERSION,
-    PENDING_CONTROL_CAP, PENDING_VIDEO_FRAMES_PER_WINDOW, VIDEO_FLAG_KEYFRAME, WIRE_CODEC_AV1,
-    WIRE_CODEC_H264, WIRE_CODEC_HEVC,
+    generate_auth_token, resolve_socket_path_in, DockProxyIpcClient, DockProxyIpcServer,
+    EncodedVideoPacket, IpcClientCallbacks, IpcServerCallbacks, ParentToProxyControl,
+    PendingBuffer, ProxyInputPayload, ProxyToParentControl, CHILD_VIDEO_QUEUE_PER_WINDOW_CAP,
+    IPC_PROTOCOL_VERSION, PENDING_CONTROL_CAP, PENDING_VIDEO_FRAMES_PER_WINDOW,
+    VIDEO_FLAG_KEYFRAME, WIRE_CODEC_AV1, WIRE_CODEC_H264, WIRE_CODEC_HEVC,
 };
 use rc_encode::Codec;
 use rc_session::WindowEncodedFrame;
@@ -20,13 +20,14 @@ use rc_types::{FrameSeq, Timestamp};
 
 fn unique_sock_path(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rc-ipc-test-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("create test temp dir");
     let candidate = dir.join(format!("{tag}.sock"));
     if candidate.to_string_lossy().len() < 100 {
         candidate
     } else {
+        // SAFETY: `getuid()` 无前置条件且线程安全。
+        let uid = unsafe { libc::getuid() };
         PathBuf::from(format!(
-            "/tmp/rc-t-{}-{}.sock",
+            "/tmp/rc-d-{uid}/rc-t-{}-{}.sock",
             tag,
             &uuid::Uuid::new_v4().to_string()[..8]
         ))
@@ -37,11 +38,14 @@ fn unique_sock_path(tag: &str) -> PathBuf {
 fn socket_path_falls_back_when_utf8_len_reaches_100() {
     let short_base = PathBuf::from("/tmp");
     let p_short = resolve_socket_path_in(&short_base, 501, 12345);
-    assert_eq!(p_short, PathBuf::from("/tmp/rc-dock-12345.sock"));
+    assert_eq!(
+        p_short,
+        PathBuf::from("/tmp/rc-dock-ipc-501/rc-dock-12345.sock")
+    );
 
     let long_base = PathBuf::from(format!("/var/folders/{}/T", "a".repeat(90)));
     let p_long = resolve_socket_path_in(&long_base, 501, 12345);
-    assert_eq!(p_long, PathBuf::from("/tmp/rc-dock-501-12345.sock"));
+    assert_eq!(p_long, PathBuf::from("/tmp/rc-d-501/rc-dock-12345.sock"));
     assert!(p_long.to_string_lossy().len() < 100);
 }
 
@@ -227,14 +231,22 @@ fn uds_cloexec_0600_handshake_rejection_and_cold_start_flush() {
     assert_eq!(server.rejected_handshakes(), 2);
     drop(bad_sha_client);
 
-    // 5. 合法握手 -> 成功连接并完整冲刷 PendingBuffer（控制帧 + 仅保留的最新 IDR 视频帧）。
+    // 5. 合法握手（携带登记的 256-bit 令牌与内核校验 PID）-> 成功连接并完整冲刷 PendingBuffer。
+    let good_token = generate_auth_token();
+    server.register_expected_child(
+        "com.example.chat",
+        3,
+        good_token.clone(),
+        std::process::id(),
+    );
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<ParentToProxyControl>();
     let (vid_tx, vid_rx) = mpsc::channel::<EncodedVideoPacket>();
-    let good_client = DockProxyIpcClient::connect(
+    let good_client = DockProxyIpcClient::connect_with_auth_token(
         &sock,
         "com.example.chat".to_string(),
         3,
         expected_sha,
+        good_token,
         IpcClientCallbacks {
             on_control_message: Some(Arc::new(move |m| {
                 let _ = ctrl_tx.send(m);
@@ -299,11 +311,14 @@ fn security_gate_drops_writes_under_watch_only_and_client_locked() {
     )
     .expect("bind security server");
 
-    let client = DockProxyIpcClient::connect(
+    let sec_token = generate_auth_token();
+    server.register_expected_child("com.example.sec", 1, sec_token.clone(), std::process::id());
+    let client = DockProxyIpcClient::connect_with_auth_token(
         &sock,
         "com.example.sec".to_string(),
         1,
         sha,
+        sec_token,
         IpcClientCallbacks::default(),
     )
     .expect("connect");
@@ -420,11 +435,19 @@ fn video_fast_path_streams_burst_in_order() {
 
     let (batch_tx, batch_rx) = mpsc::channel::<u64>();
     let batch_size = CHILD_VIDEO_QUEUE_PER_WINDOW_CAP.min(8);
-    let client = DockProxyIpcClient::connect(
+    let burst_token = generate_auth_token();
+    server.register_expected_child(
+        "com.example.video",
+        1,
+        burst_token.clone(),
+        std::process::id(),
+    );
+    let client = DockProxyIpcClient::connect_with_auth_token(
         &sock,
         "com.example.video".to_string(),
         1,
         sha,
+        burst_token,
         IpcClientCallbacks {
             on_video_packet: Some(Arc::new(move |pkt| {
                 let idx = rc_clone.fetch_add(1, Ordering::AcqRel);
@@ -502,6 +525,13 @@ fn stalled_child_video_never_blocks_caller_flushes_idr_and_prioritizes_control()
     server.bind_window_route(88, 7, "com.example.stalled", (1920, 1080));
 
     // 建立原始 UDS 连接完成 Hello 握手后故意停止读取，模拟卡死的子进程填满内核 2MiB 缓冲。
+    let stall_token = generate_auth_token();
+    server.register_expected_child(
+        "com.example.stalled",
+        1,
+        stall_token.clone(),
+        std::process::id(),
+    );
     let mut raw_peer = UnixStream::connect(&sock).expect("connect raw peer");
     let hello = encode_control_frame(&ProxyToParentControl::Hello {
         app_key: "com.example.stalled".to_string(),
@@ -509,6 +539,7 @@ fn stalled_child_video_never_blocks_caller_flushes_idr_and_prioritizes_control()
         pid: std::process::id(),
         ipc_protocol_version: IPC_PROTOCOL_VERSION,
         parent_exe_sha256: sha,
+        auth_token: stall_token,
     })
     .expect("encode hello");
     raw_peer.write_all(&hello).expect("send hello");
@@ -631,12 +662,15 @@ fn hello_rejects_stale_generation_and_handles_multibyte_utf8_app_key() {
 
     // 1. 多字节 UTF-8 app_key（字节 12 落于中文字符内部）握手不得 Panic。
     let utf8_key = "微信聊天应用多字节标识符".to_string();
+    let gen5_token = generate_auth_token();
+    server.register_expected_child(&utf8_key, 5, gen5_token.clone(), std::process::id());
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<ParentToProxyControl>();
-    let newer_client = DockProxyIpcClient::connect(
+    let newer_client = DockProxyIpcClient::connect_with_auth_token(
         &sock,
         utf8_key.clone(),
         5,
         sha.clone(),
+        gen5_token,
         IpcClientCallbacks {
             on_control_message: Some(Arc::new(move |m| {
                 let _ = ctrl_tx.send(m);
@@ -653,12 +687,15 @@ fn hello_rejects_stale_generation_and_handles_multibyte_utf8_app_key() {
     );
 
     // 2. 旧代次 (generation=3 < 5) 迟到握手必须被拒连，且不得覆写或关闭 generation=5 通道。
+    let gen3_token = generate_auth_token();
+    server.register_expected_child(&utf8_key, 3, gen3_token.clone(), std::process::id());
     let (stale_disc_tx, stale_disc_rx) = mpsc::channel::<()>();
-    let stale_client = DockProxyIpcClient::connect(
+    let stale_client = DockProxyIpcClient::connect_with_auth_token(
         &sock,
         utf8_key.clone(),
         3,
         sha,
+        gen3_token,
         IpcClientCallbacks {
             on_disconnected: Some(Arc::new(move || {
                 let _ = stale_disc_tx.send(());

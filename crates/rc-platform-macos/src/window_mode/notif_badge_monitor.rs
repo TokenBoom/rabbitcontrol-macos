@@ -21,6 +21,99 @@ use super::{
 use crate::window_mode::catalog::WECHAT_BUNDLE_ID;
 
 const MAX_PENDING_EVENTS: usize = 256;
+/// `CachedSystemPids` 强制刷新 TTL（60s，防止 PID 复用或系统进程重启后长期命中陈旧 PID）。
+#[cfg(target_os = "macos")]
+const SYSTEM_PIDS_CACHE_TTL: Duration = Duration::from_secs(60);
+/// `url_bundle_cache` 最大缓存条目数，防止长生命周期进程无限增长（Host P2-1）。
+pub const MAX_URL_BUNDLE_CACHE_ENTRIES: usize = 256;
+
+#[cfg(target_os = "macos")]
+fn is_pid_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` 为 POSIX 存活探针，不投递实际信号。
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct CachedSystemPids {
+    dock_pid: Option<i32>,
+    notification_center_pid: Option<i32>,
+    refreshed_at: Option<Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl CachedSystemPids {
+    fn is_expired(&self) -> bool {
+        match self.refreshed_at {
+            None => true,
+            Some(ts) => ts.elapsed() >= SYSTEM_PIDS_CACHE_TTL,
+        }
+    }
+
+    fn refresh(&mut self) {
+        let running = crate::window_mode::catalog::snapshot_running_apps();
+        self.dock_pid = running
+            .iter()
+            .find(|a| a.bundle_id == "com.apple.dock")
+            .map(|a| a.pid);
+        self.notification_center_pid = running
+            .iter()
+            .find(|a| a.bundle_id == "com.apple.notificationcenterui")
+            .map(|a| a.pid);
+        self.refreshed_at = Some(Instant::now());
+    }
+
+    fn invalidate_dock(&mut self) {
+        self.dock_pid = None;
+    }
+
+    fn dock_pid(&mut self) -> Option<i32> {
+        if !self.is_expired() {
+            if let Some(pid) = self.dock_pid {
+                if is_pid_alive(pid) {
+                    return Some(pid);
+                }
+            }
+        }
+        self.refresh();
+        self.dock_pid
+    }
+
+    fn notification_center_pid(&mut self) -> Option<i32> {
+        if !self.is_expired() {
+            if let Some(pid) = self.notification_center_pid {
+                if is_pid_alive(pid) {
+                    return Some(pid);
+                }
+            }
+        }
+        self.refresh();
+        self.notification_center_pid
+    }
+}
+
+/// 维持 `url_bundle_cache` 有界：达到上限时优先淘汰非监听应用条目，仍满则清空（Host P2-1）。
+pub fn insert_bounded_url_bundle_cache(
+    cache: &mut HashMap<String, String>,
+    watched_apps: &HashMap<String, Vec<String>>,
+    path: String,
+    bundle_id: String,
+) {
+    if cache.len() >= MAX_URL_BUNDLE_CACHE_ENTRIES && !cache.contains_key(&path) {
+        cache.retain(|_, bid| watched_apps.contains_key(bid));
+        if cache.len() >= MAX_URL_BUNDLE_CACHE_ENTRIES {
+            cache.clear();
+        }
+    }
+    cache.insert(path, bundle_id);
+}
 
 fn current_unix_ms() -> u64 {
     SystemTime::now()
@@ -119,6 +212,8 @@ fn run_monitor_loop(shared: Arc<(Mutex<SharedMonitorState>, Condvar)>) {
 
     let mut sm = NotifBadgeStateMachine::new();
     let mut url_bundle_cache: HashMap<String, String> = HashMap::new();
+    #[cfg(target_os = "macos")]
+    let mut cached_pids = CachedSystemPids::default();
     let now = Instant::now();
     let mut next_badge_poll = now + Duration::from_millis(500);
     let mut next_banner_poll = now + Duration::from_millis(600);
@@ -170,14 +265,18 @@ fn run_monitor_loop(shared: Arc<(Mutex<SharedMonitorState>, Condvar)>) {
             let mut new_notifs = Vec::new();
 
             if do_badge && !sm.watched_apps().is_empty() {
-                let observed = macos_poll_dock_badges(sm.watched_apps(), &mut url_bundle_cache);
+                let observed = macos_poll_dock_badges(
+                    sm.watched_apps(),
+                    &mut url_bundle_cache,
+                    &mut cached_pids,
+                );
                 let (b, n) = sm.process_dock_badges(&observed, now, ts_ms);
                 new_badges.extend(b);
                 new_notifs.extend(n);
             }
 
             if do_banner && !sm.watched_apps().is_empty() {
-                let raw_banners = macos_poll_notification_banners();
+                let raw_banners = macos_poll_notification_banners(&mut cached_pids);
                 let n = sm.process_banners(&raw_banners, now, ts_ms);
                 new_notifs.extend(n);
             }
@@ -293,22 +392,23 @@ fn bundle_id_from_app_path(path: &str) -> Option<String> {
 fn macos_poll_dock_badges(
     watched_apps: &HashMap<String, Vec<String>>,
     url_bundle_cache: &mut HashMap<String, String>,
+    cached_pids: &mut CachedSystemPids,
 ) -> HashMap<String, String> {
-    use crate::window_mode::{ax_lookup, catalog};
+    use crate::window_mode::ax_lookup;
 
-    let running = catalog::snapshot_running_apps();
-    let Some(dock_pid) = running
-        .iter()
-        .find(|a| a.bundle_id == "com.apple.dock")
-        .map(|a| a.pid)
-    else {
+    let Some(dock_pid) = cached_pids.dock_pid() else {
         return HashMap::new();
     };
     let Some(ax_dock) = ax_lookup::AxElement::application(dock_pid) else {
         return HashMap::new();
     };
     let mut observed = HashMap::new();
-    for list in ax_lookup::ax_element_list_attr(&ax_dock, "AXChildren") {
+    let lists = ax_lookup::ax_element_list_attr(&ax_dock, "AXChildren");
+    if lists.is_empty() {
+        cached_pids.invalidate_dock();
+        return observed;
+    }
+    for list in lists {
         for item in ax_lookup::ax_element_list_attr(&list, "AXChildren") {
             let title = ax_lookup::ax_string_attr(&item, "AXTitle").unwrap_or_default();
             let url_path = ax_lookup::ax_url_path_attr(&item, "AXURL");
@@ -319,7 +419,12 @@ fn macos_poll_dock_badges(
                         return watched_apps.contains_key(cached).then(|| cached.clone());
                     }
                     let bid = bundle_id_from_app_path(path)?;
-                    url_bundle_cache.insert(path.to_string(), bid.clone());
+                    insert_bounded_url_bundle_cache(
+                        url_bundle_cache,
+                        watched_apps,
+                        path.to_string(),
+                        bid.clone(),
+                    );
                     watched_apps.contains_key(&bid).then_some(bid)
                 })
                 .or_else(|| {
@@ -376,15 +481,10 @@ fn collect_banner_texts_dfs(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_poll_notification_banners() -> Vec<RawBannerWindow> {
-    use crate::window_mode::{ax_lookup, catalog};
+fn macos_poll_notification_banners(cached_pids: &mut CachedSystemPids) -> Vec<RawBannerWindow> {
+    use crate::window_mode::ax_lookup;
 
-    let running = catalog::snapshot_running_apps();
-    let Some(nc_pid) = running
-        .iter()
-        .find(|a| a.bundle_id == "com.apple.notificationcenterui")
-        .map(|a| a.pid)
-    else {
+    let Some(nc_pid) = cached_pids.notification_center_pid() else {
         return Vec::new();
     };
     let Some(ax_nc) = ax_lookup::AxElement::application(nc_pid) else {

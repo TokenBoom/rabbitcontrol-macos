@@ -200,6 +200,17 @@ impl ActiveTap {
         shared: Arc<AppAudioShared>,
         signal_ptr: *const TapSignal,
     ) -> Result<Self, String> {
+        objc2::rc::autoreleasepool(|_| {
+            Self::create_inner(syms, process_objects, shared, signal_ptr)
+        })
+    }
+
+    fn create_inner(
+        syms: &'static TapSymbols,
+        process_objects: Vec<AudioObjectID>,
+        shared: Arc<AppAudioShared>,
+        signal_ptr: *const TapSignal,
+    ) -> Result<Self, String> {
         let tap_cls_name = CStr::from_bytes_with_nul(b"CATapDescription\0")
             .map_err(|_| "invalid class name".to_string())?;
         let uuid_cls_name =
@@ -641,11 +652,14 @@ impl ProcessTapEngine {
                 }
             }
 
-            if let Some(ref tap) = active {
-                tap.refresh_output_active();
+            let need_output_poll = active.is_some() && !shared.sentinel_seen_nonzero();
+            if need_output_poll {
+                if let Some(ref tap) = active {
+                    tap.refresh_output_active();
+                }
             }
 
-            let wait_dur = if active.is_some() {
+            let wait_dur = if need_output_poll {
                 Duration::from_millis(100)
             } else {
                 Duration::from_millis(500)

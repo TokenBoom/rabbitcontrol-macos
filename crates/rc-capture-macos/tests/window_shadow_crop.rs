@@ -6,9 +6,12 @@ use std::time::Duration;
 use rc_capture_macos::window_sck::shadow_crop::{
     analyze_bgra_shadow_margin, classify_window_capture_kind, compute_idle_refine_timestamp_us,
     compute_window_encode_resolution, crop_and_scale_bgra_into, ensure_minimum_encode_dimensions,
-    has_visible_bgra_pixels, resolve_effective_window_layer, select_window_dispatch_qos,
-    should_accept_window_frame, should_trigger_window_resize, AlphaTrimDecision, IdleRefineState,
-    PixelCropRect, ScreenshotFallbackState, WindowCaptureKind, WindowDispatchQos,
+    ensure_minimum_encode_dimensions_capped, has_visible_bgra_pixels,
+    resolve_effective_window_layer, select_geometry_poll_interval, select_window_dispatch_qos,
+    should_accept_window_frame, should_trigger_scale_change, should_trigger_window_resize,
+    AlphaTrimDecision, IdleRefineState, PixelCropRect, ScreenshotFallbackState, WindowCaptureKind,
+    WindowDispatchQos, ACTIVE_GEOMETRY_POLL_INTERVAL_MS, IDLE_GEOMETRY_BACKOFF_AFTER_MS,
+    IDLE_GEOMETRY_POLL_INTERVAL_MS, MAX_WINDOW_ENCODE_LONG_EDGE, MINIMIZED_CLOSE_POLL_INTERVAL_MS,
     NORMAL_WINDOW_QUEUE_DEPTH, POPOVER_MIN_ENCODE_DIM, POPOVER_WINDOW_QUEUE_DEPTH,
 };
 use rc_types::Resolution;
@@ -375,4 +378,116 @@ fn idle_refine_timestamp_uses_fresh_session_clock_and_stays_strictly_monotonic()
         compute_idle_refine_timestamp_us(u32::MAX, u32::MAX),
         u32::MAX
     );
+}
+
+#[test]
+fn slim_wide_popover_clamps_long_edge_to_max_long_edge_and_4096() {
+    // MEDIA-P0-2：1000x24pt 宽扁弹窗短边放大到 128 时，原算法会算出 5334x128 溢出 H.264 4096 上限；
+    // 必须强制偶对齐夹紧到 max_long_edge.min(4096) 且短边保持 >= 128。
+    let slim_default_cap = ensure_minimum_encode_dimensions(1000, 24, true);
+    assert!(slim_default_cap.is_even());
+    assert_eq!(slim_default_cap.height, POPOVER_MIN_ENCODE_DIM);
+    assert_eq!(slim_default_cap.width, MAX_WINDOW_ENCODE_LONG_EDGE);
+
+    let slim_2560 = compute_window_encode_resolution(1000.0, 24.0, 1.0, 2560, true);
+    assert!(slim_2560.is_even());
+    assert_eq!(slim_2560, Resolution::new(2560, 128));
+
+    let slim_2x_uncapped = compute_window_encode_resolution(1000.0, 24.0, 2.0, 0, true);
+    assert!(slim_2x_uncapped.is_even());
+    assert_eq!(slim_2x_uncapped, Resolution::new(4096, 128));
+
+    let slim_5k_cap = compute_window_encode_resolution(1000.0, 24.0, 2.0, 5120, true);
+    assert!(slim_5k_cap.is_even());
+    assert_eq!(slim_5k_cap, Resolution::new(4096, 128));
+
+    // 竖向极细条（24x1000pt）同理夹紧高度 <= max_long_edge.min(4096)。
+    let slim_tall = ensure_minimum_encode_dimensions_capped(24, 1000, true, 2561);
+    assert!(slim_tall.is_even());
+    assert_eq!(slim_tall, Resolution::new(128, 2560));
+}
+
+#[test]
+fn downscaled_1x_popover_shadow_margin_reports_accurate_logical_content_inset() {
+    // MEDIA-P2-2：1x 屏上大弹窗被下采样（logical 1000x600pt → buffer 500x300px，scale=0.5），
+    // scale_x/scale_y 不得被 .max(1.0) 截断，应按真实 0.5 还原逻辑 content_inset。
+    let w = 500usize;
+    let h = 300usize;
+    let stride = w * 4;
+    let mut buf = make_bgra_canvas(w, h, stride, [0, 0, 0, 20]);
+    for y in 10..(h - 10) {
+        for x in 20..(w - 20) {
+            let off = y * stride + x * 4;
+            buf[off..off + 4].copy_from_slice(&[200, 200, 200, 255]);
+        }
+    }
+    match analyze_bgra_shadow_margin(&buf, w, h, stride, 1000.0, 600.0, 1.0) {
+        AlphaTrimDecision::Crop {
+            pixel_crop,
+            content_inset,
+        } => {
+            assert_eq!(
+                pixel_crop,
+                PixelCropRect {
+                    x: 20,
+                    y: 10,
+                    width: 460,
+                    height: 280,
+                }
+            );
+            assert!((content_inset.x - 40.0).abs() < 1e-3);
+            assert!((content_inset.y - 20.0).abs() < 1e-3);
+            assert!((content_inset.width - 920.0).abs() < 1e-3);
+            assert!((content_inset.height - 560.0).abs() < 1e-3);
+        }
+        other => panic!("期望检测到下采样弹窗阴影裁剪，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn scale_change_threshold_and_idle_geometry_backoff_and_unminimize_one_shot() {
+    // 1x ↔ 2x 跨屏缩放检测（阈值 > 0.05）
+    assert!(!should_trigger_scale_change(2.0, 2.04));
+    assert!(should_trigger_scale_change(1.0, 2.0));
+    assert!(should_trigger_scale_change(2.0, 1.0));
+    assert!(!should_trigger_scale_change(2.0, f32::NAN));
+
+    // 静态窗几何轮询退避：活跃 75ms → 静默 >= 500ms 退避 300ms → 最小化 500ms
+    assert_eq!(
+        select_geometry_poll_interval(false, Duration::from_millis(0)),
+        Duration::from_millis(ACTIVE_GEOMETRY_POLL_INTERVAL_MS)
+    );
+    assert_eq!(
+        select_geometry_poll_interval(
+            false,
+            Duration::from_millis(IDLE_GEOMETRY_BACKOFF_AFTER_MS - 1)
+        ),
+        Duration::from_millis(ACTIVE_GEOMETRY_POLL_INTERVAL_MS)
+    );
+    assert_eq!(
+        select_geometry_poll_interval(false, Duration::from_millis(IDLE_GEOMETRY_BACKOFF_AFTER_MS)),
+        Duration::from_millis(IDLE_GEOMETRY_POLL_INTERVAL_MS)
+    );
+    assert_eq!(
+        select_geometry_poll_interval(true, Duration::from_millis(0)),
+        Duration::from_millis(MINIMIZED_CLOSE_POLL_INTERVAL_MS)
+    );
+
+    // 静态取消最小化单次截图补帧：首帧早已交付，arm_one_shot 后到点触发一次；若新帧先到则自动取消
+    let mut shot = ScreenshotFallbackState::new();
+    shot.mark_frame_delivered();
+    assert_eq!(shot.time_until_next(Duration::from_secs(10)), None);
+    shot.arm_one_shot(Duration::from_secs(10), Duration::from_millis(140));
+    assert_eq!(
+        shot.time_until_next(Duration::from_secs(10)),
+        Some(Duration::from_millis(140))
+    );
+    assert!(!shot.poll_due(Duration::from_millis(10_139)));
+    assert!(shot.poll_due(Duration::from_millis(10_140)));
+    assert!(!shot.poll_due(Duration::from_millis(11_000)));
+
+    // 若补帧触发前收到实时帧，mark_frame_delivered 自动取消 one-shot
+    shot.arm_one_shot(Duration::from_secs(20), Duration::from_millis(140));
+    shot.mark_frame_delivered();
+    assert!(!shot.poll_due(Duration::from_millis(20_500)));
 }

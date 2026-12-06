@@ -6,6 +6,7 @@
  */
 
 :root {
+  color-scheme: light;
   /* ── 1. 三层表面体系（画布冷灰 → 卡片纯白 → 内嵌浅灰）─────────────── */
   --bg-canvas: #F5F6F8;
   --bg-window: #FFFFFF;

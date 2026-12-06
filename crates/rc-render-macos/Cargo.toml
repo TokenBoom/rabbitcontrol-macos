@@ -29,7 +29,13 @@ objc2-core-foundation = { version = "0.3", features = [
     "CFDate",
     "CFDictionary",
     "CFNumber",
+    "CFString",
     "CFCGTypes",
+] }
+# CGColorSpace（MEDIA-P1-1：显式将 CAMetalLayer 绑定为 kCGColorSpaceSRGB，防止 Display P3 过饱和）。
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGColorSpace",
 ] }
 # CVMetalTextureCache（D1 零拷贝：CVPixelBuffer → MTLTexture，禁止 CPU 回读）。
 # objc2 / objc2-metal 两个 feature 打开 create / create_texture_from_image /
@@ -74,6 +80,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "CALayer",
     "CAMetalLayer",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "objc2-metal",
 ] }
 # NSWindow / NSView（`window-bench` feature：真实窗口基准，见 ffi::window_bench

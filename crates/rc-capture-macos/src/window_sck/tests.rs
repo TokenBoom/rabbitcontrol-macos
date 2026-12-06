@@ -188,4 +188,155 @@ fn real_cv_pixel_buffer_ghost_shell_and_shadow_crop_roundtrip() {
     let (cw, ch, _, cfmt) = cropped.info();
     assert_eq!((cw, ch), (168, 136));
     assert_eq!(cfmt, kCVPixelFormatType_32BGRA);
+
+    // 3) 复用 CVPixelBufferPool 多次裁剪：同尺寸复用池、尺寸变化自动重建池
+    let mut pool = None;
+    let first = window_stream::crop_bgra_pixel_buffer_with_pool(&mut pool, &popup, crop, dst_res)
+        .expect("pool crop 1");
+    assert_eq!(pool.as_ref().map(|p| p.resolution()), Some(dst_res));
+    let second = window_stream::crop_bgra_pixel_buffer_with_pool(&mut pool, &popup, crop, dst_res)
+        .expect("pool crop 2");
+    assert_eq!(first.info().0, 168);
+    assert_eq!(second.info().1, 136);
+    let upscaled = Resolution::new(336, 272);
+    let third = window_stream::crop_bgra_pixel_buffer_with_pool(&mut pool, &popup, crop, upscaled)
+        .expect("pool crop resized");
+    assert_eq!(pool.as_ref().map(|p| p.resolution()), Some(upscaled));
+    assert_eq!((third.info().0, third.info().1), (336, 272));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn shareable_content_cache_reuses_within_ttl_and_refreshes_on_expiry_or_force() {
+    let mut cache =
+        window_stream::ShareableContentCache::new(window_stream::SHAREABLE_CONTENT_CACHE_TTL);
+    let t0 = Instant::now();
+    let mut fetches = 0u32;
+
+    let (v1, hit1) = cache
+        .get_or_fetch_at::<&str>(t0, false, || {
+            fetches += 1;
+            Ok(fetches)
+        })
+        .expect("first fetch");
+    assert_eq!((v1, hit1), (1, false));
+
+    // 200ms (< 400ms TTL) 命中缓存
+    let (v2, hit2) = cache
+        .get_or_fetch_at::<&str>(t0 + Duration::from_millis(200), false, || {
+            fetches += 1;
+            Ok(fetches)
+        })
+        .expect("cached hit");
+    assert_eq!((v2, hit2), (1, true));
+    assert_eq!(fetches, 1);
+
+    // 强制刷新（如新弹窗不在缓存快照中）绕过未过期缓存
+    let (v3, hit3) = cache
+        .get_or_fetch_at::<&str>(t0 + Duration::from_millis(250), true, || {
+            fetches += 1;
+            Ok(fetches)
+        })
+        .expect("forced refresh");
+    assert_eq!((v3, hit3), (2, false));
+    assert_eq!(fetches, 2);
+
+    // 超过 400ms TTL 自动过期重新拉取
+    let (v4, hit4) = cache
+        .get_or_fetch_at::<&str>(t0 + Duration::from_millis(700), false, || {
+            fetches += 1;
+            Ok(fetches)
+        })
+        .expect("expired refresh");
+    assert_eq!((v4, hit4), (3, false));
+    assert_eq!(fetches, 3);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() {
+    let now = Instant::now();
+    let inset_seen = Arc::new(std::sync::Mutex::new(None));
+    let inset_cb = Arc::clone(&inset_seen);
+    let cfg = WindowCaptureConfig {
+        is_floating_popover: true,
+        window_layer: 3,
+        on_content_inset: Some(Arc::new(move |_wid, rect| {
+            *inset_cb.lock().unwrap() = Some(rect);
+        })),
+        ..WindowCaptureConfig::default()
+    };
+    let mut backend = WindowSckBackend {
+        window_id: 99,
+        cfg,
+        live: None,
+        kind: WindowCaptureKind::CustomPopover,
+        point_pixel_scale: 2.0,
+        logical_size: (100.0, 80.0),
+        window_layer: 3,
+        capture_resolution: Resolution::new(200, 160),
+        output_resolution: Resolution::new(200, 160),
+        pixel_crop: None,
+        gpu_crop_active: false,
+        bgra_crop_pool: None,
+        pending_cropped_first_frame: None,
+        alpha_trim_done: false,
+        is_focused: false,
+        applied_thread_qos: None,
+        minimized: false,
+        origin_pts_us: None,
+        last_emitted_ts_us: 0,
+        seq: CaptureSeq(0),
+        stream_started_at: now,
+        last_frame_received_at: now,
+        screenshot_fallback: ScreenshotFallbackState::new(),
+        idle_refine: IdleRefineState::new(true),
+        last_delivered_buffer: None,
+        last_geometry_poll: now,
+        invalidation: None,
+        invalidation_msg: String::new(),
+        diag_counters: Arc::new(rc_capture::CaptureDiagCounters::default()),
+    };
+
+    let popup = alloc_test_bgra_pixel_buffer(200, 160, |x, y| {
+        if (16..184).contains(&x) && (12..148).contains(&y) {
+            [0x11, 0x22, 0x33, 0xFF]
+        } else {
+            [0, 0, 0, 20]
+        }
+    });
+
+    // 首帧触发 Crop 且输出尺寸改变 (200x160 -> 168x136)：返回 ResolutionChanged，
+    // 但必须将已裁剪首帧暂存至 pending_cropped_first_frame 并标记 screenshot_fallback 已交付。
+    let err = backend
+        .process_candidate_buffer(popup, 10_000)
+        .expect_err("首帧阴影裁剪改变输出尺寸应返回 ResolutionChanged");
+    assert!(matches!(err, Error::Capture { .. }));
+    assert_eq!(
+        backend.invalidation,
+        Some(InvalidationReason::ResolutionChanged)
+    );
+    assert_eq!(backend.output_resolution, Resolution::new(168, 136));
+    assert!(backend.alpha_trim_done);
+    assert!(inset_seen.lock().unwrap().is_some());
+    assert_eq!(
+        backend
+            .screenshot_fallback
+            .time_until_next(Duration::from_millis(50)),
+        None,
+        "暂存裁剪首帧后必须调用 screenshot_fallback.mark_frame_delivered()"
+    );
+    let (stashed_buf, stashed_pts) = backend
+        .pending_cropped_first_frame
+        .take()
+        .expect("首帧绝不可丢弃，必须暂存待重建后立即交付");
+    assert_eq!(stashed_pts, 10_000);
+    assert_eq!((stashed_buf.info().0, stashed_buf.info().1), (168, 136));
+
+    // 通过 finalize_delivered_frame 立即交付暂存首帧
+    let delivered = backend
+        .finalize_delivered_frame(stashed_buf, stashed_pts)
+        .expect("finalize ok")
+        .expect("stashed first frame emitted");
+    assert_eq!(delivered.seq, CaptureSeq(1));
 }

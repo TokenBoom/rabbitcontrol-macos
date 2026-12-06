@@ -33,7 +33,12 @@ pub use sys_info::{
 #[cfg(unix)]
 pub use unix_cred::unix_stream_peer_uid;
 pub use unix_cred::{current_effective_gid, current_effective_uid};
-pub use window_mode::MacosWindowPlatformHooks;
+pub use window_mode::{recover_window_mode_on_startup, MacosWindowPlatformHooks};
+
+/// 启动阶段恢复上次异常退出遗留的宿主机系统静音状态（转发至 `rc-audio-macos`，STAB-P0-9）。
+pub fn recover_host_audio_mute_on_startup() {
+    rc_audio_macos::recover_host_audio_mute_on_startup();
+}
 
 /// 幂等注册全部 macOS 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。
 pub fn register_all() {

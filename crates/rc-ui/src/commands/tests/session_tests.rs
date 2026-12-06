@@ -752,7 +752,7 @@ fn watch_only_guards_host_controls_and_lock_on_exit() {
         watch_only: true,
         ..Default::default()
     });
-    let mut active = ActiveSession::new(101, handle, true);
+    let mut active = ActiveSession::new(101, std::sync::Arc::new(handle), true);
     active.meta.audio_enabled = true;
     active.meta.clipboard_enabled = true;
     *state.session.lock().unwrap() = Some(active);
@@ -783,7 +783,7 @@ fn forward_session_command_syncs_active_meta_and_last_session_params() {
         tools_only: true,
         ..Default::default()
     });
-    let mut active = ActiveSession::new(202, handle, false);
+    let mut active = ActiveSession::new(202, std::sync::Arc::new(handle), false);
     active.meta.audio_enabled = true;
     active.meta.clipboard_enabled = true;
     active.meta.bitrate_bps = 8_000_000;
@@ -844,7 +844,7 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         tools_only: true,
         ..Default::default()
     });
-    let mut active = ActiveSession::new(303, handle, false);
+    let mut active = ActiveSession::new(303, std::sync::Arc::new(handle), false);
     active.last_display_config = Some(SessionUpdate::DisplayConfig {
         width: 3024,
         height: 1964,
@@ -1087,7 +1087,7 @@ fn still_refinement_live_sync_and_command_dispatch() {
         tools_only: true,
         ..Default::default()
     });
-    let mut tools_active = ActiveSession::new(401, tools_handle, false);
+    let mut tools_active = ActiveSession::new(401, std::sync::Arc::new(tools_handle), false);
     tools_active.meta.tools_only = true;
     *state.session.lock().unwrap() = Some(tools_active);
     assert!(!sync_live_still_refinement(&state, false));
@@ -1099,7 +1099,7 @@ fn still_refinement_live_sync_and_command_dispatch() {
         still_refinement_enabled: false,
         ..Default::default()
     });
-    let mut desktop_active = ActiveSession::new(402, desktop_handle, false);
+    let mut desktop_active = ActiveSession::new(402, std::sync::Arc::new(desktop_handle), false);
     desktop_active.meta.tools_only = false;
     *state.session.lock().unwrap() = Some(desktop_active);
 

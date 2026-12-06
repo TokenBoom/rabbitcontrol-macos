@@ -24,6 +24,24 @@
     return null;
   }
 
+  function emitToMain(eventName, payload) {
+    var evApi = root.__TAURI__ && root.__TAURI__.event;
+    if (!evApi) {
+      return Promise.resolve();
+    }
+    try {
+      if (typeof evApi.emitTo === "function") {
+        return Promise.resolve(evApi.emitTo("main", eventName, payload));
+      }
+      if (typeof evApi.emit === "function") {
+        return Promise.resolve(evApi.emit(eventName, payload));
+      }
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return Promise.resolve();
+  }
+
   var isTauri = Boolean(getInvoke());
 
   function normalizeInvokeError(err) {
@@ -817,6 +835,21 @@
           cb(ev && ev.payload !== undefined ? ev.payload : ev);
         }
       });
-    }
+    },
+    onWindowModePickerForceClose: function (cb) {
+      return listen("window-mode://picker-force-close", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeOpenPickerRequest: function (cb) {
+      return listen("window-mode://open-picker-request", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    emitToMain: emitToMain
   };
 })(window);

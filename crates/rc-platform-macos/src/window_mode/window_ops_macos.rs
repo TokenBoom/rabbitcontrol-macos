@@ -7,12 +7,16 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::{
+    current_close_queue_generation, default_rescue_journal_path, is_close_generation_current,
     is_untitled_or_preview_singleton_title, is_window_on_display,
-    migrate_app_windows_with_primary_guard, plan_rescue_placement, plan_window_resize, ResizePlan,
+    migrate_app_windows_with_primary_guard, plan_rescue_placement, plan_window_resize,
+    read_rescue_journal, write_rescue_journal_atomic, MigratedWindowRecord, RescueOutcome,
+    ResizePlan, CLOSE_QUEUE_GENERATION,
 };
 use crate::window_mode::ax_lookup::{self, AxRect};
 use crate::window_mode::catalog;
@@ -38,11 +42,22 @@ extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
-/// 跟踪已迁入虚拟屏的窗口 `window_id -> (app_id, pid)`，确保退场无条件救回。
-static MIGRATED_WINDOWS: OnceLock<Mutex<HashMap<u32, (String, i32)>>> = OnceLock::new();
+/// 跟踪已迁入虚拟屏的窗口 `window_id -> MigratedWindowRecord`，同步落盘崩溃恢复日志。
+static MIGRATED_WINDOWS: OnceLock<Mutex<HashMap<u32, MigratedWindowRecord>>> = OnceLock::new();
 
-fn migrated_lock() -> &'static Mutex<HashMap<u32, (String, i32)>> {
+fn migrated_lock() -> &'static Mutex<HashMap<u32, MigratedWindowRecord>> {
     MIGRATED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn persist_migrated_journal(map: &HashMap<u32, MigratedWindowRecord>) {
+    if cfg!(test) {
+        return;
+    }
+    let mut records: Vec<MigratedWindowRecord> = map.values().cloned().collect();
+    records.sort_by_key(|r| r.window_id);
+    if let Err(err) = write_rescue_journal_atomic(&default_rescue_journal_path(), &records) {
+        tracing::warn!("持久化虚拟屏救窗恢复日志失败: {err}");
+    }
 }
 
 fn post_key_combo(keycode: u16, flags: u64) -> bool {
@@ -72,10 +87,10 @@ fn post_key_combo(keycode: u16, flags: u64) -> bool {
     }
 }
 
-fn online_display_rects() -> (Vec<AxRect>, Vec<AxRect>, AxRect) {
+fn online_display_rects() -> (Vec<AxRect>, HashMap<u32, AxRect>, AxRect) {
     let displays = rc_capture_macos::list_online_displays();
     let mut physical = Vec::new();
-    let mut virtuals = Vec::new();
+    let mut virtuals = HashMap::new();
     let mut main_rect = AxRect::new(0.0, 0.0, 1440.0, 900.0);
     for d in displays {
         let r = AxRect::new(
@@ -85,7 +100,7 @@ fn online_display_rects() -> (Vec<AxRect>, Vec<AxRect>, AxRect) {
             f64::from(d.height),
         );
         if d.is_virtual {
-            virtuals.push(r);
+            virtuals.insert(d.id, r);
         } else {
             if d.is_main {
                 main_rect = r;
@@ -171,14 +186,17 @@ pub fn focus_window(window_id: u32) -> Result<(), String> {
     Ok(())
 }
 
+static CLOSE_QUEUE_WORKER: OnceLock<AsyncWindowCloseQueue> = OnceLock::new();
+
+type CloseQueueShared = Arc<(Mutex<VecDeque<(u64, u32)>>, Condvar)>;
+
 struct AsyncWindowCloseQueue {
-    queue: Arc<(Mutex<VecDeque<u32>>, Condvar)>,
+    queue: CloseQueueShared,
 }
 
 impl AsyncWindowCloseQueue {
     fn global() -> &'static Self {
-        static WORKER: OnceLock<AsyncWindowCloseQueue> = OnceLock::new();
-        WORKER.get_or_init(|| {
+        CLOSE_QUEUE_WORKER.get_or_init(|| {
             let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
             let bg = Arc::clone(&queue);
             let _ = std::thread::Builder::new()
@@ -186,15 +204,17 @@ impl AsyncWindowCloseQueue {
                 .spawn(move || {
                     let (lock, cvar) = &*bg;
                     loop {
-                        let wid = {
+                        let item = {
                             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                             while guard.is_empty() {
                                 guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
                             guard.pop_front()
                         };
-                        if let Some(wid) = wid {
-                            let _ = close_window_safely_blocking(wid);
+                        if let Some((gen, wid)) = item {
+                            if is_close_generation_current(gen) {
+                                let _ = close_window_safely_blocking(wid, gen);
+                            }
                         }
                     }
                 });
@@ -203,16 +223,32 @@ impl AsyncWindowCloseQueue {
     }
 
     fn enqueue(&self, window_id: u32) {
+        let gen = current_close_queue_generation();
         let (lock, cvar) = &*self.queue;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.contains(&window_id) {
+        if !guard.iter().any(|&(g, w)| g == gen && w == window_id) {
             if guard.len() >= 64 {
                 guard.pop_front();
             }
-            guard.push_back(window_id);
+            guard.push_back((gen, window_id));
             cvar.notify_one();
         }
     }
+
+    fn clear_stale(&self, current_gen: u64) {
+        let (lock, _) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|&(g, _)| g == current_gen);
+    }
+}
+
+/// 递增异步关窗队列会话代数并清空旧会话排队项，防止抢占后控制端 A 的延迟 `Cmd+W` 落入控制端 B 会话。
+pub fn bump_close_queue_generation() -> u64 {
+    let next = CLOSE_QUEUE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(worker) = CLOSE_QUEUE_WORKER.get() {
+        worker.clear_stale(next);
+    }
+    next
 }
 
 /// 异步安全关闭单个远端窗口（P1-10：立即入队至独立后台工作线程，绝不在媒体主循环同步睡眠 ~492ms）。
@@ -224,8 +260,12 @@ pub fn close_window_safely(window_id: u32) -> Result<bool, String> {
     Ok(true)
 }
 
-/// 后台工作线程执行的安全关窗状态机（无边框预览窗先 `Esc` → `AXCloseButton` → 严检 `kAXFocusedWindow == wid` 才允许 `Cmd+W`）。
-fn close_window_safely_blocking(window_id: u32) -> Result<bool, String> {
+/// 后台工作线程执行的安全关窗状态机（无边框预览窗先 `Esc` → `AXCloseButton` → 严检 `kAXFocusedWindow == wid` 才允许 `Cmd+W`；
+/// 每次按键前复核会话代号，被抢占时立即中止）。
+fn close_window_safely_blocking(window_id: u32, generation: u64) -> Result<bool, String> {
+    if !is_close_generation_current(generation) {
+        return Ok(false);
+    }
     let Some(info) = ax_lookup::cg_window_info_single(window_id) else {
         return Ok(true);
     };
@@ -242,6 +282,9 @@ fn close_window_safely_blocking(window_id: u32) -> Result<bool, String> {
         ax_lookup::activate_process(info.owner_pid, window_id);
         ax_lookup::raise(&ax_el);
         std::thread::sleep(Duration::from_millis(40));
+        if !is_close_generation_current(generation) {
+            return Ok(false);
+        }
         if post_key_combo(K_VK_ESCAPE, 0) {
             std::thread::sleep(Duration::from_millis(160));
             if !ax_lookup::is_window_on_screen(window_id) {
@@ -250,14 +293,23 @@ fn close_window_safely_blocking(window_id: u32) -> Result<bool, String> {
         }
     }
 
+    if !is_close_generation_current(generation) {
+        return Ok(false);
+    }
     if has_close_btn && ax_lookup::press_close_button(&ax_el) {
         std::thread::sleep(Duration::from_millis(80));
         return Ok(true);
     }
 
+    if !is_close_generation_current(generation) {
+        return Ok(false);
+    }
     ax_lookup::activate_process(info.owner_pid, window_id);
     ax_lookup::raise(&ax_el);
     std::thread::sleep(Duration::from_millis(60));
+    if !is_close_generation_current(generation) {
+        return Ok(false);
+    }
     if ax_lookup::focused_window_id(info.owner_pid) == Some(window_id)
         && post_key_combo(K_VK_W, K_CG_EVENT_FLAG_MASK_COMMAND)
     {
@@ -273,10 +325,19 @@ fn move_single_window_to_rect(
     current_frame: AxRect,
     target_display: AxRect,
     cascade_idx: usize,
+    allow_unhide_unminimize: bool,
 ) -> bool {
+    if allow_unhide_unminimize && ax_lookup::is_app_hidden(pid) {
+        let _ = ax_lookup::set_app_hidden(pid, false);
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let Some(ax_el) = ax_lookup::find(pid, wid, Some(current_frame)) else {
         return false;
     };
+    if allow_unhide_unminimize && ax_lookup::is_minimized(&ax_el) {
+        let _ = ax_lookup::unminimize(&ax_el);
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let (resized, (tx, ty)) = plan_rescue_placement(current_frame, target_display, cascade_idx);
     if let Some((rw, rh)) = resized {
         let _ = ax_lookup::set_size(&ax_el, rw, rh);
@@ -285,11 +346,13 @@ fn move_single_window_to_rect(
         return false;
     }
     std::thread::sleep(Duration::from_millis(30));
-    let updated = ax_lookup::frame(&ax_el).unwrap_or(current_frame);
+    let updated = ax_lookup::frame(&ax_el)
+        .or_else(|| ax_lookup::cg_bounds(wid))
+        .unwrap_or(current_frame);
     is_window_on_display(updated, target_display)
 }
 
-/// 将指定应用窗口迁移到目标虚拟显示器（严守「仅主窗迁入成功才迁子窗」铁律）。
+/// 将指定应用窗口迁移到目标虚拟显示器（严守「仅主窗迁入成功才迁子窗」铁律，并同步写入原子恢复日志）。
 pub fn move_app_windows_to_virtual_display(app_id: &str, display_id: u32) -> Result<usize, String> {
     if !ax_lookup::ax_is_process_trusted() {
         return Err("缺少辅助功能权限，无法迁移窗口到虚拟显示器".to_string());
@@ -361,7 +424,7 @@ pub fn move_app_windows_to_virtual_display(app_id: &str, display_id: u32) -> Res
             newly_migrated.push((wid, pid));
             return true;
         }
-        let ok = move_single_window_to_rect(pid, wid, bounds, target_disp, cascade);
+        let ok = move_single_window_to_rect(pid, wid, bounds, target_disp, cascade, false);
         if ok {
             cascade += 1;
             newly_migrated.push((wid, pid));
@@ -372,30 +435,83 @@ pub fn move_app_windows_to_virtual_display(app_id: &str, display_id: u32) -> Res
     if !newly_migrated.is_empty() {
         let mut lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
         for (wid, pid) in newly_migrated {
-            lock.insert(wid, (app_id.to_string(), pid));
+            lock.insert(
+                wid,
+                MigratedWindowRecord {
+                    window_id: wid,
+                    app_id: app_id.to_string(),
+                    pid,
+                    virtual_display_id: display_id,
+                },
+            );
         }
+        persist_migrated_journal(&lock);
     }
     Ok(moved)
 }
 
-/// 将指定应用位于虚拟屏或已登记迁移的窗口救回主物理显示器安全区。
+fn rescue_targets_with_verification(
+    targets: Vec<(u32, i32, AxRect)>,
+    physical: &[AxRect],
+    main_rect: AxRect,
+    live_cg_ids: &HashSet<u32>,
+) -> usize {
+    let mut outcomes: HashMap<u32, RescueOutcome> = HashMap::with_capacity(targets.len());
+    let mut cascade = 0usize;
+    let mut rescued = 0usize;
+
+    for (wid, pid, bounds) in targets {
+        if !live_cg_ids.contains(&wid) && ax_lookup::cg_window_info_single(wid).is_none() {
+            outcomes.insert(wid, RescueOutcome::WindowGone);
+            continue;
+        }
+        if physical.iter().any(|pd| is_window_on_display(bounds, *pd)) {
+            outcomes.insert(wid, RescueOutcome::Rescued);
+            continue;
+        }
+        if move_single_window_to_rect(pid, wid, bounds, main_rect, cascade, true) {
+            cascade += 1;
+            rescued += 1;
+            outcomes.insert(wid, RescueOutcome::Rescued);
+        } else {
+            outcomes.insert(wid, RescueOutcome::Failed);
+        }
+    }
+
+    let mut lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
+    // 先清理已关闭的僵尸窗口 ID，再严格按验证结果仅移除 Rescued/WindowGone，保留 Failed 条目供重试。
+    lock.retain(|wid, _| live_cg_ids.contains(wid));
+    for (wid, outcome) in outcomes {
+        if matches!(outcome, RescueOutcome::Rescued | RescueOutcome::WindowGone) {
+            lock.remove(&wid);
+        }
+    }
+    persist_migrated_journal(&lock);
+    rescued
+}
+
+/// 将指定应用位于虚拟屏或已登记迁移的窗口救回主物理显示器安全区（验证成功才移出迁移表）。
 pub fn rescue_app_windows_to_main(app_id: &str) -> Result<usize, String> {
     let (physical, virtuals, main_rect) = online_display_rects();
+    let cg_all = ax_lookup::list_cg_windows(false);
+    let live_by_wid: HashMap<u32, (i32, AxRect)> = cg_all
+        .iter()
+        .map(|w| (w.window_id, (w.owner_pid, w.bounds)))
+        .collect();
+    let live_ids: HashSet<u32> = live_by_wid.keys().copied().collect();
+
     let mut targets: Vec<(u32, i32, AxRect)> = Vec::new();
     let mut seen = HashSet::new();
 
     {
-        let mut lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let matched_ids: Vec<u32> = lock
-            .iter()
-            .filter_map(|(&wid, (bid, _))| (bid == app_id).then_some(wid))
-            .collect();
-        for wid in matched_ids {
-            if let Some((_, pid)) = lock.remove(&wid) {
-                if let Some(bounds) = ax_lookup::cg_bounds(wid) {
-                    if seen.insert(wid) {
-                        targets.push((wid, pid, bounds));
-                    }
+        let lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for (&wid, rec) in lock.iter() {
+            if rec.app_id != app_id {
+                continue;
+            }
+            if let Some(&(pid, bounds)) = live_by_wid.get(&wid) {
+                if seen.insert(wid) {
+                    targets.push((wid, pid, bounds));
                 }
             }
         }
@@ -405,12 +521,12 @@ pub fn rescue_app_windows_to_main(app_id: &str) -> Result<usize, String> {
         let mut shared = HashSet::new();
         shared.insert(app_id.to_string());
         let pid_map = catalog::resolve_shared_pid_to_bundle_map(&shared);
-        for w in ax_lookup::list_cg_windows(false) {
+        for w in &cg_all {
             if !pid_map.contains_key(&w.owner_pid) || seen.contains(&w.window_id) {
                 continue;
             }
             let on_virtual = virtuals
-                .iter()
+                .values()
                 .any(|vd| is_window_on_display(w.bounds, *vd));
             let on_physical = physical
                 .iter()
@@ -421,25 +537,83 @@ pub fn rescue_app_windows_to_main(app_id: &str) -> Result<usize, String> {
         }
     }
 
-    let mut rescued = 0usize;
-    for (idx, (wid, pid, bounds)) in targets.into_iter().enumerate() {
-        if move_single_window_to_rect(pid, wid, bounds, main_rect, idx) {
-            rescued += 1;
-        }
-    }
-    Ok(rescued)
+    Ok(rescue_targets_with_verification(
+        targets, &physical, main_rect, &live_ids,
+    ))
 }
 
-/// 无条件将全部已迁入虚拟屏或落于虚拟屏的窗口救回主物理显示器安全区（退场清理前必调）。
-pub fn rescue_all_windows_to_main() -> Result<usize, String> {
+/// 仅将位于指定虚拟显示器 `display_id`（或已登记至该虚拟屏）的窗口救回主物理显示器安全区，
+/// 严禁误伤并发全屏虚拟显示器上的其他窗口（Host P1-6）。
+pub fn rescue_windows_from_virtual_display(display_id: u32) -> Result<usize, String> {
+    let _ = bump_close_queue_generation();
     let (physical, virtuals, main_rect) = online_display_rects();
+    let cg_all = ax_lookup::list_cg_windows(false);
+    let live_by_wid: HashMap<u32, (i32, AxRect)> = cg_all
+        .iter()
+        .map(|w| (w.window_id, (w.owner_pid, w.bounds)))
+        .collect();
+    let live_ids: HashSet<u32> = live_by_wid.keys().copied().collect();
+
     let mut targets: Vec<(u32, i32, AxRect)> = Vec::new();
     let mut seen = HashSet::new();
 
     {
-        let mut lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
-        for (wid, (_, pid)) in lock.drain() {
-            if let Some(bounds) = ax_lookup::cg_bounds(wid) {
+        let lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for (&wid, rec) in lock.iter() {
+            if rec.virtual_display_id != display_id && rec.virtual_display_id != 0 {
+                continue;
+            }
+            if let Some(&(pid, bounds)) = live_by_wid.get(&wid) {
+                if seen.insert(wid) {
+                    targets.push((wid, pid, bounds));
+                }
+            }
+        }
+    }
+
+    if let Some(&target_vd_rect) = virtuals.get(&display_id) {
+        let my_pid = std::process::id() as i32;
+        for w in &cg_all {
+            if w.owner_pid <= 1
+                || w.owner_pid == my_pid
+                || !(0..=25).contains(&w.layer)
+                || seen.contains(&w.window_id)
+            {
+                continue;
+            }
+            let on_target_vd = is_window_on_display(w.bounds, target_vd_rect);
+            let on_physical = physical
+                .iter()
+                .any(|pd| is_window_on_display(w.bounds, *pd));
+            if on_target_vd && !on_physical && seen.insert(w.window_id) {
+                targets.push((w.window_id, w.owner_pid, w.bounds));
+            }
+        }
+    }
+
+    Ok(rescue_targets_with_verification(
+        targets, &physical, main_rect, &live_ids,
+    ))
+}
+
+/// 无条件将全部已迁入虚拟屏或落于虚拟屏的窗口救回主物理显示器安全区（退场清理前必调，验证成功才移除）。
+pub fn rescue_all_windows_to_main() -> Result<usize, String> {
+    let _ = bump_close_queue_generation();
+    let (physical, virtuals, main_rect) = online_display_rects();
+    let cg_all = ax_lookup::list_cg_windows(false);
+    let live_by_wid: HashMap<u32, (i32, AxRect)> = cg_all
+        .iter()
+        .map(|w| (w.window_id, (w.owner_pid, w.bounds)))
+        .collect();
+    let live_ids: HashSet<u32> = live_by_wid.keys().copied().collect();
+
+    let mut targets: Vec<(u32, i32, AxRect)> = Vec::new();
+    let mut seen = HashSet::new();
+
+    {
+        let lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for &wid in lock.keys() {
+            if let Some(&(pid, bounds)) = live_by_wid.get(&wid) {
                 if seen.insert(wid) {
                     targets.push((wid, pid, bounds));
                 }
@@ -449,7 +623,7 @@ pub fn rescue_all_windows_to_main() -> Result<usize, String> {
 
     if !virtuals.is_empty() {
         let my_pid = std::process::id() as i32;
-        for w in ax_lookup::list_cg_windows(false) {
+        for w in &cg_all {
             if w.owner_pid <= 1
                 || w.owner_pid == my_pid
                 || !(0..=25).contains(&w.layer)
@@ -458,7 +632,7 @@ pub fn rescue_all_windows_to_main() -> Result<usize, String> {
                 continue;
             }
             let on_virtual = virtuals
-                .iter()
+                .values()
                 .any(|vd| is_window_on_display(w.bounds, *vd));
             let on_physical = physical
                 .iter()
@@ -469,13 +643,28 @@ pub fn rescue_all_windows_to_main() -> Result<usize, String> {
         }
     }
 
-    let mut rescued = 0usize;
-    for (idx, (wid, pid, bounds)) in targets.into_iter().enumerate() {
-        if move_single_window_to_rect(pid, wid, bounds, main_rect, idx) {
-            rescued += 1;
+    Ok(rescue_targets_with_verification(
+        targets, &physical, main_rect, &live_ids,
+    ))
+}
+
+/// 进程启动时读取原子崩溃恢复日志，将上次异常退出滞留在屏外/虚拟屏的窗口救回主物理显示器安全区（Host P1-6）。
+pub fn recover_window_mode_on_startup() -> usize {
+    let journal_path = default_rescue_journal_path();
+    let records = read_rescue_journal(&journal_path);
+    if records.is_empty() {
+        return 0;
+    }
+    if !ax_lookup::ax_is_process_trusted() {
+        return 0;
+    }
+    {
+        let mut lock = migrated_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for rec in records {
+            lock.insert(rec.window_id, rec);
         }
     }
-    Ok(rescued)
+    rescue_all_windows_to_main().unwrap_or(0)
 }
 
 /// 将单个屏外窗口自动救回锚点物理屏安全区（供拓扑巡检调用）。
@@ -486,5 +675,5 @@ pub(crate) fn rescue_offscreen_window_to_physical(
     anchor_display: AxRect,
     cascade_idx: usize,
 ) -> bool {
-    move_single_window_to_rect(pid, wid, frame, anchor_display, cascade_idx)
+    move_single_window_to_rect(pid, wid, frame, anchor_display, cascade_idx, false)
 }

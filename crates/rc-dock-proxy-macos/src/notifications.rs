@@ -45,10 +45,16 @@ type PendingClickPayload = (String, Option<u32>, String);
 static REOPEN_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
 static CLICK_CALLBACK: OnceLock<Mutex<Option<NotificationClickCallback>>> = OnceLock::new();
+static UNOPENED_APP_CLICK_CALLBACK: OnceLock<Mutex<Option<NotificationClickCallback>>> =
+    OnceLock::new();
 static PENDING_CLICK: OnceLock<Mutex<Option<PendingClickPayload>>> = OnceLock::new();
 
 fn click_callback_slot() -> &'static Mutex<Option<NotificationClickCallback>> {
     CLICK_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+fn unopened_click_callback_slot() -> &'static Mutex<Option<NotificationClickCallback>> {
+    UNOPENED_APP_CLICK_CALLBACK.get_or_init(|| Mutex::new(None))
 }
 
 fn pending_click_slot() -> &'static Mutex<Option<PendingClickPayload>> {
@@ -111,13 +117,15 @@ pub fn is_bundled_app() -> bool {
     {
         use objc2_foundation::NSBundle;
 
-        let bundle = NSBundle::mainBundle();
-        let has_id = bundle.bundleIdentifier().is_some();
-        let is_app = bundle
-            .bundleURL()
-            .pathExtension()
-            .is_some_and(|ext| ext.to_string().eq_ignore_ascii_case("app"));
-        has_id && is_app
+        objc2::rc::autoreleasepool(|_| {
+            let bundle = NSBundle::mainBundle();
+            let has_id = bundle.bundleIdentifier().is_some();
+            let is_app = bundle
+                .bundleURL()
+                .pathExtension()
+                .is_some_and(|ext| ext.to_string().eq_ignore_ascii_case("app"));
+            has_id && is_app
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -138,11 +146,40 @@ pub fn configure_on_launch(on_click: NotificationClickCallback) {
     appkit_notif::configure_center_delegate_if_bundled();
 }
 
-/// 便捷入口：启动期直接将通知点击回调绑定至 [`DockProxyCoordinator::activate_and_focus`]。
+/// 注册/更新「点击尚未打开独立代理的应用通知」时的可选兜底回调（仅在 `!client_locked` 且
+/// `DockProxyCoordinator::activate_and_focus` 返回 `false` 时触发）。
+pub fn set_unopened_app_click_callback(cb: Option<NotificationClickCallback>) {
+    *unopened_click_callback_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = cb;
+}
+
+/// 便捷入口：启动期将通知点击回调绑定至 [`DockProxyCoordinator::activate_and_focus`]，
+/// 自动守卫 `client_locked`，并在代理尚未打开时触发已注册的 `on_unopened_app_clicked` 兜底回调。
 pub fn configure_with_coordinator(coordinator: Arc<DockProxyCoordinator>) {
-    configure_on_launch(Arc::new(move |app_id, window_id, _fallback_name| {
-        let _ = coordinator.activate_and_focus(&app_id, window_id);
+    configure_on_launch(Arc::new(move |app_id, window_id, fallback_name| {
+        if coordinator.is_client_locked() {
+            return;
+        }
+        if !coordinator.activate_and_focus(&app_id, window_id) {
+            let fallback_cb = unopened_click_callback_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = fallback_cb {
+                cb(app_id, window_id, fallback_name);
+            }
+        }
     }));
+}
+
+/// 启动期同时绑定 [`DockProxyCoordinator`] 与未打开代理应用点击兜底回调。
+pub fn configure_with_coordinator_and_fallback(
+    coordinator: Arc<DockProxyCoordinator>,
+    on_unopened_app_clicked: Option<NotificationClickCallback>,
+) {
+    set_unopened_app_click_callback(on_unopened_app_clicked);
+    configure_with_coordinator(coordinator);
 }
 
 /// 投递一条远端应用通知横幅（非 `.app` 环境或已禁用时静默跳过，零异常）。
@@ -199,7 +236,7 @@ mod appkit_notif {
     use std::sync::OnceLock;
 
     use block2::RcBlock;
-    use objc2::rc::Retained;
+    use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
     use objc2::{define_class, msg_send, AnyThread};
     use objc2_foundation::{NSDictionary, NSError, NSOperationQueue, NSString, NSURL};
@@ -311,10 +348,14 @@ mod appkit_notif {
         if !is_bundled_app() || DELEGATE_REGISTERED.swap(true, Ordering::AcqRel) {
             return;
         }
-        let holder =
-            DELEGATE_HOLDER.get_or_init(|| SendableDelegate(RcNotificationDelegate::new()));
-        let center = UNUserNotificationCenter::currentNotificationCenter();
-        center.setDelegate(Some(ProtocolObject::from_ref(&*holder.0)));
+        autoreleasepool(|_| {
+            let holder =
+                DELEGATE_HOLDER.get_or_init(|| SendableDelegate(RcNotificationDelegate::new()));
+            let center = UNUserNotificationCenter::currentNotificationCenter();
+            center.setDelegate(Some(ProtocolObject::from_ref(&*holder.0)));
+            // 启动期即主动申请通知授权，避免首条远端通知在授权完成前被系统静默丢弃。
+            request_auth_if_needed(&center);
+        });
     }
 
     fn request_auth_if_needed(center: &UNUserNotificationCenter) {
@@ -332,79 +373,84 @@ mod appkit_notif {
         if !is_bundled_app() {
             return;
         }
-        configure_center_delegate_if_bundled();
-        let center = UNUserNotificationCenter::currentNotificationCenter();
-        request_auth_if_needed(&center);
+        autoreleasepool(|_| {
+            configure_center_delegate_if_bundled();
+            let center = UNUserNotificationCenter::currentNotificationCenter();
+            request_auth_if_needed(&center);
 
-        let content = UNMutableNotificationContent::new();
-        let title_text = if req.title.trim().is_empty() {
-            req.app_name.as_str()
-        } else {
-            req.title.as_str()
-        };
-        content.setTitle(&NSString::from_str(title_text));
-        if let Some(sub) = req.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
-            content.setSubtitle(&NSString::from_str(sub));
-        } else if !req.app_name.is_empty() && title_text != req.app_name {
-            content.setSubtitle(&NSString::from_str(&req.app_name));
-        }
-        let body_text = if req.body.trim().is_empty() {
-            "新消息"
-        } else {
-            req.body.as_str()
-        };
-        content.setBody(&NSString::from_str(body_text));
-        content.setSound(Some(&UNNotificationSound::defaultSound()));
+            let content = UNMutableNotificationContent::new();
+            let title_text = if req.title.trim().is_empty() {
+                req.app_name.as_str()
+            } else {
+                req.title.as_str()
+            };
+            content.setTitle(&NSString::from_str(title_text));
+            if let Some(sub) = req.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+                content.setSubtitle(&NSString::from_str(sub));
+            } else if !req.app_name.is_empty() && title_text != req.app_name {
+                content.setSubtitle(&NSString::from_str(&req.app_name));
+            }
+            let body_text = if req.body.trim().is_empty() {
+                "新消息"
+            } else {
+                req.body.as_str()
+            };
+            content.setBody(&NSString::from_str(body_text));
+            content.setSound(Some(&UNNotificationSound::defaultSound()));
 
-        let k_app_id = NSString::from_str("app_id");
-        let k_app_name = NSString::from_str("app_name");
-        let k_window_id = NSString::from_str("window_id");
-        let v_app_id = NSString::from_str(&req.app_id);
-        let v_app_name = NSString::from_str(&req.app_name);
-        let v_window_id =
-            NSString::from_str(&req.window_id.map(|w| w.to_string()).unwrap_or_default());
-        let keys: [&NSString; 3] = [&k_app_id, &k_app_name, &k_window_id];
-        let vals: [&NSString; 3] = [&v_app_id, &v_app_name, &v_window_id];
-        let user_info = NSDictionary::from_slices(&keys, &vals);
-        // SAFETY: `user_info` 键值均为纯 `NSString`，满足 `UNMutableNotificationContent::setUserInfo:` plist 约束。
-        unsafe {
-            let raw_ptr: *const NSDictionary<NSString, NSString> = &*user_info;
-            let any_dict: &NSDictionary<AnyObject, AnyObject> =
-                &*raw_ptr.cast::<NSDictionary<AnyObject, AnyObject>>();
-            content.setUserInfo(any_dict);
-        }
+            let k_app_id = NSString::from_str("app_id");
+            let k_app_name = NSString::from_str("app_name");
+            let k_window_id = NSString::from_str("window_id");
+            let v_app_id = NSString::from_str(&req.app_id);
+            let v_app_name = NSString::from_str(&req.app_name);
+            let v_window_id =
+                NSString::from_str(&req.window_id.map(|w| w.to_string()).unwrap_or_default());
+            let keys: [&NSString; 3] = [&k_app_id, &k_app_name, &k_window_id];
+            let vals: [&NSString; 3] = [&v_app_id, &v_app_name, &v_window_id];
+            let user_info = NSDictionary::from_slices(&keys, &vals);
+            // SAFETY: `user_info` 键值均为纯 `NSString`，满足 `UNMutableNotificationContent::setUserInfo:` plist 约束。
+            unsafe {
+                let raw_ptr: *const NSDictionary<NSString, NSString> = &*user_info;
+                let any_dict: &NSDictionary<AnyObject, AnyObject> =
+                    &*raw_ptr.cast::<NSDictionary<AnyObject, AnyObject>>();
+                content.setUserInfo(any_dict);
+            }
 
-        if let Some(png_bytes) = req.icon_png.as_deref() {
-            let icon_dir = std::env::temp_dir().join("rc-notif-icons");
-            if std::fs::create_dir_all(&icon_dir).is_ok() {
-                let icon_file = icon_dir.join(format!("{}.png", uuid::Uuid::new_v4()));
-                if std::fs::write(&icon_file, png_bytes).is_ok() {
-                    let url =
-                        NSURL::fileURLWithPath(&NSString::from_str(&icon_file.to_string_lossy()));
-                    let att_id = NSString::from_str("icon");
-                    // SAFETY: `url` 为刚刚写入的合法 PNG 本地文件 URL。
-                    match unsafe {
-                        UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
-                            &att_id, &url, None,
-                        )
-                    } {
-                        Ok(attachment) => {
-                            let arr = objc2_foundation::NSArray::from_slice(&[attachment.as_ref()]);
-                            content.setAttachments(&arr);
-                        }
-                        Err(_) => {
-                            // 附件构造失败时立即清理临时 PNG，避免残留 `$TMPDIR/rc-notif-icons/*.png`。
-                            let _ = std::fs::remove_file(&icon_file);
+            if let Some(png_bytes) = req.icon_png.as_deref() {
+                let icon_dir = std::env::temp_dir().join("rc-notif-icons");
+                if std::fs::create_dir_all(&icon_dir).is_ok() {
+                    let icon_file = icon_dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+                    if std::fs::write(&icon_file, png_bytes).is_ok() {
+                        let url = NSURL::fileURLWithPath(&NSString::from_str(
+                            &icon_file.to_string_lossy(),
+                        ));
+                        let att_id = NSString::from_str("icon");
+                        // SAFETY: `url` 为刚刚写入的合法 PNG 本地文件 URL。
+                        match unsafe {
+                            UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+                                &att_id, &url, None,
+                            )
+                        } {
+                            Ok(attachment) => {
+                                let arr =
+                                    objc2_foundation::NSArray::from_slice(&[attachment.as_ref()]);
+                                content.setAttachments(&arr);
+                            }
+                            Err(_) => {
+                                // 附件构造失败时立即清理临时 PNG，避免残留 `$TMPDIR/rc-notif-icons/*.png`。
+                                let _ = std::fs::remove_file(&icon_file);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let req_id = NSString::from_str(&format!("rc-{}-{}", req.app_id, uuid::Uuid::new_v4()));
-        let request =
-            UNNotificationRequest::requestWithIdentifier_content_trigger(&req_id, &content, None);
-        let handler = RcBlock::new(|_err: *mut NSError| {});
-        center.addNotificationRequest_withCompletionHandler(&request, Some(&handler));
+            let req_id = NSString::from_str(&format!("rc-{}-{}", req.app_id, uuid::Uuid::new_v4()));
+            let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                &req_id, &content, None,
+            );
+            let handler = RcBlock::new(|_err: *mut NSError| {});
+            center.addNotificationRequest_withCompletionHandler(&request, Some(&handler));
+        });
     }
 }

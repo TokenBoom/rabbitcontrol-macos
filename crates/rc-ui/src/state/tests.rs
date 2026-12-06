@@ -842,7 +842,7 @@ fn send_input_fast_dispatches_without_blocking_on_session_prefs_or_server_locks(
         tools_only: true,
         ..Default::default()
     });
-    let active = ActiveSession::new(77, handle, false);
+    let active = ActiveSession::new(77, Arc::new(handle), false);
     state.set_active_input(active.input_target());
     active.handle.set_watch_only(true);
     drop(active);

@@ -7,6 +7,7 @@
 
 use std::ffi::{c_char, c_void, CString};
 use std::ptr::NonNull;
+use std::sync::{Once, OnceLock};
 
 use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject};
@@ -21,11 +22,16 @@ const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
 const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 
+/// 所有 `AXUIElement` 跨进程 IPC 强制超时（0.25s，STAB-P0-4 防无响应进程阻塞轮询）。
+pub const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    fn AXUIElementCreateSystemWide() -> *const c_void;
+    fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout_in_seconds: f32) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: *const c_void,
         attribute: *const c_void,
@@ -126,6 +132,22 @@ impl PartialEq for AxElement {
 
 impl Eq for AxElement {}
 
+/// 进程内仅执行一次：对全局系统根 `AXUIElementCreateSystemWide()` 设置默认 0.25s IPC 超时（STAB-P0-4）。
+fn ensure_system_wide_ax_timeout() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // SAFETY: `AXUIElementCreateSystemWide` 返回 +1 拥有的全局系统根引用或 null。
+        let sys = unsafe { AXUIElementCreateSystemWide() };
+        if !sys.is_null() {
+            let _guard = CfOwned(sys);
+            // SAFETY: `sys` 为有效非空 `AXUIElementRef`，设置进程级默认 AX IPC 超时。
+            unsafe {
+                let _ = AXUIElementSetMessagingTimeout(sys, AX_MESSAGING_TIMEOUT_SECS);
+            }
+        }
+    });
+}
+
 impl AxElement {
     /// 返回底层裸 `AXUIElementRef` 指针（不转移所有权）。
     #[must_use]
@@ -133,15 +155,21 @@ impl AxElement {
         self.ptr.as_ptr()
     }
 
-    /// 为指定进程 PID 创建顶层应用 `AXUIElement`。
+    /// 为指定进程 PID 创建顶层应用 `AXUIElement`，并立即设置 0.25s IPC 超时（STAB-P0-4）。
     #[must_use]
     pub fn application(pid: i32) -> Option<Self> {
         if pid <= 0 {
             return None;
         }
+        ensure_system_wide_ax_timeout();
         // SAFETY: `AXUIElementCreateApplication` 返回 +1 拥有的 `AXUIElementRef` 或 null。
         let ptr = unsafe { AXUIElementCreateApplication(pid) };
-        NonNull::new(ptr.cast_mut()).map(|ptr| Self { ptr })
+        let non_null = NonNull::new(ptr.cast_mut())?;
+        // SAFETY: `non_null` 为刚创建的有效 `AXUIElementRef`，0.25s 超时防止挂起应用阻塞调用线程。
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(non_null.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        }
+        Some(Self { ptr: non_null })
     }
 
     fn from_retained(ptr: *const c_void) -> Option<Self> {
@@ -154,7 +182,13 @@ impl AxElement {
             unsafe { CFRelease(ptr) };
             return None;
         }
-        NonNull::new(ptr.cast_mut()).map(|ptr| Self { ptr })
+        ensure_system_wide_ax_timeout();
+        let non_null = NonNull::new(ptr.cast_mut())?;
+        // SAFETY: `non_null` 为有效 `AXUIElementRef`，统一设置 0.25s IPC 超时防止无响应目标阻塞。
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(non_null.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        }
+        Some(Self { ptr: non_null })
     }
 
     fn from_borrowed(ptr: *const c_void) -> Option<Self> {
@@ -167,7 +201,83 @@ impl AxElement {
         }
         // SAFETY: `ptr` 指向有效 `AXUIElementRef`，递增引用计数获取独立所有权。
         unsafe { CFRetain(ptr) };
-        NonNull::new(ptr.cast_mut()).map(|ptr| Self { ptr })
+        ensure_system_wide_ax_timeout();
+        let non_null = NonNull::new(ptr.cast_mut())?;
+        // SAFETY: `non_null` 为有效 `AXUIElementRef`，统一设置 0.25s IPC 超时防止无响应目标阻塞。
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(non_null.as_ptr(), AX_MESSAGING_TIMEOUT_SECS);
+        }
+        Some(Self { ptr: non_null })
+    }
+}
+
+struct StaticCfString(*const c_void);
+
+// SAFETY: 不可变静态 `CFStringRef` 创建后永不释放，跨线程只读安全。
+unsafe impl Send for StaticCfString {}
+// SAFETY: 同上。
+unsafe impl Sync for StaticCfString {}
+
+fn intern_static_cf_string(
+    slot: &'static OnceLock<Option<StaticCfString>>,
+    literal: &'static str,
+) -> Option<*const c_void> {
+    slot.get_or_init(|| {
+        let owned = make_cf_string(literal)?;
+        let ptr = owned.0;
+        std::mem::forget(owned);
+        Some(StaticCfString(ptr))
+    })
+    .as_ref()
+    .map(|s| s.0)
+}
+
+enum CfStringArg {
+    Borrowed(*const c_void),
+    Owned(CfOwned),
+}
+
+impl CfStringArg {
+    fn as_ptr(&self) -> *const c_void {
+        match self {
+            Self::Borrowed(p) => *p,
+            Self::Owned(o) => o.0,
+        }
+    }
+}
+
+fn cached_cf_string(s: &str) -> Option<CfStringArg> {
+    macro_rules! static_key {
+        ($lit:literal) => {{
+            static SLOT: OnceLock<Option<StaticCfString>> = OnceLock::new();
+            intern_static_cf_string(&SLOT, $lit).map(CfStringArg::Borrowed)
+        }};
+    }
+    match s {
+        "AXWindows" => static_key!("AXWindows"),
+        "AXChildren" => static_key!("AXChildren"),
+        "AXRole" => static_key!("AXRole"),
+        "AXMainWindow" => static_key!("AXMainWindow"),
+        "AXFocusedWindow" => static_key!("AXFocusedWindow"),
+        "AXSubrole" => static_key!("AXSubrole"),
+        "AXMinimized" => static_key!("AXMinimized"),
+        "AXSize" => static_key!("AXSize"),
+        "AXCloseButton" => static_key!("AXCloseButton"),
+        "AXTitle" => static_key!("AXTitle"),
+        "AXPosition" => static_key!("AXPosition"),
+        "AXMain" => static_key!("AXMain"),
+        "AXFocused" => static_key!("AXFocused"),
+        "AXRaise" => static_key!("AXRaise"),
+        "AXEnabled" => static_key!("AXEnabled"),
+        "AXPress" => static_key!("AXPress"),
+        "AXFrontmost" => static_key!("AXFrontmost"),
+        "AXHidden" => static_key!("AXHidden"),
+        "AXURL" => static_key!("AXURL"),
+        "AXStatusLabel" => static_key!("AXStatusLabel"),
+        "AXValue" => static_key!("AXValue"),
+        "AXDescription" => static_key!("AXDescription"),
+        "AXIsApplicationRunning" => static_key!("AXIsApplicationRunning"),
+        _ => make_cf_string(s).map(CfStringArg::Owned),
     }
 }
 
@@ -218,10 +328,10 @@ fn cf_string_to_rust(ptr: *const c_void) -> Option<String> {
 }
 
 fn copy_attr_raw(el: &AxElement, attr: &str) -> Option<CfOwned> {
-    let key = make_cf_string(attr)?;
+    let key = cached_cf_string(attr)?;
     let mut out: *const c_void = std::ptr::null();
     // SAFETY: `el` 与 `key` 均为有效 CoreFoundation 引用，`out` 接收 +1 引用。
-    let err = unsafe { AXUIElementCopyAttributeValue(el.as_ptr(), key.0, &mut out) };
+    let err = unsafe { AXUIElementCopyAttributeValue(el.as_ptr(), key.as_ptr(), &mut out) };
     if err == 0 && !out.is_null() {
         Some(CfOwned(out))
     } else {
@@ -340,20 +450,29 @@ pub fn all_windows(pid: i32) -> Vec<AxElement> {
     list
 }
 
-/// 严格查找 `window_id` 对应的 AX 窗口（仅允许精确 ID 或 4 边 `< 3pt` 命中，绝不回退 `windows[0]`）。
+/// 严格查找 `window_id` 对应的 AX 窗口（优先精确 `window_id` 短路，避免多余的 `frame` 查询；
+/// 未命中时才按严格 4 边 `< 3pt` 匹配，绝不回退 `windows[0]`）。
 pub fn find(pid: i32, target_wid: u32, target_frame: Option<AxRect>) -> Option<AxElement> {
     let list = all_windows(pid);
     if list.is_empty() {
         return None;
     }
+    if target_wid != 0 {
+        for el in &list {
+            if window_id(el) == Some(target_wid) {
+                return Some(el.clone());
+            }
+        }
+    }
+    let expected = target_frame?;
     let candidates: Vec<AxWindowCandidate> = list
         .iter()
         .map(|el| AxWindowCandidate {
-            window_id: window_id(el),
+            window_id: None,
             frame: frame(el),
         })
         .collect();
-    let idx = match_window_candidate(&candidates, target_wid, target_frame)?;
+    let idx = match_window_candidate(&candidates, 0, Some(expected))?;
     Some(list[idx].clone())
 }
 
@@ -384,19 +503,39 @@ pub fn focused_or_main_window_id(pid: i32) -> Option<u32> {
     None
 }
 
+/// 单次读取 `AXSubrole` 同时判定 `(is_standard_or_dialog, is_sheet)`，避免拓扑巡检重复跨进程查询（STAB-P0-4）。
+pub fn classify_window_subrole(el: &AxElement) -> (bool, bool) {
+    let subrole = ax_string_attr(el, "AXSubrole");
+    let is_sheet = subrole.as_deref() == Some("AXSheet");
+    let is_std =
+        matches!(subrole.as_deref(), Some("AXStandardWindow" | "AXDialog")) || has_close_button(el);
+    (is_std, is_sheet)
+}
+
 /// 判断是否为标准窗口或对话框（或带关闭按钮的可交互子窗）。
 pub fn is_standard_or_dialog_window(el: &AxElement) -> bool {
-    if let Some(subrole) = ax_string_attr(el, "AXSubrole") {
-        if subrole == "AXStandardWindow" || subrole == "AXDialog" {
-            return true;
-        }
-    }
-    has_close_button(el)
+    classify_window_subrole(el).0
 }
 
 /// 判断是否为模态表单窗口（`AXSheet`）。
 pub fn is_sheet_window(el: &AxElement) -> bool {
     ax_string_attr(el, "AXSubrole").as_deref() == Some("AXSheet")
+}
+
+/// 判断目标进程当前是否处于 `Cmd+H` 隐藏态（`AXHidden == true`）。
+pub fn is_app_hidden(pid: i32) -> bool {
+    let Some(app) = AxElement::application(pid) else {
+        return false;
+    };
+    ax_bool_attr(&app, "AXHidden").unwrap_or(false)
+}
+
+/// 切换目标进程 `AXHidden` 隐藏状态（用于安全救窗/解除隐藏）。
+pub fn set_app_hidden(pid: i32, hidden: bool) -> bool {
+    let Some(app) = AxElement::application(pid) else {
+        return false;
+    };
+    set_bool_attr(&app, "AXHidden", hidden)
 }
 
 /// 判断窗口是否处于最小化状态。
@@ -406,12 +545,12 @@ pub fn is_minimized(el: &AxElement) -> bool {
 
 /// 检查窗口的 `kAXSize` 属性是否可写。
 pub fn is_size_settable(el: &AxElement) -> bool {
-    let Some(key) = make_cf_string("AXSize") else {
+    let Some(key) = cached_cf_string("AXSize") else {
         return false;
     };
     let mut settable: u8 = 0;
     // SAFETY: `el` 与 `key` 有效，`settable` 为合法输出缓冲。
-    let err = unsafe { AXUIElementIsAttributeSettable(el.as_ptr(), key.0, &mut settable) };
+    let err = unsafe { AXUIElementIsAttributeSettable(el.as_ptr(), key.as_ptr(), &mut settable) };
     err == 0 && settable != 0
 }
 
@@ -458,7 +597,7 @@ pub fn frame(el: &AxElement) -> Option<AxRect> {
 }
 
 fn set_bool_attr(el: &AxElement, attr: &str, value: bool) -> bool {
-    let Some(key) = make_cf_string(attr) else {
+    let Some(key) = cached_cf_string(attr) else {
         return false;
     };
     // SAFETY: `kCFBooleanTrue`/`kCFBooleanFalse` 为系统静态 CoreFoundation 常量。
@@ -470,12 +609,12 @@ fn set_bool_attr(el: &AxElement, attr: &str, value: bool) -> bool {
         }
     };
     // SAFETY: `el`、`key`、`cf_val` 均有效。
-    unsafe { AXUIElementSetAttributeValue(el.as_ptr(), key.0, cf_val) == 0 }
+    unsafe { AXUIElementSetAttributeValue(el.as_ptr(), key.as_ptr(), cf_val) == 0 }
 }
 
 /// 设置窗口左上角逻辑位置（`kAXPosition`）。
 pub fn set_position(el: &AxElement, x: f64, y: f64) -> bool {
-    let Some(key) = make_cf_string("AXPosition") else {
+    let Some(key) = cached_cf_string("AXPosition") else {
         return false;
     };
     let pt = CGPoint::new(x, y);
@@ -491,12 +630,12 @@ pub fn set_position(el: &AxElement, x: f64, y: f64) -> bool {
     }
     let guard = CfOwned(val);
     // SAFETY: `el`、`key`、`guard.0` 均有效。
-    unsafe { AXUIElementSetAttributeValue(el.as_ptr(), key.0, guard.0) == 0 }
+    unsafe { AXUIElementSetAttributeValue(el.as_ptr(), key.as_ptr(), guard.0) == 0 }
 }
 
 /// 设置窗口逻辑尺寸（`kAXSize`）。
 pub fn set_size(el: &AxElement, width: f64, height: f64) -> bool {
-    let Some(key) = make_cf_string("AXSize") else {
+    let Some(key) = cached_cf_string("AXSize") else {
         return false;
     };
     let sz = CGSize::new(width, height);
@@ -512,7 +651,7 @@ pub fn set_size(el: &AxElement, width: f64, height: f64) -> bool {
     }
     let guard = CfOwned(val);
     // SAFETY: `el`、`key`、`guard.0` 均有效。
-    unsafe { AXUIElementSetAttributeValue(el.as_ptr(), key.0, guard.0) == 0 }
+    unsafe { AXUIElementSetAttributeValue(el.as_ptr(), key.as_ptr(), guard.0) == 0 }
 }
 
 /// 取消窗口最小化（`AXMinimized = false`）。
@@ -525,9 +664,9 @@ pub fn raise(el: &AxElement) {
     let _ = set_bool_attr(el, "AXMinimized", false);
     let _ = set_bool_attr(el, "AXMain", true);
     let _ = set_bool_attr(el, "AXFocused", true);
-    if let Some(action) = make_cf_string("AXRaise") {
+    if let Some(action) = cached_cf_string("AXRaise") {
         // SAFETY: `el` 与 `action` 均有效。
-        let _ = unsafe { AXUIElementPerformAction(el.as_ptr(), action.0) };
+        let _ = unsafe { AXUIElementPerformAction(el.as_ptr(), action.as_ptr()) };
     }
 }
 
@@ -544,19 +683,20 @@ pub fn press_close_button(el: &AxElement) -> bool {
     if ax_bool_attr(&btn, "AXEnabled") == Some(false) {
         return false;
     }
-    let Some(action) = make_cf_string("AXPress") else {
+    let Some(action) = cached_cf_string("AXPress") else {
         return false;
     };
     // SAFETY: `btn` 与 `action` 均有效。
-    unsafe { AXUIElementPerformAction(btn.as_ptr(), action.0) == 0 }
+    unsafe { AXUIElementPerformAction(btn.as_ptr(), action.as_ptr()) == 0 }
 }
 
-/// 激活指定进程至前台（先 `AXFrontmost` + 私有 `_SLPSSetFrontProcessWithOptions(0x200)`，再主线程 `NSRunningApplication::activate` 兜底）。
+/// 激活指定进程至前台（先解除隐藏 + `AXFrontmost` + 私有 `_SLPSSetFrontProcessWithOptions(0x200)`，再主线程 `NSRunningApplication::activate` 兜底）。
 pub fn activate_process(pid: i32, window_id: u32) {
     if pid <= 1 {
         return;
     }
     if let Some(app) = AxElement::application(pid) {
+        let _ = set_bool_attr(&app, "AXHidden", false);
         let _ = set_bool_attr(&app, "AXFrontmost", true);
     }
     let _ = private_apis::set_front_process_with_options(pid, window_id);

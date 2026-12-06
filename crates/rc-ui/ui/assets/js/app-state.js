@@ -711,6 +711,7 @@
         p2SessionText: $("#p2SessionText"),
         p2FocusSession: $("#p2FocusSession"),
         p2DisconnectSession: $("#p2DisconnectSession"),
+        p2OpenAppWindows: $("#p2OpenAppWindows"),
         p2OpenTransfer: $("#p2OpenTransfer"),
         p2OpenTerminal: $("#p2OpenTerminal"),
         p2OpenPortmap: $("#p2OpenPortmap"),

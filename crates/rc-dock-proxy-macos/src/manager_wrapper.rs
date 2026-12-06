@@ -1,11 +1,17 @@
 //! 动态 `.app` wrapper 构建、固定槽位 ID、自更新 SHA-256 采样与 macOS 14+ `yieldActivation`。
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
-use crate::ipc::ProxyToParentControl;
+use crate::ipc::{ParentToProxyControl, ProxyToParentControl};
+use crate::ipc_security::current_uid;
 use rc_client_core::display_ctrl::DisplayControlMsg;
 use rc_input::InputEvent;
 use sha2::{Digest, Sha256};
@@ -80,6 +86,10 @@ pub trait DockProxyActionSink: Send + Sync {
     fn on_before_paste_shortcut(&self) {}
     /// 用户请求唤起主控面板。
     fn on_open_main_panel(&self) {}
+    /// 用户请求将指定窗口从独立代理分离回主控制面板。
+    fn on_detach_window(&self, _window_id: u32) {}
+    /// 用户请求退出当前代理对应的远端应用。
+    fn on_quit_remote_app(&self, _app_id: &str) {}
     /// 用户主动关闭或退出代理进程（如 `Cmd+Q` / Dock 退出）时回调，严格早于 `on_proxy_list_changed`。
     fn on_proxy_closed_by_user(&self, _app_id: &str) {}
     /// 活跃代理应用列表发生变化时通知 UI。
@@ -199,17 +209,143 @@ pub fn current_exe_sha256() -> std::io::Result<String> {
     compute_file_sha256(&exe)
 }
 
-/// 清扫 `DockProxies` 缓存目录下的全部历史残留槽位子目录。
+/// 清洗并组合代理应用在 Dock 与 `Cmd+Tab` 中的展示名称：
+/// 当提供非空远端设备名时渲染为 `"<AppName> · <DeviceName>"`（UX-P1-3），清晰区分远端与本机应用。
+#[must_use]
+pub fn format_proxy_bundle_display_name(
+    display_name: &str,
+    remote_device_name: Option<&str>,
+) -> String {
+    let app = sanitize_app_title(display_name);
+    let Some(raw_dev) = remote_device_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return app;
+    };
+    let clean_dev: String = raw_dev
+        .chars()
+        .filter(|&c| !matches!(c, '/' | '\\' | ':' | '\0' | '\r' | '\n' | '\t'))
+        .take(32)
+        .collect();
+    let clean_dev = clean_dev.trim().trim_matches('.');
+    if clean_dev.is_empty() {
+        app
+    } else {
+        format!("{app} · {clean_dev}")
+    }
+}
+
+/// 可执行文件快速元信息指纹（`(dev, ino, mtime, len)`），用于 `verify_exe_not_updated` 零读盘快路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExeStatFingerprint {
+    /// 所在设备号。
+    pub dev: u64,
+    /// inode 编号。
+    pub ino: u64,
+    /// 修改时间（秒）。
+    pub mtime_sec: i64,
+    /// 修改时间（纳秒）。
+    pub mtime_nsec: i64,
+    /// 文件字节长度。
+    pub len: u64,
+}
+
+/// 读取指定路径的 `(dev, ino, mtime, len)` 元信息指纹。
+pub fn file_stat_fingerprint(path: &Path) -> io::Result<ExeStatFingerprint> {
+    let meta = std::fs::metadata(path)?;
+    Ok(ExeStatFingerprint {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        len: meta.len(),
+    })
+}
+
+/// 读取当前运行可执行文件在磁盘上的 `(dev, ino, mtime, len)` 元信息指纹。
+pub fn current_exe_stat_fingerprint() -> io::Result<ExeStatFingerprint> {
+    let exe = std::env::current_exe()?;
+    file_stat_fingerprint(&exe)
+}
+
+/// 创建并校验 `cache_root` 缓存根目录：非符号链接、真实目录、属主为当前 `getuid()` 且权限严格为 `0700`。
+pub fn ensure_private_cache_root(cache_root: &Path) -> io::Result<()> {
+    let uid = current_uid();
+    match std::fs::symlink_metadata(cache_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache_root is not a real directory: {}",
+                        cache_root.display()
+                    ),
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache_root {} owned by uid {}, expected {}",
+                        cache_root.display(),
+                        meta.uid(),
+                        uid
+                    ),
+                ));
+            }
+            if (meta.mode() & 0o7777) != 0o700 {
+                std::fs::set_permissions(cache_root, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = cache_root.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(cache_root) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            let meta = std::fs::symlink_metadata(cache_root)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache_root failed post-create validation: {}",
+                        cache_root.display()
+                    ),
+                ));
+            }
+            std::fs::set_permissions(cache_root, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// 清扫 `DockProxies` 缓存目录下的全部历史残留槽位子目录（先校验非符号链接，绝不跟随符号链接删除外部目录）。
 pub fn sweep_stale_cache_dir(cache_root: &Path) {
+    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() || root_meta.uid() != current_uid()
+    {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(cache_root) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
-        } else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             let _ = std::fs::remove_file(&path);
+        } else {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
@@ -233,25 +369,52 @@ pub struct BuiltProxyWrapper {
     pub icon_png_path: PathBuf,
 }
 
-/// 在指定槽位构建动态 `.app` wrapper（symlink 指向 `target_exe` + 固定 `slot<N>` `Info.plist` + 合成角标 PNG）。
+/// 在指定槽位构建动态 `.app` wrapper（`0700` 校验 + 非符号链接防写穿 + symlink 指向 `target_exe` +
+/// 固定 `slot<N>` `Info.plist` + `"<AppName> · <DeviceName>"` 展示名 + 合成角标 PNG）。
 pub fn build_proxy_app_wrapper(
     cache_root: &Path,
     slot: usize,
     display_name: &str,
+    remote_device_name: Option<&str>,
     target_exe: &Path,
     composited_icon_png: &[u8],
-) -> std::io::Result<BuiltProxyWrapper> {
+) -> io::Result<BuiltProxyWrapper> {
+    ensure_private_cache_root(cache_root)?;
+
     let slot_dir = cache_root.join(format!("slot{slot}"));
-    if slot_dir.exists() {
-        let _ = std::fs::remove_dir_all(&slot_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&slot_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            std::fs::remove_file(&slot_dir)?;
+        } else {
+            std::fs::remove_dir_all(&slot_dir)?;
+        }
     }
-    let sanitized = sanitize_app_title(display_name);
-    let app_bundle_dir = slot_dir.join(format!("{sanitized}.app"));
+
+    let bundle_display_name = format_proxy_bundle_display_name(display_name, remote_device_name);
+    let sanitized_bundle_folder = sanitize_app_title(display_name);
+    let app_bundle_dir = slot_dir.join(format!("{sanitized_bundle_folder}.app"));
     let contents_dir = app_bundle_dir.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
     let resources_dir = contents_dir.join("Resources");
     std::fs::create_dir_all(&macos_dir)?;
     std::fs::create_dir_all(&resources_dir)?;
+
+    // 校验目标目录链均非符号链接后再写入文件。
+    for dir in [
+        &slot_dir,
+        &app_bundle_dir,
+        &contents_dir,
+        &macos_dir,
+        &resources_dir,
+    ] {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("unexpected symlink in wrapper tree: {}", dir.display()),
+            ));
+        }
+    }
 
     let exec_symlink = macos_dir.join(PROXY_EXEC_NAME);
     std::os::unix::fs::symlink(target_exe, &exec_symlink)?;
@@ -260,7 +423,7 @@ pub fn build_proxy_app_wrapper(
     std::fs::write(&icon_png_path, composited_icon_png)?;
 
     let bundle_id = slot_bundle_id(slot);
-    let escaped_name = xml_escape(&sanitized);
+    let escaped_name = xml_escape(&bundle_display_name);
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -309,48 +472,58 @@ pub fn build_proxy_app_wrapper(
 }
 
 /// 在 macOS 上向目标代理 PID 让渡激活权（macOS 14+ `yieldActivation`）并调用 `NSRunningApplication::activate`。
+///
+/// 全程包裹在 `objc2::rc::autoreleasepool` 中，防止在无外层 RunLoop pool 的后台线程泄漏 autoreleased ObjC 对象。
 #[cfg(target_os = "macos")]
 pub(crate) fn activate_proxy_pid_once(pid: i32) {
     use block2::RcBlock;
     use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
     use objc2::runtime::Bool;
     use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
     use objc2_foundation::{MainThreadMarker, NSOperationQueue};
 
     fn yield_and_activate_on_main(mtm: MainThreadMarker, pid: i32) {
-        let app = NSApplication::sharedApplication(mtm);
-        // SAFETY: 运行期通过 `respondsToSelector:` 检查 macOS 14+ `yieldActivationToApplicationWithProcessIdentifier:`，
-        // 仅在系统支持时调用，避免在 macOS 13 上抛 unrecognized selector 异常。
-        unsafe {
-            let sel = objc2::sel!(yieldActivationToApplicationWithProcessIdentifier:);
-            let supported: Bool = msg_send![&app, respondsToSelector: sel];
-            if supported.as_bool() {
-                let _: () = msg_send![&app, yieldActivationToApplicationWithProcessIdentifier: pid];
+        autoreleasepool(|_| {
+            let app = NSApplication::sharedApplication(mtm);
+            // SAFETY: 运行期通过 `respondsToSelector:` 检查 macOS 14+ `yieldActivationToApplicationWithProcessIdentifier:`，
+            // 仅在系统支持时调用，避免在 macOS 13 上抛 unrecognized selector 异常。
+            unsafe {
+                let sel = objc2::sel!(yieldActivationToApplicationWithProcessIdentifier:);
+                let supported: Bool = msg_send![&app, respondsToSelector: sel];
+                if supported.as_bool() {
+                    let _: () =
+                        msg_send![&app, yieldActivationToApplicationWithProcessIdentifier: pid];
+                }
             }
-        }
-        if let Some(running) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-            #[allow(deprecated)]
-            let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
-            let _ = running.activateWithOptions(opts);
-        }
-    }
-
-    if let Some(mtm) = MainThreadMarker::new() {
-        yield_and_activate_on_main(mtm, pid);
-    } else {
-        // 后台重试线程必须派发至主队列顺序执行 `yieldActivation` + `activateWithOptions`，
-        // 确保 macOS 14+ 协同激活权让渡严格先于目标进程激活生效。
-        let block = RcBlock::new(move || {
-            if let Some(mtm) = MainThreadMarker::new() {
-                yield_and_activate_on_main(mtm, pid);
+            if let Some(running) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            {
+                #[allow(deprecated)]
+                let opts = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+                let _ = running.activateWithOptions(opts);
             }
         });
-        let main_q = NSOperationQueue::mainQueue();
-        // SAFETY: 向主队列投递异步 block 执行 macOS 14+ `yieldActivation` 与代理激活。
-        unsafe {
-            main_q.addOperationWithBlock(&block);
-        }
     }
+
+    autoreleasepool(|_| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            yield_and_activate_on_main(mtm, pid);
+        } else {
+            // 后台重试线程必须派发至主队列顺序执行 `yieldActivation` + `activateWithOptions`，
+            // 确保 macOS 14+ 协同激活权让渡严格先于目标进程激活生效。
+            let block = RcBlock::new(move || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    yield_and_activate_on_main(mtm, pid);
+                }
+            });
+            let main_q = NSOperationQueue::mainQueue();
+            // SAFETY: 向主队列投递异步 block 执行 macOS 14+ `yieldActivation` 与代理激活。
+            unsafe {
+                main_q.addOperationWithBlock(&block);
+            }
+        }
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -358,6 +531,7 @@ pub(crate) fn activate_proxy_pid_once(_pid: i32) {}
 
 pub(crate) fn dispatch_child_control_to_sink(
     sink: &dyn DockProxyActionSink,
+    app_key: &str,
     msg: ProxyToParentControl,
 ) {
     match msg {
@@ -414,9 +588,59 @@ pub(crate) fn dispatch_child_control_to_sink(
         ProxyToParentControl::RequestIdr { stream_id, reason } => {
             sink.send_window_ctrl(DisplayControlMsg::WindowRequestIdr { stream_id, reason });
         }
+        ProxyToParentControl::DetachWindow { window_id } => {
+            sink.on_detach_window(window_id);
+        }
+        ProxyToParentControl::QuitRemoteApp => {
+            sink.on_quit_remote_app(app_key);
+        }
         ProxyToParentControl::Hello { .. }
         | ProxyToParentControl::ReopenRequested
         | ProxyToParentControl::FirstWindowShown { .. }
         | ProxyToParentControl::WillTerminate => {}
+    }
+}
+
+/// 回收已断开子进程句柄，先短暂轮询 `try_wait` 等待优雅退出，超时则强杀并 `wait` 杜绝僵尸进程。
+pub(crate) fn reap_child_process(mut child: Child) {
+    for _ in 0..10 {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => return,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl crate::manager::DockProxyCoordinator {
+    /// 非破坏性切换代理写门禁（专供控制端 macOS 系统锁屏/休眠使用，P0-1）：
+    /// 立即原子更新 `client_locked`（拦截 UDS 写/交互帧与远端通知）并向活跃代理广播有效只读态以立即释键，
+    /// 绝不杀死代理子进程、不在主线程执行 `child.wait()`/`remove_dir_all`，也不清空 `metadata_by_app`。
+    pub fn set_write_gate_locked(&self, locked: bool) {
+        self.client_locked.store(locked, Ordering::Release);
+        self.ipc_server()
+            .broadcast_control(&ParentToProxyControl::SetWatchOnly {
+                watch_only: locked || self.is_watch_only(),
+            });
+    }
+
+    /// 解除单个窗口的 UDS 本地路由与视频待发队列（`DetachWindow` 本地分离单窗时防帧堆积）。
+    pub fn unbind_local_window(&self, window_id: u32) {
+        self.ipc_server().unbind_window_route(window_id);
+    }
+
+    /// 将远端光标形状同步转发至活跃单应用代理进程（锁屏态或无活跃代理时静默跳过，UX-P0-6）。
+    pub fn forward_cursor_shape(&self, cursor_kind: &str) {
+        if self.is_client_locked() || !self.has_active_proxies() {
+            return;
+        }
+        let trimmed = cursor_kind.trim();
+        let wire = if trimmed.is_empty() { "arrow" } else { trimmed };
+        self.ipc_server()
+            .broadcast_control(&ParentToProxyControl::CursorUpdate {
+                cursor_kind: wire.to_string(),
+            });
     }
 }

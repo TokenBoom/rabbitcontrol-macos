@@ -156,6 +156,17 @@ pub fn copy_dropped_file_to_dir_with_limit(
     dest_dir: &Path,
     max_suffix: u32,
 ) -> Result<PathBuf, String> {
+    copy_dropped_file_to_dir_named(file_path, dest_dir, None, max_suffix)
+}
+
+/// 同 [`copy_dropped_file_to_dir_with_limit`]，支持显式指定目标原始文件名（DROP-P1-2：
+/// 避免 `.part` 临时落盘名直接暴露给宿主机目标应用）。
+pub fn copy_dropped_file_to_dir_named(
+    file_path: &Path,
+    dest_dir: &Path,
+    original_filename: Option<&str>,
+    max_suffix: u32,
+) -> Result<PathBuf, String> {
     let meta = fs::symlink_metadata(file_path)
         .map_err(|e| format!("读取拖入文件元数据失败 ({}): {e}", file_path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -174,7 +185,10 @@ pub fn copy_dropped_file_to_dir_with_limit(
         .open(file_path)
         .map_err(|e| format!("安全打开拖入源文件失败 ({}): {e}", file_path.display()))?;
 
-    let safe_name = sanitize_dropped_filename(file_path);
+    let safe_name = match original_filename.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(orig) => sanitize_dropped_filename(Path::new(orig)),
+        None => sanitize_dropped_filename(file_path),
+    };
     for idx in 0..=max_suffix {
         let candidate = candidate_drop_path(dest_dir, &safe_name, idx);
         let mut dst_opts = OpenOptions::new();
@@ -255,6 +269,9 @@ impl WindowSilentInputRouter for MacosSilentInputRouterAdapter {
     }
 
     fn release_all_held_inputs(&mut self, window_id: Option<u32>) {
+        if window_id.is_none() {
+            let _ = crate::window_mode::window_ops::bump_close_queue_generation();
+        }
         self.inner.release_all_held_inputs(window_id);
     }
 
@@ -264,6 +281,25 @@ impl WindowSilentInputRouter for MacosSilentInputRouterAdapter {
             .into_iter()
             .map(convert_drag_out_file)
             .collect()
+    }
+
+    fn set_content_inset(&mut self, window_id: u32, left: f64, top: f64, right: f64, bottom: f64) {
+        self.inner.set_content_inset(
+            window_id,
+            rc_input_macos::WindowContentInset::new(left, top, right, bottom),
+        );
+    }
+
+    fn set_virtual_display_id(&mut self, display_id: Option<u32>) {
+        self.inner.set_virtual_display_id(display_id);
+    }
+
+    fn remove_window_state(&mut self, window_id: u32) {
+        self.inner.remove_window_state(window_id);
+    }
+
+    fn set_watched_windows(&mut self, window_ids: &[u32]) {
+        self.inner.set_watched_windows(window_ids);
     }
 }
 
@@ -303,8 +339,28 @@ pub fn deliver_dropped_file_to_window(
     _y: i32,
     file_path: &Path,
 ) -> Result<(), String> {
+    deliver_dropped_file_inner(window_id, file_path, None)
+}
+
+/// 将拖入临时文件以真实原始文件名（经 [`sanitize_dropped_filename`] 清洗）安全复制到持久接收目录，
+/// 并在后台线程非阻塞投递给目标窗口所属应用（DROP-P1-2，避免 `.part` 临时文件名暴露给宿主应用）。
+pub fn deliver_dropped_file_to_window_named(
+    window_id: u32,
+    _x: f32,
+    _y: f32,
+    temp_path: &Path,
+    original_filename: &str,
+) -> Result<(), String> {
+    deliver_dropped_file_inner(window_id, temp_path, Some(original_filename))
+}
+
+fn deliver_dropped_file_inner(
+    window_id: u32,
+    file_path: &Path,
+    original_filename: Option<&str>,
+) -> Result<(), String> {
     let dest_dir = default_drop_receive_dir();
-    let dest_path = copy_dropped_file_to_dir(file_path, &dest_dir)?;
+    let dest_path = copy_dropped_file_to_dir_named(file_path, &dest_dir, original_filename, 9999)?;
 
     #[cfg(target_os = "macos")]
     {

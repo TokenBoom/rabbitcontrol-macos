@@ -289,7 +289,7 @@ fn child_window_destroyed_closes_out_only_when_last_and_main_hidden() {
             main_hidden_to_tray: true,
             has_other_session_or_tool_windows: false,
         }),
-        ChildWindowDestroyedAction::NoOp
+        ChildWindowDestroyedAction::QuitForeground
     );
     assert_eq!(
         decide_child_window_destroyed_action(ChildWindowDestroyedContext {

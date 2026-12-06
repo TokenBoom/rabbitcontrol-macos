@@ -43,6 +43,10 @@ static TEST_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowModeStateSnapshot {
+    /// 当前活动远控会话代际号（无活动会话时为 `None`，用于前端防跨会话串台，LIFE-P0-3）。
+    pub session_id: Option<u64>,
+    /// 当前活动远控会话绑定的规范化设备键（无活动会话时为 `None`，用于前端防跨设备串台，LIFE-P0-3）。
+    pub device_key: Option<String>,
     /// 是否已收到当前会话对端上报的能力协商帧（未收到前前端维持加载态，不误报不支持）。
     pub capabilities_received: bool,
     /// 对端上报的单应用窗口模式能力摘要。
@@ -73,6 +77,8 @@ pub struct WindowModeStateSnapshot {
 
 #[derive(Debug, Clone)]
 pub(crate) struct WindowModeCache {
+    pub(crate) session_id: Option<u64>,
+    pub(crate) device_key: Option<String>,
     pub(crate) capabilities_received: bool,
     pub(crate) capabilities: WindowModeCapabilities,
     pub(crate) apps: Vec<RemoteAppInfo>,
@@ -80,17 +86,22 @@ pub(crate) struct WindowModeCache {
     pub(crate) icons_png_bytes: HashMap<String, Vec<u8>>,
     pub(crate) badges: HashMap<String, Option<String>>,
     pub(crate) topology: Vec<WindowTopologyItem>,
+    pub(crate) detached_window_ids: HashMap<u32, String>,
     pub(crate) desired_open_apps: Vec<String>,
     pub(crate) audio_enabled: bool,
     pub(crate) mute_host: bool,
     pub(crate) audio_mode: WindowAudioMode,
     pub(crate) display_scheme: WindowDisplaySchemeMode,
     pub(crate) replayed_for_sid: Option<u64>,
+    pub(crate) cursor_kind_by_shape_id: HashMap<u64, &'static str>,
+    pub(crate) last_forwarded_cursor_kind: Option<&'static str>,
 }
 
 impl Default for WindowModeCache {
     fn default() -> Self {
         Self {
+            session_id: None,
+            device_key: None,
             capabilities_received: false,
             capabilities: WindowModeCapabilities::default(),
             apps: Vec::new(),
@@ -98,12 +109,15 @@ impl Default for WindowModeCache {
             icons_png_bytes: HashMap::new(),
             badges: HashMap::new(),
             topology: Vec::new(),
+            detached_window_ids: HashMap::new(),
             desired_open_apps: Vec::new(),
             audio_enabled: true,
             mute_host: true,
             audio_mode: WindowAudioMode::SharedAppsOnly,
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             replayed_for_sid: None,
+            cursor_kind_by_shape_id: HashMap::new(),
+            last_forwarded_cursor_kind: None,
         }
     }
 }
@@ -191,23 +205,37 @@ impl WindowModeRuntime {
         )
     }
 
-    /// 在 Tauri `.setup()` 阶段绑定 `AppHandle` 并注册 `UNUserNotificationCenter` 点击跳转协调器。
+    /// 在 Tauri `.setup()` 阶段绑定 `AppHandle` 并注册 `UNUserNotificationCenter` 点击跳转与未打开应用拉起回调。
     pub fn bind_app_handle(&self, app: AppHandle, coordinator: Arc<DockProxyCoordinator>) {
+        let app_for_notif = app.clone();
         let _ = self.app_handle.set(app);
-        rc_dock_proxy_macos::configure_with_coordinator(coordinator);
+        rc_dock_proxy_macos::configure_with_coordinator_and_fallback(
+            coordinator,
+            Some(Arc::new(move |app_id, _window_id, _fallback_name| {
+                events::handle_unopened_app_notification_click(&app_for_notif, &app_id);
+            })),
+        );
     }
 
-    /// 构建供前端展示的单应用窗口模式状态快照。
-    #[must_use]
-    pub fn snapshot(&self, coordinator: &DockProxyCoordinator) -> WindowModeStateSnapshot {
+    fn build_snapshot(
+        &self,
+        coordinator: &DockProxyCoordinator,
+        include_icons: bool,
+    ) -> WindowModeStateSnapshot {
         let active_apps = coordinator.active_app_ids();
         let watch_only = coordinator.is_watch_only();
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         WindowModeStateSnapshot {
+            session_id: cache.session_id,
+            device_key: cache.device_key.clone(),
             capabilities_received: cache.capabilities_received,
             capabilities: cache.capabilities,
             apps: cache.apps.clone(),
-            icons: cache.icons_base64.clone(),
+            icons: if include_icons {
+                cache.icons_base64.clone()
+            } else {
+                HashMap::new()
+            },
             active_apps,
             desired_apps: cache.desired_open_apps.clone(),
             audio_enabled: cache.audio_enabled,
@@ -218,6 +246,28 @@ impl WindowModeRuntime {
             topology: cache.topology.clone(),
             watch_only,
         }
+    }
+
+    /// 构建供前端拉取（`window_mode_get_state`）的单应用窗口模式完整状态快照（含全量静态图标）。
+    #[must_use]
+    pub fn snapshot(&self, coordinator: &DockProxyCoordinator) -> WindowModeStateSnapshot {
+        self.build_snapshot(coordinator, true)
+    }
+
+    /// 构建供 `"window-mode://state"` 增量事件广播的轻量状态快照（省略全量 `icons` 映射，PERF-P1-3）。
+    #[must_use]
+    pub fn snapshot_incremental(
+        &self,
+        coordinator: &DockProxyCoordinator,
+    ) -> WindowModeStateSnapshot {
+        self.build_snapshot(coordinator, false)
+    }
+
+    /// 查询当前单应用窗口模式缓存的音频推送开关（供桌面热升级尊重单应用静音偏好，AUDIO-P0-1）。
+    #[must_use]
+    pub(crate) fn is_audio_enabled(&self) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.audio_enabled
     }
 
     /// 更新前端应用窗口选择器模态框的开合状态。
@@ -255,9 +305,17 @@ impl WindowModeRuntime {
         cache.desired_open_apps.retain(|id| id != app_id);
     }
 
+    /// 清除指定应用下已本地分离的窗口抑制记录（重新打开、关闭或退出该应用时调用）。
+    pub(crate) fn clear_detached_windows_for_app(&self, app_id: &str) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.detached_window_ids.retain(|_, aid| aid != app_id);
+    }
+
     /// 清空全部期望打开应用与会话期临时拓扑缓存（终态断开、锁屏或登出时调用）。
     pub(crate) fn clear_session_runtime(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.session_id = None;
+        cache.device_key = None;
         cache.capabilities_received = false;
         cache.capabilities = WindowModeCapabilities::default();
         cache.apps.clear();
@@ -265,8 +323,11 @@ impl WindowModeRuntime {
         cache.icons_png_bytes.clear();
         cache.badges.clear();
         cache.topology.clear();
+        cache.detached_window_ids.clear();
         cache.desired_open_apps.clear();
         cache.replayed_for_sid = None;
+        cache.cursor_kind_by_shape_id.clear();
+        cache.last_forwarded_cursor_kind = None;
     }
 
     /// 重置重连重放标记（保留 `desired_open_apps` 与音频/显示方案供新会话自动重放）。
@@ -275,6 +336,9 @@ impl WindowModeRuntime {
         cache.capabilities_received = false;
         cache.replayed_for_sid = None;
         cache.topology.clear();
+        cache.detached_window_ids.clear();
+        cache.cursor_kind_by_shape_id.clear();
+        cache.last_forwarded_cursor_kind = None;
     }
 }
 

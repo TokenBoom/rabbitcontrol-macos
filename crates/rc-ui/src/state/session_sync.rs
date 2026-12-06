@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use rc_ui::app_prefs::ConnectionMode;
 use rc_ui::input_bridge::UiInputEvent;
@@ -276,7 +276,7 @@ impl ActiveSessionInfo {
     }
 }
 
-pub struct ActiveSession<H = SessionHandle> {
+pub struct ActiveSession<H = Arc<SessionHandle>> {
     /// 进程内单调递增会话代际号，防止旧会话的主线程闭包误操作新会话。
     pub id: u64,
     /// 后台会话线程句柄（Drop 时自动发 `Disconnect` 并 join）。
@@ -731,13 +731,15 @@ impl HeldInputTracker {
     }
 }
 
-/// 独立于 `AppState::session` 的高频键鼠输入快路径目标句柄（供 `send_input_event` 无锁/低锁直达队列）。
+/// 独立于 `AppState::session` 的高频键鼠输入快路径目标句柄（供 `send_input_event` 与单应用代理输入无锁/低锁直达队列）。
 #[derive(Clone)]
 pub struct ActiveInputTarget {
     /// 对应活动会话代际号 `ActiveSession::id`。
     pub sid: u64,
     /// 轻量可克隆会话输入句柄（内部直接推入 `BoundedInputQueue` 并按需唤醒发送传输）。
     pub input: SessionInputHandle,
+    /// 指向活动 `SessionHandle` 的弱引用（用于单应用窗口键鼠/IME 快路径直投，绕开 `AppState::session` 粗锁，PERF-P2-3）。
+    pub window_session: Weak<SessionHandle>,
     /// 无锁打包的远端视频分辨率 `(width << 32) | height`。
     pub video_size_packed: Arc<AtomicU64>,
     /// 镜像观看模式标志（供快捷键 tap 与按压追踪无锁判定，脱离 `AppState::session` 粗锁）。
@@ -805,14 +807,37 @@ impl ActiveInputTarget {
             modifiers,
         });
     }
+
+    /// 低锁直投单应用窗口键鼠输入事件（绕开 `AppState::session` 粗锁，PERF-P2-3）。
+    #[inline]
+    pub fn send_window_input(&self, window_id: u32, ev: rc_input::InputEvent) {
+        if window_id == 0 || self.watch_only.load(Ordering::Acquire) || !self.input.is_running() {
+            return;
+        }
+        if let Some(session) = self.window_session.upgrade() {
+            session.send_window_input_fast(window_id, ev);
+        }
+    }
+
+    /// 低锁直投单应用窗口本地 IME Unicode 文本（绕开 `AppState::session` 粗锁）。
+    #[inline]
+    pub fn send_window_unicode_text(&self, window_id: u32, text: String) {
+        if self.watch_only.load(Ordering::Acquire) || !self.input.is_running() || text.is_empty() {
+            return;
+        }
+        if let Some(session) = self.window_session.upgrade() {
+            session.send_window_unicode_text(window_id, text);
+        }
+    }
 }
 
-impl ActiveSession<SessionHandle> {
+impl ActiveSession<Arc<SessionHandle>> {
     /// 提取用于高频键鼠输入的轻量目标句柄（脱离 `AppState::session` 锁）。
     pub fn input_target(&self) -> ActiveInputTarget {
         ActiveInputTarget {
             sid: self.id,
             input: self.handle.input_handle(),
+            window_session: Arc::downgrade(&self.handle),
             video_size_packed: Arc::clone(&self.video_size_packed),
             watch_only: Arc::new(AtomicBool::new(self.watch_only)),
             held: Arc::new(Mutex::new(HeldInputTracker::default())),

@@ -40,18 +40,12 @@ use crate::ffi::{
 
 #[cfg(target_os = "macos")]
 use self::shadow_crop::{
-    compute_window_encode_resolution, ensure_minimum_encode_dimensions, select_window_dispatch_qos,
-    should_accept_window_frame, should_trigger_window_resize, AlphaTrimDecision, IdleRefineState,
+    compute_window_encode_resolution, ensure_minimum_encode_dimensions_capped,
+    select_geometry_poll_interval, select_window_dispatch_qos, should_accept_window_frame,
+    should_trigger_scale_change, should_trigger_window_resize, AlphaTrimDecision, IdleRefineState,
     PixelCropRect, ScreenshotFallbackState, WindowCaptureKind, WindowDispatchQos,
+    INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS,
 };
-
-/// 活跃窗口定期轮询 CoreGraphics 逻辑尺寸变化的最小间隔（75ms，与控制端拖拽节流对齐）。
-#[cfg(target_os = "macos")]
-const ACTIVE_GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(75);
-
-/// 最小化被动静默挂起状态下轮询窗口是否已被关闭的最小间隔（500ms）。
-#[cfg(target_os = "macos")]
-const MINIMIZED_CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 创建单应用窗口级 ScreenCaptureKit 采集后端的工厂入口。
 #[cfg(target_os = "macos")]
@@ -93,8 +87,15 @@ pub struct WindowSckBackend {
     capture_resolution: Resolution,
     /// 当前对外交付给编码器的输出分辨率（未裁剪时等于 `capture_resolution`；裁剪后为裁剪目标尺寸）。
     output_resolution: Resolution,
-    /// 自定义弹窗透明阴影裁剪矩形（像素空间）。
+    /// 自定义弹窗透明阴影裁剪矩形（像素空间，仅在 GPU `sourceRect` 不可用回退 CPU 裁剪时为 `Some`）。
     pixel_crop: Option<PixelCropRect>,
+    /// 自定义弹窗是否已启用 GPU 零拷贝 `sourceRect` + `'420v'` 裁剪模式。
+    gpu_crop_active: bool,
+    /// 自定义弹窗 CPU 裁剪回退路径的可复用 `CVPixelBufferPool`（以及首帧裁剪用）。
+    bgra_crop_pool: Option<window_stream::BgraCropPool>,
+    /// 首帧触发 `AlphaTrimDecision::Crop` 且输出尺寸变化时暂存的已裁剪首帧：
+    /// 在 `ResolutionChanged` 重配置后的下一次 `next_frame()` 立即交付，避免静态自定义弹窗永远空白。
+    pending_cropped_first_frame: Option<(PixelBufferHandle, u64)>,
     /// 是否已完成首帧透明阴影 / 毛玻璃判定（非自定义弹窗恒为 `true`）。
     alpha_trim_done: bool,
     /// 是否处于焦点态（决定非弹窗的 QoS 等级；默认 `false` 即 `UserInitiated`）。
@@ -111,6 +112,8 @@ pub struct WindowSckBackend {
     seq: CaptureSeq,
     /// 当前流建流时刻（用于 `140ms`/`450ms` 截图兜底与相对毫秒计时）。
     stream_started_at: Instant,
+    /// 最近一次收到 SCK 帧或触发尺寸/恢复切换的时刻（用于静态窗几何轮询 75ms → 300ms 退避）。
+    last_frame_received_at: Instant,
     /// 建流首帧 `SCScreenshotManager` 兜底状态机。
     screenshot_fallback: ScreenshotFallbackState,
     /// 非弹窗停动 `180ms` 单次锐化状态机。
@@ -155,6 +158,9 @@ impl WindowSckBackend {
             capture_resolution: Resolution::new(128, 128),
             output_resolution: Resolution::new(128, 128),
             pixel_crop: None,
+            gpu_crop_active: false,
+            bgra_crop_pool: None,
+            pending_cropped_first_frame: None,
             alpha_trim_done: !initial_kind.uses_bgra_alpha_probe(),
             is_focused: false,
             applied_thread_qos: None,
@@ -163,6 +169,7 @@ impl WindowSckBackend {
             last_emitted_ts_us: 0,
             seq: CaptureSeq(0),
             stream_started_at: now,
+            last_frame_received_at: now,
             screenshot_fallback: ScreenshotFallbackState::new(),
             idle_refine: IdleRefineState::new(initial_kind.is_floating_popover()),
             last_delivered_buffer: None,
@@ -213,6 +220,9 @@ impl WindowSckBackend {
         if minimized {
             self.idle_refine.cancel();
             self.last_delivered_buffer = None;
+            self.pending_cropped_first_frame = None;
+        } else {
+            self.last_frame_received_at = Instant::now();
         }
     }
 
@@ -258,10 +268,14 @@ impl WindowSckBackend {
                 self.capture_resolution = meta.capture_resolution;
                 self.output_resolution = meta.capture_resolution;
                 self.pixel_crop = None;
+                self.gpu_crop_active = false;
+                self.bgra_crop_pool = None;
+                self.pending_cropped_first_frame = None;
                 self.alpha_trim_done = !meta.kind.uses_bgra_alpha_probe();
                 self.minimized = false;
                 self.origin_pts_us = None;
                 self.stream_started_at = now;
+                self.last_frame_received_at = now;
                 self.last_geometry_poll = now;
                 self.screenshot_fallback.reset();
                 self.idle_refine = IdleRefineState::new(meta.kind.is_floating_popover());
@@ -295,7 +309,10 @@ impl WindowSckBackend {
             self.kind.is_floating_popover(),
         );
         self.logical_size = (logical_width, logical_height);
-        if next_capture == self.capture_resolution && self.pixel_crop.is_none() {
+        if next_capture == self.capture_resolution
+            && self.pixel_crop.is_none()
+            && !self.gpu_crop_active
+        {
             return Ok(false);
         }
         let Some((handles, mailbox, gate)) = &self.live else {
@@ -306,8 +323,11 @@ impl WindowSckBackend {
         mailbox.clear_pending_frame();
         self.idle_refine.cancel();
         self.last_delivered_buffer = None;
+        self.pending_cropped_first_frame = None;
+        self.bgra_crop_pool = None;
 
-        let update_res = handles.update_dimensions(next_capture);
+        let reset_bgra_probe = self.kind.uses_bgra_alpha_probe();
+        let update_res = handles.update_dimensions_and_reset_probe(next_capture, reset_bgra_probe);
         gate.finish_reconfigure();
 
         if let Err(err_msg) = update_res {
@@ -324,12 +344,14 @@ impl WindowSckBackend {
         }
 
         // Resize 后重置弹窗阴影裁剪状态，重新分析新尺寸下的透明外框。
-        if self.kind.uses_bgra_alpha_probe() {
+        if reset_bgra_probe {
             self.pixel_crop = None;
+            self.gpu_crop_active = false;
             self.alpha_trim_done = false;
         }
         self.capture_resolution = next_capture;
         self.output_resolution = next_capture;
+        self.last_frame_received_at = Instant::now();
         self.invalidation = Some(InvalidationReason::ResolutionChanged);
         self.invalidation_msg = format!(
             "单窗 {} 尺寸更新为 {}x{}",
@@ -343,6 +365,9 @@ impl WindowSckBackend {
         self.live = None;
         self.idle_refine.cancel();
         self.last_delivered_buffer = None;
+        self.pending_cropped_first_frame = None;
+        self.bgra_crop_pool = None;
+        self.gpu_crop_active = false;
         self.invalidation = Some(reason);
         self.invalidation_msg = msg.into();
         reason.to_capture_error(self.invalidation_msg.clone())
@@ -371,13 +396,10 @@ impl WindowSckBackend {
         Timestamp(ts)
     }
 
-    /// 定期轮询窗口是否存在以及逻辑尺寸是否变化 `> 2pt`。
+    /// 定期轮询窗口是否存在、静态取消最小化恢复、跨屏 `pointPixelScale` 变化及逻辑尺寸变化 `> 2pt`。
     fn maybe_poll_window_geometry(&mut self) -> Result<()> {
-        let interval = if self.minimized {
-            MINIMIZED_CLOSE_POLL_INTERVAL
-        } else {
-            ACTIVE_GEOMETRY_POLL_INTERVAL
-        };
+        let interval =
+            select_geometry_poll_interval(self.minimized, self.last_frame_received_at.elapsed());
         if self.last_geometry_poll.elapsed() < interval {
             return Ok(());
         }
@@ -388,102 +410,57 @@ impl WindowSckBackend {
                 format!("目标窗口 {} 已关闭", self.window_id),
             ));
         };
-        if !self.minimized
-            && should_trigger_window_resize(
+        if self.minimized && info.is_onscreen {
+            self.minimized = false;
+            self.last_frame_received_at = Instant::now();
+            self.screenshot_fallback.arm_one_shot(
+                self.stream_started_at.elapsed(),
+                Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[0]),
+            );
+        }
+        if !self.minimized {
+            let latest_scale = self
+                .live
+                .as_ref()
+                .map(|(handles, _, _)| handles.current_point_pixel_scale());
+            let scale_changed = latest_scale
+                .is_some_and(|next| should_trigger_scale_change(self.point_pixel_scale, next));
+            let size_changed = should_trigger_window_resize(
                 self.logical_size,
                 (info.logical_width, info.logical_height),
                 self.kind.is_floating_popover(),
-            )
-            && self.apply_resize(info.logical_width, info.logical_height)?
-        {
-            return Err(InvalidationReason::ResolutionChanged
-                .to_capture_error(self.invalidation_msg.clone()));
+            );
+            if scale_changed || size_changed {
+                if let Some(next_scale) = latest_scale {
+                    if scale_changed {
+                        self.point_pixel_scale = next_scale;
+                    }
+                }
+                let target_w = if info.logical_width.is_finite() && info.logical_width >= 2.0 {
+                    info.logical_width
+                } else {
+                    self.logical_size.0
+                };
+                let target_h = if info.logical_height.is_finite() && info.logical_height >= 2.0 {
+                    info.logical_height
+                } else {
+                    self.logical_size.1
+                };
+                if self.apply_resize(target_w, target_h)? {
+                    return Err(InvalidationReason::ResolutionChanged
+                        .to_capture_error(self.invalidation_msg.clone()));
+                }
+            }
         }
         Ok(())
     }
 
-    /// 处理单帧候选 `PixelBufferHandle`（幽灵壳过滤 → 首帧阴影裁剪/毛玻璃热切 → 裁剪与尺寸校验 → 封装 `CapturedFrame`）。
-    ///
-    /// 返回 `Ok(None)` 表示该帧被静默丢弃（幽灵壳 / 尺寸失配），`Err(ResolutionChanged)` 表示首帧阴影裁剪改变了输出分辨率。
-    fn process_candidate_buffer(
+    /// 封装已就绪且尺寸匹配 `self.output_resolution` 的 `PixelBufferHandle` 为对外 `CapturedFrame`。
+    fn finalize_delivered_frame(
         &mut self,
-        buffer: PixelBufferHandle,
+        final_buffer: PixelBufferHandle,
         pts_us: u64,
     ) -> Result<Option<CapturedFrame>> {
-        let (buf_w, buf_h, _, _) = buffer.info();
-        if buf_w != self.capture_resolution.width || buf_h != self.capture_resolution.height {
-            return Ok(None);
-        }
-
-        if self.kind.uses_bgra_alpha_probe() {
-            let run_trim = !self.alpha_trim_done;
-            match window_stream::inspect_bgra_pixel_buffer(
-                &buffer,
-                self.logical_size.0 as f32,
-                self.logical_size.1 as f32,
-                self.point_pixel_scale,
-                run_trim,
-            ) {
-                BgraInspectResult::GhostShell => {
-                    // 全透明幽灵壳（16×12 采样全 alpha < 16），静默丢弃并保持 alpha_trim_done=false。
-                    return Ok(None);
-                }
-                BgraInspectResult::Visible(decision) => {
-                    if run_trim {
-                        self.alpha_trim_done = true;
-                        match decision {
-                            AlphaTrimDecision::NoTrim => {}
-                            AlphaTrimDecision::SwitchToOpaque => {
-                                if let Some((handles, _, _)) = &self.live {
-                                    let _ = handles.switch_should_be_opaque(true);
-                                }
-                            }
-                            AlphaTrimDecision::Crop {
-                                pixel_crop,
-                                content_inset,
-                            } => {
-                                if let Some(cb) = &self.cfg.on_content_inset {
-                                    cb(self.window_id, content_inset);
-                                }
-                                self.pixel_crop = Some(pixel_crop);
-                                let cropped_res = ensure_minimum_encode_dimensions(
-                                    pixel_crop.width as u32,
-                                    pixel_crop.height as u32,
-                                    true,
-                                );
-                                if cropped_res != self.output_resolution {
-                                    self.output_resolution = cropped_res;
-                                    self.last_delivered_buffer = None;
-                                    self.idle_refine.cancel();
-                                    self.invalidation = Some(InvalidationReason::ResolutionChanged);
-                                    self.invalidation_msg = format!(
-                                        "自定义弹窗 {} 阴影裁剪输出更新为 {}x{}",
-                                        self.window_id, cropped_res.width, cropped_res.height
-                                    );
-                                    return Err(InvalidationReason::ResolutionChanged
-                                        .to_capture_error(self.invalidation_msg.clone()));
-                                }
-                            }
-                        }
-                    }
-                }
-                BgraInspectResult::NotBgra => {
-                    self.alpha_trim_done = true;
-                }
-            }
-        }
-
-        let final_buffer = if let Some(crop) = self.pixel_crop {
-            let Some(cropped) =
-                window_stream::crop_bgra_pixel_buffer(&buffer, crop, self.output_resolution)
-            else {
-                return Ok(None);
-            };
-            cropped
-        } else {
-            buffer
-        };
-
         let (out_w, out_h, _, _) = final_buffer.info();
         if out_w != self.output_resolution.width || out_h != self.output_resolution.height {
             return Ok(None);
@@ -513,6 +490,133 @@ impl WindowSckBackend {
             is_repeat: false,
             resource_guard: Some(buf_arc),
         }))
+    }
+
+    /// 处理单帧候选 `PixelBufferHandle`（幽灵壳过滤 → 首帧阴影裁剪/毛玻璃热切 → GPU 零拷贝 NV12 切换 → 封装 `CapturedFrame`）。
+    ///
+    /// 返回 `Ok(None)` 表示该帧被静默丢弃（幽灵壳 / 尺寸失配），`Err(ResolutionChanged)` 表示首帧阴影裁剪改变了输出分辨率
+    ///（首帧已裁剪并暂存于 `pending_cropped_first_frame`，将在重建后的下一次 `next_frame` 立即交付）。
+    fn process_candidate_buffer(
+        &mut self,
+        buffer: PixelBufferHandle,
+        pts_us: u64,
+    ) -> Result<Option<CapturedFrame>> {
+        let (buf_w, buf_h, _, _) = buffer.info();
+        if buf_w != self.capture_resolution.width || buf_h != self.capture_resolution.height {
+            return Ok(None);
+        }
+
+        let mut precropped_first_frame: Option<PixelBufferHandle> = None;
+
+        if self.kind.uses_bgra_alpha_probe() && !self.alpha_trim_done {
+            match window_stream::inspect_bgra_pixel_buffer(
+                &buffer,
+                self.logical_size.0 as f32,
+                self.logical_size.1 as f32,
+                self.point_pixel_scale,
+                true,
+            ) {
+                BgraInspectResult::GhostShell => {
+                    // 全透明幽灵壳（16×12 采样全 alpha < 16），静默丢弃并保持 alpha_trim_done=false。
+                    return Ok(None);
+                }
+                BgraInspectResult::Visible(decision) => {
+                    self.alpha_trim_done = true;
+                    match decision {
+                        AlphaTrimDecision::NoTrim | AlphaTrimDecision::SwitchToOpaque => {
+                            if let Some((handles, _, _)) = &self.live {
+                                let _ = handles.switch_to_nv12_opaque(None);
+                            }
+                        }
+                        AlphaTrimDecision::Crop {
+                            pixel_crop,
+                            content_inset,
+                        } => {
+                            if let Some(cb) = &self.cfg.on_content_inset {
+                                cb(self.window_id, content_inset);
+                            }
+                            let cropped_res = ensure_minimum_encode_dimensions_capped(
+                                pixel_crop.width as u32,
+                                pixel_crop.height as u32,
+                                true,
+                                self.cfg.max_long_edge,
+                            );
+                            let cropped_first = window_stream::crop_bgra_pixel_buffer_with_pool(
+                                &mut self.bgra_crop_pool,
+                                &buffer,
+                                pixel_crop,
+                                cropped_res,
+                            );
+                            // 优先切换 GPU 零拷贝 `sourceRect` + `'420v'` + `shouldBeOpaque = true`；
+                            // 若不支持或失败则保留 `pixel_crop` 并走可复用 `CVPixelBufferPool` CPU 裁剪回退。
+                            let switched_gpu = if let Some((handles, mailbox, gate)) = &self.live {
+                                gate.begin_reconfigure(cropped_res);
+                                mailbox.clear_pending_frame();
+                                let ok = matches!(
+                                    handles
+                                        .switch_to_nv12_opaque(Some((content_inset, cropped_res))),
+                                    Ok(true)
+                                );
+                                if !ok {
+                                    gate.begin_reconfigure(self.capture_resolution);
+                                }
+                                gate.finish_reconfigure();
+                                ok
+                            } else {
+                                false
+                            };
+                            if switched_gpu {
+                                self.capture_resolution = cropped_res;
+                                self.pixel_crop = None;
+                                self.gpu_crop_active = true;
+                                self.bgra_crop_pool = None;
+                            } else {
+                                self.pixel_crop = Some(pixel_crop);
+                                self.gpu_crop_active = false;
+                            }
+                            if cropped_res != self.output_resolution {
+                                self.output_resolution = cropped_res;
+                                self.last_delivered_buffer = None;
+                                self.idle_refine.cancel();
+                                if let Some(first_buf) = cropped_first {
+                                    self.screenshot_fallback.mark_frame_delivered();
+                                    self.pending_cropped_first_frame = Some((first_buf, pts_us));
+                                }
+                                self.invalidation = Some(InvalidationReason::ResolutionChanged);
+                                self.invalidation_msg = format!(
+                                    "自定义弹窗 {} 阴影裁剪输出更新为 {}x{}",
+                                    self.window_id, cropped_res.width, cropped_res.height
+                                );
+                                return Err(InvalidationReason::ResolutionChanged
+                                    .to_capture_error(self.invalidation_msg.clone()));
+                            }
+                            precropped_first_frame = cropped_first;
+                        }
+                    }
+                }
+                BgraInspectResult::NotBgra => {
+                    self.alpha_trim_done = true;
+                }
+            }
+        }
+
+        let final_buffer = if let Some(first_buf) = precropped_first_frame {
+            first_buf
+        } else if let Some(crop) = self.pixel_crop {
+            let Some(cropped) = window_stream::crop_bgra_pixel_buffer_with_pool(
+                &mut self.bgra_crop_pool,
+                &buffer,
+                crop,
+                self.output_resolution,
+            ) else {
+                return Ok(None);
+            };
+            cropped
+        } else {
+            buffer
+        };
+
+        self.finalize_delivered_frame(final_buffer, pts_us)
     }
 
     /// 停动 `180ms` 后重发最近一帧 `PixelBufferHandle` 触发单次锐化编码（仅非弹窗）。
@@ -559,6 +663,13 @@ impl CaptureBackend for WindowSckBackend {
             return Err(self.invalidate(InvalidationReason::Unknown, "单窗流不存在且无失效记录"));
         }
 
+        if let Some((stashed_buf, stashed_pts)) = self.pending_cropped_first_frame.take() {
+            self.last_frame_received_at = Instant::now();
+            if let Some(frame) = self.finalize_delivered_frame(stashed_buf, stashed_pts)? {
+                return Ok(Some(frame));
+            }
+        }
+
         self.maybe_poll_window_geometry()?;
 
         let overall_deadline = Instant::now()
@@ -570,11 +681,10 @@ impl CaptureBackend for WindowSckBackend {
             let remaining = overall_deadline.saturating_duration_since(now);
             let mut wait_slice = remaining;
 
-            let poll_interval = if self.minimized {
-                MINIMIZED_CLOSE_POLL_INTERVAL
-            } else {
-                ACTIVE_GEOMETRY_POLL_INTERVAL
-            };
+            let poll_interval = select_geometry_poll_interval(
+                self.minimized,
+                self.last_frame_received_at.elapsed(),
+            );
             let until_poll = poll_interval.saturating_sub(self.last_geometry_poll.elapsed());
             wait_slice = wait_slice.min(until_poll);
 
@@ -604,6 +714,7 @@ impl CaptureBackend for WindowSckBackend {
             match event {
                 Some(WindowFrameEvent::Frame(payload)) => {
                     self.minimized = false;
+                    self.last_frame_received_at = Instant::now();
                     let (bw, bh, _, _) = payload.buffer.info();
                     if !should_accept_window_frame(
                         payload.generation,
@@ -655,7 +766,13 @@ impl CaptureBackend for WindowSckBackend {
                     return Ok(None);
                 }
                 Some(WindowFrameEvent::Control(WindowControlEvent::StreamActive)) => {
-                    self.set_minimized(false);
+                    if self.minimized {
+                        self.set_minimized(false);
+                        self.screenshot_fallback.arm_one_shot(
+                            self.stream_started_at.elapsed(),
+                            Duration::from_millis(INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS[0]),
+                        );
+                    }
                 }
                 Some(WindowFrameEvent::Control(WindowControlEvent::Stopped { message })) => {
                     if window_stream::query_cg_window_info(self.window_id).is_none() {
@@ -734,6 +851,9 @@ impl CaptureBackend for WindowSckBackend {
         self.invalidation = None;
         self.invalidation_msg.clear();
         self.last_delivered_buffer = None;
+        self.pending_cropped_first_frame = None;
+        self.bgra_crop_pool = None;
+        self.gpu_crop_active = false;
         self.idle_refine.cancel();
         self.establish()
     }

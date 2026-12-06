@@ -135,11 +135,10 @@ fn global_live_icon_coordinator() -> &'static AsyncLiveIconCoordinator {
     COORDINATOR.get_or_init(|| AsyncLiveIconCoordinator::spawn(capture_live_window_icon_blocking))
 }
 
-fn fetch_running_dock_tiles() -> Vec<DockTileInfo> {
+fn fetch_running_dock_tiles(running: &[catalog::RunningAppSnapshot]) -> Vec<DockTileInfo> {
     if !ax_lookup::ax_is_process_trusted() {
         return Vec::new();
     }
-    let running = catalog::snapshot_running_apps();
     let Some(dock_pid) = running
         .iter()
         .find(|a| a.bundle_id == "com.apple.dock")
@@ -227,7 +226,7 @@ fn capture_live_window_icon_blocking(window_id: u32, app_id: &str) -> Option<Liv
     let proc_app = running.iter().find(|a| a.pid == pid);
     let primary_app = running.iter().find(|a| a.bundle_id == app_id);
 
-    let dock_tiles = fetch_running_dock_tiles();
+    let dock_tiles = fetch_running_dock_tiles(&running);
     let png_from_dock = match_dock_tile(
         &dock_tiles,
         &win_info.name,

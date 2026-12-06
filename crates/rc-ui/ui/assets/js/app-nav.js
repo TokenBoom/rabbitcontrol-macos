@@ -368,8 +368,8 @@
     }
     if (ctx.state.deviceId !== id) {
       ctx.runtime.p1ControllersExpanded = false;
-      if (typeof ns.resetAppWindowPicker === "function") {
-        ns.resetAppWindowPicker(ctx);
+      if (typeof ns.closeAppWindowPicker === "function") {
+        ns.closeAppWindowPicker(ctx);
       }
     }
     ctx.state.deviceId = id;
@@ -410,8 +410,8 @@
         return d.id === ctx.state.deviceId && ns.canShowInSidebar(d);
       });
       if (!curExists) {
-        if (typeof ns.resetAppWindowPicker === "function") {
-          ns.resetAppWindowPicker(ctx);
+        if (typeof ns.closeAppWindowPicker === "function") {
+          ns.closeAppWindowPicker(ctx);
         }
         var preferred = ns.findPreferredSidebarDevice(ctx);
         if (preferred) {
@@ -546,6 +546,9 @@
           selectDevice(ctx, nextPreferred.id, "p1");
         } else {
           ctx.state.deviceId = null;
+          if (typeof ns.closeAppWindowPicker === "function") {
+            ns.closeAppWindowPicker(ctx);
+          }
           go(ctx, "p3", "all");
         }
         if (disabledNow) {
@@ -554,6 +557,9 @@
         return;
       }
       ctx.state.deviceId = nextPreferred ? nextPreferred.id : null;
+      if (typeof ns.closeAppWindowPicker === "function") {
+        ns.closeAppWindowPicker(ctx);
+      }
       if (disabledNow && prevAllowRc) {
         ns.toast(ctx, "设备「" + updatedDevice.name + "」已关闭允许远程控制");
       }

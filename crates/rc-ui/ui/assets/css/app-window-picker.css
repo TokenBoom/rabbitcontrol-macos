@@ -1,6 +1,7 @@
-/* app-window-picker.css —— P1 单应用无缝窗口选择器居中模态弹窗（严守 tokens.css 唯一色值来源） */
+/* app-window-picker.css —— 单应用无缝窗口选择器居中模态弹窗（严守 tokens.css 唯一色值来源） */
 
 .app-picker {
+  color-scheme: light;
   position: fixed;
   inset: 0;
   z-index: 80;
@@ -18,8 +19,8 @@
 }
 
 .app-picker__dialog {
-  width: min(780px, 100%);
-  max-height: min(640px, calc(100vh - 56px));
+  width: min(800px, 100%);
+  max-height: min(660px, calc(100vh - 56px));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -33,7 +34,7 @@
 }
 
 .app-picker__head-slot,
-.app-picker__controls,
+.app-picker__controls-slot,
 .app-picker__error-slot {
   flex: none;
 }
@@ -55,9 +56,29 @@
   font-size: var(--size-secondary);
 }
 
+.app-picker__error-banner--notice {
+  background: var(--warning-bg);
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
 .app-picker__error-text {
+  flex: 1 1 auto;
   min-width: 0;
   word-break: break-word;
+}
+
+.app-picker__error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.app-picker__error-action-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: var(--size-caption);
 }
 
 .app-picker__error-close {
@@ -67,7 +88,7 @@
   border: 0;
   border-radius: var(--r-pill);
   background: transparent;
-  color: var(--danger);
+  color: inherit;
   font-size: 14px;
   line-height: 22px;
   padding: 0;
@@ -79,11 +100,24 @@
   color: var(--on-accent);
 }
 
+.app-picker__error-banner--notice .app-picker__error-close:hover {
+  background: var(--warning);
+  color: var(--on-accent);
+}
+
+.app-picker__error-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .app-picker__body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding-right: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 .app-picker__head {
@@ -99,24 +133,35 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .app-picker__title {
   margin: 0;
+  flex: none;
+  white-space: nowrap;
   font-size: var(--size-h2);
   font-weight: var(--font-weight-semibold);
   color: var(--text-primary);
 }
 
 .app-picker__pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
+  display: inline-block;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 9px;
   border-radius: var(--r-pill);
   font-size: var(--size-caption);
   font-weight: var(--font-weight-medium);
+  line-height: 18px;
   background: var(--local-pill-bg);
   color: var(--local-pill-fg);
+}
+
+.app-picker__pill[hidden] {
+  display: none;
 }
 
 .app-picker__pill--warn {
@@ -129,28 +174,48 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex: none;
 }
 
+.app-picker__close-btn {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.app-picker__close-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ── 搜索栏与可折叠采集/音频设置 ─────────────────────────────── */
 .app-picker__controls {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 10px;
   padding: 10px 12px;
   border-radius: var(--r-row);
   background: var(--bg-card);
   border: 1px solid var(--stroke-soft);
 }
 
+.app-picker__controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .app-picker__search-wrap {
-  flex: 1 1 180px;
+  flex: 1 1 200px;
   min-width: 160px;
 }
 
 .app-picker__search {
   width: 100%;
-  height: 30px;
+  height: 32px;
   padding: 0 10px;
   border-radius: var(--r-control);
   border: 1px solid var(--stroke);
@@ -158,6 +223,8 @@
   color: var(--text-primary);
   font-size: var(--size-secondary);
   outline: none;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 .app-picker__search:focus {
@@ -165,26 +232,147 @@
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
-.app-picker__toggles {
+.app-picker__controls-actions {
   display: flex;
   align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.app-picker__settings-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--r-control);
+  border: 1px solid var(--stroke);
+  background: var(--bg-window);
+  color: var(--text-primary);
+  font-size: var(--size-secondary);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-appearance: none;
+  appearance: none;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.app-picker__settings-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--stroke-hover);
+}
+
+.app-picker__settings-toggle[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.app-picker__settings-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.app-picker__settings-toggle:disabled {
+  background: var(--fill-disabled);
+  border-color: var(--stroke-soft);
+  color: var(--text-disabled);
+  cursor: default;
+}
+
+.app-picker__settings-chevron {
+  display: inline-flex;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.app-picker__settings-toggle[aria-expanded="true"] .app-picker__settings-chevron {
+  transform: rotate(180deg);
+}
+
+.app-picker__rescue-btn {
+  height: 32px;
+  padding: 0 11px;
+  font-size: var(--size-secondary);
+}
+
+.app-picker__rescue-btn[hidden] {
+  display: none;
+}
+
+.app-picker__settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--r-row);
+  background: var(--bg-window);
+  border: 1px solid var(--stroke-soft);
+}
+
+.app-picker__settings-panel[hidden] {
+  display: none;
+}
+
+.app-picker__setting-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.app-picker__setting-row + .app-picker__setting-row {
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+}
+
+.app-picker__setting-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 240px;
 }
 
 .app-picker__check {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   font-size: var(--size-secondary);
+  font-weight: var(--font-weight-medium);
   color: var(--text-primary);
   cursor: pointer;
   user-select: none;
 }
 
+.app-picker__check.is-disabled {
+  color: var(--text-disabled);
+  cursor: default;
+}
+
 .app-picker__check input[type="checkbox"] {
   accent-color: var(--accent);
   cursor: pointer;
+  margin: 0;
+}
+
+.app-picker__check input[type="checkbox"]:disabled {
+  cursor: default;
+}
+
+.app-picker__setting-title {
+  font-size: var(--size-secondary);
+  font-weight: var(--font-weight-medium);
+  color: var(--text-primary);
+}
+
+.app-picker__setting-desc {
+  font-size: var(--size-caption);
+  color: var(--text-secondary);
+  line-height: 1.4;
 }
 
 .app-picker__scheme-group {
@@ -194,6 +382,7 @@
   border-radius: var(--r-control);
   background: var(--fill-disabled);
   border: 1px solid var(--stroke-soft);
+  flex: none;
 }
 
 .app-picker__scheme-btn {
@@ -202,9 +391,12 @@
   color: var(--text-secondary);
   font-size: var(--size-caption);
   font-weight: var(--font-weight-medium);
-  padding: 4px 9px;
+  padding: 4px 10px;
   border-radius: 5px;
   cursor: pointer;
+  white-space: nowrap;
+  -webkit-appearance: none;
+  appearance: none;
   transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 
@@ -214,7 +406,154 @@
   box-shadow: var(--shadow-row);
 }
 
+.app-picker__scheme-btn:disabled {
+  color: var(--text-disabled);
+  cursor: default;
+}
+
+.app-picker__scheme-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.app-picker__scheme-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 2px;
+}
+
+.app-picker__scheme-note {
+  font-size: var(--size-caption);
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.app-picker__scheme-note.is-current {
+  color: var(--text-primary);
+}
+
+/* ── 已打开窗口快捷栏 ─────────────────────────────────────────── */
+.app-picker__active-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-row);
+  background: var(--bg-tool-tile);
+  border: 1px solid var(--bg-tool-tile-stroke);
+}
+
+.app-picker__active-bar[hidden] {
+  display: none;
+}
+
+.app-picker__active-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.app-picker__active-title {
+  font-size: var(--size-caption);
+  font-weight: var(--font-weight-semibold);
+  color: var(--accent);
+}
+
+.app-picker__active-list {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.app-picker__active-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  border-radius: var(--r-control);
+  background: var(--bg-window);
+  border: 1px solid var(--stroke);
+  box-shadow: var(--shadow-row);
+  overflow: hidden;
+}
+
+.app-picker__active-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--size-caption);
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.app-picker__active-chip:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.app-picker__active-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.app-picker__active-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--font-weight-medium);
+}
+
+.app-picker__active-chip-app {
+  flex: none;
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.app-picker__active-chip-close {
+  flex: none;
+  width: 26px;
+  height: 28px;
+  border: 0;
+  border-left: 1px solid var(--divider);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 28px;
+  padding: 0;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.app-picker__active-chip-close:hover:not(:disabled) {
+  background: var(--danger);
+  color: var(--on-accent);
+}
+
+.app-picker__active-chip-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* ── 状态提示区 ───────────────────────────────────────────────── */
 .app-picker__status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
   padding: 28px 16px;
   text-align: center;
   font-size: var(--size-secondary);
@@ -223,6 +562,20 @@
   border-radius: var(--r-row);
 }
 
+.app-picker__status-text {
+  max-width: 480px;
+  line-height: 1.5;
+}
+
+.app-picker__status-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ── 应用网格与磁贴（非嵌套 ARIA 结构）────────────────────────── */
 .app-picker__grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
@@ -230,8 +583,13 @@
   padding: 2px;
 }
 
-.app-picker__tile {
+.app-picker__tile-wrap {
   position: relative;
+  display: flex;
+}
+
+.app-picker__tile {
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -241,14 +599,29 @@
   border: 1px solid var(--stroke-soft);
   background: var(--bg-card);
   color: var(--text-primary);
+  font: inherit;
   cursor: pointer;
   text-align: center;
-  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+  -webkit-appearance: none;
+  appearance: none;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
 }
 
-.app-picker__tile:hover {
+.app-picker__tile:hover:not(:disabled) {
   background: var(--bg-tool-tile);
   border-color: var(--bg-tool-tile-stroke);
+}
+
+.app-picker__tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.app-picker__tile:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .app-picker__tile.is-open {
@@ -306,6 +679,7 @@
   top: -5px;
   right: -6px;
   min-width: 18px;
+  max-width: 56px;
   height: 18px;
   padding: 0 5px;
   border-radius: var(--r-pill);
@@ -315,6 +689,9 @@
   font-weight: var(--font-weight-semibold);
   line-height: 18px;
   text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .app-picker__name {
@@ -328,14 +705,17 @@
 }
 
 .app-picker__meta {
+  max-width: 100%;
   font-size: var(--size-micro);
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
 }
 
 .app-picker__dot {
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: var(--r-pill);
@@ -351,6 +731,7 @@
   position: absolute;
   top: 5px;
   right: 5px;
+  z-index: 2;
   width: 20px;
   height: 20px;
   border: 0;
@@ -361,9 +742,41 @@
   line-height: 20px;
   padding: 0;
   cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
 }
 
-.app-picker__tile-close:hover {
+.app-picker__tile-close:hover:not(:disabled) {
   background: var(--danger);
   color: var(--on-accent);
+}
+
+.app-picker__tile-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.app-picker__tile-close:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ── P1 工具条单应用窗口活跃高亮 ──────────────────────────────── */
+.p1__tool.is-active-tool {
+  color: var(--accent);
+}
+
+/* ── 减少动态效果无障碍适配 ───────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .app-picker__dialog,
+  .app-picker__tile.is-opening {
+    animation: none;
+  }
+
+  .app-picker__settings-toggle,
+  .app-picker__settings-chevron,
+  .app-picker__scheme-btn,
+  .app-picker__tile {
+    transition: none;
+  }
 }

@@ -135,6 +135,24 @@ impl PollCadenceScheduler {
             Some(_) => false,
         }
     }
+
+    /// 记录一次已执行的轮询时刻（如强制/脏标重扫后刷新常态节拍，避免紧随其后重复轮询）。
+    pub fn record_poll(&mut self, now: Instant) {
+        self.last_poll_at = Some(now);
+    }
+
+    /// 返回距离 `now` 最近的下一次应轮询时刻（供后台拓扑线程精准 `Condvar::wait_timeout`）。
+    #[must_use]
+    pub fn next_poll_at(&self, now: Instant) -> Instant {
+        let normal_due = match self.last_poll_at {
+            None => now,
+            Some(prev) => prev + NORMAL_POLL_INTERVAL,
+        };
+        match self.burst_deadlines.first().copied() {
+            Some(burst) => burst.min(normal_due),
+            None => normal_due,
+        }
+    }
 }
 
 /// 判定矩形是否满足可采集浮动弹窗/菜单最小尺寸（兼容 ~52×26pt 右键菜单）。

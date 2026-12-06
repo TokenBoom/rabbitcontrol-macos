@@ -284,46 +284,96 @@ pub(crate) fn is_process_tap_supported() -> bool {
     resolve_tap_symbols().is_some()
 }
 
-/// 枚举进程父子关系图（`pid -> ppid`），基于 macOS `libproc`（`proc_listallpids` + `PROC_PIDTBSDINFO`）。
+/// macOS 64-bit (`arm64` & `x86_64`) `<sys/sysctl.h>` `struct kinfo_proc` 稳定 ABI 视图。
+///
+/// 布局由 macOS SDK `<sys/sysctl.h>` 保证：`sizeof(kinfo_proc) == 648`、`align == 8`、
+/// `offsetof(kp_proc.p_pid) == 40`、`offsetof(kp_eproc.e_ppid) == 560`。
+#[repr(C, align(8))]
+struct KinfoProcRaw([u8; 648]);
+
+const KINFO_PROC_PID_OFFSET: usize = 40;
+const KINFO_PROC_PPID_OFFSET: usize = 560;
+const _: () = assert!(std::mem::size_of::<KinfoProcRaw>() == 648);
+const _: () = assert!(std::mem::align_of::<KinfoProcRaw>() == 8);
+
+impl KinfoProcRaw {
+    #[inline]
+    fn pid(&self) -> i32 {
+        i32::from_ne_bytes([
+            self.0[KINFO_PROC_PID_OFFSET],
+            self.0[KINFO_PROC_PID_OFFSET + 1],
+            self.0[KINFO_PROC_PID_OFFSET + 2],
+            self.0[KINFO_PROC_PID_OFFSET + 3],
+        ])
+    }
+
+    #[inline]
+    fn ppid(&self) -> i32 {
+        i32::from_ne_bytes([
+            self.0[KINFO_PROC_PPID_OFFSET],
+            self.0[KINFO_PROC_PPID_OFFSET + 1],
+            self.0[KINFO_PROC_PPID_OFFSET + 2],
+            self.0[KINFO_PROC_PPID_OFFSET + 3],
+        ])
+    }
+}
+
+/// 枚举进程父子关系图（`pid -> ppid`），通过单次 `sysctl(KERN_PROC_ALL)` 批量读取内核进程表，
+/// 彻底替代 500–800 次逐 PID `proc_pidinfo` 系统调用循环（Host P2-3）。
 pub(crate) fn build_parent_pid_map() -> HashMap<i32, i32> {
-    // SAFETY: 首次调用传 null/0 仅查询当前系统进程数量。
-    let estimated_count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-    if estimated_count <= 0 {
-        return HashMap::new();
-    }
-    let capacity = (estimated_count as usize).saturating_add(64);
-    let mut pids = vec![0 as libc::pid_t; capacity];
-    let buf_bytes = (capacity * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-    // SAFETY: `pids` 拥有 `buf_bytes` 字节可写缓冲区，返回值为实际写入的 PID 个数。
-    let actual_count =
-        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), buf_bytes) };
-    if actual_count <= 0 {
-        return HashMap::new();
-    }
-    let count = (actual_count as usize).min(capacity);
-    let mut map = HashMap::with_capacity(count);
-    let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    for &pid in &pids[..count] {
-        if pid <= 0 {
-            continue;
-        }
-        // SAFETY: `proc_bsdinfo` 为纯 C POD 结构体，全零初始化合法；`proc_pidinfo` 成功返回结构体大小。
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` 指向有效栈内存且尺寸等于 `bsd_size`。
-        let ret = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
+    let mut mib: [libc::c_int; 4] = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
+    let elem_size = std::mem::size_of::<KinfoProcRaw>();
+    for _ in 0..3 {
+        let mut bytes_needed: libc::size_t = 0;
+        // SAFETY: `mib` 为合法的 4 元素 `KERN_PROC_ALL` sysctl 路径，传空缓冲仅查询所需字节数。
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                ptr::null_mut(),
+                &mut bytes_needed,
+                ptr::null_mut(),
                 0,
-                (&mut info as *mut libc::proc_bsdinfo).cast::<c_void>(),
-                bsd_size,
             )
         };
-        if ret == bsd_size {
-            map.insert(pid, info.pbi_ppid as i32);
+        if rc != 0 || bytes_needed == 0 {
+            return HashMap::new();
         }
+        // 预留 +25%（至少 16 槽）余量，避免进程表微小波动触发 ENOMEM 重试。
+        let estimated = (bytes_needed / elem_size).saturating_add(16);
+        let capacity = estimated.saturating_add(estimated / 4);
+        let mut procs: Vec<KinfoProcRaw> = Vec::with_capacity(capacity);
+        let mut actual_bytes: libc::size_t = capacity.saturating_mul(elem_size);
+        // SAFETY: `procs` 已预分配 `actual_bytes` 字节 8 字节对齐可写缓冲，与 `struct kinfo_proc` ABI 严格一致。
+        let rc2 = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                procs.as_mut_ptr().cast::<c_void>(),
+                &mut actual_bytes,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc2 != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
+                continue;
+            }
+            return HashMap::new();
+        }
+        let count = (actual_bytes / elem_size).min(capacity);
+        // SAFETY: `sysctl` 返回 0 并已向 `procs[..count]` 完整写入 `count` 个 `kinfo_proc`。
+        unsafe { procs.set_len(count) };
+        let mut map = HashMap::with_capacity(count);
+        for info in &procs {
+            let pid = info.pid();
+            if pid > 0 {
+                map.insert(pid, info.ppid());
+            }
+        }
+        return map;
     }
-    map
+    HashMap::new()
 }
 
 /// 从给定根 PID 集合向下展开所有子孙 Helper PID（最多 8 层祖先回溯，排除自身 PID）。

@@ -34,10 +34,12 @@ pub use classify::{
     PollCadenceScheduler, SuppressedWindowState, MAX_CAPTURABLE_POPOVER_LAYER,
     MENU_WINDOW_MIN_LAYER, NORMAL_POLL_INTERVAL, POST_INTERACTION_RESCAN_DELAYS_MS,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use monitor::poll_initial_windows_for_app;
 pub use monitor::{
-    compute_display_scale_factor, compute_display_scale_factor_2d, resolve_window_scale_factor,
-    should_refresh_pid_map, DisplayScaleEntry, MacosWindowTopologyMonitor,
-    PID_MAP_REFRESH_INTERVAL,
+    compute_display_scale_factor, compute_display_scale_factor_2d, merge_omitted_cg_windows,
+    resolve_window_scale_factor, should_query_sck_on_screen_only, should_refresh_pid_map,
+    DisplayScaleEntry, MacosWindowTopologyMonitor, PID_MAP_REFRESH_INTERVAL,
 };
 
 /// 纯 Rust 四态拓扑状态机（无 OS 依赖，支持外置单测覆盖全部状态转换）。
@@ -80,6 +82,8 @@ impl TopologyEngine {
             .retain(|_, v| self.shared_apps.contains(&v.bundle_id));
         self.suppressed_windows
             .retain(|_, v| self.shared_apps.contains(&v.bundle_id));
+        self.content_click_seq_by_bundle
+            .retain(|k, _| self.shared_apps.contains(k));
         self.last_signature.clear();
     }
 
@@ -152,12 +156,19 @@ impl TopologyEngine {
         &self.suppressed_windows
     }
 
+    /// 返回当前按应用记录的内容区点击计数表（只读，供单测验证退场/取消追踪清理）。
+    #[must_use]
+    pub fn content_click_seq_by_bundle(&self) -> &HashMap<String, u64> {
+        &self.content_click_seq_by_bundle
+    }
+
     /// 基于一轮观测窗口执行四态转换、分类、父窗归属与差异发布。
     pub fn step(&mut self, observed: &[ObservedWindow], force_publish: bool) -> TopologyStepOutput {
         if self.shared_apps.is_empty() {
             self.minimized_windows.clear();
             self.suppressed_windows.clear();
             self.primary_window_by_bundle.clear();
+            self.content_click_seq_by_bundle.clear();
             if self.last_items.is_empty() && !force_publish {
                 return TopologyStepOutput {
                     snapshot: None,

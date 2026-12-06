@@ -741,6 +741,9 @@ impl VtEncoder {
             }
         }
 
+        self.rate_ctrl.update_resolution(new_res);
+        self.motion_qp.update_resolution(new_res);
+
         self.cfg = next_cfg;
         self.session = fresh;
         self.first_frame_pending = true;

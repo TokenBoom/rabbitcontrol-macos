@@ -230,6 +230,8 @@ impl Drop for MacosDragOutMonitor {
 impl MacosDragOutMonitor {
     /// 创建连接到系统拖拽粘贴板（`Apple CFPasteboard drag`）的线程安全监听器。
     pub fn new() -> Result<Self, InputError> {
+        let _ = sweep_stale_dragout_temp_dirs(&std::env::temp_dir());
+
         let name = CFString::new(DRAG_PASTEBOARD_NAME);
         let mut pb: PasteboardRef = ptr::null_mut();
         // SAFETY: `name` 是有效的非空 `CFStringRef`；`pb` 指向已初始化的局部栈槽。
@@ -488,6 +490,56 @@ impl MacosDragOutMonitor {
 
 fn temp_drag_png_dir() -> PathBuf {
     std::env::temp_dir().join(format!("rc-dragout-{}", std::process::id()))
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` 为 POSIX 进程存活探针，不发送真实信号。
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// 启动时清扫已退出进程遗留的 `$TMPDIR/rc-dragout-<dead_pid>/` 临时目录（绝不跟随符号链接）。
+pub fn sweep_stale_dragout_temp_dirs(base_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(pid_str) = name_str.strip_prefix("rc-dragout-") else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid || is_pid_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            swept += 1;
+        }
+    }
+    swept
 }
 
 /// 以 `create_new(true)` + `O_NOFOLLOW` 原子写入唯一临时 PNG 文件（供后台异步写盘线程与单测调用）。

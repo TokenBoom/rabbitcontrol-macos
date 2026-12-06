@@ -116,12 +116,15 @@ impl GpuContext {
         self.still_overlay.is_some()
     }
 
-    /// 记住最近一次成功呈现的帧（仅保留 +1 `CVPixelBuffer` 引用，零像素拷贝）。
+    /// 记住最近一次成功呈现的帧（仅在 `retain_last_frame == true` 时保留 +1 `CVPixelBuffer` 引用，零像素拷贝）。
     pub(crate) fn remember_last_frame(
         &mut self,
         buffer: CFRetained<CVPixelBuffer>,
         size: (u32, u32),
     ) {
+        if !self.retain_last_frame {
+            return;
+        }
         self.last_frame = Some((buffer, size));
     }
 
@@ -154,13 +157,13 @@ impl GpuContext {
             )
         };
         desc.setUsage(MTLTextureUsage::ShaderRead);
-        desc.setStorageMode(if self.device.hasUnifiedMemory() {
+        let device = self.backend.device();
+        desc.setStorageMode(if device.hasUnifiedMemory() {
             MTLStorageMode::Shared
         } else {
             MTLStorageMode::Managed
         });
-        let texture = self
-            .device
+        let texture = device
             .newTextureWithDescriptor(&desc)
             .ok_or_else(|| "静帧叠加纹理创建失败（设备异常）".to_string())?;
         self.still_overlay = Some(StillOverlayPlane {

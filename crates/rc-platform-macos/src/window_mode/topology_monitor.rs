@@ -1,4 +1,11 @@
-//! macOS 宿主机 [`WindowTopologyMonitor`] 运行时轮询桥接（由 [`super`] 挂载）。
+//! macOS 宿主机 [`WindowTopologyMonitor`] 非阻塞后台轮询桥接（由 [`super`] 挂载）。
+//!
+//! STAB-P0-4 / STAB-P0-5：
+//! - 全部 `CGWindowList` / `NSWorkspace` / `AXUIElement` / `SCShareableContent` 采集均下沉到独立后台线程
+//!   `"rc-macos-win-topo"`，[`MacosWindowTopologyMonitor::poll_topology`] 严格 O(1) 非阻塞读取最新快照，
+//!   `Drop` / `stop()` 唤醒退出但不阻塞 `HostSession` 媒体主循环；
+//! - 窗口最小化或应用 `Cmd+H` 隐藏时自动关闭 SCK `on_screen_only` 过滤并从 `cg_all` 补回被 SCK 遗漏的
+//!   最小化/隐藏/跨 Space 窗口，确保拓扑平滑转换至 `Minimized`/`OffSpace` 而非错误拆窗。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -6,15 +13,17 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use rc_client_core::display_ctrl::WindowTopologyItem;
 use rc_client_core::display_ctrl::{WindowDisplaySchemeMode, DEFAULT_WINDOW_SCALE_FACTOR};
 use rc_client_core::window_platform::{WindowTopologyMonitor, WindowTopologySnapshot};
 
-#[cfg(target_os = "macos")]
-use super::{ObservedWindow, MAX_CAPTURABLE_POPOVER_LAYER};
-use super::{PollCadenceScheduler, TopologyEngine};
-use crate::window_mode::ax_lookup::AxRect;
+use super::{ObservedWindow, PollCadenceScheduler, TopologyEngine, MAX_CAPTURABLE_POPOVER_LAYER};
+use crate::window_mode::ax_lookup::{AxRect, CgWindowRecord};
 
 /// 单个在线显示器的逻辑区域与 backing 缩放百分比（每轮拓扑快照复用，避免逐窗重复查屏）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -101,6 +110,73 @@ pub fn resolve_window_scale_factor(frame: AxRect, displays: &[DisplayScaleEntry]
         .map_or(DEFAULT_WINDOW_SCALE_FACTOR, |d| d.scale_factor)
 }
 
+/// 判断本轮 `SCShareableContent` 查询是否可使用 `on_screen_only = true`（STAB-P0-5：存在跨 Space 或最小化窗口时必须关闭）。
+#[must_use]
+pub const fn should_query_sck_on_screen_only(off_space_empty: bool, has_minimized: bool) -> bool {
+    off_space_empty && !has_minimized
+}
+
+/// 将 `cg_all` 中存在但被 `SCShareableContent` 遗漏的最小化、跨 Space 或 `Cmd+H` 隐藏窗口合并入 `observed`（STAB-P0-5）。
+#[allow(clippy::too_many_arguments)]
+pub fn merge_omitted_cg_windows(
+    observed: &mut Vec<ObservedWindow>,
+    cg_all: &[CgWindowRecord],
+    pid_map: &HashMap<i32, String>,
+    visible_ids: &HashSet<u32>,
+    off_space_ids: &HashSet<u32>,
+    hidden_pids: &HashSet<i32>,
+    ax_meta: &HashMap<u32, (bool, bool, bool, bool, bool)>,
+    z_rank_by_wid: &HashMap<u32, i32>,
+    display_scales: &[DisplayScaleEntry],
+    include_visible_fallback: bool,
+) {
+    let mut existing_ids: HashSet<u32> = observed.iter().map(|w| w.window_id).collect();
+    for w in cg_all {
+        if existing_ids.contains(&w.window_id) {
+            continue;
+        }
+        let Some(canonical) = pid_map.get(&w.owner_pid).cloned() else {
+            continue;
+        };
+        if w.alpha <= 0.01 || !(0..MAX_CAPTURABLE_POPOVER_LAYER).contains(&w.layer) {
+            continue;
+        }
+        let is_off_space = off_space_ids.contains(&w.window_id);
+        let (is_min, is_std, is_sheet, resizable, is_focused) = ax_meta
+            .get(&w.window_id)
+            .copied()
+            .unwrap_or((false, w.layer == 0, false, w.layer == 0, false));
+        let app_is_hidden = hidden_pids.contains(&w.owner_pid);
+        let is_visible = visible_ids.contains(&w.window_id);
+        if !is_min && !is_off_space && !app_is_hidden && !(include_visible_fallback && is_visible) {
+            continue;
+        }
+        let scale_factor = resolve_window_scale_factor(w.bounds, display_scales);
+        // `Cmd+H` 隐藏态且不在屏的窗口标记为 `is_minimized = true`，使拓扑平滑进入 `Minimized` 态而不拆窗。
+        let effective_minimized = is_min || (app_is_hidden && !is_visible);
+        existing_ids.insert(w.window_id);
+        observed.push(ObservedWindow {
+            window_id: w.window_id,
+            pid: w.owner_pid,
+            raw_bundle_id: canonical.clone(),
+            canonical_bundle_id: canonical,
+            app_name: w.owner_name.clone(),
+            title: w.name.clone(),
+            frame: w.bounds,
+            layer: w.layer,
+            z_rank: z_rank_by_wid.get(&w.window_id).copied().unwrap_or(i32::MAX),
+            scale_factor,
+            resizable,
+            is_standard_ax: is_std,
+            is_sheet_ax: is_sheet,
+            is_minimized: effective_minimized,
+            is_off_space,
+            memory_usage: w.memory_usage,
+            is_focused_or_main: is_focused,
+        });
+    }
+}
+
 /// 采集当前在线显示器逻辑区域与真实 backing 缩放倍率快照（每轮拓扑变化仅查一次）。
 #[cfg(target_os = "macos")]
 fn snapshot_display_scales() -> Vec<DisplayScaleEntry> {
@@ -154,10 +230,9 @@ pub fn should_refresh_pid_map(
     false
 }
 
-/// macOS 宿主机 [`WindowTopologyMonitor`] 实现（默认物理屏直采，支持可选虚拟屏隔离）。
-pub struct MacosWindowTopologyMonitor {
+/// 后台拓扑轮询线程内部私有状态（仅供后台线程独占访问，零锁竞争）。
+struct TopologyWorkerInner {
     engine: TopologyEngine,
-    cadence: PollCadenceScheduler,
     tracked_apps: Vec<String>,
     tracked_pids: Vec<u32>,
     cached_pid_map: HashMap<i32, String>,
@@ -165,22 +240,12 @@ pub struct MacosWindowTopologyMonitor {
     last_seen_window_pids: HashSet<i32>,
     display_scheme: WindowDisplaySchemeMode,
     force_next_publish: bool,
-    stopped: bool,
 }
 
-impl Default for MacosWindowTopologyMonitor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MacosWindowTopologyMonitor {
-    /// 创建新的 macOS 拓扑监控器实例。
-    #[must_use]
-    pub fn new() -> Self {
+impl TopologyWorkerInner {
+    fn new() -> Self {
         Self {
             engine: TopologyEngine::new(),
-            cadence: PollCadenceScheduler::new(),
             tracked_apps: Vec::new(),
             tracked_pids: Vec::new(),
             cached_pid_map: HashMap::new(),
@@ -188,8 +253,21 @@ impl MacosWindowTopologyMonitor {
             last_seen_window_pids: HashSet::new(),
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             force_next_publish: true,
-            stopped: false,
         }
+    }
+
+    fn set_tracked_apps(&mut self, app_ids: Vec<String>) {
+        self.engine.set_tracked_apps(&app_ids);
+        self.tracked_apps = app_ids;
+        self.cached_pid_map.clear();
+        self.pid_map_refreshed_at = None;
+        self.last_seen_window_pids.clear();
+        self.force_next_publish = true;
+    }
+
+    fn set_display_scheme(&mut self, scheme: WindowDisplaySchemeMode) {
+        self.display_scheme = scheme;
+        self.force_next_publish = true;
     }
 
     #[cfg(target_os = "macos")]
@@ -201,7 +279,8 @@ impl MacosWindowTopologyMonitor {
             self.cached_pid_map.clear();
             self.pid_map_refreshed_at = None;
             self.last_seen_window_pids.clear();
-            return self.engine.step(&[], self.force_next_publish).snapshot;
+            let force = std::mem::take(&mut self.force_next_publish);
+            return self.engine.step(&[], force).snapshot;
         }
 
         let my_pid = std::process::id() as i32;
@@ -266,7 +345,10 @@ impl MacosWindowTopologyMonitor {
             }
         }
 
-        if !force && self.engine.matches_fast_signature(&fast_sig) {
+        if !force
+            && self.engine.minimized_windows().is_empty()
+            && self.engine.matches_fast_signature(&fast_sig)
+        {
             return None;
         }
 
@@ -296,23 +378,28 @@ impl MacosWindowTopologyMonitor {
             }
         }
 
-        // AX 扫描：识别最小化、标准/Sheet 属性、可缩放性、聚焦态及屏外自动救回。
+        // AX 扫描：单次读取 AXSubrole、识别最小化 / Cmd+H 隐藏 / 标准/Sheet / 可缩放 / 聚焦态及屏外自动救回。
         let mut ax_meta: HashMap<u32, (bool, bool, bool, bool, bool)> = HashMap::new();
+        let mut hidden_pids: HashSet<i32> = HashSet::new();
         let mut ax_elements_for_rescue: Vec<(u32, i32, AxRect)> = Vec::new();
         if ax_lookup::ax_is_process_trusted() {
             for &pid in pid_map.keys() {
+                if ax_lookup::is_app_hidden(pid) {
+                    hidden_pids.insert(pid);
+                }
                 let focused_or_main = ax_lookup::focused_or_main_window_id(pid);
                 for el in ax_lookup::all_windows(pid) {
                     let Some(wid) = ax_lookup::window_id(&el) else {
                         continue;
                     };
                     let minimized = ax_lookup::is_minimized(&el);
-                    let is_std = ax_lookup::is_standard_or_dialog_window(&el);
-                    let is_sheet = ax_lookup::is_sheet_window(&el);
+                    let (is_std, is_sheet) = ax_lookup::classify_window_subrole(&el);
                     let resizable = ax_lookup::is_size_settable(&el);
                     let is_focused = focused_or_main == Some(wid);
                     ax_meta.insert(wid, (minimized, is_std, is_sheet, resizable, is_focused));
-                    if !minimized && self.display_scheme == WindowDisplaySchemeMode::PhysicalScreen
+                    if !minimized
+                        && !hidden_pids.contains(&pid)
+                        && self.display_scheme == WindowDisplaySchemeMode::PhysicalScreen
                     {
                         if let Some(frame) = ax_lookup::frame(&el) {
                             if frame.width >= 140.0 && frame.height >= 120.0 {
@@ -330,12 +417,15 @@ impl MacosWindowTopologyMonitor {
             spawn_rescue_offscreen_candidates_async(ax_elements_for_rescue);
         }
 
-        let on_screen_only = off_space_ids.is_empty();
+        let has_minimized = ax_meta.values().any(|m| m.0);
+        let on_screen_only =
+            should_query_sck_on_screen_only(off_space_ids.is_empty(), has_minimized);
         let sc_wins = sck_cache::get_shareable_windows(on_screen_only, false).unwrap_or_default();
         let display_scales = snapshot_display_scales();
 
         let mut observed: Vec<ObservedWindow> = Vec::new();
-        if !sc_wins.is_empty() {
+        let sck_was_empty = sc_wins.is_empty();
+        if !sck_was_empty {
             for w in sc_wins {
                 let Some(canonical) =
                     catalog::canonical_shared_bundle_id(&w.bundle_id, &shared_set)
@@ -347,6 +437,9 @@ impl MacosWindowTopologyMonitor {
                     .get(&w.window_id)
                     .copied()
                     .unwrap_or((false, w.layer == 0, false, w.layer == 0, false));
+                let app_is_hidden = hidden_pids.contains(&w.pid);
+                let effective_minimized =
+                    is_min || (app_is_hidden && !visible_ids.contains(&w.window_id));
                 let scale_factor = resolve_window_scale_factor(w.frame, &display_scales);
                 observed.push(ObservedWindow {
                     window_id: w.window_id,
@@ -362,50 +455,27 @@ impl MacosWindowTopologyMonitor {
                     resizable,
                     is_standard_ax: is_std,
                     is_sheet_ax: is_sheet,
-                    is_minimized: is_min,
+                    is_minimized: effective_minimized,
                     is_off_space: off_space_ids.contains(&w.window_id),
                     memory_usage: mem_by_wid.get(&w.window_id).copied().unwrap_or(0),
                     is_focused_or_main: is_focused,
                 });
             }
-        } else {
-            for w in &cg_all {
-                let Some(canonical) = pid_map.get(&w.owner_pid).cloned() else {
-                    continue;
-                };
-                if w.alpha <= 0.01 {
-                    continue;
-                }
-                let is_off_space = off_space_ids.contains(&w.window_id);
-                let (is_min, is_std, is_sheet, resizable, is_focused) = ax_meta
-                    .get(&w.window_id)
-                    .copied()
-                    .unwrap_or((false, w.layer == 0, false, w.layer == 0, false));
-                if !visible_ids.contains(&w.window_id) && !is_off_space && !is_min {
-                    continue;
-                }
-                let scale_factor = resolve_window_scale_factor(w.bounds, &display_scales);
-                observed.push(ObservedWindow {
-                    window_id: w.window_id,
-                    pid: w.owner_pid,
-                    raw_bundle_id: canonical.clone(),
-                    canonical_bundle_id: canonical,
-                    app_name: w.owner_name.clone(),
-                    title: w.name.clone(),
-                    frame: w.bounds,
-                    layer: w.layer,
-                    z_rank: z_rank_by_wid.get(&w.window_id).copied().unwrap_or(i32::MAX),
-                    scale_factor,
-                    resizable,
-                    is_standard_ax: is_std,
-                    is_sheet_ax: is_sheet,
-                    is_minimized: is_min,
-                    is_off_space,
-                    memory_usage: w.memory_usage,
-                    is_focused_or_main: is_focused,
-                });
-            }
         }
+
+        // STAB-P0-5：合并 `cg_all` 中存在但被 SCK 遗漏的最小化/隐藏/跨 Space 窗口（SCK 为空时同时回退在屏窗）。
+        merge_omitted_cg_windows(
+            &mut observed,
+            &cg_all,
+            pid_map,
+            &visible_ids,
+            &off_space_ids,
+            &hidden_pids,
+            &ax_meta,
+            &z_rank_by_wid,
+            &display_scales,
+            sck_was_empty,
+        );
 
         self.engine.update_fast_signature(fast_sig);
         let step_out = self.engine.step(&observed, force);
@@ -423,6 +493,196 @@ impl MacosWindowTopologyMonitor {
         }
 
         step_out.snapshot
+    }
+}
+
+/// 供 `open_or_launch_app` 一次性拉取初始窗口拓扑列表（避免阻塞常驻拓扑监控器）。
+#[cfg(target_os = "macos")]
+pub(crate) fn poll_initial_windows_for_app(
+    app_id: &str,
+    display_scheme: WindowDisplaySchemeMode,
+) -> Vec<WindowTopologyItem> {
+    let mut inner = TopologyWorkerInner::new();
+    inner.set_display_scheme(display_scheme);
+    inner.set_tracked_apps(vec![app_id.to_string()]);
+    inner
+        .poll_macos_snapshot()
+        .map(|snap| snap.windows)
+        .unwrap_or_default()
+}
+
+struct SharedTopoState {
+    tracked_apps: Vec<String>,
+    tracked_dirty: bool,
+    display_scheme: WindowDisplaySchemeMode,
+    scheme_dirty: bool,
+    interaction_seq: u64,
+    force_poll: bool,
+    stop_requested: bool,
+    latest_snapshot: Option<WindowTopologySnapshot>,
+    tracked_pids: Vec<u32>,
+}
+
+impl Default for SharedTopoState {
+    fn default() -> Self {
+        Self {
+            tracked_apps: Vec::new(),
+            tracked_dirty: false,
+            display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            scheme_dirty: false,
+            interaction_seq: 0,
+            force_poll: false,
+            stop_requested: false,
+            latest_snapshot: None,
+            tracked_pids: Vec::new(),
+        }
+    }
+}
+
+/// macOS 宿主机 [`WindowTopologyMonitor`] 非阻塞后台实现（默认物理屏直采，支持可选虚拟屏隔离）。
+pub struct MacosWindowTopologyMonitor {
+    shared: Arc<(Mutex<SharedTopoState>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Default for MacosWindowTopologyMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacosWindowTopologyMonitor {
+    /// 创建并启动独立后台拓扑轮询线程（[`Self::poll_topology`] 严格非阻塞）。
+    #[must_use]
+    pub fn new() -> Self {
+        let mut inner = TopologyWorkerInner::new();
+        Self::spawn_with_poller(move |tracked_apps, scheme, _interacted, force| {
+            if let Some(apps) = tracked_apps {
+                inner.set_tracked_apps(apps);
+            }
+            if let Some(s) = scheme {
+                inner.set_display_scheme(s);
+            }
+            if force {
+                inner.force_next_publish = true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if cfg!(test) {
+                    return (None, inner.tracked_pids.clone());
+                }
+                let snap = inner.poll_macos_snapshot();
+                (snap, inner.tracked_pids.clone())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                inner.force_next_publish = false;
+                (None, inner.tracked_pids.clone())
+            }
+        })
+    }
+
+    /// 使用自定义轮询回调启动后台拓扑监控线程（供外置单元测试验证非阻塞轮询、交互补扫与无阻塞 `Drop`）。
+    pub fn spawn_with_poller<F>(mut poller: F) -> Self
+    where
+        F: FnMut(
+                Option<Vec<String>>,
+                Option<WindowDisplaySchemeMode>,
+                bool,
+                bool,
+            ) -> (Option<WindowTopologySnapshot>, Vec<u32>)
+            + Send
+            + 'static,
+    {
+        let shared = Arc::new((Mutex::new(SharedTopoState::default()), Condvar::new()));
+        let bg = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("rc-macos-win-topo".to_string())
+            .spawn(move || {
+                let mut cadence = PollCadenceScheduler::new();
+                let mut last_interaction_seq = 0u64;
+                let mut has_tracked_apps = false;
+                let (lock, cvar) = &*bg;
+
+                loop {
+                    let (tracked_update, scheme_update, interacted, force) = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if guard.stop_requested {
+                                return;
+                            }
+                            let dirty_tracked = guard.tracked_dirty;
+                            let dirty_scheme = guard.scheme_dirty;
+                            let new_interaction = guard.interaction_seq != last_interaction_seq;
+                            let force_now = guard.force_poll;
+                            if dirty_tracked || dirty_scheme || new_interaction || force_now {
+                                let t = dirty_tracked.then(|| {
+                                    guard.tracked_dirty = false;
+                                    has_tracked_apps = !guard.tracked_apps.is_empty();
+                                    guard.tracked_apps.clone()
+                                });
+                                let s = dirty_scheme.then(|| {
+                                    guard.scheme_dirty = false;
+                                    guard.display_scheme
+                                });
+                                let got_interaction = new_interaction;
+                                if new_interaction {
+                                    last_interaction_seq = guard.interaction_seq;
+                                    cadence.on_user_interaction(Instant::now());
+                                }
+                                let f = std::mem::take(&mut guard.force_poll);
+                                break (t, s, got_interaction, f);
+                            }
+
+                            if !has_tracked_apps {
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+
+                            let now = Instant::now();
+                            if cadence.should_poll(now) {
+                                break (None, None, false, false);
+                            }
+                            let next_due = cadence.next_poll_at(now);
+                            let wait = next_due.saturating_duration_since(now);
+                            if wait.is_zero() {
+                                continue;
+                            }
+                            let (g, _) = cvar
+                                .wait_timeout(guard, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard = g;
+                        }
+                    };
+
+                    // 交互通知仅排入 45ms/140ms/260ms 补扫槽，不强制在 0ms 立刻重扫。
+                    if interacted && tracked_update.is_none() && scheme_update.is_none() && !force {
+                        continue;
+                    }
+
+                    if tracked_update.is_some() || scheme_update.is_some() || force {
+                        cadence.record_poll(Instant::now());
+                    }
+                    let (snap_opt, pids) = poller(tracked_update, scheme_update, interacted, force);
+
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.stop_requested {
+                        return;
+                    }
+                    guard.tracked_pids = pids;
+                    if let Some(snap) = snap_opt {
+                        guard.latest_snapshot = Some(snap);
+                    }
+                }
+            })
+            .ok();
+        Self { shared, worker }
+    }
+}
+
+impl Drop for MacosWindowTopologyMonitor {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -502,55 +762,70 @@ fn rescue_offscreen_candidates(candidates: Vec<(u32, i32, AxRect)>) {
 
 impl WindowTopologyMonitor for MacosWindowTopologyMonitor {
     fn set_tracked_apps(&mut self, app_ids: &[String]) {
-        self.tracked_apps = app_ids.to_vec();
-        self.engine.set_tracked_apps(app_ids);
-        self.cached_pid_map.clear();
-        self.pid_map_refreshed_at = None;
-        self.last_seen_window_pids.clear();
-        self.force_next_publish = true;
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stop_requested {
+            return;
+        }
+        guard.tracked_apps = app_ids.to_vec();
+        guard.tracked_dirty = true;
+        guard.force_poll = true;
+        cvar.notify_all();
     }
 
     fn set_display_scheme(&mut self, scheme: WindowDisplaySchemeMode) -> Result<(), String> {
-        self.display_scheme = scheme;
-        self.force_next_publish = true;
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.stop_requested {
+            guard.display_scheme = scheme;
+            guard.scheme_dirty = true;
+            guard.force_poll = true;
+            cvar.notify_all();
+        }
         Ok(())
     }
 
     fn notify_user_interaction(&mut self) {
-        self.engine.record_user_interaction(0);
-        self.cadence.on_user_interaction(Instant::now());
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.stop_requested {
+            guard.interaction_seq = guard.interaction_seq.wrapping_add(1);
+            cvar.notify_all();
+        }
     }
 
     fn poll_topology(&mut self) -> Option<WindowTopologySnapshot> {
-        if self.stopped {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stop_requested {
             return None;
         }
-        let now = Instant::now();
-        if !self.force_next_publish && !self.cadence.should_poll(now) {
-            return None;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            self.poll_macos_snapshot()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.force_next_publish = false;
-            None
-        }
+        guard.latest_snapshot.take()
     }
 
     fn tracked_app_pids(&self) -> Vec<u32> {
-        self.tracked_pids.clone()
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tracked_pids.clone()
     }
 
     fn stop(&mut self) {
-        self.stopped = true;
-        self.tracked_apps.clear();
-        self.tracked_pids.clear();
-        self.cached_pid_map.clear();
-        self.pid_map_refreshed_at = None;
-        self.last_seen_window_pids.clear();
-        self.engine.set_tracked_apps(&[]);
+        #[cfg(target_os = "macos")]
+        let _ = crate::window_mode::window_ops::bump_close_queue_generation();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop_requested = true;
+            guard.tracked_apps.clear();
+            guard.tracked_pids.clear();
+            guard.latest_snapshot = None;
+            cvar.notify_all();
+        }
+        // STAB-P0-4：严禁在媒体主循环同步 `join()` 正在执行 AX/SCK 的工作线程；已结束则收割，否则安全 detach。
+        if let Some(handle) = self.worker.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 }

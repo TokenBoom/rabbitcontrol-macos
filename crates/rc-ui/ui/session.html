@@ -704,9 +704,13 @@
     </button>
   </section>
 
-  <!-- ── S3 工具子菜单（快速打开 W2 文件传输 / W3 终端 / W4 端口映射） ── -->
+  <!-- ── S3 工具子菜单（快速打开单应用窗口选择器 / W2 文件传输 / W3 终端 / W4 端口映射） ── -->
   <section class="sn-popover sn-submenu" id="tools-menu" role="menu"
            aria-label="工具" hidden>
+    <button type="button" class="sn-submenu__item" role="menuitem" data-tool="app-windows">
+      <svg class="sn-ico" width="16" height="16" aria-hidden="true"><use href="#i-app-window" /></svg>
+      <span>应用窗口</span>
+    </button>
     <button type="button" class="sn-submenu__item" role="menuitem" data-tool="transfer">
       <svg class="sn-ico" width="16" height="16" aria-hidden="true"><use href="#i-folder" /></svg>
       <span>文件传输</span>

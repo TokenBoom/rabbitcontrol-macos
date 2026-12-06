@@ -29,7 +29,7 @@ mod process_tap;
 mod sck_app;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -349,7 +349,6 @@ impl AllZeroFallbackSentinel {
         self.tripped
     }
 
-    #[cfg(test)]
     pub(crate) fn seen_nonzero(&self) -> bool {
         self.seen_nonzero
     }
@@ -620,6 +619,12 @@ pub(crate) struct AppAudioShared {
     sentinel: Mutex<AllZeroFallbackSentinel>,
     rt_ring: Mutex<RtAudioRing>,
     drain_scratch: Mutex<(Vec<f32>, Vec<f32>)>,
+    /// RT 环形缓冲内当前已缓冲的立体声采样帧数（空帧跳过 `rt_ring` 加锁，零 RT 锁竞争）。
+    rt_ring_buffered_frames: AtomicUsize,
+    /// 重采样管线输出队列当前待取 PCM 帧数（空帧跳过 `pipeline` 加锁）。
+    pipeline_queued_frames: AtomicUsize,
+    /// `AllZeroFallbackSentinel` 是否已观测到首个非零音频采样（置位后停止 100ms HAL 输出活跃轮询）。
+    sentinel_seen_nonzero: AtomicBool,
     hardware_tap_muting: AtomicBool,
     fallback_requested: AtomicBool,
     stopped: AtomicBool,
@@ -635,10 +640,18 @@ impl AppAudioShared {
                 Vec::with_capacity(FRAMES_PER_20MS_48K * 4),
                 Vec::with_capacity(FRAMES_PER_20MS_48K * 4),
             )),
+            rt_ring_buffered_frames: AtomicUsize::new(0),
+            pipeline_queued_frames: AtomicUsize::new(0),
+            sentinel_seen_nonzero: AtomicBool::new(false),
             hardware_tap_muting: AtomicBool::new(false),
             fallback_requested: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         }
+    }
+
+    /// 是否已从 Process Tap 收到非零音频（确认权限有效后无需再以 100ms 轮询 HAL 输出活跃态）。
+    pub(crate) fn sentinel_seen_nonzero(&self) -> bool {
+        self.sentinel_seen_nonzero.load(Ordering::Acquire)
     }
 
     /// 供 CoreAudio RT IOProc 调用的非阻塞零堆分配入口：
@@ -653,26 +666,33 @@ impl AppAudioShared {
         if self.stopped.load(Ordering::Acquire) || left.is_empty() || left.len() != right.len() {
             return false;
         }
-        let mut peak = 0.0f32;
-        for (&l, &r) in left.iter().zip(right.iter()) {
-            let p = l.abs().max(r.abs());
-            if p > peak {
-                peak = p;
+        if !self.sentinel_seen_nonzero.load(Ordering::Acquire) {
+            let mut peak = 0.0f32;
+            for (&l, &r) in left.iter().zip(right.iter()) {
+                let p = l.abs().max(r.abs());
+                if p > peak {
+                    peak = p;
+                }
             }
-        }
-        let effective_sr = if source_sample_rate > 1_000.0 && source_sample_rate.is_finite() {
-            source_sample_rate
-        } else {
-            f64::from(DEFAULT_SAMPLE_RATE)
-        };
-        let chunk_us = ((left.len() as f64) * 1_000_000.0 / effective_sr).round() as u64;
-        if let Ok(mut sentinel) = self.sentinel.try_lock() {
-            if sentinel.observe(peak, Duration::from_micros(chunk_us), target_output_active) {
-                self.fallback_requested.store(true, Ordering::Release);
+            let effective_sr = if source_sample_rate > 1_000.0 && source_sample_rate.is_finite() {
+                source_sample_rate
+            } else {
+                f64::from(DEFAULT_SAMPLE_RATE)
+            };
+            let chunk_us = ((left.len() as f64) * 1_000_000.0 / effective_sr).round() as u64;
+            if let Ok(mut sentinel) = self.sentinel.try_lock() {
+                if sentinel.observe(peak, Duration::from_micros(chunk_us), target_output_active) {
+                    self.fallback_requested.store(true, Ordering::Release);
+                }
+                if sentinel.seen_nonzero() {
+                    self.sentinel_seen_nonzero.store(true, Ordering::Release);
+                }
             }
         }
         if let Ok(mut ring) = self.rt_ring.try_lock() {
             ring.push_no_alloc(left, right, source_sample_rate);
+            self.rt_ring_buffered_frames
+                .store(ring.len, Ordering::Release);
             true
         } else {
             false
@@ -680,19 +700,28 @@ impl AppAudioShared {
     }
 
     /// 在消费线程排空 RT 环形缓冲并喂入重采样管线（将所有重采样与 `PcmFrame` 分配隔离在非 RT 线程）。
+    ///
+    /// 无缓冲帧时通过 `AtomicUsize` 快路径直接返回，绝不锁定 `rt_ring` 与 CoreAudio RT IOProc 争抢锁。
     pub(crate) fn drain_rt_ring_to_pipeline(&self) {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire)
+            || self.rt_ring_buffered_frames.load(Ordering::Acquire) == 0
+        {
             return;
         }
         let mut scratch = self.drain_scratch.lock().unwrap_or_else(|e| e.into_inner());
         let (ref mut l_buf, ref mut r_buf) = *scratch;
         let sr = {
             let mut ring = self.rt_ring.lock().unwrap_or_else(|e| e.into_inner());
-            ring.drain_into(l_buf, r_buf)
+            let sr = ring.drain_into(l_buf, r_buf);
+            self.rt_ring_buffered_frames
+                .store(ring.len, Ordering::Release);
+            sr
         };
         if !l_buf.is_empty() {
             let mut pipe = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
             let _ = pipe.push_stereo_f32(l_buf, r_buf, sr);
+            self.pipeline_queued_frames
+                .store(pipe.frames.len(), Ordering::Release);
         }
     }
 
@@ -708,7 +737,7 @@ impl AppAudioShared {
         if self.stopped.load(Ordering::Acquire) || left.is_empty() || left.len() != right.len() {
             return;
         }
-        if from_process_tap {
+        if from_process_tap && !self.sentinel_seen_nonzero.load(Ordering::Acquire) {
             let mut peak = 0.0f32;
             for (&l, &r) in left.iter().zip(right.iter()) {
                 let p = l.abs().max(r.abs());
@@ -726,15 +755,21 @@ impl AppAudioShared {
             if sentinel.observe(peak, Duration::from_micros(chunk_us), target_output_active) {
                 self.fallback_requested.store(true, Ordering::Release);
             }
+            if sentinel.seen_nonzero() {
+                self.sentinel_seen_nonzero.store(true, Ordering::Release);
+            }
         }
         let mut pipe = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
         let _ = pipe.push_stereo_f32(left, right, source_sample_rate);
+        self.pipeline_queued_frames
+            .store(pipe.frames.len(), Ordering::Release);
     }
 
     pub(crate) fn reset_audio_buffers(&self) {
         {
             let mut ring = self.rt_ring.lock().unwrap_or_else(|e| e.into_inner());
             ring.clear();
+            self.rt_ring_buffered_frames.store(0, Ordering::Release);
         }
         let mut pipe = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
         pipe.reset_resampler();
@@ -746,9 +781,11 @@ impl AppAudioShared {
         {
             let mut ring = self.rt_ring.lock().unwrap_or_else(|e| e.into_inner());
             ring.clear();
+            self.rt_ring_buffered_frames.store(0, Ordering::Release);
         }
         let mut pipe = self.pipeline.lock().unwrap_or_else(|e| e.into_inner());
         pipe.mark_stopped();
+        self.pipeline_queued_frames.store(0, Ordering::Release);
     }
 }
 
@@ -944,12 +981,19 @@ impl AudioCapture for MacOsAppAudioCapture {
         }
         self.poll_async_fallback();
         self.shared.drain_rt_ring_to_pipeline();
+        if self.shared.pipeline_queued_frames.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let mut pipe = self
             .shared
             .pipeline
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        pipe.pop_frame()
+        let frame = pipe.pop_frame();
+        self.shared
+            .pipeline_queued_frames
+            .store(pipe.frames.len(), Ordering::Release);
+        frame
     }
 
     fn sample_rate(&self) -> u32 {

@@ -125,22 +125,44 @@ pub fn encode_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// 编码二进制视频快路径帧（5B 帧头 + 18B 视频头 + 压缩码流，零 JSON）。
+/// 按拆散字段直接编码二进制视频快路径帧（5B 帧头 + 18B 视频头 + 压缩码流，零 JSON、零中间包分配）。
 #[must_use]
-pub fn encode_video_frame(pkt: &EncodedVideoPacket) -> Vec<u8> {
-    let payload_len = VIDEO_HEADER_LEN + pkt.data.len();
+pub fn encode_video_frame_parts(
+    codec: u8,
+    flags: u8,
+    width: u16,
+    height: u16,
+    window_id: u32,
+    timestamp_us: u64,
+    data: &[u8],
+) -> Vec<u8> {
+    let payload_len = VIDEO_HEADER_LEN + data.len();
     let mut out = Vec::with_capacity(IPC_FRAME_HEADER_LEN + payload_len);
     out.push(VIDEO_FRAME_KIND);
     let len_u32 = u32::try_from(payload_len).unwrap_or(u32::MAX);
     out.extend_from_slice(&len_u32.to_le_bytes());
-    out.push(pkt.codec);
-    out.push(pkt.flags);
-    out.extend_from_slice(&pkt.width.to_le_bytes());
-    out.extend_from_slice(&pkt.height.to_le_bytes());
-    out.extend_from_slice(&pkt.window_id.to_le_bytes());
-    out.extend_from_slice(&pkt.timestamp_us.to_le_bytes());
-    out.extend_from_slice(&pkt.data);
+    out.push(codec);
+    out.push(flags);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&window_id.to_le_bytes());
+    out.extend_from_slice(&timestamp_us.to_le_bytes());
+    out.extend_from_slice(data);
     out
+}
+
+/// 编码二进制视频快路径帧（5B 帧头 + 18B 视频头 + 压缩码流，零 JSON）。
+#[must_use]
+pub fn encode_video_frame(pkt: &EncodedVideoPacket) -> Vec<u8> {
+    encode_video_frame_parts(
+        pkt.codec,
+        pkt.flags,
+        pkt.width,
+        pkt.height,
+        pkt.window_id,
+        pkt.timestamp_us,
+        &pkt.data,
+    )
 }
 
 /// 从 `VIDEO_FRAME_KIND` 的载荷切片中解析 18B 定长头与压缩码流。
@@ -222,6 +244,12 @@ pub struct ParentToProxyWindowSpec {
     /// 可选自定义弹窗阴影裁剪内容区域。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_inset: Option<WindowContentInset>,
+    /// 远端窗口当前是否处于最小化态（对应 `WindowTopologyState::Minimized`）。
+    #[serde(default)]
+    pub minimized: bool,
+    /// 同应用窗口层级 Z 序（越大越靠前，用于 `FocusWindows` 确定性叠放）。
+    #[serde(default)]
+    pub z_order: i32,
 }
 
 /// 父进程（`rc-ui`）发往 `--dock-proxy` 子进程的控制消息。
@@ -326,6 +354,20 @@ pub enum ParentToProxyControl {
     YieldActivation {
         /// 目标进程 PID。
         target_pid: i32,
+    },
+    /// 通知代理窗口当前底层会话是否处于断线重连态（驱动重连提示横幅/遮罩）。
+    SetReconnecting {
+        /// 是否处于重连中。
+        active: bool,
+        /// 当前重试次数。
+        attempt: u32,
+        /// 最大重试次数。
+        max_attempts: u32,
+    },
+    /// 通知代理窗口被控端主机是否已锁屏（避免误以为画面卡死）。
+    SetHostScreenLocked {
+        /// 被控端是否锁屏。
+        locked: bool,
     },
     /// 命令代理进程立即释放键鼠并优雅退出。
     Terminate,
@@ -442,18 +484,21 @@ impl ProxyInputPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProxyToParentControl {
-    /// 首条握手认证消息（校验协议版本与父进程可执行文件 SHA-256，防止版本撕裂）。
+    /// 首条握手认证消息（校验协议版本、父进程可执行文件 SHA-256 与 256-bit 随机子进程令牌）。
     Hello {
         /// 应用标识键（通常为 `app_id`）。
         app_key: String,
         /// 槽位启动代际号。
         generation: u64,
-        /// 子进程 PID。
+        /// 子进程自报 PID（服务端以内核 `LOCAL_PEERPID` 为准，忽略自报值）。
         pid: u32,
         /// UDS 协议版本号（须等于 [`IPC_PROTOCOL_VERSION`]）。
         ipc_protocol_version: u32,
         /// 子进程启动时记录的父进程可执行文件 SHA-256 指纹。
         parent_exe_sha256: String,
+        /// 父进程经环境变量下发的每子进程 256-bit 随机认证令牌（64 字符十六进制）。
+        #[serde(default)]
+        auth_token: String,
     },
     /// 转发键鼠输入事件（受 `client_locked` 与 `watch_only` 门禁控制）。
     Input {
@@ -536,6 +581,13 @@ pub enum ProxyToParentControl {
         /// 原因码。
         reason: u8,
     },
+    /// 请求将指定代理窗口分离回主控制面板呈现。
+    DetachWindow {
+        /// 目标远端窗口 ID。
+        window_id: u32,
+    },
+    /// 请求退出对应的远端应用（受 `client_locked` 与 `watch_only` 门禁控制）。
+    QuitRemoteApp,
     /// 代理进程即将退出。
     WillTerminate,
 }
@@ -553,7 +605,9 @@ impl ProxyToParentControl {
                 | Self::CloseRemoteWindow { .. }
                 | Self::WindowClosedByUser { .. }
                 | Self::FileDrop { .. }
+                | Self::CancelIncomingDrop { .. }
                 | Self::BeforePasteShortcut
+                | Self::QuitRemoteApp
         )
     }
 }
@@ -593,19 +647,16 @@ impl PendingBuffer {
         true
     }
 
-    /// 推入一条已编码视频帧；若为 IDR 则清空该窗历史帧并恢复健康态；
-    /// 若非关键帧在首 IDR 到达前到来、处于断链态或超过上限，则清空该窗帧、标记断链并返回 `false`。
-    pub fn push_video(
-        &mut self,
-        window_id: u32,
-        is_keyframe: bool,
-        encoded_frame: Vec<u8>,
-    ) -> bool {
+    /// 延迟编码推入视频帧：仅在确认不处于断链/溢出态时调用 `encode` 闭包，避免对丢弃帧做无效全帧拷贝。
+    pub fn push_video_lazy<F>(&mut self, window_id: u32, is_keyframe: bool, encode: F) -> bool
+    where
+        F: FnOnce() -> Vec<u8>,
+    {
         if is_keyframe {
             self.broken_windows.remove(&window_id);
             let entry = self.video_frames_by_window.entry(window_id).or_default();
             entry.clear();
-            entry.push(encoded_frame);
+            entry.push(encode());
             return true;
         }
         if self.broken_windows.contains(&window_id) {
@@ -620,8 +671,19 @@ impl PendingBuffer {
             self.broken_windows.insert(window_id);
             return false;
         }
-        entry.push(encoded_frame);
+        entry.push(encode());
         true
+    }
+
+    /// 推入一条已编码视频帧；若为 IDR 则清空该窗历史帧并恢复健康态；
+    /// 若非关键帧在首 IDR 到达前到来、处于断链态或超过上限，则清空该窗帧、标记断链并返回 `false`。
+    pub fn push_video(
+        &mut self,
+        window_id: u32,
+        is_keyframe: bool,
+        encoded_frame: Vec<u8>,
+    ) -> bool {
+        self.push_video_lazy(window_id, is_keyframe, || encoded_frame)
     }
 
     /// 清理指定窗口的缓冲视频帧及断链标记（窗口关闭时调用）。

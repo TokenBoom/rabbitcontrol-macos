@@ -449,6 +449,16 @@
       }
     }
     var canTools = Boolean(activeSession.active && !activeSession.watchOnly);
+    if (dom.p2OpenAppWindows) {
+      var activeAppCnt =
+        typeof ns.getActiveAppWindowCountForDevice === "function"
+          ? ns.getActiveAppWindowCountForDevice(ctx, null)
+          : 0;
+      dom.p2OpenAppWindows.hidden = !canTools;
+      dom.p2OpenAppWindows.disabled = !canTools;
+      dom.p2OpenAppWindows.textContent =
+        activeAppCnt > 0 ? "应用窗口 (" + activeAppCnt + ")" : "应用窗口";
+    }
     var perms = activeSession.toolPermissions || {
       allowFileTransfer: true,
       allowTerminal: true,
@@ -539,6 +549,13 @@
       });
     }
 
+    if (dom.p2OpenAppWindows) {
+      dom.p2OpenAppWindows.addEventListener("click", function () {
+        if (typeof ns.openAppWindowPicker === "function") {
+          ns.openAppWindowPicker(ctx, null, { useActiveSession: true, forceOpen: true });
+        }
+      });
+    }
     if (dom.p2OpenTransfer) {
       dom.p2OpenTransfer.addEventListener("click", function () {
         ns.openWindow(ctx, "transfer");

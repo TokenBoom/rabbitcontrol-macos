@@ -166,14 +166,14 @@ pub(crate) fn render_to_bgra_readback_with_still(
     };
     // setter 是绑定层安全方法。
     desc.setUsage(MTLTextureUsage::RenderTarget.union(MTLTextureUsage::ShaderRead));
-    desc.setStorageMode(if gpu.device.hasUnifiedMemory() {
+    let device = gpu.backend.device();
+    desc.setStorageMode(if device.hasUnifiedMemory() {
         MTLStorageMode::Shared
     } else {
         MTLStorageMode::Managed
     });
     // newTextureWithDescriptor 是绑定层安全方法。
-    let target = gpu
-        .device
+    let target = device
         .newTextureWithDescriptor(&desc)
         .ok_or_else(|| "回读纹理创建失败（设备异常）".to_string())?;
 
@@ -192,7 +192,8 @@ pub(crate) fn render_to_bgra_readback_with_still(
         alpha: 1.0,
     });
     let cmd = gpu
-        .queue
+        .backend
+        .queue()
         .commandBuffer()
         .ok_or_else(|| "commandBuffer 创建失败".to_string())?;
     let enc = cmd

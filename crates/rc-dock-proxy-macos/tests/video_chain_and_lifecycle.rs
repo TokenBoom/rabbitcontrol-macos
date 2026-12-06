@@ -7,15 +7,24 @@ use std::time::{Duration, Instant};
 
 use rc_client_core::display_ctrl::{WindowKind, WindowTopologyItem, WindowTopologyState};
 use rc_dock_proxy_macos::ipc::{
-    decode_video_payload, encode_video_frame, ChannelQueue, DockProxyIpcClient, DockProxyIpcServer,
-    EncodedVideoPacket, IpcClientCallbacks, IpcServerCallbacks, PendingBuffer, VideoEnqueueOutcome,
-    CHILD_VIDEO_QUEUE_PER_WINDOW_CAP, IPC_FRAME_HEADER_LEN, PENDING_VIDEO_FRAMES_PER_WINDOW,
-    VIDEO_FLAG_KEYFRAME, WIRE_CODEC_HEVC,
+    decode_video_payload, encode_video_frame, generate_auth_token, ChannelQueue,
+    DockProxyIpcClient, DockProxyIpcServer, EncodedVideoPacket, IpcClientCallbacks,
+    IpcServerCallbacks, PendingBuffer, VideoEnqueueOutcome, CHILD_VIDEO_QUEUE_PER_WINDOW_CAP,
+    IPC_FRAME_HEADER_LEN, PENDING_VIDEO_FRAMES_PER_WINDOW, VIDEO_FLAG_KEYFRAME, WIRE_CODEC_HEVC,
 };
 use rc_dock_proxy_macos::manager::{DockProxyActionSink, DockProxyConfig, DockProxyCoordinator};
 use rc_encode::Codec;
 use rc_session::WindowEncodedFrame;
 use rc_types::{FrameSeq, Timestamp};
+
+fn private_test_sock(tag: &str) -> PathBuf {
+    // SAFETY: `getuid()` 无前置条件且线程安全。
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!(
+        "/tmp/rc-d-{uid}/rc-{tag}-{}.sock",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ))
+}
 
 fn make_pkt(window_id: u32, seq: u64, is_idr: bool) -> EncodedVideoPacket {
     EncodedVideoPacket {
@@ -229,10 +238,7 @@ fn channel_queue_and_pending_buffer_track_broken_windows_and_prevent_cold_start_
 
     // 3. 端到端冷启动零交错：冷启动 PendingBuffer 压入 IDR(1) + P(2..=15)，
     //    同时实时线程并发发送 P(16..=40) 与子进程握手竞跑，收到的帧序必须严格单调递增无插队！
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-no-interleave-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("no-interleave");
     let sha = "c".repeat(64);
     let broken_events = Arc::new(Mutex::new(Vec::<(u32, u8)>::new()));
     let broken_cb_vec = Arc::clone(&broken_events);
@@ -286,12 +292,20 @@ fn channel_queue_and_pending_buffer_track_broken_windows_and_prevent_cold_start_
         }
     });
 
+    let order_token = generate_auth_token();
+    server.register_expected_child(
+        "com.example.order",
+        1,
+        order_token.clone(),
+        std::process::id(),
+    );
     start_live.store(true, Ordering::Release);
-    let client = DockProxyIpcClient::connect(
+    let client = DockProxyIpcClient::connect_with_auth_token(
         &sock,
         "com.example.order".to_string(),
         1,
         sha,
+        order_token,
         IpcClientCallbacks {
             on_video_packet: Some(Arc::new(move |pkt| {
                 let _ = vid_tx.send(pkt);
@@ -352,10 +366,7 @@ fn child_disconnect_invokes_on_proxy_closed_by_user_before_on_proxy_list_changed
     let cache_root = std::env::temp_dir()
         .join(format!("rc-dock-order-{}", uuid::Uuid::new_v4()))
         .join("DockProxies");
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-order-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("order");
     let fixed_sha = Arc::new("9".repeat(64));
     let sha_clone = Arc::clone(&fixed_sha);
     let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -428,10 +439,7 @@ fn pending_buffer_rejects_leading_non_idr_and_triggers_chain_broken_on_handshake
     assert!(cq.is_window_broken(30));
     assert!(!cq.has_pending());
 
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-leading-p-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("leading-p");
     let sha = "d".repeat(64);
     let broken_events = Arc::new(Mutex::new(Vec::<(u32, u8)>::new()));
     let broken_cb_vec = Arc::clone(&broken_events);
@@ -462,11 +470,19 @@ fn pending_buffer_rejects_leading_non_idr_and_triggers_chain_broken_on_handshake
     }));
     assert_eq!(*broken_events.lock().unwrap(), vec![(88, 6)]);
 
-    let client = DockProxyIpcClient::connect(
+    let lp_token = generate_auth_token();
+    server.register_expected_child(
+        "com.example.leadingp",
+        1,
+        lp_token.clone(),
+        std::process::id(),
+    );
+    let client = DockProxyIpcClient::connect_with_auth_token(
         &sock,
         "com.example.leadingp".to_string(),
         1,
         sha,
+        lp_token,
         IpcClientCallbacks::default(),
     )
     .expect("connect client");
@@ -495,10 +511,7 @@ fn shutdown_all_silent_tears_down_proxies_without_invoking_on_proxy_list_changed
     let cache_root = std::env::temp_dir()
         .join(format!("rc-dock-silent-{}", uuid::Uuid::new_v4()))
         .join("DockProxies");
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-silent-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("silent");
     let fixed_sha = Arc::new("e".repeat(64));
     let sha_clone = Arc::clone(&fixed_sha);
     let sink = Arc::new(CountingSink {

@@ -29,20 +29,21 @@ use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::{CFRetained, CGSize};
+use objc2_core_graphics::{kCGColorSpaceSRGB, CGColorSpace};
 #[cfg(test)]
 use objc2_core_video::kCVPixelFormatType_32BGRA;
 #[cfg(any(test, feature = "window-bench"))]
-use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+use objc2_core_video::{kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVReturnSuccess};
 use objc2_core_video::{
-    kCVReturnSuccess, CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer,
-    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVReturn,
+    CVMetalTexture, CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
+    CVPixelBufferGetWidthOfPlane,
 };
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLSize,
-    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use rc_render::cursor::CursorShape;
@@ -53,9 +54,10 @@ mod still_overlay;
 use still_overlay::StillOverlayPlane;
 
 mod pipelines;
+mod shared;
 mod types;
 
-use pipelines::{build_pipelines, Pipelines};
+use shared::GpuBackend;
 #[cfg(feature = "bench-metrics")]
 pub(crate) use types::media_time_us;
 #[cfg(feature = "bench-metrics")]
@@ -68,19 +70,32 @@ use types::{fourcc, MetalDrawable, MetalTexture, PresentDoneBlock, FMT_420F, FMT
 #[cfg(feature = "bench-metrics")]
 pub use types::{PresentTimingSample, PresentTimingSink};
 
-/// 拥有 Metal 呈现所需的全部系统对象。
+/// [`GpuContext`] 构造参数（物理像素尺寸、vsync、末帧保留、drawable 缓冲上限与进程级共享开关）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GpuInitOptions {
+    pub(crate) size: (u32, u32),
+    pub(crate) vsync: bool,
+    pub(crate) retain_last_frame: bool,
+    pub(crate) maximum_drawable_count: usize,
+    pub(crate) share_process_gpu: bool,
+}
+
+/// 拥有 Metal 呈现所需的全部系统对象（或复用进程级共享 GPU 资源束）。
 ///
-/// `MTLDevice` 保留字段：光标形状上传（[`GpuContext::set_cursor_shape`]）
-/// 需要在呈现路径之外创建纹理；queue / texture cache / pipeline state
-/// 强引用所在设备（Metal 生命周期规则）。
+/// 窗口级独立资源（`CAMetalLayer` / `render_pass` / `cursor_plane` / `still_overlay` /
+/// `last_frame` / `offscreen_target`）严格归本上下文所有；底层 `MTLDevice` /
+/// `MTLCommandQueue` / `Pipelines` / `CVMetalTextureCache` 按配置选择独享或进程级共享。
 pub(crate) struct GpuContext {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    backend: GpuBackend,
     layer: Retained<CAMetalLayer>,
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    cache: CFRetained<CVMetalTextureCache>,
-    pipelines: Pipelines,
     /// 预配置的渲染通道描述符，热路径只更新 target texture 与 loadAction，避免每帧分配对象。
     render_pass: Retained<MTLRenderPassDescriptor>,
+    /// 是否保留最近一帧 `CVPixelBuffer`（`still_overlay` 静态补帧重呈现用；窗口代理模式置 `false` 省显存）。
+    retain_last_frame: bool,
+    /// 初始化后从 `CAMetalLayer` 读回的实际 `maximumDrawableCount` 快照（2 或 3）。
+    maximum_drawable_count: usize,
+    /// 初始化后从 `CAMetalLayer` 读回的实际色彩空间名称快照（期望 `kCGColorSpaceSRGB`）。
+    colorspace_name: Option<String>,
     /// D7 形状缓存：当前光标纹理（同 id 不重传）。放在这里（而非渲染器）
     /// 是为了搭 [`GpuContext`] 既有的 Send 声明便车——光标纹理只在本
     /// 上下文内存活，不单独穿越线程边界。
@@ -89,7 +104,7 @@ pub(crate) struct GpuContext {
     still_overlay: Option<StillOverlayPlane>,
     /// 逻辑清空标志：`clear_still_tiles` O(1) 置 true，下次写入新 tile 时才真正清零 GPU 纹理。
     still_overlay_needs_clear: bool,
-    /// 最近一次成功呈现帧的 +1 retain 引用（仅用于静态屏补帧即时重呈现）。
+    /// 最近一次成功呈现帧的 +1 retain 引用（仅 `retain_last_frame == true` 时保留）。
     last_frame: Option<(CFRetained<CVPixelBuffer>, (u32, u32))>,
     /// 离屏基准渲染目标纹理（仅 [`MetalOffscreenSink`] 按需创建，复用同一设备与管线）。
     offscreen_target: Option<MetalTexture>,
@@ -110,23 +125,45 @@ pub(crate) struct GpuContext {
 // 是线程安全的。同 rc-capture-macos 的 StreamHandles。
 unsafe impl Send for GpuContext {}
 
+impl Drop for GpuContext {
+    fn drop(&mut self) {
+        // 先释放本窗口独立 GPU 资源，再 flush `CVMetalTextureCache` 回收未引用的纹理映射。
+        // 若 `backend` 为 `GpuBackend::Shared`，进程级共享的 `MTLCommandQueue` / `Pipelines` /
+        // `CVMetalTextureCache` 不会被销毁。
+        self.last_frame = None;
+        self.cursor_plane = None;
+        self.still_overlay = None;
+        self.offscreen_target = None;
+        self.backend.flush_texture_cache();
+    }
+}
+
 impl GpuContext {
-    /// 创建离屏上下文：`CAMetalLayer` 不挂任何 NSView/NSWindow，
-    /// 也能 `nextDrawable`（无窗口测试路径）。
+    /// 创建离屏上下文（默认全屏配置：`retain_last_frame = true`, `maximum_drawable_count = 3`, `share_process_gpu = false`）。
     pub(crate) fn new_offscreen(size: (u32, u32), vsync: bool) -> Result<Self, String> {
+        Self::new_offscreen_with_options(GpuInitOptions {
+            size,
+            vsync,
+            retain_last_frame: true,
+            maximum_drawable_count: 3,
+            share_process_gpu: false,
+        })
+    }
+
+    /// 按显式参数创建离屏上下文：`CAMetalLayer` 不挂任何 NSView/NSWindow 也能 `nextDrawable`。
+    pub(crate) fn new_offscreen_with_options(opts: GpuInitOptions) -> Result<Self, String> {
         // CAMetalLayer 继承 CALayer 的 +layer 类方法（生成 +1 实例，安全方法）。
         let layer = CAMetalLayer::layer();
-        Self::init(layer, size, vsync)
+        Self::init(layer, opts)
     }
 
     /// 采用调用方已有的 `CAMetalLayer`（NSView / 窗口路径，可选构造）。
     ///
     /// `layer` 指向调用方保持存活的 `CAMetalLayer` 实例；本上下文 retain
     /// 一份强引用，调用方对 layer 的所有权不受影响。
-    pub(crate) fn adopt_layer(
+    pub(crate) fn adopt_layer_with_options(
         layer: *mut c_void,
-        size: (u32, u32),
-        vsync: bool,
+        opts: GpuInitOptions,
     ) -> Result<Self, String> {
         if layer.is_null() {
             return Err("layer 指针为空".to_string());
@@ -135,55 +172,52 @@ impl GpuContext {
         // retain 升级为 +1 强引用（返回 None 仅当对象正在销毁）。
         let layer = unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) }
             .ok_or_else(|| "retain CAMetalLayer 失败".to_string())?;
-        Self::init(layer, size, vsync)
+        Self::init(layer, opts)
     }
 
-    /// 公共初始化：设备、队列、纹理缓存、layer 配置与渲染管线。
-    fn init(layer: Retained<CAMetalLayer>, size: (u32, u32), vsync: bool) -> Result<Self, String> {
-        // MTLCreateSystemDefaultDevice 是绑定层的安全函数（返回 Option 表示
-        // 无 Metal 设备，如无窗口服务的会话）。
-        let device =
-            MTLCreateSystemDefaultDevice().ok_or_else(|| "无可用 Metal 设备".to_string())?;
-        let queue = device
-            .newCommandQueue()
-            .ok_or_else(|| "newCommandQueue 失败".to_string())?;
+    /// 公共初始化：设备/队列/纹理缓存/管线（独享或进程共享）与 layer 色彩空间和低延迟属性配置。
+    fn init(layer: Retained<CAMetalLayer>, opts: GpuInitOptions) -> Result<Self, String> {
+        let backend = GpuBackend::acquire(opts.share_process_gpu)?;
+        let device = backend.device();
+        let clamped_drawables = opts.maximum_drawable_count.clamp(2, 3);
 
-        // CVMetalTextureCache（D1 零拷贝路径的入口）。
-        let mut cache_out: *mut CVMetalTextureCache = std::ptr::null_mut();
-        // SAFETY: cache_out 是本栈上的合法出参指针；其余参数 None 表示默认
-        // allocator / 属性；device 引用有效。返回值非 Success 时 cache_out
-        // 不会被写入。
-        let rv: CVReturn = unsafe {
-            CVMetalTextureCache::create(None, None, &device, None, NonNull::from(&mut cache_out))
-        };
-        if rv != kCVReturnSuccess {
-            return Err(format!("CVMetalTextureCacheCreate 失败: CVReturn={rv}"));
-        }
-        // SAFETY: create 成功（rv == Success）时 cache_out 指向 +1 的新对象。
-        let cache =
-            unsafe { CFRetained::from_raw(NonNull::new(cache_out).ok_or("cache 出参为空")?) };
-
-        // layer 配置：BGRA8 后备缓冲、物理像素 drawableSize、3 个 drawable（三缓冲支撑 120–380fps 高刷新率平滑吞吐）、
+        // layer 配置：BGRA8 后备缓冲、显式 sRGB 色彩空间（MEDIA-P1-1）、物理像素 drawableSize、
+        // 2..=3 个 drawable（常规窗 3 缓冲支撑 120–380fps 平滑吞吐，瞬态弹出层可用 2 缓冲降显存）、
         // framebufferOnly=true（drawable 只作渲染目标，性能更优）、
         // opaque=true（免除合成器与桌面背景的整窗 alpha 混合）、
         // allowsNextDrawableTimeout=true（遮挡/最小化时保证 D6 可恢复返回 None 而非死锁）、
         // presentsWithTransaction=false（禁止隐式 CATransaction 同步阻塞）、
         // displaySyncEnabled（D2：false = Present(0) 等价，不等 vblank）。
-        // 这些 setter 在绑定层是安全方法（纯属性赋值）。
-        layer.setDevice(Some(&device));
+        layer.setDevice(Some(device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+
+        // MEDIA-P1-1：显式绑定 kCGColorSpaceSRGB，防止 macOS WindowServer 将 colorspace == nil
+        // 的 CAMetalLayer 按原生 Display P3 宽色域直接解释 sRGB/BT.709 输出导致画面过饱和。
+        // SAFETY: `kCGColorSpaceSRGB` 为 CoreGraphics SDK 常量 CFString，进程生命周期内恒有效。
+        let srgb_name = unsafe { kCGColorSpaceSRGB };
+        let srgb_cs = CGColorSpace::with_name(Some(srgb_name))
+            .ok_or_else(|| "CGColorSpaceCreateWithName(kCGColorSpaceSRGB) 失败".to_string())?;
+        layer.setColorspace(Some(&srgb_cs));
+        // `srgb_cs`（`CFRetained<CGColorSpace>`）在作用域结束时自动 CFRelease，与 create +1 严格配平；
+        // `CAMetalLayer::setColorspace:` 内部会自行 CFRetain。
+        drop(srgb_cs);
+
         layer.setDrawableSize(CGSize {
-            width: size.0 as f64,
-            height: size.1 as f64,
+            width: opts.size.0 as f64,
+            height: opts.size.1 as f64,
         });
-        layer.setMaximumDrawableCount(3);
+        layer.setMaximumDrawableCount(clamped_drawables);
         layer.setFramebufferOnly(true);
         layer.setOpaque(true);
         layer.setAllowsNextDrawableTimeout(true);
         layer.setPresentsWithTransaction(false);
-        layer.setDisplaySyncEnabled(vsync);
+        layer.setDisplaySyncEnabled(opts.vsync);
 
-        let pipelines = build_pipelines(&device)?;
+        let maximum_drawable_count = layer.maximumDrawableCount();
+        let colorspace_name = layer
+            .colorspace()
+            .and_then(|cs| CGColorSpace::name(Some(&cs)))
+            .map(|name| name.to_string());
 
         // 预建渲染通道描述符：视频全屏 quad 覆盖整个 drawable 时用 DontCare，
         // 若启用 letterbox/pillarbox 则用 Clear + 黑色清屏（由热路径按需切换 loadAction）。
@@ -200,12 +234,12 @@ impl GpuContext {
         });
 
         Ok(GpuContext {
-            device,
+            backend,
             layer,
-            queue,
-            cache,
-            pipelines,
             render_pass,
+            retain_last_frame: opts.retain_last_frame,
+            maximum_drawable_count,
+            colorspace_name,
             cursor_plane: None,
             still_overlay: None,
             still_overlay_needs_clear: false,
@@ -252,13 +286,49 @@ impl GpuContext {
         (s.width.round() as u32, s.height.round() as u32)
     }
 
-    /// 设置 drawable 尺寸（物理像素）。调用方保证非零。
+    /// 设置 drawable 尺寸（物理像素），并刷新 `CVMetalTextureCache` 释放旧尺寸纹理缓存项。调用方保证非零。
     pub(crate) fn set_drawable_size(&self, size: (u32, u32)) {
         // 绑定层安全方法（纯属性赋值）。
         self.layer.setDrawableSize(CGSize {
             width: size.0 as f64,
             height: size.1 as f64,
         });
+        self.backend.flush_texture_cache();
+    }
+
+    /// 线程安全刷新 `CVMetalTextureCache`（resize 与 teardown 时调用）。
+    pub(crate) fn flush_texture_cache(&self) {
+        self.backend.flush_texture_cache();
+    }
+
+    /// 是否保留最近一次呈现帧的 `CVPixelBuffer`（`false` 时避免窗口模式常驻末帧显存）。
+    pub(crate) fn retains_last_frame(&self) -> bool {
+        self.retain_last_frame
+    }
+
+    /// 当前是否持有已保留的最近一帧 `CVPixelBuffer`。
+    pub(crate) fn has_retained_last_frame(&self) -> bool {
+        self.last_frame.is_some()
+    }
+
+    /// 初始化时从 `CAMetalLayer` 读回的色彩空间名称（如 `"kCGColorSpaceSRGB"`）。
+    pub(crate) fn colorspace_name(&self) -> Option<&str> {
+        self.colorspace_name.as_deref()
+    }
+
+    /// 初始化时从 `CAMetalLayer` 读回的 `maximumDrawableCount`（2 或 3）。
+    pub(crate) fn maximum_drawable_count(&self) -> usize {
+        self.maximum_drawable_count
+    }
+
+    /// 是否正在复用进程级共享 Metal 资源束（`SharedGpuState`）。
+    pub(crate) fn is_using_shared_gpu(&self) -> bool {
+        self.backend.is_shared()
+    }
+
+    /// 导出底层 `(device, queue, cache, bgra_pipeline)` 地址用于共享断言。
+    pub(crate) fn resource_ptrs(&self) -> (usize, usize, usize, usize) {
+        self.backend.resource_ptrs()
     }
 
     /// vsync 开关（`displaySyncEnabled`，D2）。
@@ -330,14 +400,14 @@ impl GpuContext {
         desc.setUsage(MTLTextureUsage::ShaderRead);
         // 统一内存（Apple Silicon）用 Shared；离散 GPU（Intel 机型）用
         // Managed，replaceRegion 负责同步 CPU → GPU。
-        desc.setStorageMode(if self.device.hasUnifiedMemory() {
+        let device = self.backend.device();
+        desc.setStorageMode(if device.hasUnifiedMemory() {
             MTLStorageMode::Shared
         } else {
             MTLStorageMode::Managed
         });
         // newTextureWithDescriptor 是绑定层安全方法（返回 None = 创建失败）。
-        let texture = self
-            .device
+        let texture = device
             .newTextureWithDescriptor(&desc)
             .ok_or_else(|| "光标纹理创建失败（设备异常）".to_string())?;
 
@@ -507,37 +577,8 @@ impl GpuContext {
         height: u32,
         plane: usize,
     ) -> Result<(MetalTexture, CFRetained<CVMetalTexture>), String> {
-        let mut tex_out: *mut CVMetalTexture = std::ptr::null_mut();
-        // SAFETY: tex_out 是本栈上的合法出参指针；cache/buffer 引用有效；
-        // plane/尺寸与缓冲布局一致（调用方按 CoreVideo 上报的平面尺寸传入）；
-        // 像素格式与平面格式匹配（R8=luma / RG8=chroma / BGRA=整帧）。
-        // 返回值非 Success 时 tex_out 不会被写入。
-        let rv = unsafe {
-            CVMetalTextureCache::create_texture_from_image(
-                None,
-                &self.cache,
-                buffer,
-                None,
-                pixel_format,
-                width as usize,
-                height as usize,
-                plane,
-                NonNull::from(&mut tex_out),
-            )
-        };
-        if rv != kCVReturnSuccess {
-            return Err(format!(
-                "CVMetalTextureCacheCreateTextureFromImage 失败: CVReturn={rv} \
-                 (plane={plane}, {width}x{height}, 非法或非 IOSurface/Metal 兼容缓冲?)"
-            ));
-        }
-        // SAFETY: 成功时 tex_out 指向 +1 的新 CVMetalTexture。
-        let cv =
-            unsafe { CFRetained::from_raw(NonNull::new(tex_out).ok_or("texture 出参为空")?) };
-        // CVMetalTextureGetTexture 是绑定层安全函数（retain 后返回）。
-        let texture = CVMetalTextureGetTexture(&cv)
-            .ok_or_else(|| "CVMetalTextureGetTexture 返回空".to_string())?;
-        Ok((texture, cv))
+        self.backend
+            .cache_texture(buffer, pixel_format, width, height, plane)
     }
 
     /// 编码一次全屏绘制并 present（D8：commit 返回后才回到调用方打点）。
@@ -600,7 +641,8 @@ impl GpuContext {
         att.setLoadAction(load_action_for_video_quad(true));
 
         let cmd = self
-            .queue
+            .backend
+            .queue()
             .commandBuffer()
             .ok_or_else(|| "commandBuffer 创建失败（设备异常）".to_string())?;
         let enc_opt = cmd.renderCommandEncoderWithDescriptor(&self.render_pass);
@@ -722,7 +764,8 @@ impl GpuContext {
         desc.setUsage(MTLTextureUsage::RenderTarget);
         desc.setStorageMode(MTLStorageMode::Private);
         let tex = self
-            .device
+            .backend
+            .device()
             .newTextureWithDescriptor(&desc)
             .ok_or_else(|| "创建离屏 Metal 渲染目标纹理失败".to_string())?;
         self.offscreen_target = Some(tex);
@@ -758,14 +801,15 @@ impl GpuContext {
         overlay: &Option<CursorDraw>,
         has_still_overlay: bool,
     ) {
+        let pipelines = self.backend.pipelines();
         match source {
-            FrameSource::Bgra { .. } => enc.setRenderPipelineState(&self.pipelines.bgra),
+            FrameSource::Bgra { .. } => enc.setRenderPipelineState(&pipelines.bgra),
             FrameSource::Nv12 {
                 full_range: false, ..
-            } => enc.setRenderPipelineState(&self.pipelines.nv12_video),
+            } => enc.setRenderPipelineState(&pipelines.nv12_video),
             FrameSource::Nv12 {
                 full_range: true, ..
-            } => enc.setRenderPipelineState(&self.pipelines.nv12_full),
+            } => enc.setRenderPipelineState(&pipelines.nv12_full),
         }
         match source {
             FrameSource::Bgra { texture } => {
@@ -789,7 +833,7 @@ impl GpuContext {
         // D10：静帧无损补帧叠加（在视频 quad 之上、光标之下；无静帧叠加时零开销跳过）。
         if has_still_overlay && !self.still_overlay_needs_clear {
             if let Some(still) = &self.still_overlay {
-                enc.setRenderPipelineState(&self.pipelines.still_overlay);
+                enc.setRenderPipelineState(&pipelines.still_overlay);
                 // SAFETY: 索引 0 在 fragment 纹理表有效范围内（管线只用 1 个槽位）。
                 unsafe { enc.setFragmentTexture_atIndex(Some(&*still.texture), 0) };
                 // SAFETY: 顶点数 4 与 vs_quad TriangleStrip 拓扑一致，无顶点缓冲依赖。
@@ -805,7 +849,7 @@ impl GpuContext {
 
         // D7：光标本地叠加（视频 quad 之后）。
         if let Some(cur) = overlay {
-            enc.setRenderPipelineState(&self.pipelines.cursor);
+            enc.setRenderPipelineState(&pipelines.cursor);
             // SAFETY: 索引 0 在 fragment 纹理表有效范围内（光标管线只用 1 个槽位）。
             unsafe { enc.setFragmentTexture_atIndex(Some(&*cur.texture), 0) };
             // SAFETY: bytes 指向栈上合法的 CursorUniforms（#[repr(C)]，

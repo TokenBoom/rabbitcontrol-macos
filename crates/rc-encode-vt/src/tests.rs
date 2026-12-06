@@ -1017,4 +1017,45 @@ mod e6_cache_tests {
         ));
         assert!(should_apply_adaptive_attack(2, MAX_DEFERRED_BITRATE_FRAMES));
     }
+
+    #[test]
+    fn rate_and_motion_controllers_track_dynamic_window_resolution_updates() {
+        let cfg = EncoderConfig {
+            codec: rc_encode::Codec::H264,
+            resolution: Resolution::new(400, 300),
+            fps: 60,
+            bitrate_bps: 30_000_000,
+            ..EncoderConfig::default()
+        };
+        let mut rate = ContentAdaptiveRateController::new(&cfg);
+        let mut motion = MotionAdaptiveQpController::new(&cfg);
+
+        // Small initial window (400x300 = 120k px) clamps to H.264 minimum floor (1.2 Mbps).
+        assert_eq!(rate.crisp_text_floor_bps(), 1_200_000);
+
+        // After resizing window to 2560x1440 (3.686M px), floor tracks upward to ~3.686 Mbps.
+        let resized = Resolution::new(2560, 1440);
+        rate.update_resolution(resized);
+        motion.update_resolution(resized);
+        assert_eq!(rate.crisp_text_floor_bps(), 3_686_400);
+
+        // A 400x300 dirty rect is 100% of original window, but only ~3.25% of 2560x1440 -> must NOT trigger motion QP boost.
+        let small_for_resized = Some(rc_types::Rect::new(0, 0, 400, 300));
+        for _ in 0..8 {
+            let plan = motion.plan_frame(small_for_resized, false);
+            motion.commit_frame(plan, true);
+        }
+        assert_eq!(motion.active_offset(), 0);
+
+        // Shrinking back to 640x480 drops floor back to 1.2 Mbps and makes 400x300 (>30%) trigger boost.
+        let shrunk = Resolution::new(640, 480);
+        rate.update_resolution(shrunk);
+        motion.update_resolution(shrunk);
+        assert_eq!(rate.crisp_text_floor_bps(), 1_200_000);
+        for _ in 0..4 {
+            let plan = motion.plan_frame(small_for_resized, false);
+            motion.commit_frame(plan, true);
+        }
+        assert_eq!(motion.active_offset(), 3);
+    }
 }

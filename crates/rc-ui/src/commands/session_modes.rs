@@ -131,6 +131,22 @@ pub(super) fn css_rect_to_physical_frame(rect: StageRectMsg, scale_factor: f64) 
     }
 }
 
+/// 会话模式/加密重建失败时统一收口：清零协商代次、记录终态错误、清理残留单应用代理并推送不可恢复 `Ended`（LIFE-P1-1）。
+fn handle_terminal_rebuild_failure(app: &AppHandle, state: &AppState, my_epoch: u64, err: &str) {
+    state.clear_connecting_epoch(my_epoch);
+    if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
+        let ended = session_ended_with_error(err.to_string(), false);
+        let ui_err = match &ended {
+            SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
+            _ => None,
+        };
+        state.record_terminal_error_with_ui_if_epoch(my_epoch, err.to_string(), ui_err);
+        crate::window_mode::on_session_ended_terminal(app, state);
+        let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
+        let _ = app.emit("session://update", &ended);
+    }
+}
+
 /// IPC 命令：切换连接路由模式（`"auto"` / `"p2p_only"` / `"tcp_relay"`），持久化偏好并立即按新模式重连；
 /// 当前无活动会话（如刚连接失败）时自动从 `last_session_params` 取回当前目标参数，绝不因失败关闭窗口。
 #[tauri::command]
@@ -245,17 +261,7 @@ pub async fn set_session_connection_mode(
     {
         Ok(res) => res,
         Err(err) => {
-            state.clear_connecting_epoch(my_epoch);
-            if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
-                let ended = session_ended_with_error(err.clone(), false);
-                let ui_err = match &ended {
-                    SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
-                    _ => None,
-                };
-                state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
-                let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
-                let _ = app.emit("session://update", &ended);
-            }
+            handle_terminal_rebuild_failure(&app, &state, my_epoch, &err);
             return Err(err);
         }
     };
@@ -283,17 +289,7 @@ pub async fn set_session_connection_mode(
     let security = match sec_res {
         Ok(sec) => sec,
         Err(err) => {
-            state.clear_connecting_epoch(my_epoch);
-            if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
-                let ended = session_ended_with_error(err.clone(), false);
-                let ui_err = match &ended {
-                    SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
-                    _ => None,
-                };
-                state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
-                let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
-                let _ = app.emit("session://update", &ended);
-            }
+            handle_terminal_rebuild_failure(&app, &state, my_epoch, &err);
             return Err(err);
         }
     };
@@ -357,7 +353,12 @@ pub async fn set_session_connection_mode(
         self_os,
     };
 
-    activate_session_with_cfg(&app, &state, my_epoch, ui_cfg, watch_only, meta, None)?;
+    if let Err(err) =
+        activate_session_with_cfg(&app, &state, my_epoch, ui_cfg, watch_only, meta, None)
+    {
+        handle_terminal_rebuild_failure(&app, &state, my_epoch, &err);
+        return Err(err);
+    }
     Ok(connection_mode_label(parsed_mode).to_string())
 }
 
@@ -642,17 +643,7 @@ pub async fn set_session_mtls_mode(
     {
         Ok(res) => res,
         Err(err) => {
-            state.clear_connecting_epoch(my_epoch);
-            if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
-                let ended = session_ended_with_error(err.clone(), false);
-                let ui_err = match &ended {
-                    SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
-                    _ => None,
-                };
-                state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
-                let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
-                let _ = app.emit("session://update", &ended);
-            }
+            handle_terminal_rebuild_failure(&app, &state, my_epoch, &err);
             return Err(err);
         }
     };
@@ -680,17 +671,7 @@ pub async fn set_session_mtls_mode(
     let security = match sec_res {
         Ok(sec) => sec,
         Err(err) => {
-            state.clear_connecting_epoch(my_epoch);
-            if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
-                let ended = session_ended_with_error(err.clone(), false);
-                let ui_err = match &ended {
-                    SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
-                    _ => None,
-                };
-                state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
-                let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
-                let _ = app.emit("session://update", &ended);
-            }
+            handle_terminal_rebuild_failure(&app, &state, my_epoch, &err);
             return Err(err);
         }
     };
@@ -749,7 +730,12 @@ pub async fn set_session_mtls_mode(
         self_os,
     };
 
-    activate_session_with_cfg(&app, &state, my_epoch, ui_cfg, watch_only, meta, None)?;
+    if let Err(err) =
+        activate_session_with_cfg(&app, &state, my_epoch, ui_cfg, watch_only, meta, None)
+    {
+        handle_terminal_rebuild_failure(&app, &state, my_epoch, &err);
+        return Err(err);
+    }
     Ok(state.active_session_info())
 }
 
@@ -989,7 +975,7 @@ pub(super) fn forward_session_command_inner(
     cmd: SessionCommand,
 ) -> Result<Option<ActiveSessionInfo>, String> {
     let mut emit_active_state_info: Option<ActiveSessionInfo> = None;
-    let (watch_only, next_meta) = {
+    let (watch_only, next_meta, audio_sync) = {
         let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = slot.as_mut().filter(|a| !a.disconnecting) else {
             return Err("当前无活动远控会话".to_string());
@@ -999,6 +985,7 @@ pub(super) fn forward_session_command_inner(
         }
         let mut meta_changed = false;
         let mut info_changed = false;
+        let mut audio_sync = None;
         match &cmd {
             SessionCommand::SetBitrate { bps } => {
                 if active.meta.bitrate_bps != *bps {
@@ -1025,6 +1012,7 @@ pub(super) fn forward_session_command_inner(
                     meta_changed = true;
                     info_changed = true;
                 }
+                audio_sync = Some((std::sync::Arc::clone(&active.handle), *muted));
             }
             SessionCommand::SetClipboardEnabled { enabled }
                 if active.meta.clipboard_enabled != *enabled =>
@@ -1045,8 +1033,13 @@ pub(super) fn forward_session_command_inner(
         } else {
             active.handle.send(cmd);
         }
-        (watch_only, next_meta)
+        (watch_only, next_meta, audio_sync)
     };
+    if let Some((handle, muted)) = audio_sync {
+        crate::window_mode::commands::sync_window_mode_audio_from_desktop_mute(
+            state, &handle, watch_only, muted,
+        );
+    }
     if let Some(meta) = next_meta {
         save_last_session_params(state, watch_only, meta);
     }
@@ -1103,8 +1096,13 @@ pub fn session_command(
             }
         }
         other => {
+            let is_audio_muted = matches!(other, SessionCommand::SetAudioMuted { .. });
             if let Some(info) = forward_session_command_inner(&state, other)? {
                 let _ = app.emit("session://active-state", &info);
+            }
+            if is_audio_muted {
+                let snap = state.window_mode.snapshot_incremental(&state.dock_proxies);
+                let _ = app.emit("window-mode://state", &snap);
             }
         }
     }

@@ -95,9 +95,9 @@ fn resize_guard_throttle_rebound_protection_and_top_left_aspect_snap() {
     assert!(!guard.is_protected_from_remote_rebound(2000 + POST_RESIZE_PROTECT_MS));
 
     let screen = Some(Rect2D::new(0.0, 0.0, 1920.0, 1080.0));
-    // 1:1 匹配（6pt 容差内）无需吸附。
+    // 1:1 匹配（1.0pt 容差内）无需吸附。
     assert!(guard
-        .compute_aspect_snap_frame(Rect2D::new(100.0, 200.0, 1004.0, 496.0), screen)
+        .compute_aspect_snap_frame(Rect2D::new(100.0, 200.0, 1001.0, 499.0), screen)
         .is_none());
 
     // 宽高比差异 <= 0.015 无需吸附。

@@ -1,4 +1,5 @@
-//! `ProxyInteractiveView` 辅助方法：构造、防卡键释放、光标切换、原生拖出发起与粘贴板文件解析。
+//! `ProxyInteractiveView` 辅助方法：构造、占位加载指示器、状态横幅、预编辑拼音胶囊、防卡键释放、
+//! 全 12 种光标切换、Live Resize 重力切换、原生拖出发起与粘贴板文件解析。
 
 #![cfg(target_os = "macos")]
 
@@ -11,19 +12,19 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSColor, NSCursor, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont,
-    NSPasteboardTypeFileURL, NSScreen, NSTextAlignment, NSTextField,
+    NSColor, NSControlSize, NSCursor, NSDraggingInfo, NSEvent, NSFont, NSPasteboardTypeFileURL,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSAttributedString, NSString};
-use objc2_quartz_core::{CAMetalLayer, CATransaction};
+use objc2_quartz_core::{kCAGravityResize, kCAGravityTopLeft, CAMetalLayer, CATransaction};
 
 use crate::drag_drop::DragOutItemDescriptor;
 use crate::drag_drop_appkit::drag_out_runtime;
-use crate::hover_bar_appkit::HoverTitlebarView;
+use crate::drop_overlay_appkit::{FileDropOverlayView, ImePreEditPillView, StatusBannerView};
 use crate::ime_view::{
-    macos_modifiers_to_rc_bits, normalize_view_point_to_u16, should_hover_bar_be_visible,
-    PressedInputTracker, Rect2D,
+    macos_raw_flags_to_rc_bits, normalize_view_point_to_u16, PinchZoomAccumulator,
+    PressedInputTracker, RemoteCursorKind,
 };
 use crate::ime_view_appkit::{InteractiveViewIvars, ProxyInteractiveView};
 use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
@@ -50,10 +51,9 @@ impl ProxyInteractiveView {
         metal_layer: Retained<CAMetalLayer>,
         window_id: u32,
         initial_title: &str,
-        initial_muted: bool,
         is_floating_popover: bool,
     ) -> Retained<Self> {
-        // 在 `MetalRenderer::from_raw_layer` 接管前立即同步初始 frame 与缩放因子，杜绝首帧 0x0 渲染目标。
+        // 在 `MetalRenderer::from_raw_layer` 接管前立即同步初始 frame、缩放因子与重力，杜绝首帧 0x0 渲染目标。
         let initial_scale = NSScreen::mainScreen(mtm)
             .map(|s| s.backingScaleFactor())
             .filter(|&s| s > 0.0)
@@ -62,11 +62,28 @@ impl ProxyInteractiveView {
         CATransaction::setDisableActions(true);
         metal_layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), frame.size));
         metal_layer.setContentsScale(initial_scale);
+        // SAFETY: `kCAGravityResize` 为 QuartzCore 静态常量引用。
+        metal_layer.setContentsGravity(unsafe { kCAGravityResize });
         metal_layer.setZPosition(-1.0);
         CATransaction::commit();
 
-        let hover_bar = HoverTitlebarView::new(mtm, Arc::clone(&ipc), initial_title, initial_muted);
-        hover_bar.set_is_popover(is_floating_popover);
+        let loading_spinner = NSProgressIndicator::initWithFrame(
+            NSProgressIndicator::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(32.0, 32.0)),
+        );
+        loading_spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        loading_spinner.setIndeterminate(true);
+        loading_spinner.setControlSize(NSControlSize::Regular);
+        loading_spinner.setDisplayedWhenStopped(false);
+        loading_spinner.sizeToFit();
+        loading_spinner.setWantsLayer(true);
+        loading_spinner.setHidden(is_floating_popover);
+        if !is_floating_popover {
+            // SAFETY: 主线程启动不确定旋转加载指示器。
+            unsafe {
+                loading_spinner.startAnimation(None);
+            }
+        }
 
         let loading_label = NSTextField::labelWithString(
             &NSString::from_str(&format_loading_caption(initial_title)),
@@ -80,11 +97,18 @@ impl ProxyInteractiveView {
         loading_label.setWantsLayer(true);
         loading_label.setHidden(is_floating_popover);
 
+        let drop_overlay = FileDropOverlayView::new(mtm);
+        let status_banner = StatusBannerView::new(mtm);
+        let preedit_pill = ImePreEditPillView::new(mtm);
+
         let ivars = InteractiveViewIvars {
             ipc,
             metal_layer: metal_layer.clone(),
-            hover_bar: hover_bar.clone(),
+            loading_spinner: loading_spinner.clone(),
             loading_label: loading_label.clone(),
+            drop_overlay: drop_overlay.clone(),
+            status_banner: status_banner.clone(),
+            preedit_pill: preedit_pill.clone(),
             has_first_frame: Cell::new(false),
             window_id: Cell::new(window_id),
             is_floating_popover: Cell::new(is_floating_popover),
@@ -94,6 +118,7 @@ impl ProxyInteractiveView {
             last_click_window_pt: Cell::new(None),
             last_hover_sent: Cell::new(None),
             tracker: RefCell::new(PressedInputTracker::new()),
+            pinch_zoom: RefCell::new(PinchZoomAccumulator::new()),
             is_local_left_down: Cell::new(false),
             did_start_local_drag_out: Cell::new(false),
             pending_drag_out: RefCell::new(Vec::new()),
@@ -107,24 +132,29 @@ impl ProxyInteractiveView {
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
         if let Some(root_layer) = view.layer() {
-            root_layer.setCornerRadius(10.0);
-            root_layer.setMasksToBounds(true);
+            // 圆角仅由 `ProxyContainerView` 对 Normal 窗口统一裁剪，弹窗强制 cornerRadius = 0.0。
+            root_layer.setCornerRadius(0.0);
+            root_layer.setMasksToBounds(false);
             if !is_floating_popover {
                 let bg = normal_backing_color();
                 root_layer.setBackgroundColor(Some(&bg.CGColor()));
             }
             root_layer.addSublayer(&metal_layer);
         }
+        view.addSubview(&loading_spinner);
+        if let Some(layer) = loading_spinner.layer() {
+            layer.setZPosition(1.0);
+        }
         view.addSubview(&loading_label);
         if let Some(layer) = loading_label.layer() {
             layer.setZPosition(1.0);
         }
-        view.addSubview(&hover_bar);
-        if let Some(layer) = hover_bar.layer() {
-            layer.setZPosition(2.0);
-        }
-        hover_bar.layout_in_parent(frame.size);
-        view.layout_loading_label(frame.size);
+        view.addSubview(&preedit_pill);
+        view.addSubview(&status_banner);
+        view.addSubview(&drop_overlay);
+        view.layout_loading_placeholder(frame.size);
+        drop_overlay.layout_in_parent(frame.size);
+        status_banner.layout_in_parent(frame.size);
 
         // SAFETY: `NSPasteboardTypeFileURL` 为系统常量静态字符串。
         let file_url_type = unsafe { NSPasteboardTypeFileURL };
@@ -133,19 +163,68 @@ impl ProxyInteractiveView {
         view
     }
 
-    pub(crate) fn layout_loading_label(&self, parent_size: CGSize) {
+    pub(crate) fn refresh_metal_backing_scale(&self) {
+        let scale = self
+            .window()
+            .map(|w| w.backingScaleFactor())
+            .filter(|&s| s > 0.0)
+            .unwrap_or(2.0);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.ivars().metal_layer.setContentsScale(scale);
+        CATransaction::commit();
+    }
+
+    /// 拖拽 Live Resize 期间将 `metal_layer` 设为 `kCAGravityTopLeft` 防止画面拉伸形变，结束拖拽恢复 `kCAGravityResize`。
+    pub(crate) fn set_live_resizing_gravity(&self, live: bool) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        // SAFETY: `kCAGravityTopLeft` 与 `kCAGravityResize` 为 QuartzCore 静态常量引用。
+        let gravity = unsafe {
+            if live {
+                kCAGravityTopLeft
+            } else {
+                kCAGravityResize
+            }
+        };
+        self.ivars().metal_layer.setContentsGravity(gravity);
+        CATransaction::commit();
+    }
+
+    pub(crate) fn layout_loading_placeholder(&self, parent_size: CGSize) {
+        let spin_size = self.ivars().loading_spinner.frame().size;
+        let sw = spin_size.width.max(24.0);
+        let sh = spin_size.height.max(24.0);
         let label_w = (parent_size.width - 40.0).max(120.0);
-        let label_h = 26.0;
-        let x = ((parent_size.width - label_w) * 0.5).max(8.0);
-        let y = ((parent_size.height - label_h) * 0.5).max(8.0);
+        let label_h = 24.0;
+        let gap = 10.0;
+        let total_h = sh + gap + label_h;
+        let base_y = ((parent_size.height - total_h) * 0.5).max(8.0);
+        let label_x = ((parent_size.width - label_w) * 0.5).max(8.0);
+        let spin_x = ((parent_size.width - sw) * 0.5).max(8.0);
         self.ivars().loading_label.setFrame(CGRect::new(
-            CGPoint::new(x, y),
+            CGPoint::new(label_x, base_y),
             CGSize::new(label_w, label_h),
+        ));
+        self.ivars().loading_spinner.setFrame(CGRect::new(
+            CGPoint::new(spin_x, base_y + label_h + gap),
+            CGSize::new(sw, sh),
         ));
     }
 
+    pub(crate) fn refresh_preedit_pill(&self) {
+        let marked = self.ivars().marked_text.borrow().clone();
+        let bounds = self.bounds();
+        let anchor_local = self.ivars().last_click_window_pt.get().map(|(wx, wy)| {
+            let local = self.convertPoint_fromView(CGPoint::new(wx, wy), None);
+            (local.x, local.y)
+        });
+        self.ivars()
+            .preedit_pill
+            .update_marked_text(&marked, bounds.size, anchor_local);
+    }
+
     pub(crate) fn update_title(&self, title: &str) {
-        self.ivars().hover_bar.set_title(title);
         if !self.ivars().has_first_frame.get() {
             self.ivars()
                 .loading_label
@@ -153,15 +232,38 @@ impl ProxyInteractiveView {
         }
     }
 
-    pub(crate) fn set_audio_muted(&self, muted: bool) {
-        self.ivars().hover_bar.set_audio_muted(muted);
+    pub(crate) fn update_status_banner(
+        &self,
+        reconnecting: Option<(u32, u32)>,
+        host_screen_locked: bool,
+    ) {
+        if self.ivars().is_floating_popover.get() {
+            self.ivars().status_banner.setHidden(true);
+            return;
+        }
+        self.ivars()
+            .status_banner
+            .update_state(reconnecting, host_screen_locked);
+        self.ivars()
+            .status_banner
+            .layout_in_parent(self.bounds().size);
     }
 
     pub(crate) fn set_is_floating_popover(&self, is_popover: bool) {
         self.ivars().is_floating_popover.set(is_popover);
-        self.ivars().hover_bar.set_is_popover(is_popover);
         let hide_loading = is_popover || self.ivars().has_first_frame.get();
         self.ivars().loading_label.setHidden(hide_loading);
+        self.ivars().loading_spinner.setHidden(hide_loading);
+        if hide_loading {
+            // SAFETY: 主线程停止加载动画。
+            unsafe {
+                self.ivars().loading_spinner.stopAnimation(None);
+            }
+        }
+        if is_popover {
+            self.ivars().drop_overlay.set_active(false);
+            self.ivars().status_banner.setHidden(true);
+        }
         if let Some(root_layer) = self.layer() {
             if is_popover {
                 root_layer.setBackgroundColor(None);
@@ -175,37 +277,17 @@ impl ProxyInteractiveView {
     pub(crate) fn mark_first_frame_presented(&self) {
         self.ivars().has_first_frame.set(true);
         self.ivars().loading_label.setHidden(true);
-        self.ivars().hover_bar.set_loading(false);
-    }
-
-    pub(crate) fn update_hover_bar_for_event(&self, event: &NSEvent) {
-        if self.ivars().is_floating_popover.get() {
-            return;
+        self.ivars().loading_spinner.setHidden(true);
+        // SAFETY: 主线程停止首帧加载旋转指示器。
+        unsafe {
+            self.ivars().loading_spinner.stopAnimation(None);
         }
-        let local = self.convertPoint_fromView(event.locationInWindow(), None);
-        let bounds = self.bounds();
-        let bar_frame = self.ivars().hover_bar.frame();
-        let bar = Rect2D::new(
-            bar_frame.origin.x,
-            bar_frame.origin.y,
-            bar_frame.size.width,
-            bar_frame.size.height,
-        );
-        let currently_visible = !self.ivars().hover_bar.isHidden();
-        let should_show = should_hover_bar_be_visible(
-            local.x,
-            local.y,
-            bounds.size.width,
-            bounds.size.height,
-            bar,
-            currently_visible,
-        );
-        self.ivars().hover_bar.set_hovered(should_show);
     }
 
     pub(crate) fn release_all_pressed_inputs(&self) {
         let wid = self.ivars().window_id.get();
         let releases = self.ivars().tracker.borrow_mut().release_all();
+        self.ivars().pinch_zoom.borrow_mut().reset();
         if wid == 0 {
             return;
         }
@@ -229,32 +311,35 @@ impl ProxyInteractiveView {
     }
 
     pub(crate) fn apply_remote_cursor(&self, kind: &str) {
-        let cursor = match kind {
-            "ibeam" => NSCursor::IBeamCursor(),
-            "pointing_hand" => NSCursor::pointingHandCursor(),
+        let cursor = match RemoteCursorKind::from_wire(kind) {
+            RemoteCursorKind::Arrow => NSCursor::arrowCursor(),
+            RemoteCursorKind::IBeam => NSCursor::IBeamCursor(),
+            RemoteCursorKind::PointingHand => NSCursor::pointingHandCursor(),
             #[allow(deprecated)]
-            "resize_lr" => NSCursor::resizeLeftRightCursor(),
+            RemoteCursorKind::ResizeLeftRight => NSCursor::resizeLeftRightCursor(),
             #[allow(deprecated)]
-            "resize_ud" => NSCursor::resizeUpDownCursor(),
-            "open_hand" => NSCursor::openHandCursor(),
-            "closed_hand" => NSCursor::closedHandCursor(),
-            "crosshair" => NSCursor::crosshairCursor(),
-            _ => NSCursor::arrowCursor(),
+            RemoteCursorKind::ResizeUpDown => NSCursor::resizeUpDownCursor(),
+            #[allow(deprecated)]
+            RemoteCursorKind::ResizeLeft => NSCursor::resizeLeftCursor(),
+            #[allow(deprecated)]
+            RemoteCursorKind::ResizeRight => NSCursor::resizeRightCursor(),
+            #[allow(deprecated)]
+            RemoteCursorKind::ResizeUp => NSCursor::resizeUpCursor(),
+            #[allow(deprecated)]
+            RemoteCursorKind::ResizeDown => NSCursor::resizeDownCursor(),
+            RemoteCursorKind::OpenHand => NSCursor::openHandCursor(),
+            RemoteCursorKind::ClosedHand => NSCursor::closedHandCursor(),
+            RemoteCursorKind::Crosshair => NSCursor::crosshairCursor(),
         };
+        // 先写入并立即释放 `RefCell` 借用，再调用 `NSCursor::set()`。
+        *self.ivars().current_cursor.borrow_mut() = Some(cursor.clone());
         if self.ivars().is_mouse_inside.get() {
             cursor.set();
         }
-        *self.ivars().current_cursor.borrow_mut() = Some(cursor);
     }
 
     pub(crate) fn event_mods(event: &NSEvent) -> u8 {
-        let f = event.modifierFlags();
-        macos_modifiers_to_rc_bits(
-            f.contains(NSEventModifierFlags::Shift),
-            f.contains(NSEventModifierFlags::Control),
-            f.contains(NSEventModifierFlags::Option),
-            f.contains(NSEventModifierFlags::Command),
-        )
+        macos_raw_flags_to_rc_bits(event.modifierFlags().0)
     }
 
     pub(crate) fn send_mouse_move(&self, event: &NSEvent) {

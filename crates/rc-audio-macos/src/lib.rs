@@ -104,3 +104,11 @@ pub fn clear_host_audio_snapshot() {
         macos_host_mute::clear_host_audio_snapshot();
     }
 }
+
+/// 启动时检查并恢复上次异常退出/重启遗留的被控端系统静音状态（幂等）。
+pub fn recover_host_audio_mute_on_startup() {
+    #[cfg(target_os = "macos")]
+    {
+        macos_host_mute::recover_host_audio_mute_on_startup();
+    }
+}

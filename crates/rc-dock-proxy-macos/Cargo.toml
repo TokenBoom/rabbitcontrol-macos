@@ -40,6 +40,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
     "NSAttributedString",
     "NSButton",
+    "NSCell",
     "NSColor",
     "NSControl",
     "NSCursor",
@@ -56,8 +57,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSMenu",
     "NSMenuItem",
     "NSPanel",
+    "NSParagraphStyle",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSProgressIndicator",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
@@ -74,6 +77,9 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
     "std",
     "CFBase",
     "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",

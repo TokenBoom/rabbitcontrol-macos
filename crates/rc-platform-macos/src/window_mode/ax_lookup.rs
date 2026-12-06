@@ -27,10 +27,10 @@ pub use cg_imp::{
 #[cfg(target_os = "macos")]
 pub use imp::{
     activate_process, all_windows, ax_bool_attr, ax_element_list_attr, ax_is_process_trusted,
-    ax_string_attr, ax_url_path_attr, find, focused_or_main_window_id, focused_window_id, frame,
-    has_close_button, is_minimized, is_sheet_window, is_size_settable,
-    is_standard_or_dialog_window, press_close_button, raise, set_position, set_size, title,
-    unminimize, window_id, AxElement,
+    ax_string_attr, ax_url_path_attr, classify_window_subrole, find, focused_or_main_window_id,
+    focused_window_id, frame, has_close_button, is_app_hidden, is_minimized, is_sheet_window,
+    is_size_settable, is_standard_or_dialog_window, press_close_button, raise, set_app_hidden,
+    set_position, set_size, title, unminimize, window_id, AxElement, AX_MESSAGING_TIMEOUT_SECS,
 };
 
 #[cfg(not(target_os = "macos"))]

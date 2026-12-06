@@ -11,10 +11,12 @@ use objc2_core_foundation::{
     CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
 };
 use objc2_core_video::{
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_32BGRA, kCVReturnSuccess, CVBuffer,
-    CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
+    kCVReturnSuccess, CVBuffer, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddress,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
+    CVPixelBufferUnlockBaseAddress,
 };
 use rc_types::Resolution;
 
@@ -248,24 +250,96 @@ pub(crate) fn inspect_bgra_pixel_buffer(
     BgraInspectResult::Visible(decision)
 }
 
-/// 按 `crop` 裁剪 `32BGRA` 像素缓冲并写入新分配的 IOSurface 支撑 `CVPixelBuffer`（目标尺寸 `dst_res`）。
-///
-/// 每帧独立分配避免与异步 `VtEncoder` 在途编码帧发生写入竞争，并透传色彩附件。
-pub(crate) fn crop_bgra_pixel_buffer(
-    src: &PixelBufferHandle,
-    crop: PixelCropRect,
-    dst_res: Resolution,
-) -> Option<PixelBufferHandle> {
-    let src_pb = &*src.0;
-    if CVPixelBufferGetPixelFormatType(src_pb) != kCVPixelFormatType_32BGRA {
-        return None;
-    }
-    let dst_w = dst_res.width as usize;
-    let dst_h = dst_res.height as usize;
-    if dst_w == 0 || dst_h == 0 {
-        return None;
+/// 可复用 `32BGRA` IOSurface 像素缓冲池（用于自定义弹窗 CPU 裁剪回退路径，避免逐帧重建字典与表面）。
+pub(crate) struct BgraCropPool {
+    pool: CFRetained<CVPixelBufferPool>,
+    resolution: Resolution,
+}
+
+// SAFETY: `CVPixelBufferPool` 是线程安全 CoreFoundation 对象，由单一 `WindowSckBackend` 独占持有与释放。
+unsafe impl Send for BgraCropPool {}
+
+impl BgraCropPool {
+    /// 按目标裁剪输出分辨率创建 `32BGRA` + IOSurface 支撑的 `CVPixelBufferPool`。
+    pub(crate) fn new(resolution: Resolution) -> Option<Self> {
+        if resolution.width == 0 || resolution.height == 0 {
+            return None;
+        }
+        // SAFETY: 空字典参数全为合法静态回调与 0 条目。
+        let empty_iosurface_dict = unsafe {
+            CFDictionary::new(
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            )
+        }?;
+        let width_num = CFNumber::new_i32(i32::try_from(resolution.width).ok()?);
+        let height_num = CFNumber::new_i32(i32::try_from(resolution.height).ok()?);
+        let fmt_num = CFNumber::new_i32(kCVPixelFormatType_32BGRA as i32);
+
+        // SAFETY: 以下 4 个键均为 CoreVideo 只读静态 CFString 常量。
+        let keys: [*const c_void; 4] = unsafe {
+            [
+                (kCVPixelBufferWidthKey as *const CFString).cast(),
+                (kCVPixelBufferHeightKey as *const CFString).cast(),
+                (kCVPixelBufferPixelFormatTypeKey as *const CFString).cast(),
+                (kCVPixelBufferIOSurfacePropertiesKey as *const CFString).cast(),
+            ]
+        };
+        let values: [*const c_void; 4] = [
+            (&*width_num as *const CFNumber).cast(),
+            (&*height_num as *const CFNumber).cast(),
+            (&*fmt_num as *const CFNumber).cast(),
+            (&*empty_iosurface_dict as *const CFDictionary).cast(),
+        ];
+        // SAFETY: 栈上 4 条有效 CFString -> CFType 映射，使用标准 CFType retain/release 回调。
+        let pb_attrs = unsafe {
+            CFDictionary::new(
+                None,
+                keys.as_ptr() as *mut *const c_void,
+                values.as_ptr() as *mut *const c_void,
+                4,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            )
+        }?;
+        let mut raw_pool: *mut CVPixelBufferPool = std::ptr::null_mut();
+        // SAFETY: `pb_attrs` 有效，`raw_pool` 为栈上可写出参；返回 0 时写入 +1 retain 池句柄。
+        let rv = unsafe {
+            CVPixelBufferPool::create(None, None, Some(&pb_attrs), NonNull::from(&mut raw_pool))
+        };
+        if rv != kCVReturnSuccess {
+            return None;
+        }
+        let nonnull = NonNull::new(raw_pool)?;
+        // SAFETY: `CVPixelBufferPool::create` 按 Create 规则返回 +1 所有权引用。
+        let pool = unsafe { CFRetained::from_raw(nonnull) };
+        Some(Self { pool, resolution })
     }
 
+    pub(crate) fn resolution(&self) -> Resolution {
+        self.resolution
+    }
+
+    fn allocate_buffer(&self) -> Option<CFRetained<CVPixelBuffer>> {
+        let mut raw_pb: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: `self.pool` 有效，`raw_pb` 为栈上可写出参；成功时按 Create 规则返回 +1 引用。
+        let rv = unsafe {
+            CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut raw_pb))
+        };
+        if rv != kCVReturnSuccess {
+            return None;
+        }
+        let nonnull = NonNull::new(raw_pb)?;
+        // SAFETY: `CVPixelBufferPoolCreatePixelBuffer` 返回 +1 所有权引用，交给 `CFRetained` 托管。
+        Some(unsafe { CFRetained::from_raw(nonnull) })
+    }
+}
+
+fn create_standalone_bgra_buffer(dst_w: usize, dst_h: usize) -> Option<CFRetained<CVPixelBuffer>> {
     // 构造 `{ kCVPixelBufferIOSurfacePropertiesKey: {} }` 以便新缓冲由 IOSurface 支撑，直通 VideoToolbox 硬件编码。
     // SAFETY: 空字典参数全为合法静态回调与 0 条目。
     let empty_iosurface_dict = unsafe {
@@ -313,7 +387,39 @@ pub(crate) fn crop_bgra_pixel_buffer(
     }
     let dst_nonnull = NonNull::new(raw_dst)?;
     // SAFETY: `CVPixelBufferCreate` 按 Create 规则返回 +1 所有权引用，立即由 `CFRetained` 托管。
-    let dst_pb: CFRetained<CVPixelBuffer> = unsafe { CFRetained::from_raw(dst_nonnull) };
+    Some(unsafe { CFRetained::from_raw(dst_nonnull) })
+}
+
+/// 按 `crop` 裁剪 `32BGRA` 像素缓冲并写入复用的 IOSurface `CVPixelBufferPool` 缓冲（目标尺寸 `dst_res`）。
+///
+/// 池内每帧独立分配避免与异步 `VtEncoder` 在途编码帧发生写入竞争，并透传色彩附件；
+/// 若池创建失败则自动回退到单次 `CVPixelBufferCreate`。
+pub(crate) fn crop_bgra_pixel_buffer_with_pool(
+    pool_slot: &mut Option<BgraCropPool>,
+    src: &PixelBufferHandle,
+    crop: PixelCropRect,
+    dst_res: Resolution,
+) -> Option<PixelBufferHandle> {
+    let src_pb = &*src.0;
+    if CVPixelBufferGetPixelFormatType(src_pb) != kCVPixelFormatType_32BGRA {
+        return None;
+    }
+    let dst_w = dst_res.width as usize;
+    let dst_h = dst_res.height as usize;
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+
+    if pool_slot
+        .as_ref()
+        .map_or(true, |p| p.resolution() != dst_res)
+    {
+        *pool_slot = BgraCropPool::new(dst_res);
+    }
+    let dst_pb = pool_slot
+        .as_ref()
+        .and_then(BgraCropPool::allocate_buffer)
+        .or_else(|| create_standalone_bgra_buffer(dst_w, dst_h))?;
 
     let ok = {
         let _src_lock = ReadLockGuard::lock(src_pb)?;
@@ -345,4 +451,15 @@ pub(crate) fn crop_bgra_pixel_buffer(
     }
     CVBuffer::propagate_attachments(src_pb, &dst_pb);
     Some(PixelBufferHandle(dst_pb))
+}
+
+/// 按 `crop` 裁剪 `32BGRA` 像素缓冲并写入新分配的 IOSurface 支撑 `CVPixelBuffer`（目标尺寸 `dst_res`）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn crop_bgra_pixel_buffer(
+    src: &PixelBufferHandle,
+    crop: PixelCropRect,
+    dst_res: Resolution,
+) -> Option<PixelBufferHandle> {
+    let mut temp_pool = None;
+    crop_bgra_pixel_buffer_with_pool(&mut temp_pool, src, crop, dst_res)
 }

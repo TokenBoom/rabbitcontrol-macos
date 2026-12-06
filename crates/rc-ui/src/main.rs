@@ -86,6 +86,18 @@ fn main() {
                 st_wm
                     .window_mode
                     .bind_app_handle(app.handle().clone(), Arc::clone(&st_wm.dock_proxies));
+                // SEC-P0-3：订阅 macOS 锁屏 / 休眠 / 会话切离系统通知，联动冻结代理写门禁并抑制远端通知。
+                let app_os_lock = app.handle().clone();
+                let os_lock_obs = rc_dock_proxy_macos::OsLockObserver::start(Arc::new(
+                    move |locked| {
+                        let st = app_os_lock.state::<AppState>();
+                        st.set_os_screen_locked(locked);
+                    },
+                ));
+                *st_wm
+                    .os_lock_observer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(os_lock_obs);
             }
 
             // 0) 检测是否已安装并运行 macOS 系统后台服务：若已退出过则先唤醒，并探测 agent.sock 进入代理模式。
@@ -136,6 +148,16 @@ fn main() {
                 rc_ui::debug_log::set_debug_log_enabled(debug_log_on);
             }
             if !detected_proxy {
+                #[cfg(target_os = "macos")]
+                {
+                    rc_platform_macos::recover_host_audio_mute_on_startup();
+                    let rescued = rc_platform_macos::window_mode::recover_window_mode_on_startup();
+                    if rescued > 0 {
+                        eprintln!(
+                            "[rc-ui] 独立模式启动崩溃恢复已救回 {rescued} 个滞留虚拟屏窗口至主物理屏"
+                        );
+                    }
+                }
                 let awake_mode = app
                     .state::<AppState>()
                     .prefs
@@ -293,6 +315,13 @@ fn main() {
                         st.set_main_hidden_to_tray(true);
                         api.prevent_close();
                         let _ = win.hide();
+                        // LIFE-P0-2：主窗口隐藏到托盘时强制关闭单应用选择器并断开空闲无头会话。
+                        st.window_mode.set_picker_open(false);
+                        let _ =
+                            app_handle.emit("window-mode://picker-force-close", serde_json::json!({}));
+                        crate::window_mode::events::maybe_disconnect_idle_window_mode_session(
+                            app_handle,
+                        );
                         #[cfg(target_os = "macos")]
                         {
                             let _ = app_handle
@@ -303,6 +332,14 @@ fn main() {
                         st.set_main_hidden_to_tray(true);
                         api.prevent_close();
                         let _ = win.hide();
+                        // LIFE-P0-2：主窗口隐藏时强制关闭单应用选择器，若已无活跃代理/工具窗则顺势收口。
+                        st.window_mode.set_picker_open(false);
+                        let _ =
+                            app_handle.emit("window-mode://picker-force-close", serde_json::json!({}));
+                        crate::window_mode::events::maybe_disconnect_idle_window_mode_session(
+                            app_handle,
+                        );
+                        finalize_after_child_window_destroyed(app_handle, "");
                     }
                     MainWindowCloseAction::QuitForeground => {
                         st.mark_quitting();

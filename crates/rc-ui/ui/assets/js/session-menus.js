@@ -435,6 +435,35 @@
           e.preventDefault();
           var kind = btn.getAttribute('data-tool');
           var tp = state.toolPermissions;
+          if (kind === 'app-windows') {
+            if (state.watchOnly) {
+              toast('观看模式为只读，请先切换为完整控制模式');
+              return;
+            }
+            closePopover();
+            if (IS_TAURI) {
+              var openViaCmd =
+                typeof Bridge.openToolWindow === 'function'
+                  ? Bridge.openToolWindow('app-windows')
+                  : Promise.reject(new Error('no openToolWindow'));
+              openViaCmd.catch(function () {
+                if (typeof Bridge.emitToMain === 'function') {
+                  Bridge.emitToMain('window-mode://open-picker-request', { source: 'session' })
+                    .then(function () {
+                      toast('已在主窗口打开应用窗口选择器');
+                    })
+                    .catch(function (err) {
+                      toast('打开应用窗口选择器失败：' + String(err || '未知错误'));
+                    });
+                } else {
+                  toast('打开应用窗口选择器失败');
+                }
+              });
+              return;
+            }
+            toast('已在主窗口打开应用窗口选择器');
+            return;
+          }
           if (kind === 'transfer' && tp.allowFileTransfer === false) {
             toast('被控端已禁止本次远程协助使用文件传输');
             return;

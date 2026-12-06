@@ -104,12 +104,12 @@ pub(crate) fn decide_child_window_destroyed_action(
     {
         return ChildWindowDestroyedAction::NoOp;
     }
-    if ctx.is_service_proxy {
+    if ctx.is_service_proxy || !ctx.close_to_tray {
+        // 代理模式或独立模式（未开启最小化到托盘且主窗曾因活跃代理/工具而被暂隐）在最后一个子窗/代理关闭后退出前台，
+        // 杜绝无可见窗口的隐身前台进程永久滞留（LIFE-P1-1）。
         ChildWindowDestroyedAction::QuitForeground
-    } else if ctx.close_to_tray {
-        ChildWindowDestroyedAction::SwitchToAccessory
     } else {
-        ChildWindowDestroyedAction::NoOp
+        ChildWindowDestroyedAction::SwitchToAccessory
     }
 }
 

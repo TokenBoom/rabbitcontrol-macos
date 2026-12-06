@@ -5,18 +5,21 @@
 
 #![cfg(target_os = "macos")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
-use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSDraggingItem, NSFilePromiseProvider,
-    NSFilePromiseProviderDelegate, NSFont, NSPanel, NSScreen, NSTextField,
+    NSBackingStoreType, NSButton, NSColor, NSDraggingItem, NSFilePromiseProvider,
+    NSFilePromiseProviderDelegate, NSFont, NSPanel, NSScreen, NSTextField, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
@@ -28,10 +31,12 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::UTType;
 
 use crate::drag_drop::{
-    atomic_swap_placeholder, format_bytes_human, sanitize_drop_filename, DragOutCoordinatorState,
-    DragOutItemDescriptor, DragOutPhase, TransferRecord, FAILED_HUD_DISMISS_MS,
-    FINDER_CANCEL_GRACE_MS,
+    atomic_swap_placeholder, create_placeholder_file_safely, deliver_promise_file_safely,
+    execute_cancellable_placeholder_swap, format_hud_detail_line, sanitize_drop_filename,
+    DragOutCoordinatorState, DragOutItemDescriptor, DragOutPhase, PendingPlaceholderSwap,
+    TransferRecord, FAILED_HUD_DISMISS_MS, FINDER_CANCEL_GRACE_MS,
 };
+use crate::ipc_security::remove_regular_file_only;
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -86,15 +91,102 @@ impl DragOutRuntime {
     }
 
     pub(crate) fn update_progress(&self, blob_id: u64, received_bytes: u64, total_bytes: u64) {
-        let visible = {
+        {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.update_progress(blob_id, received_bytes, total_bytes, now_epoch_ms());
-            st.visible_hud_records()
-        };
-        refresh_hud_on_main(visible);
+        }
+        refresh_hud_on_main();
     }
 
     pub(crate) fn mark_completed(&self, blob_id: u64, inbox_path: PathBuf, total_bytes: u64) {
+        let swap_task = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.mark_completed(blob_id, inbox_path.clone(), total_bytes, now_epoch_ms())
+        };
+        if let Some(PendingPlaceholderSwap {
+            placeholder_path,
+            placeholder_bookmark,
+            inbox_path: taken_inbox,
+            filename,
+            cancel_token,
+        }) = swap_task
+        {
+            // Proxy P1-7 / P1-2：将可能触发跨卷 512 MiB 拷贝的 `atomic_swap_placeholder` 彻底卸载到后台线程，
+            // 移交 `inbox_completed_path` 所有权并携带共享 `cancel_token` 在替换前后二次校验取消态，
+            // 线程创建失败时同步清理占位与临时文件，绝不阻塞 AppKit 主线程或泄漏文件。
+            let fallback_placeholder = placeholder_path.clone();
+            let fallback_bookmark = placeholder_bookmark.clone();
+            let fallback_inbox = taken_inbox.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("rc-drag-swap".to_string())
+                .spawn(move || {
+                    let swap_res = autoreleasepool(|_| {
+                        if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+                            cleanup_moved_placeholder_and_inbox(
+                                placeholder_path.as_deref(),
+                                placeholder_bookmark.as_deref(),
+                                Some(&taken_inbox),
+                            );
+                            return Ok(None);
+                        }
+                        let resolved = resolve_placeholder_via_bookmark(
+                            placeholder_path.as_deref(),
+                            placeholder_bookmark.as_deref(),
+                        );
+                        let fallback = default_downloads_dir();
+                        let res = execute_cancellable_placeholder_swap(
+                            resolved.as_deref(),
+                            &taken_inbox,
+                            &filename,
+                            &fallback,
+                            &cancel_token,
+                        );
+                        if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+                            cleanup_moved_placeholder_and_inbox(
+                                placeholder_path.as_deref(),
+                                placeholder_bookmark.as_deref(),
+                                Some(&taken_inbox),
+                            );
+                        }
+                        res
+                    });
+                    if let Err(swap_err) = swap_res {
+                        eprintln!(
+                            "[rc-dock-proxy] background drag placeholder swap failed: {swap_err}"
+                        );
+                    }
+                    let rt = drag_out_runtime();
+                    {
+                        let mut st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.remove_record(blob_id);
+                    }
+                    rt.promises
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&blob_id);
+                    refresh_hud_on_main();
+                })
+            {
+                eprintln!("[rc-dock-proxy] spawn rc-drag-swap failed: {err}");
+                autoreleasepool(|_| {
+                    cleanup_moved_placeholder_and_inbox(
+                        fallback_placeholder.as_deref(),
+                        fallback_bookmark.as_deref(),
+                        Some(&fallback_inbox),
+                    );
+                });
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.remove_record(blob_id);
+                }
+                self.promises
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&blob_id);
+                refresh_hud_on_main();
+            }
+            return;
+        }
         if let Some(p) = self
             .promises
             .lock()
@@ -102,28 +194,9 @@ impl DragOutRuntime {
             .get(&blob_id)
             .cloned()
         {
-            *p.inbox_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(inbox_path.clone());
+            *p.inbox_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(inbox_path);
         }
-        let swap_task = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.mark_completed(blob_id, inbox_path.clone(), total_bytes, now_epoch_ms())
-        };
-        if let Some((placeholder, bookmark, filename)) = swap_task {
-            let resolved =
-                resolve_placeholder_via_bookmark(placeholder.as_deref(), bookmark.as_deref());
-            let fallback = default_downloads_dir();
-            let _ = atomic_swap_placeholder(resolved.as_deref(), &inbox_path, &filename, &fallback);
-            let visible = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.remove_record(blob_id);
-                st.visible_hud_records()
-            };
-            self.promises
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&blob_id);
-            refresh_hud_on_main(visible);
-        }
+        refresh_hud_on_main();
     }
 
     pub(crate) fn mark_failed(&self, blob_id: u64) {
@@ -136,35 +209,32 @@ impl DragOutRuntime {
             p.failed_or_cancelled
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        let (cleanup, visible) = {
+        let cleanup = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let info = st.mark_failed(blob_id);
-            (info, st.visible_hud_records())
+            st.mark_failed(blob_id)
         };
         if let Some((placeholder, bookmark, inbox)) = cleanup {
-            cleanup_moved_placeholder_and_inbox(
-                placeholder.as_deref(),
-                bookmark.as_deref(),
-                inbox.as_deref(),
-            );
+            autoreleasepool(|_| {
+                cleanup_moved_placeholder_and_inbox(
+                    placeholder.as_deref(),
+                    bookmark.as_deref(),
+                    inbox.as_deref(),
+                );
+            });
         }
-        refresh_hud_on_main(visible);
+        refresh_hud_on_main();
         // 失败提示短暂停留后自动从 HUD 与记录表中移除，杜绝失败条目永驻。
         let _ = std::thread::Builder::new()
             .name("rc-drag-fail-hud".to_string())
             .spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(FAILED_HUD_DISMISS_MS));
                 let rt = drag_out_runtime();
-                let next_visible = {
+                let removed = {
                     let mut st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.remove_failed_record(blob_id) {
-                        Some(st.visible_hud_records())
-                    } else {
-                        None
-                    }
+                    st.remove_failed_record(blob_id)
                 };
-                if let Some(records) = next_visible {
-                    refresh_hud_on_main(records);
+                if removed {
+                    refresh_hud_on_main();
                 }
             });
     }
@@ -187,19 +257,20 @@ impl DragOutRuntime {
             p.failed_or_cancelled
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        let (cleanup, visible) = {
+        let cleanup = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let info = st.cancel_transfer_with_cleanup(blob_id);
-            (info, st.visible_hud_records())
+            st.cancel_transfer_with_cleanup(blob_id)
         };
         if let Some((placeholder, bookmark, inbox)) = cleanup {
-            cleanup_moved_placeholder_and_inbox(
-                placeholder.as_deref(),
-                bookmark.as_deref(),
-                inbox.as_deref(),
-            );
+            autoreleasepool(|_| {
+                cleanup_moved_placeholder_and_inbox(
+                    placeholder.as_deref(),
+                    bookmark.as_deref(),
+                    inbox.as_deref(),
+                );
+            });
         }
-        refresh_hud_on_main(visible);
+        refresh_hud_on_main();
     }
 
     pub(crate) fn abandon_unclaimed(&self, blob_id: u64) {
@@ -213,15 +284,44 @@ impl DragOutRuntime {
         }
     }
 
+    /// 清理全部未认领或残留的拖出临时 `.part` 与 `.downloading` 占位文件并关闭 HUD。
+    pub fn cleanup_all(&self) {
+        let promises: Vec<Arc<PromiseSharedState>> = self
+            .promises
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for p in promises {
+            p.failed_or_cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let targets = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.drain_all_cleanup_targets()
+        };
+        autoreleasepool(|_| {
+            for (placeholder, bookmark, inbox) in targets {
+                cleanup_moved_placeholder_and_inbox(
+                    placeholder.as_deref(),
+                    bookmark.as_deref(),
+                    inbox.as_deref(),
+                );
+            }
+        });
+        refresh_hud_on_main();
+    }
+
     pub(crate) fn note_dragging_session_ended(&self, blob_ids: Vec<u64>, operation_empty: bool) {
-        if !operation_empty || blob_ids.is_empty() {
+        if blob_ids.is_empty() || !operation_empty {
             return;
         }
         let ended_at = now_epoch_ms();
         let _ = std::thread::Builder::new()
             .name("rc-drag-grace".to_string())
             .spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(FINDER_CANCEL_GRACE_MS));
+                std::thread::sleep(Duration::from_millis(FINDER_CANCEL_GRACE_MS));
                 let rt = drag_out_runtime();
                 let to_cancel = {
                     let st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,7 +333,7 @@ impl DragOutRuntime {
             });
     }
 
-    /// 构造 `NSDraggingItem`（小文件已就绪走直传 `NSURL`，大文件走 0ms `NSFilePromiseProvider`）。
+    /// 构造 `NSDraggingItem`（统一走 `NSFilePromiseProvider`，消除裸 `NSURL` 1.5s 提前删盘截断风险）。
     pub(crate) fn make_dragging_item(
         &self,
         _mtm: MainThreadMarker,
@@ -259,25 +359,7 @@ impl DragOutRuntime {
         );
 
         let workspace = NSWorkspace::sharedWorkspace();
-        let icon = if let Some(ready) = &rec_snapshot.inbox_completed_path {
-            if ready.exists() {
-                let ns_path = NSString::from_str(&ready.to_string_lossy());
-                let icon_img = workspace.iconForFile(&ns_path);
-                icon_img.setSize(CGSize::new(48.0, 48.0));
-                let file_url = NSURL::fileURLWithPath(&ns_path);
-                let writer = ProtocolObject::from_ref(&*file_url);
-                let item =
-                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
-                // SAFETY: `icon_img` 为有效 `NSImage` 对象，满足 `setDraggingFrame:contents:` 契约。
-                unsafe {
-                    item.setDraggingFrame_contents(drag_frame, Some(icon_img.as_ref()));
-                }
-                return Some(item);
-            }
-            icon_for_filename(&workspace, &rec_snapshot.filename)
-        } else {
-            icon_for_filename(&workspace, &rec_snapshot.filename)
-        };
+        let icon = icon_for_filename(&workspace, &rec_snapshot.filename);
         icon.setSize(CGSize::new(48.0, 48.0));
 
         let shared = Arc::new(PromiseSharedState {
@@ -384,13 +466,13 @@ fn cleanup_moved_placeholder_and_inbox(
     inbox: Option<&Path>,
 ) {
     if let Some(resolved) = resolve_placeholder_via_bookmark(placeholder, bookmark) {
-        let _ = std::fs::remove_file(&resolved);
+        remove_regular_file_only(&resolved);
     }
     if let Some(orig) = placeholder {
-        let _ = std::fs::remove_file(orig);
+        remove_regular_file_only(orig);
     }
     if let Some(inbox_path) = inbox {
-        let _ = std::fs::remove_file(inbox_path);
+        remove_regular_file_only(inbox_path);
     }
 }
 
@@ -464,13 +546,19 @@ define_class!(
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
 
-            // 快路径 1：在查询文件名之前文件已全部到达。
+            // 快路径 1：在查询文件名之前文件已全部到达（全程 symlink_metadata / O_NOFOLLOW / atomic_swap_placeholder，
+            // 仅在链接或完整拷贝成功后删除 `&inbox`，绝不静默丢弃用户文件）。
             if let Some(inbox) = inbox_opt {
+                let fallback = default_downloads_dir();
+                let safe_name = sanitize_drop_filename(&shared.original_filename);
                 if !is_placeholder {
-                    let _ = std::fs::remove_file(&dest_path);
-                    if std::fs::rename(&inbox, &dest_path).is_err() {
-                        let _ = std::fs::copy(&inbox, &dest_path);
-                        let _ = std::fs::remove_file(&inbox);
+                    if let Err(err) =
+                        deliver_promise_file_safely(&inbox, &dest_path, &safe_name, &fallback)
+                    {
+                        eprintln!(
+                            "[rc-dock-proxy] safe promise delivery failed (preserving inbox {}): {err}",
+                            inbox.display()
+                        );
                     }
                     completion_handler.call((std::ptr::null_mut(),));
                     let rt = drag_out_runtime();
@@ -478,36 +566,32 @@ define_class!(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&shared.blob_id);
-                    let visible = {
+                    {
                         let mut st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.remove_record(shared.blob_id);
-                        st.visible_hud_records()
-                    };
-                    refresh_hud_on_main(visible);
+                    }
+                    refresh_hud_on_main();
                     return;
                 }
                 // 快路径 2：在 fileNameForType 与 writePromiseToURL 之间刚完成。
-                let _ = std::fs::write(&dest_path, []);
+                let _ = create_placeholder_file_safely(&dest_path);
                 completion_handler.call((std::ptr::null_mut(),));
-                let fallback = default_downloads_dir();
-                let safe_name = sanitize_drop_filename(&shared.original_filename);
                 let _ = atomic_swap_placeholder(Some(&dest_path), &inbox, &safe_name, &fallback);
                 let rt = drag_out_runtime();
                 rt.promises
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&shared.blob_id);
-                let visible = {
+                {
                     let mut st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.remove_record(shared.blob_id);
-                    st.visible_hud_records()
-                };
-                refresh_hud_on_main(visible);
+                }
+                refresh_hud_on_main();
                 return;
             }
 
             // 流式大文件路径：<1ms 写 0 字节 `.downloading` 占位 + 采集 `minimalBookmark` 防用户移动。
-            let _ = std::fs::write(&dest_path, []);
+            let _ = create_placeholder_file_safely(&dest_path);
             let bookmark = url
                 .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
                     NSURLBookmarkCreationOptions::MinimalBookmark,
@@ -535,11 +619,7 @@ define_class!(
                 let mut st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.remove_record(shared.blob_id);
             }
-            let visible = {
-                let st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.visible_hud_records()
-            };
-            refresh_hud_on_main(visible);
+            refresh_hud_on_main();
         }
 
         #[unsafe(method_id(operationQueueForFilePromiseProvider:))]
@@ -560,22 +640,213 @@ impl RcFilePromiseDelegate {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 非激活悬浮进度 HUD (`NSPanel(.nonactivatingPanel)`)
+// 非激活悬浮进度 HUD (`NSPanel(.nonactivatingPanel)`) — UX-P2-3
 // ─────────────────────────────────────────────────────────────────────────────
 
+const HUD_MAX_ROWS: usize = 3;
+const HUD_WIDTH_PT: f64 = 340.0;
+const HUD_ROW_HEIGHT_PT: f64 = 52.0;
+const HUD_VERT_PAD_PT: f64 = 10.0;
+const HUD_HORIZ_PAD_PT: f64 = 14.0;
+const HUD_PROGRESS_HEIGHT_PT: f64 = 3.0;
+const HUD_CANCEL_BTN_SIZE_PT: f64 = 20.0;
+
+struct HudCancelTargetIvars {
+    blob_id: Cell<u64>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "RcDockProxyHudCancelTarget"]
+    #[ivars = HudCancelTargetIvars]
+    struct RcHudCancelTarget;
+
+    unsafe impl NSObjectProtocol for RcHudCancelTarget {}
+
+    impl RcHudCancelTarget {
+        #[unsafe(method(onCancelClicked:))]
+        fn on_cancel_clicked(&self, _sender: Option<&AnyObject>) {
+            let bid = self.ivars().blob_id.get();
+            if bid != 0 {
+                drag_out_runtime().cancel_transfer(bid);
+            }
+        }
+    }
+);
+
+impl RcHudCancelTarget {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc().set_ivars(HudCancelTargetIvars {
+            blob_id: Cell::new(0),
+        });
+        // SAFETY: 继承自 `NSObject`，调用标准 `init` 构造按钮 action 目标对象。
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+struct HudRow {
+    container: Retained<NSView>,
+    title_label: Retained<NSTextField>,
+    detail_label: Retained<NSTextField>,
+    progress_track: Retained<NSView>,
+    progress_fill: Retained<NSView>,
+    cancel_btn: Retained<NSButton>,
+    cancel_target: Retained<RcHudCancelTarget>,
+}
+
+impl HudRow {
+    fn new(mtm: MainThreadMarker) -> Self {
+        let row_w = HUD_WIDTH_PT - HUD_HORIZ_PAD_PT * 2.0;
+        let container = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(row_w, HUD_ROW_HEIGHT_PT),
+            ),
+        );
+
+        let text_w = row_w - HUD_CANCEL_BTN_SIZE_PT - 8.0;
+        let title_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        title_label.setFrame(CGRect::new(
+            CGPoint::new(0.0, 30.0),
+            CGSize::new(text_w, 16.0),
+        ));
+        title_label.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        title_label.setTextColor(Some(&NSColor::whiteColor()));
+        title_label.setMaximumNumberOfLines(1);
+
+        let detail_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        detail_label.setFrame(CGRect::new(
+            CGPoint::new(0.0, 14.0),
+            CGSize::new(text_w, 14.0),
+        ));
+        detail_label.setFont(Some(&NSFont::systemFontOfSize(10.0)));
+        detail_label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            1.0, 1.0, 1.0, 0.72,
+        )));
+        detail_label.setMaximumNumberOfLines(1);
+
+        let progress_track = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(0.0, 5.0),
+                CGSize::new(row_w, HUD_PROGRESS_HEIGHT_PT),
+            ),
+        );
+        progress_track.setWantsLayer(true);
+        if let Some(layer) = progress_track.layer() {
+            layer.setCornerRadius(HUD_PROGRESS_HEIGHT_PT * 0.5);
+            layer.setMasksToBounds(true);
+            let bg = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.18).CGColor();
+            layer.setBackgroundColor(Some(&bg));
+        }
+
+        let progress_fill = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(0.0, HUD_PROGRESS_HEIGHT_PT),
+            ),
+        );
+        progress_fill.setWantsLayer(true);
+        if let Some(layer) = progress_fill.layer() {
+            layer.setCornerRadius(HUD_PROGRESS_HEIGHT_PT * 0.5);
+            let accent =
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.36, 0.67, 1.0, 0.96).CGColor();
+            layer.setBackgroundColor(Some(&accent));
+        }
+        progress_track.addSubview(&progress_fill);
+
+        let cancel_target = RcHudCancelTarget::new();
+        let cancel_btn = NSButton::initWithFrame(
+            NSButton::alloc(mtm),
+            CGRect::new(
+                CGPoint::new(row_w - HUD_CANCEL_BTN_SIZE_PT, 24.0),
+                CGSize::new(HUD_CANCEL_BTN_SIZE_PT, HUD_CANCEL_BTN_SIZE_PT),
+            ),
+        );
+        cancel_btn.setBordered(false);
+        cancel_btn.setTitle(&NSString::from_str("×"));
+        cancel_btn.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        cancel_btn.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            1.0, 1.0, 1.0, 0.78,
+        )));
+        cancel_btn.setToolTip(Some(&NSString::from_str("取消传输")));
+        // SAFETY: `cancel_target` 强持有于 `HudRow`，且实现了 `onCancelClicked:` 选择子。
+        unsafe {
+            cancel_btn.setTarget(Some(&cancel_target));
+            cancel_btn.setAction(Some(sel!(onCancelClicked:)));
+        }
+
+        container.addSubview(&title_label);
+        container.addSubview(&detail_label);
+        container.addSubview(&progress_track);
+        container.addSubview(&cancel_btn);
+        container.setHidden(true);
+
+        Self {
+            container,
+            title_label,
+            detail_label,
+            progress_track,
+            progress_fill,
+            cancel_btn,
+            cancel_target,
+        }
+    }
+
+    fn apply_record(&self, rec: &TransferRecord, y_origin: f64) {
+        let row_w = HUD_WIDTH_PT - HUD_HORIZ_PAD_PT * 2.0;
+        self.container.setHidden(false);
+        self.container.setFrame(CGRect::new(
+            CGPoint::new(HUD_HORIZ_PAD_PT, y_origin),
+            CGSize::new(row_w, HUD_ROW_HEIGHT_PT),
+        ));
+        self.title_label
+            .setStringValue(&NSString::from_str(&rec.filename));
+        self.detail_label
+            .setStringValue(&NSString::from_str(&format_hud_detail_line(rec)));
+        self.cancel_target.ivars().blob_id.set(rec.blob_id);
+        self.cancel_btn
+            .setHidden(rec.phase != DragOutPhase::Transferring);
+
+        let ratio = match rec.phase {
+            DragOutPhase::Completed => 1.0,
+            DragOutPhase::Transferring if rec.total_bytes > 0 => {
+                (rec.received_bytes as f64 / rec.total_bytes as f64).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        };
+        self.progress_track.setFrame(CGRect::new(
+            CGPoint::new(0.0, 5.0),
+            CGSize::new(row_w, HUD_PROGRESS_HEIGHT_PT),
+        ));
+        self.progress_fill.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new((row_w * ratio).round(), HUD_PROGRESS_HEIGHT_PT),
+        ));
+    }
+
+    fn hide(&self) {
+        self.cancel_target.ivars().blob_id.set(0);
+        self.container.setHidden(true);
+    }
+}
+
 thread_local! {
-    static TRANSFER_HUD: RefCell<Option<NonActivatingTransferHud>> = const { RefCell::new(None) };
+    static TRANSFER_HUD: RefCell<Option<Rc<NonActivatingTransferHud>>> = const { RefCell::new(None) };
 }
 
 struct NonActivatingTransferHud {
     panel: Retained<NSPanel>,
     bg_view: Retained<NSVisualEffectView>,
-    label: Retained<NSTextField>,
+    rows: [HudRow; HUD_MAX_ROWS],
 }
 
 impl NonActivatingTransferHud {
     fn new(mtm: MainThreadMarker) -> Self {
-        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(340.0, 74.0));
+        let init_h = HUD_ROW_HEIGHT_PT + HUD_VERT_PAD_PT * 2.0;
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(HUD_WIDTH_PT, init_h));
         let mask = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -601,70 +872,54 @@ impl NonActivatingTransferHud {
         bg_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         bg_view.setState(NSVisualEffectState::Active);
         bg_view.setWantsLayer(true);
+        if let Some(layer) = bg_view.layer() {
+            layer.setCornerRadius(10.0);
+            layer.setMasksToBounds(true);
+        }
 
-        let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        label.setFrame(CGRect::new(
-            CGPoint::new(14.0, 10.0),
-            CGSize::new(312.0, 54.0),
-        ));
-        label.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-        label.setTextColor(Some(&NSColor::whiteColor()));
-        bg_view.addSubview(&label);
+        let rows = [HudRow::new(mtm), HudRow::new(mtm), HudRow::new(mtm)];
+        for row in &rows {
+            bg_view.addSubview(&row.container);
+        }
         panel.setContentView(Some(&bg_view));
 
         Self {
             panel,
             bg_view,
-            label,
+            rows,
         }
     }
 
     fn update(&self, mtm: MainThreadMarker, records: &[TransferRecord]) {
         if records.is_empty() {
+            for row in &self.rows {
+                row.hide();
+            }
             self.panel.orderOut(None);
             return;
         }
-        let mut lines = Vec::with_capacity(records.len());
-        for rec in records {
-            let pct = if rec.total_bytes > 0 {
-                ((rec.received_bytes as f64 / rec.total_bytes as f64) * 100.0).min(100.0)
-            } else {
-                0.0
-            };
-            let status = match rec.phase {
-                DragOutPhase::Transferring => format!(
-                    "{}  {:.0}% ({}/{})",
-                    rec.filename,
-                    pct,
-                    format_bytes_human(rec.received_bytes),
-                    format_bytes_human(rec.total_bytes)
-                ),
-                DragOutPhase::Completed => format!("{}  已完成", rec.filename),
-                DragOutPhase::Failed => format!("{}  传输失败", rec.filename),
-                DragOutPhase::Cancelled => format!("{}  已取消", rec.filename),
-            };
-            lines.push(status);
-        }
-        let height = (lines.len() as f64) * 24.0 + 24.0;
-        let width = 340.0;
-        self.label
-            .setStringValue(&NSString::from_str(&lines.join("\n")));
+        let count = records.len().min(HUD_MAX_ROWS);
+        let height = (count as f64) * HUD_ROW_HEIGHT_PT + HUD_VERT_PAD_PT * 2.0;
         self.bg_view.setFrame(CGRect::new(
             CGPoint::new(0.0, 0.0),
-            CGSize::new(width, height),
+            CGSize::new(HUD_WIDTH_PT, height),
         ));
-        self.label.setFrame(CGRect::new(
-            CGPoint::new(14.0, 10.0),
-            CGSize::new(width - 28.0, height - 20.0),
-        ));
+        for (idx, row) in self.rows.iter().enumerate() {
+            if let Some(rec) = records.get(idx) {
+                let y = height - HUD_VERT_PAD_PT - ((idx + 1) as f64) * HUD_ROW_HEIGHT_PT;
+                row.apply_record(rec, y);
+            } else {
+                row.hide();
+            }
+        }
         if let Some(screen) = NSScreen::mainScreen(mtm) {
             let vf = screen.visibleFrame();
             let frame = CGRect::new(
                 CGPoint::new(
-                    vf.origin.x + vf.size.width - width - 18.0,
+                    vf.origin.x + vf.size.width - HUD_WIDTH_PT - 18.0,
                     vf.origin.y + vf.size.height - height - 14.0,
                 ),
-                CGSize::new(width, height),
+                CGSize::new(HUD_WIDTH_PT, height),
             );
             self.panel.setFrame_display(frame, true);
         }
@@ -674,18 +929,27 @@ impl NonActivatingTransferHud {
     }
 }
 
-fn refresh_hud_on_main(records: Vec<TransferRecord>) {
-    let block = RcBlock::new(move || {
+fn refresh_hud_on_main() {
+    let block = RcBlock::new(|| {
         if let Some(mtm) = MainThreadMarker::new() {
-            TRANSFER_HUD.with(|cell| {
+            let records = {
+                let st = drag_out_runtime()
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.visible_hud_records()
+            };
+            // 先释放 `TRANSFER_HUD` 的 `RefCell` 可变借用，再调用 `setFrame_display` / `orderFrontRegardless`，
+            // 彻底杜绝 AppKit 同步回调重入导致 `RefCell` BorrowMutError Panic。
+            let hud = TRANSFER_HUD.with(|cell| {
                 let mut borrow = cell.borrow_mut();
-                let hud = borrow.get_or_insert_with(|| NonActivatingTransferHud::new(mtm));
-                hud.update(mtm, &records);
+                Rc::clone(borrow.get_or_insert_with(|| Rc::new(NonActivatingTransferHud::new(mtm))))
             });
+            hud.update(mtm, &records);
         }
     });
     let main_q = NSOperationQueue::mainQueue();
-    // SAFETY: `block` 仅捕获可跨线程移动的 `Vec<TransferRecord>`，并在主线程执行 AppKit 更新。
+    // SAFETY: `block` 在主线程读取最新 `visible_hud_records()` 快照并执行 AppKit HUD 更新。
     unsafe {
         main_q.addOperationWithBlock(&block);
     }

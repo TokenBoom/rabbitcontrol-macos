@@ -1,20 +1,25 @@
 //! macOS 原生 `ProxyInteractiveView`（`NSView` + `NSTextInputClient` + `NSDraggingDestination` + `NSDraggingSource`）。
+//!
+//! 视图严格位于 `ProxyContainerView` 顶栏下方（0px 遮挡），负责：
+//! - `CAMetalLayer` 呈现、`viewDidChangeBackingProperties` 自动刷新缩放与 live resize `kCAGravityTopLeft`；
+//! - `flagsChanged:` 左右独立修饰键边沿上报、`Cmd+W` 作为普通按键转发、侧键 `buttonNumber` 映射与触控板捏合缩放；
+//! - 本地中文 IME（隐藏 macOS 14+ 悬浮胶囊 + 渲染半透明下划线预编辑拼音胶囊 + 完整 `doCommandBySelector:`）；
+//! - 全 12 种远端光标同步、`FileDropOverlayView` 拖入高亮层、`StatusBannerView` 重连/锁屏提示横幅与加载 Spinner。
 
 #![cfg(target_os = "macos")]
 
-use crate::ime_view_helpers::{extract_file_urls_from_dragging, extract_objc_text};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSCursor, NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType,
-    NSTextCursorAccessoryPlacement, NSTextField, NSTextInputClient, NSTrackingArea,
-    NSTrackingAreaOptions, NSView,
+    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
+    NSProgressIndicator, NSTextCursorAccessoryPlacement, NSTextField, NSTextInputClient,
+    NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -22,24 +27,31 @@ use objc2_foundation::{
     NSRangePointer, NSRect, NSUInteger,
 };
 use objc2_quartz_core::{CAMetalLayer, CATransaction};
+use rc_input::batch::modifier_bits;
 
 use crate::drag_drop::{
     filter_valid_drag_in_paths, should_trigger_drag_out, DragOutItemDescriptor,
 };
 use crate::drag_drop_appkit::drag_out_runtime;
-use crate::hover_bar_appkit::HoverTitlebarView;
+use crate::drop_overlay_appkit::{FileDropOverlayView, ImePreEditPillView, StatusBannerView};
 use crate::ime_view::{
-    compute_ime_candidate_rect, is_cmd_w_shortcut, macos_vk_to_set1_scancode, should_bypass_ime,
+    compute_ime_candidate_rect, ime_command_selector_to_set1_scancode, is_cmd_w_shortcut,
+    macos_other_mouse_button_to_rc, macos_vk_to_set1_scancode, resolve_key_up_scancode,
+    resolve_modifier_flag_change_events, should_bypass_ime, PinchZoomAccumulator,
     PressedInputTracker, Rect2D,
 };
+use crate::ime_view_helpers::{extract_file_urls_from_dragging, extract_objc_text};
 use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
 
 /// 供 `ProxyInteractiveView` 持有的内部可变状态。
 pub(crate) struct InteractiveViewIvars {
     pub(crate) ipc: Arc<DockProxyIpcClient>,
     pub(crate) metal_layer: Retained<CAMetalLayer>,
-    pub(crate) hover_bar: Retained<HoverTitlebarView>,
+    pub(crate) loading_spinner: Retained<NSProgressIndicator>,
     pub(crate) loading_label: Retained<NSTextField>,
+    pub(crate) drop_overlay: Retained<FileDropOverlayView>,
+    pub(crate) status_banner: Retained<StatusBannerView>,
+    pub(crate) preedit_pill: Retained<ImePreEditPillView>,
     pub(crate) has_first_frame: Cell<bool>,
     pub(crate) window_id: Cell<u32>,
     pub(crate) is_floating_popover: Cell<bool>,
@@ -49,6 +61,7 @@ pub(crate) struct InteractiveViewIvars {
     pub(crate) last_click_window_pt: Cell<Option<(f64, f64)>>,
     pub(crate) last_hover_sent: Cell<Option<Instant>>,
     pub(crate) tracker: RefCell<PressedInputTracker>,
+    pub(crate) pinch_zoom: RefCell<PinchZoomAccumulator>,
     pub(crate) is_local_left_down: Cell<bool>,
     pub(crate) did_start_local_drag_out: Cell<bool>,
     pub(crate) pending_drag_out: RefCell<Vec<DragOutItemDescriptor>>,
@@ -67,7 +80,7 @@ define_class!(
 
     unsafe impl NSObjectProtocol for ProxyInteractiveView {}
 
-        impl ProxyInteractiveView {
+    impl ProxyInteractiveView {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
@@ -81,6 +94,15 @@ define_class!(
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
+        }
+
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn view_did_change_backing_properties(&self) {
+            // SAFETY: 覆写 `NSView::viewDidChangeBackingProperties` 时先调用父类实现。
+            unsafe {
+                let _: () = msg_send![super(self), viewDidChangeBackingProperties];
+            }
+            self.refresh_metal_backing_scale();
         }
 
         #[unsafe(method(layout))]
@@ -100,8 +122,10 @@ define_class!(
             self.ivars().metal_layer.setContentsScale(scale);
             self.ivars().metal_layer.setFrame(bounds);
             CATransaction::commit();
-            self.ivars().hover_bar.layout_in_parent(bounds.size);
-            self.layout_loading_label(bounds.size);
+            self.layout_loading_placeholder(bounds.size);
+            self.ivars().drop_overlay.layout_in_parent(bounds.size);
+            self.ivars().status_banner.layout_in_parent(bounds.size);
+            self.refresh_preedit_pill();
         }
 
         #[unsafe(method(updateTrackingAreas))]
@@ -134,9 +158,8 @@ define_class!(
         }
 
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, event: &NSEvent) {
+        fn mouse_entered(&self, _event: &NSEvent) {
             self.ivars().is_mouse_inside.set(true);
-            self.update_hover_bar_for_event(event);
             let cur = self.ivars().current_cursor.borrow().clone();
             if let Some(cur) = cur {
                 cur.set();
@@ -146,7 +169,6 @@ define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             self.ivars().is_mouse_inside.set(false);
-            self.ivars().hover_bar.set_hovered(false);
             NSCursor::arrowCursor().set();
         }
 
@@ -162,20 +184,8 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.update_hover_bar_for_event(event);
             if self.ivars().watch_only.get() {
                 return;
-            }
-            if !self.ivars().hover_bar.isHidden() {
-                let local = self.convertPoint_fromView(event.locationInWindow(), None);
-                let bar_frame = self.ivars().hover_bar.frame();
-                if local.x >= bar_frame.origin.x
-                    && local.x <= bar_frame.origin.x + bar_frame.size.width
-                    && local.y >= bar_frame.origin.y
-                    && local.y <= bar_frame.origin.y + bar_frame.size.height
-                {
-                    return;
-                }
             }
             let now = Instant::now();
             if self
@@ -261,12 +271,16 @@ define_class!(
             if let Some(win) = self.window() {
                 let _ = win.makeFirstResponder(Some(self));
             }
-            self.send_mouse_button(event, 2, true);
+            if let Some(btn) = macos_other_mouse_button_to_rc(event.buttonNumber()) {
+                self.send_mouse_button(event, btn, true);
+            }
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            self.send_mouse_button(event, 2, false);
+            if let Some(btn) = macos_other_mouse_button_to_rc(event.buttonNumber()) {
+                self.send_mouse_button(event, btn, false);
+            }
         }
 
         #[unsafe(method(otherMouseDragged:))]
@@ -284,8 +298,14 @@ define_class!(
                 return;
             }
             self.send_mouse_move(event);
-            let dx = event.scrollingDeltaX().round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
-            let dy = event.scrollingDeltaY().round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            let dx = event
+                .scrollingDeltaX()
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            let dy = event
+                .scrollingDeltaY()
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
             let payload = if event.hasPreciseScrollingDeltas() {
                 ProxyInputPayload::MouseWheelPixel { dx, dy }
             } else if dy != 0 {
@@ -301,7 +321,71 @@ define_class!(
             };
             self.ivars()
                 .ipc
-                .send_control(&ProxyToParentControl::Input { window_id: wid, event: payload });
+                .send_control(&ProxyToParentControl::Input {
+                    window_id: wid,
+                    event: payload,
+                });
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            let phase = event.phase();
+            let ended =
+                phase.contains(NSEventPhase::Ended) || phase.contains(NSEventPhase::Cancelled);
+            if self.ivars().watch_only.get() {
+                self.ivars().pinch_zoom.borrow_mut().reset();
+                return;
+            }
+            let wid = self.ivars().window_id.get();
+            if wid == 0 {
+                if ended {
+                    self.ivars().pinch_zoom.borrow_mut().reset();
+                }
+                return;
+            }
+            let delta = event.magnification();
+            let scancodes = self.ivars().pinch_zoom.borrow_mut().on_magnify(delta, ended);
+            for scancode in scancodes {
+                self.ivars().ipc.send_control(&ProxyToParentControl::Input {
+                    window_id: wid,
+                    event: ProxyInputPayload::Key {
+                        scancode,
+                        pressed: true,
+                        modifiers: modifier_bits::LEFT_GUI,
+                    },
+                });
+                self.ivars().ipc.send_control(&ProxyToParentControl::Input {
+                    window_id: wid,
+                    event: ProxyInputPayload::Key {
+                        scancode,
+                        pressed: false,
+                        modifiers: modifier_bits::LEFT_GUI,
+                    },
+                });
+            }
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            if self.ivars().watch_only.get() {
+                return;
+            }
+            let wid = self.ivars().window_id.get();
+            if wid == 0 {
+                return;
+            }
+            let vk = event.keyCode();
+            let raw_flags = event.modifierFlags().0;
+            let events = {
+                let mut tracker = self.ivars().tracker.borrow_mut();
+                resolve_modifier_flag_change_events(vk, raw_flags, &mut tracker)
+            };
+            for payload in events {
+                self.ivars().ipc.send_control(&ProxyToParentControl::Input {
+                    window_id: wid,
+                    event: payload,
+                });
+            }
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -312,16 +396,28 @@ define_class!(
                 && wid != 0
                 && is_cmd_w_shortcut(event.keyCode(), mods)
             {
+                // UX-P0-2：拦截 Cmd+W / Shift+Cmd+W 防止误关本地代理窗，并作为标准键盘按键（0x11）发往远端！
                 if !self.ivars().watch_only.get() {
-                    self.ivars()
-                        .ipc
-                        .send_control(&ProxyToParentControl::CloseRemoteWindow {
-                            window_id: wid,
-                        });
+                    self.ivars().ipc.send_control(&ProxyToParentControl::Input {
+                        window_id: wid,
+                        event: ProxyInputPayload::Key {
+                            scancode: 0x11,
+                            pressed: true,
+                            modifiers: mods,
+                        },
+                    });
+                    self.ivars().ipc.send_control(&ProxyToParentControl::Input {
+                        window_id: wid,
+                        event: ProxyInputPayload::Key {
+                            scancode: 0x11,
+                            pressed: false,
+                            modifiers: mods,
+                        },
+                    });
                 }
                 true
             } else {
-                // SAFETY: 未命中拦截时回退父类 `NSView::performKeyEquivalent:`。
+                // SAFETY: 未命中 Cmd+W 时回退父类 `NSView::performKeyEquivalent:`，使 Cmd+H/Q/M 走系统菜单。
                 let res: Bool = unsafe { msg_send![super(self), performKeyEquivalent: event] };
                 res.as_bool()
             }
@@ -364,7 +460,7 @@ define_class!(
                 }
                 return;
             }
-            // 普通文本输入走系统 IME (`NSTextInputClient`)。
+            // 普通文本输入走系统 IME (`NSTextInputClient`)，确保调用前零 RefCell 借用。
             let arr = NSArray::from_slice(&[event]);
             self.interpretKeyEvents(&arr);
         }
@@ -379,11 +475,9 @@ define_class!(
                 || flags.contains(NSEventModifierFlags::Control);
             let vk = event.keyCode();
             let mods = Self::event_mods(event);
-            // 优先使用 `keyDown` 按原始 `vk` 记录的扫描码释放，杜绝 `Cmd+Keypad` 先松 `Cmd` 卡键；
-            // 全部查询与修改收敛于单一借用作用域，避免 Rust 2021 `if let` 临时 `RefMut` 跨分支引发重入 panic。
             let resolved = {
                 let mut tracker = self.ivars().tracker.borrow_mut();
-                crate::ime_view::resolve_key_up_scancode(&mut tracker, vk, is_shortcut, mods)
+                resolve_key_up_scancode(&mut tracker, vk, is_shortcut, mods)
             };
             if let Some(sc) = resolved {
                 let wid = self.ivars().window_id.get();
@@ -405,6 +499,7 @@ define_class!(
         #[unsafe(method(insertText:replacementRange:))]
         fn insert_text(&self, string: &AnyObject, _replacement_range: NSRange) {
             self.ivars().marked_text.borrow_mut().clear();
+            self.refresh_preedit_pill();
             if self.ivars().watch_only.get() {
                 return;
             }
@@ -422,24 +517,20 @@ define_class!(
 
         #[unsafe(method(doCommandBySelector:))]
         fn do_command_by_selector(&self, selector: Sel) {
-            if self.ivars().watch_only.get()
-                || !self.ivars().marked_text.borrow().is_empty()
-            {
+            let has_marked = !self.ivars().marked_text.borrow().is_empty();
+            if self.ivars().watch_only.get() || has_marked {
                 return;
             }
             let wid = self.ivars().window_id.get();
             if wid == 0 {
                 return;
             }
-            if selector == sel!(insertNewline:)
-                || selector == sel!(insertLineBreak:)
-                || selector == sel!(insertNewlineIgnoringFieldEditor:)
-            {
-                // Set 1 Return = 0x1C。
+            let sel_name = selector.name().to_str().unwrap_or_default();
+            if let Some(scancode) = ime_command_selector_to_set1_scancode(sel_name) {
                 self.ivars().ipc.send_control(&ProxyToParentControl::Input {
                     window_id: wid,
                     event: ProxyInputPayload::Key {
-                        scancode: 0x1C,
+                        scancode,
                         pressed: true,
                         modifiers: 0,
                     },
@@ -447,7 +538,7 @@ define_class!(
                 self.ivars().ipc.send_control(&ProxyToParentControl::Input {
                     window_id: wid,
                     event: ProxyInputPayload::Key {
-                        scancode: 0x1C,
+                        scancode,
                         pressed: false,
                         modifiers: 0,
                     },
@@ -462,12 +553,15 @@ define_class!(
             _selected_range: NSRange,
             _replacement_range: NSRange,
         ) {
-            *self.ivars().marked_text.borrow_mut() = extract_objc_text(string);
+            let text = extract_objc_text(string);
+            *self.ivars().marked_text.borrow_mut() = text;
+            self.refresh_preedit_pill();
         }
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
             self.ivars().marked_text.borrow_mut().clear();
+            self.refresh_preedit_pill();
         }
 
         #[unsafe(method(selectedRange))]
@@ -542,6 +636,7 @@ define_class!(
                 || self.ivars().is_floating_popover.get()
                 || self.ivars().window_id.get() == 0
             {
+                self.ivars().drop_overlay.set_active(false);
                 return NSDragOperation::None;
             }
             let is_self = sender.draggingSource().is_some_and(|src| {
@@ -551,16 +646,30 @@ define_class!(
                 )
             });
             let paths = extract_file_urls_from_dragging(sender);
-            let valid = filter_valid_drag_in_paths(&paths, self.ivars().is_floating_popover.get(), is_self);
+            let valid =
+                filter_valid_drag_in_paths(&paths, self.ivars().is_floating_popover.get(), is_self);
             if valid.is_empty() {
+                self.ivars().drop_overlay.set_active(false);
                 NSDragOperation::None
             } else {
+                self.ivars().drop_overlay.set_active(true);
                 NSDragOperation::Copy
             }
         }
 
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            self.ivars().drop_overlay.set_active(false);
+        }
+
+        #[unsafe(method(draggingEnded:))]
+        fn dragging_ended(&self, _sender: &ProtocolObject<dyn NSDraggingInfo>) {
+            self.ivars().drop_overlay.set_active(false);
+        }
+
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            self.ivars().drop_overlay.set_active(false);
             let wid = self.ivars().window_id.get();
             if self.ivars().watch_only.get()
                 || self.ivars().is_floating_popover.get()

@@ -42,6 +42,8 @@ pub mod topology;
 /// 窗口安全缩放、聚焦、安全关窗与虚拟屏迁移/紧急救窗操作。
 pub mod window_ops;
 
+pub use window_ops::{bump_close_queue_generation, recover_window_mode_on_startup};
+
 /// macOS 平台允许的最大并发窗口视频流数量。
 pub const MACOS_MAX_WINDOW_STREAMS: u8 = 8;
 
@@ -145,23 +147,12 @@ impl WindowPlatformHooks for MacosWindowPlatformHooks {
             let _ = catalog::launch_or_reopen_app(app_id)?;
             sck_cache::invalidate_shareable_content_cache();
 
-            if display_scheme == WindowDisplaySchemeMode::VirtualDisplay {
-                if let Some(vd) = rc_capture_macos::list_online_displays()
-                    .into_iter()
-                    .find(|d| d.is_virtual)
-                {
-                    let _ = window_ops::move_app_windows_to_virtual_display(app_id, vd.id);
-                }
-            }
-
-            let mut monitor = topology::MacosWindowTopologyMonitor::new();
-            monitor.set_display_scheme(display_scheme)?;
-            monitor.set_tracked_apps(&[app_id.to_string()]);
-            let items = monitor
-                .poll_topology()
-                .map(|snap| snap.windows)
-                .unwrap_or_default();
-            Ok(items)
+            // 虚拟屏迁窗统一由 `rabbitcontrol-core` 的 `dispatch.rs` 按确切 `window_virtual_display_id`
+            // 调度，此处严禁重复迁窗（Host P1-6）。
+            Ok(topology::poll_initial_windows_for_app(
+                app_id,
+                display_scheme,
+            ))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -279,6 +270,18 @@ impl WindowPlatformHooks for MacosWindowPlatformHooks {
         }
     }
 
+    fn rescue_windows_from_virtual_display(&self, display_id: u32) -> Result<usize, String> {
+        #[cfg(target_os = "macos")]
+        {
+            window_ops::rescue_windows_from_virtual_display(display_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = display_id;
+            Ok(0)
+        }
+    }
+
     fn create_notification_badge_monitor(&self) -> Option<Box<dyn WindowNotificationBadgeMonitor>> {
         #[cfg(target_os = "macos")]
         {
@@ -312,5 +315,22 @@ impl WindowPlatformHooks for MacosWindowPlatformHooks {
         file_path: &Path,
     ) -> Result<(), String> {
         input_and_drop::deliver_dropped_file_to_window(window_id, x, y, file_path)
+    }
+
+    fn deliver_dropped_file_to_window_named(
+        &self,
+        window_id: u32,
+        x: f32,
+        y: f32,
+        temp_path: &Path,
+        original_filename: &str,
+    ) -> Result<(), String> {
+        input_and_drop::deliver_dropped_file_to_window_named(
+            window_id,
+            x,
+            y,
+            temp_path,
+            original_filename,
+        )
     }
 }

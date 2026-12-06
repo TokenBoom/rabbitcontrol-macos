@@ -361,6 +361,7 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
                 session_start: Some(session_start),
                 cursor_compositing: true,
                 async_present: true,
+                ..Default::default()
             };
             let metal = match preallocated {
                 Some(surface) => {

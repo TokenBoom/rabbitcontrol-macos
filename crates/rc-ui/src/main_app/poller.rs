@@ -565,9 +565,39 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                     if should_emit {
                         let client_supports_av1 = local_client_supports_hardware_av1_decode();
                         for upd in updates {
-                            let _ = crate::window_mode::handle_window_session_update(
+                            // PERF-P1-3：单应用窗口模式事件已由专用频道下发，跳过冗余 `"session://update"` 序列化与广播。
+                            if crate::window_mode::handle_window_session_update(
                                 &app, &st, sid, &upd,
-                            );
+                            ) {
+                                continue;
+                            }
+                            // NOTIF-P1-1：同步被控端主机锁屏状态至活跃单应用代理横幅。
+                            if let SessionUpdate::HostScreenState { locked, .. } = &upd {
+                                st.dock_proxies.set_host_screen_locked(*locked);
+                            }
+                            // P2-1：同步纯 IP 底层重连与协商恢复状态至活跃单应用代理重连横幅。
+                            match &upd {
+                                SessionUpdate::Reconnecting {
+                                    attempt,
+                                    max_attempts,
+                                    ..
+                                } => {
+                                    st.dock_proxies
+                                        .set_reconnecting(true, *attempt, *max_attempts);
+                                }
+                                SessionUpdate::Negotiated { .. } => {
+                                    st.dock_proxies.set_reconnecting(false, 0, 0);
+                                }
+                                _ => {}
+                            }
+                            // UX-P0-6：同步远端光标形状至活跃单应用代理窗口。
+                            if matches!(upd, SessionUpdate::CursorShapeState { .. })
+                                && st.dock_proxies.has_active_proxies()
+                            {
+                                crate::window_mode::events::forward_cursor_shape_to_proxies(
+                                    &st, &upd,
+                                );
+                            }
                             if let Some(payload) =
                                 serialize_session_update_for_ui(&upd, client_supports_av1)
                             {

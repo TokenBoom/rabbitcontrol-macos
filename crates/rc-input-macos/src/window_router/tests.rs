@@ -13,7 +13,8 @@ use crate::plan::{
     split_utf16_chunks, EventPoster, PlannedEvent, ScreenBounds, MAX_CG_UNICODE_UTF16_UNITS,
 };
 use crate::window_router::cg_bridge::{
-    KeyPostTarget, WindowMouseEventKind, WindowMousePost, WindowScrollPost, WindowSystemOps,
+    KeyPostTarget, TargetFocusStatus, WindowMouseEventKind, WindowMousePost, WindowScrollPost,
+    WindowSystemOps,
 };
 use crate::window_router::drag_pasteboard::{write_unique_temp_drag_png, MacosDragOutMonitor};
 use crate::window_router::geometry::CursorRestoreWorker;
@@ -153,6 +154,28 @@ impl WindowSystemOps for FakeWindowOps {
             .push(RecordedAction::Raise(pid, window_id));
         true
     }
+
+    fn activate_and_focus_specific_window(
+        &mut self,
+        _pid: i32,
+        _window_id: u32,
+        _raw_frame: WindowRect,
+        _layer: i32,
+    ) -> TargetFocusStatus {
+        TargetFocusStatus::TargetWindowFocused
+    }
+
+    fn close_specific_remote_window(
+        &mut self,
+        _pid: i32,
+        _window_id: u32,
+        _raw_frame: WindowRect,
+        _layer: i32,
+    ) -> bool {
+        true
+    }
+
+    fn settle_sleep(&mut self, _duration: Duration) {}
 
     fn post_mouse(&mut self, req: WindowMousePost) -> Result<(), InputError> {
         self.state
@@ -725,6 +748,29 @@ impl WindowSystemOps for RealClockFakeOps {
     ) -> bool {
         self.inner
             .raise_window_for_pid(pid, window_id, raw_frame, layer)
+    }
+    fn activate_and_focus_specific_window(
+        &mut self,
+        pid: i32,
+        window_id: u32,
+        raw_frame: WindowRect,
+        layer: i32,
+    ) -> TargetFocusStatus {
+        self.inner
+            .activate_and_focus_specific_window(pid, window_id, raw_frame, layer)
+    }
+    fn close_specific_remote_window(
+        &mut self,
+        pid: i32,
+        window_id: u32,
+        raw_frame: WindowRect,
+        layer: i32,
+    ) -> bool {
+        self.inner
+            .close_specific_remote_window(pid, window_id, raw_frame, layer)
+    }
+    fn settle_sleep(&mut self, duration: Duration) {
+        self.inner.settle_sleep(duration);
     }
     fn post_mouse(&mut self, req: WindowMousePost) -> Result<(), InputError> {
         self.timestamps

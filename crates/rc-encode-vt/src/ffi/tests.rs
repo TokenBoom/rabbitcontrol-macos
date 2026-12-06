@@ -650,24 +650,87 @@ fn optional_open_gop_hevc_session_initializes() {
 }
 
 #[test]
-fn vt_teardown_gate_completes_synchronously_on_fast_teardown() {
+fn vt_teardown_pool_completes_synchronously_on_fast_teardown() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let gate = Arc::new(VtTeardownGate::new(2));
+    let pool = VtTeardownPool::new(2, 16);
     let executed = Arc::new(AtomicBool::new(false));
     let executed_clone = Arc::clone(&executed);
 
-    let outcome = run_bounded_teardown(&gate, Duration::from_millis(150), executed_clone, |flag| {
+    let outcome = pool.submit(Duration::from_millis(150), executed_clone, |flag| {
         flag.store(true, Ordering::SeqCst);
     });
 
     assert_eq!(outcome, TeardownOutcome::Completed);
     assert!(executed.load(Ordering::SeqCst));
-    assert_eq!(gate.in_flight(), 0);
+    assert_eq!(pool.in_flight(), 0);
 }
 
 #[test]
-fn vt_teardown_gate_detaches_on_timeout_and_releases_permit_when_unblocked() {
+fn vt_teardown_pool_drains_more_than_8_concurrent_drops_without_leaking() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const _: () = assert!(MAX_IN_FLIGHT_VT_TEARDOWNS >= 64);
+    const _: () = assert!(VT_TEARDOWN_WORKER_COUNT >= 2 && VT_TEARDOWN_WORKER_COUNT <= 4);
+
+    let pool = Arc::new(VtTeardownPool::new(
+        VT_TEARDOWN_WORKER_COUNT,
+        MAX_IN_FLIGHT_VT_TEARDOWNS,
+    ));
+    let executed = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+
+    let total_drops = 24usize;
+    let mut handles = Vec::with_capacity(total_drops);
+    for _ in 0..total_drops {
+        let pool_c = Arc::clone(&pool);
+        let exec_c = Arc::clone(&executed);
+        let drop_c = Arc::clone(&dropped);
+        handles.push(std::thread::spawn(move || {
+            pool_c.submit(
+                Duration::from_millis(150),
+                DropCounter(drop_c),
+                move |payload| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    exec_c.fetch_add(1, Ordering::SeqCst);
+                    drop(payload);
+                },
+            )
+        }));
+    }
+    for h in handles {
+        let outcome = h.join().expect("submit thread");
+        assert!(
+            matches!(
+                outcome,
+                TeardownOutcome::Completed | TeardownOutcome::DetachedTimeout
+            ),
+            "24 concurrent drops must never hit SkippedAtCap or SpawnFailed, got {outcome:?}"
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pool.in_flight() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(pool.in_flight(), 0);
+    assert_eq!(executed.load(Ordering::SeqCst), total_drops);
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        total_drops,
+        "all 24 teardown payloads must be cleanly released without leaking VRAM"
+    );
+}
+
+#[test]
+fn vt_teardown_pool_detaches_on_timeout_and_releases_when_unblocked() {
     struct UnblockOnDrop(Arc<(Mutex<bool>, Condvar)>);
     impl Drop for UnblockOnDrop {
         fn drop(&mut self) {
@@ -678,13 +741,13 @@ fn vt_teardown_gate_detaches_on_timeout_and_releases_permit_when_unblocked() {
         }
     }
 
-    let gate = Arc::new(VtTeardownGate::new(2));
+    let pool = VtTeardownPool::new(2, 8);
     let barrier = Arc::new((Mutex::new(false), Condvar::new()));
     let unblock_guard = UnblockOnDrop(Arc::clone(&barrier));
     let barrier_thread = Arc::clone(&barrier);
 
     let started = Instant::now();
-    let outcome = run_bounded_teardown(&gate, Duration::from_millis(50), (), move |()| {
+    let outcome = pool.submit(Duration::from_millis(50), (), move |()| {
         let mut released = lock(&barrier_thread.0);
         while !*released {
             released = barrier_thread
@@ -700,24 +763,23 @@ fn vt_teardown_gate_detaches_on_timeout_and_releases_permit_when_unblocked() {
         elapsed < Duration::from_millis(300),
         "expected bounded timeout < 300ms, got {elapsed:?}"
     );
-    assert_eq!(gate.in_flight(), 1);
+    assert_eq!(pool.in_flight(), 1);
 
-    // 释放屏障（RAII 守卫确保即使上方断言 panic 也绝不遗留孤儿线程）。
     drop(unblock_guard);
 
     let wait_deadline = Instant::now() + Duration::from_millis(500);
-    while gate.in_flight() != 0 && Instant::now() < wait_deadline {
+    while pool.in_flight() != 0 && Instant::now() < wait_deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
-        gate.in_flight(),
+        pool.in_flight(),
         0,
-        "detached teardown thread must release permit after unblocking"
+        "detached teardown job must finish and decrement in_flight after unblocking"
     );
 }
 
 #[test]
-fn vt_teardown_gate_enforces_concurrency_cap_without_spawning() {
+fn vt_teardown_pool_enforces_emergency_cap_and_recovers_after_drain() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct UnblockOnDrop(Arc<(Mutex<bool>, Condvar)>);
@@ -737,13 +799,14 @@ fn vt_teardown_gate_enforces_concurrency_cap_without_spawning() {
         }
     }
 
-    let gate = Arc::new(VtTeardownGate::new(2));
+    let pool = VtTeardownPool::new(2, 3);
     let barrier = Arc::new((Mutex::new(false), Condvar::new()));
     let unblock_guard = UnblockOnDrop(Arc::clone(&barrier));
 
-    for _ in 0..2 {
+    // Fill 2 active workers + 1 queued slot = cap 3.
+    for _ in 0..3 {
         let barrier_thread = Arc::clone(&barrier);
-        let outcome = run_bounded_teardown(&gate, Duration::from_millis(20), (), move |()| {
+        let outcome = pool.submit(Duration::from_millis(20), None::<DropCounter>, move |_| {
             let mut released = lock(&barrier_thread.0);
             while !*released {
                 released = barrier_thread
@@ -754,45 +817,44 @@ fn vt_teardown_gate_enforces_concurrency_cap_without_spawning() {
         });
         assert_eq!(outcome, TeardownOutcome::DetachedTimeout);
     }
-    assert_eq!(gate.in_flight(), 2);
+    assert_eq!(pool.in_flight(), 3);
 
-    // 第 3 个并发销毁必须立即返回 SkippedAtCap、不派生新线程且不 drop 载荷（mem::forget 保活）。
-    let spawned = Arc::new(AtomicBool::new(false));
-    let spawned_clone = Arc::clone(&spawned);
+    // 4th submission hits emergency cap -> immediate SkippedAtCap + mem::forget (zero UAF).
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_clone = Arc::clone(&ran);
     let dropped = Arc::new(AtomicUsize::new(0));
     let started = Instant::now();
-    let outcome = run_bounded_teardown(
-        &gate,
+    let outcome = pool.submit(
         Duration::from_millis(150),
-        DropCounter(Arc::clone(&dropped)),
+        Some(DropCounter(Arc::clone(&dropped))),
         move |_payload| {
-            spawned_clone.store(true, Ordering::SeqCst);
+            ran_clone.store(true, Ordering::SeqCst);
         },
     );
     assert_eq!(outcome, TeardownOutcome::SkippedAtCap);
     assert!(started.elapsed() < Duration::from_millis(50));
-    assert!(!spawned.load(Ordering::SeqCst));
+    assert!(!ran.load(Ordering::SeqCst));
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         0,
-        "payload at concurrency cap must be leaked via mem::forget to prevent UAF"
+        "payload at emergency cap must be leaked via mem::forget to prevent UAF"
     );
-    assert_eq!(gate.in_flight(), 2);
+    assert_eq!(pool.in_flight(), 3);
 
-    // 释放前序卡死线程后，闸门归零并恢复正常同步销毁。
+    // Unblock workers -> pool drains to 0 and accepts new teardown jobs synchronously.
     drop(unblock_guard);
     let wait_deadline = Instant::now() + Duration::from_millis(500);
-    while gate.in_flight() != 0 && Instant::now() < wait_deadline {
+    while pool.in_flight() != 0 && Instant::now() < wait_deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(gate.in_flight(), 0);
+    assert_eq!(pool.in_flight(), 0);
 
     let recovered = Arc::new(AtomicBool::new(false));
     let recovered_clone = Arc::clone(&recovered);
-    let outcome = run_bounded_teardown(&gate, Duration::from_millis(150), (), move |()| {
+    let outcome = pool.submit(Duration::from_millis(150), None::<DropCounter>, move |_| {
         recovered_clone.store(true, Ordering::SeqCst);
     });
     assert_eq!(outcome, TeardownOutcome::Completed);
     assert!(recovered.load(Ordering::SeqCst));
-    assert_eq!(gate.in_flight(), 0);
+    assert_eq!(pool.in_flight(), 0);
 }

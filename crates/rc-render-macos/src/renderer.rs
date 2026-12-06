@@ -15,7 +15,7 @@ use rc_render::cursor::{cursor_rect, CursorShape};
 use rc_render::{Renderer, StillTilePatch};
 use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 
-use crate::ffi::{CursorDraw, GpuContext, RetainedPixelBuffer};
+use crate::ffi::{CursorDraw, GpuContext, GpuInitOptions, RetainedPixelBuffer};
 use rc_render::CursorState;
 
 /// 纯状态机：D2/D7 与 resize 的语义不依赖 GPU，可无 GPU 单测。
@@ -62,10 +62,20 @@ pub struct MetalRendererConfig {
     /// 合成器回收偶发抖动导致的解码队列积压与 0% 丢包 IDR 风暴；同时在 `nextDrawable()` 返回后自动
     /// 切换为期间到达的最新解码帧。默认 `false` 保持单测/离屏微基准同步语义，生产端启用 `true`。
     pub async_present: bool,
+    /// 是否在每次呈现后保留最近一帧 `CVPixelBuffer` 强引用（供静帧无损补帧 `still_overlay` 重呈现）。
+    /// 默认 `true` 保持全屏行为不变；窗口代理模式不启用 `still_overlay`，应置 `false` 避免常驻末帧显存。
+    pub retain_last_frame: bool,
+    /// `CAMetalLayer.maximumDrawableCount`（范围自动钳位到 `2..=3`，默认 `3` 维持高刷三缓冲，
+    /// 瞬态弹出层/菜单可设为 `2` 降低显存占用）。
+    pub maximum_drawable_count: usize,
+    /// 是否复用进程级共享 Metal 资源束（`MTLDevice` / `MTLCommandQueue` / 编译后 `Pipelines` /
+    /// `CVMetalTextureCache`）。默认 `false` 保持全屏/单测隔离；`--dock-proxy` 多窗口模式置 `true`
+    /// 避免每次开窗在 AppKit 主线程重复编译 5 条 MSL 着色器。
+    pub share_process_gpu: bool,
 }
 
 impl Default for MetalRendererConfig {
-    /// 1080p、vsync 关（D2）、会话起点 = 构造时刻、光标合成开、默认同步呈现。
+    /// 1080p、vsync 关（D2）、会话起点 = 构造时刻、光标合成开、默认同步呈现、保留末帧、3 缓冲、独享 GPU 资源。
     fn default() -> Self {
         MetalRendererConfig {
             size: (1920, 1080),
@@ -73,6 +83,9 @@ impl Default for MetalRendererConfig {
             session_start: None,
             cursor_compositing: true,
             async_present: false,
+            retain_last_frame: true,
+            maximum_drawable_count: 3,
+            share_process_gpu: false,
         }
     }
 }
@@ -99,6 +112,7 @@ impl MetalRendererConfig {
 /// - 过早紧贴前帧到达（`now < prev + T`）：最多等待 `min(prev + T - now, T / 2)` 错开同一 VSync。
 #[derive(Debug, Clone)]
 pub(crate) struct AntiBurstPacer {
+    fps: u32,
     period: Duration,
     next_slot: Option<Instant>,
 }
@@ -108,9 +122,14 @@ impl AntiBurstPacer {
         let clamped = fps.clamp(30, 480);
         let period = Duration::from_nanos(1_000_000_000 / u64::from(clamped));
         Self {
+            fps: clamped,
             period,
             next_slot: None,
         }
+    }
+
+    pub(crate) fn fps(&self) -> u32 {
+        self.fps
     }
 
     pub(crate) fn compute_wait(&mut self, now: Instant) -> Duration {
@@ -445,7 +464,14 @@ impl MetalRenderer {
     /// —— 构造期失败属于环境/配置问题，重建同配置不会好转，视为致命。
     pub fn new(cfg: MetalRendererConfig) -> Result<Self> {
         cfg.validate()?;
-        let gpu = GpuContext::new_offscreen(cfg.size, cfg.vsync)
+        let gpu_opts = GpuInitOptions {
+            size: cfg.size,
+            vsync: cfg.vsync,
+            retain_last_frame: cfg.retain_last_frame,
+            maximum_drawable_count: cfg.maximum_drawable_count,
+            share_process_gpu: cfg.share_process_gpu,
+        };
+        let gpu = GpuContext::new_offscreen_with_options(gpu_opts)
             .map_err(|msg| Error::InvalidConfig(format!("render init: {msg}")))?;
         Self::from_gpu(gpu, cfg)
     }
@@ -462,7 +488,14 @@ impl MetalRenderer {
     /// 按 `bounds × backingScaleFactor` 换算，坑 6）。
     pub fn from_raw_layer(layer: *mut c_void, cfg: MetalRendererConfig) -> Result<Self> {
         cfg.validate()?;
-        let gpu = GpuContext::adopt_layer(layer, cfg.size, cfg.vsync)
+        let gpu_opts = GpuInitOptions {
+            size: cfg.size,
+            vsync: cfg.vsync,
+            retain_last_frame: cfg.retain_last_frame,
+            maximum_drawable_count: cfg.maximum_drawable_count,
+            share_process_gpu: cfg.share_process_gpu,
+        };
+        let gpu = GpuContext::adopt_layer_with_options(layer, gpu_opts)
             .map_err(|msg| Error::InvalidConfig(format!("render adopt layer: {msg}")))?;
         Self::from_gpu(gpu, cfg)
     }
@@ -598,6 +631,65 @@ impl MetalRenderer {
         self.pacer = fps.filter(|&f| f > 0).map(AntiBurstPacer::new);
     }
 
+    /// 当前已启用的轻量防突发节拍平滑频率（`None` 表示关闭）。
+    pub fn pacing_fps(&self) -> Option<u32> {
+        self.pacer.as_ref().map(AntiBurstPacer::fps)
+    }
+
+    /// 初始化时从 `CAMetalLayer` 读回的色彩空间名称（期望 `"kCGColorSpaceSRGB"`）。
+    pub fn colorspace_name(&self) -> Option<String> {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .colorspace_name()
+            .map(str::to_string)
+    }
+
+    /// 初始化时从 `CAMetalLayer` 读回的 `maximumDrawableCount`（2 或 3）。
+    pub fn maximum_drawable_count(&self) -> usize {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .maximum_drawable_count()
+    }
+
+    /// 当前是否持有已保留的最近一帧 `CVPixelBuffer`（`retain_last_frame = false` 时恒为 `false`）。
+    pub fn has_retained_last_frame(&self) -> bool {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .has_retained_last_frame()
+    }
+
+    /// 是否正在复用进程级共享 Metal 资源束（`share_process_gpu = true`）。
+    pub fn is_using_shared_gpu(&self) -> bool {
+        self.core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .is_using_shared_gpu()
+    }
+
+    /// 判断两个渲染器是否共享完全相同的底层 `MTLDevice` / `MTLCommandQueue` / `CVMetalTextureCache` / `Pipelines`。
+    pub fn shares_gpu_resources_with(&self, other: &Self) -> bool {
+        let a = self
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .resource_ptrs();
+        let b = other
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpu
+            .resource_ptrs();
+        a == b
+    }
+
     /// 注册真实 GPU 扫描上屏时间戳回调（仅 `bench-metrics`，生产构建屏蔽）。
     #[cfg(feature = "bench-metrics")]
     pub fn set_present_timing_sink(&mut self, sink: Option<crate::ffi::PresentTimingSink>) {
@@ -654,8 +746,10 @@ impl Renderer for MetalRenderer {
                 crate::ffi::retain_and_validate_buffer(ptr, dims).map_err(Error::InvalidFrame)?;
             let queued = {
                 let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-                core.gpu
-                    .remember_retained_last_frame(retained.clone(), dims);
+                if core.gpu.retains_last_frame() {
+                    core.gpu
+                        .remember_retained_last_frame(retained.clone(), dims);
+                }
                 #[cfg(feature = "bench-metrics")]
                 let frame_tag = Some(core.gpu.current_next_frame_tag());
                 QueuedPresentFrame {
@@ -704,7 +798,7 @@ impl Renderer for MetalRenderer {
                 .gpu
                 .wrap_buffer(ptr, (frame.width, frame.height))
                 .map_err(Error::InvalidFrame)?;
-            let frame_buf = keep.buffer().clone();
+            let frame_buf = core.gpu.retains_last_frame().then(|| keep.buffer().clone());
             let overlay = core.cursor_overlay();
             let has_still = core.has_still_overlay;
             core.gpu
@@ -713,8 +807,10 @@ impl Renderer for MetalRenderer {
                     recoverable: true,
                     msg: format!("render present: {msg}"),
                 })?;
-            core.gpu
-                .remember_last_frame(frame_buf, (frame.width, frame.height));
+            if let Some(buf) = frame_buf {
+                core.gpu
+                    .remember_last_frame(buf, (frame.width, frame.height));
+            }
         }
 
         // D8：打点在 present 调用返回之后（commit 返回 ≠ 上屏完成，与
@@ -735,6 +831,10 @@ impl Renderer for MetalRenderer {
             core.state.apply_resize(size)?;
             if self.async_worker.is_none() {
                 core.gpu.set_drawable_size(size);
+            } else {
+                // 异步模式下 `CAMetalLayer.setDrawableSize` 由呈现线程应用，
+                // 此处先行线程安全刷新 `CVMetalTextureCache`，释放旧尺寸纹理映射。
+                core.gpu.flush_texture_cache();
             }
         }
         if let Some(worker) = self.async_worker.as_ref() {

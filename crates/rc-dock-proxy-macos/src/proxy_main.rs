@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use crate::ipc::set_fd_cloexec;
+use crate::ipc::{set_fd_cloexec, RC_DOCK_PROXY_AUTH_TOKEN_ENV};
+use crate::manager::default_dock_proxies_cache_root;
 
 /// 代理子进程解析后的启动参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub struct ProxyLaunchArgs {
     pub parent_pid: i32,
     /// 父进程启动期可执行文件 SHA-256 指纹（用于 UDS `Hello` 防版本撕裂校验）。
     pub parent_exe_sha256: String,
+    /// 父进程经环境变量 `RC_DOCK_PROXY_AUTH_TOKEN` 下发的 256-bit 随机认证令牌（绝不走 CLI `argv`）。
+    pub auth_token: Option<String>,
     /// 自身临时 `.app` 槽位目录（退出时安全自清理）。
     pub wrapper_dir: Option<PathBuf>,
     /// 合成品牌角标 PNG 路径（用于设置 `NSApp.applicationIconImage`）。
@@ -149,6 +152,10 @@ where
         _ => return Some(Err("missing required --parent-sha256".to_string())),
     };
 
+    let auth_token = std::env::var(RC_DOCK_PROXY_AUTH_TOKEN_ENV)
+        .ok()
+        .filter(|s| !s.is_empty());
+
     Some(Ok(ProxyLaunchArgs {
         socket_path,
         app_key: app_key.clone(),
@@ -156,27 +163,87 @@ where
         generation,
         parent_pid,
         parent_exe_sha256,
+        auth_token,
         wrapper_dir,
         icon_path,
     }))
 }
 
-/// 安全自清理代理槽位目录：仅允许删除位于 `DockProxies` 下或目录名以 `slot` 开头的临时目录，
-/// 防止异常参数误删任意系统/用户路径。
+fn is_valid_slot_dir_name(name: &str) -> bool {
+    name.strip_prefix("slot")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parent_matches_allowed_dock_proxies_root(canon_parent: &Path) -> bool {
+    let default_root = default_dock_proxies_cache_root();
+    if let Ok(canon_default) = std::fs::canonicalize(&default_root) {
+        if canon_parent == canon_default {
+            return true;
+        }
+    } else if canon_parent == default_root {
+        return true;
+    }
+
+    if let Ok(canon_tmp) = std::fs::canonicalize(std::env::temp_dir()) {
+        if canon_parent.starts_with(&canon_tmp) {
+            return true;
+        }
+    }
+    if let Ok(canon_slash_tmp) = std::fs::canonicalize(Path::new("/tmp")) {
+        if canon_parent.starts_with(&canon_slash_tmp) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 安全自清理代理槽位目录：同时满足
+/// 1. 目录名为 `slot<digits>` **且** 父目录名为 `DockProxies`；
+/// 2. 目标目录本身与父目录均非符号链接；
+/// 3. 规范化后的父目录严格匹配默认 `DockProxies` 缓存根或测试临时目录；
+///
+/// 彻底杜绝异常参数或符号链接误删任意系统/用户路径。
 pub fn cleanup_wrapper_dir_safely(dir: &Path) -> bool {
     let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let parent_is_dock_proxies = dir
-        .parent()
-        .and_then(|p| p.file_name())
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let parent_is_dock_proxies = parent
+        .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name == "DockProxies");
-    if !(dir_name.starts_with("slot") || parent_is_dock_proxies) {
+    if !(is_valid_slot_dir_name(dir_name) && parent_is_dock_proxies) {
         return false;
     }
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(dir);
+
+    // 校验父目录存在、为真实目录且非符号链接，并校验其规范路径处于允许根下。
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return false;
     }
-    true
+    let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+        return false;
+    };
+    if canon_parent.file_name().and_then(|n| n.to_str()) != Some("DockProxies")
+        || !parent_matches_allowed_dock_proxies_root(&canon_parent)
+    {
+        return false;
+    }
+
+    let safe_dir = canon_parent.join(dir_name);
+    match std::fs::symlink_metadata(&safe_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            let _ = std::fs::remove_dir_all(&safe_dir);
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 /// 基于 macOS `kqueue(EVFILT_PROC, NOTE_EXIT)` 的毫秒级父进程退出看门狗。
@@ -440,6 +507,8 @@ pub fn run_dock_proxy_process(args: ProxyLaunchArgs) -> i32 {
     let wrapper_for_exit = args.wrapper_dir.clone();
 
     let watchdog = spawn_parent_exit_watchdog(args.parent_pid, move || {
+        #[cfg(target_os = "macos")]
+        crate::drag_drop_appkit::drag_out_runtime().cleanup_all();
         if let Some(dir) = &wrapper_for_watchdog {
             let _ = cleanup_wrapper_dir_safely(dir);
         }
@@ -452,6 +521,8 @@ pub fn run_dock_proxy_process(args: ProxyLaunchArgs) -> i32 {
     let exit_code = crate::proxy_window::run_proxy_appkit_session(&args);
 
     drop(watchdog);
+    #[cfg(target_os = "macos")]
+    crate::drag_drop_appkit::drag_out_runtime().cleanup_all();
     if let Some(dir) = &wrapper_for_exit {
         let _ = cleanup_wrapper_dir_safely(dir);
     }

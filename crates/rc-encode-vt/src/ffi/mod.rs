@@ -40,13 +40,10 @@ mod raw;
 mod session_config;
 
 use std::any::Any;
-use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -722,27 +719,30 @@ impl CompressionSession {
     }
 }
 
-/// `CompressionSession::drop` 同步等待独立销毁线程完成的最大时长。
+/// `CompressionSession::drop` 同步等待销毁线程池完成的最大时长。
 ///
 /// 正常情况下 `VTCompressionSessionInvalidate` + `CFRelease` 在 2–20ms 内完成，
-/// 同步等待并 `join` 可保持旧会话完全释放后再建新会话的零双显存语义；
-/// 仅在触发 Apple VideoToolbox 内部 `VCPRateControlSessionCompleteFrames` 死锁时
-/// 超时分离销毁线程，立即释放 `rc-host-encode` 线程。
+/// 同步等待可保持旧会话完全释放后再建新会话的零双显存语义；
+/// 仅在触发 Apple VideoToolbox 内部 `VCPRateControlSessionCompleteFrames` 死锁或
+/// 并发销毁排队超过预算时提前返回，交由常驻销毁线程池继续完成，立即释放 `rc-host-encode` 线程。
 const VT_TEARDOWN_SYNC_WAIT: Duration = Duration::from_millis(150);
 
-/// 全局允许并发在途的 `VTCompressionSession` 异步销毁线程上限（防持续死锁时线程风暴）。
-const MAX_IN_FLIGHT_VT_TEARDOWNS: usize = 8;
+/// 常驻 `VTCompressionSession` 销毁工作线程数（2–4 条有界常驻线程，避免每帧/每窗 Drop 派生新线程）。
+const VT_TEARDOWN_WORKER_COUNT: usize = 4;
+
+/// 全局紧急防泄漏队列上限（远高于 `MAX_WINDOW_STREAMS * 2 = 32`，避免 >8 并发关窗触发 VRAM 泄漏）。
+const MAX_IN_FLIGHT_VT_TEARDOWNS: usize = 64;
 
 /// `VTCompressionSessionRef`（+1 拥有权句柄）的跨线程移交包装。
 struct SendSessionPtr(NonNull<c_void>);
 
 // SAFETY: `CompressionSession` 本身已是 `Send`；在 `Drop` 时调用方持有唯一 `&mut self`，
-// 此后不再有任何其他线程访问该 `VTCompressionSessionRef`。将其整体移交单一销毁线程
-// `"rc-vt-teardown"` 执行 `VTCompressionSessionInvalidate` + `CFRelease` 不存在并发访问，
+// 此后不再有任何其他线程访问该 `VTCompressionSessionRef`。将其整体移交常驻销毁线程池
+// `"rc-vt-teardown-N"` 执行 `VTCompressionSessionInvalidate` + `CFRelease` 不存在并发访问，
 // 且 CoreFoundation / VideoToolbox 会话句柄支持跨线程销毁与释放。
 unsafe impl Send for SendSessionPtr {}
 
-/// 整体移交给独立销毁线程（或在并发上限 / `spawn` 失败时刻意 `mem::forget` 保活）的资源载荷。
+/// 整体移交给常驻销毁线程池（或在紧急队列上限 / 线程池启动失败时刻意 `mem::forget` 保活）的资源载荷。
 struct VtTeardownPayload {
     session: SendSessionPtr,
     shared: Arc<Shared>,
@@ -752,178 +752,195 @@ struct VtTeardownPayload {
 
 // SAFETY: `session`（`SendSessionPtr`）、`shared`（`Arc<Shared>`）与 `tracker`（`PipelinedTracker`）
 // 均为 `Send`；`ready_callbacks` 中仅包含已由回调 retain(+1) 的 `CFRetained<CMSampleBuffer>`，
-// CoreFoundation 对象的 `CFRelease` 本身线程安全，且移交后仅在单一 `"rc-vt-teardown"` 线程上
+// CoreFoundation 对象的 `CFRelease` 本身线程安全，且移交后仅在单条常驻销毁线程上
 // 独占释放（无并发读写）。
 unsafe impl Send for VtTeardownPayload {}
 
-/// VideoToolbox 会话异步销毁并发闸门（无锁 `AtomicUsize` CAS 限流 + RAII 归还）。
-pub(super) struct VtTeardownGate {
-    max_in_flight: usize,
-    in_flight: AtomicUsize,
-}
-
-/// 异步销毁并发令牌：在销毁线程退出（含 unwind）或 `spawn` 失败时自动归还计数。
-pub(super) struct TeardownPermit {
-    gate: Arc<VtTeardownGate>,
-}
-
-impl Drop for TeardownPermit {
-    fn drop(&mut self) {
-        self.gate.in_flight.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-impl VtTeardownGate {
-    pub(super) fn new(max_in_flight: usize) -> Self {
-        Self {
-            max_in_flight,
-            in_flight: AtomicUsize::new(0),
-        }
-    }
-
-    pub(super) fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
-    }
-
-    /// 无锁 CAS 申请一枚并发销毁令牌；达到上限时返回 `None`。
-    pub(super) fn try_acquire(self: &Arc<Self>) -> Option<TeardownPermit> {
-        let mut cur = self.in_flight.load(Ordering::Acquire);
-        loop {
-            if cur >= self.max_in_flight {
-                return None;
-            }
-            match self.in_flight.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(TeardownPermit {
-                        gate: Arc::clone(self),
-                    });
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-/// 全局默认 VideoToolbox 异步销毁并发闸门（上限 [`MAX_IN_FLIGHT_VT_TEARDOWNS`]）。
-fn global_vt_teardown_gate() -> &'static Arc<VtTeardownGate> {
-    static GATE: OnceLock<Arc<VtTeardownGate>> = OnceLock::new();
-    GATE.get_or_init(|| Arc::new(VtTeardownGate::new(MAX_IN_FLIGHT_VT_TEARDOWNS)))
-}
-
-/// 有界异步销毁的执行结果。
+/// 有界销毁线程池的返回状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TeardownOutcome {
-    /// 销毁线程在超时窗口内完成并已 `join` 回收。
+    /// 销毁任务已在同步等待窗口内由工作线程执行完成。
     Completed,
-    /// 销毁线程超过同步等待上限，已分离为后台线程继续等待 OS 解锁。
+    /// 销毁任务超过同步等待上限，已留在常驻线程池中继续后台完成（零泄漏）。
     DetachedTimeout,
-    /// 已达到并发销毁上限，未派生新线程（载荷已 `mem::forget` 保活，零 UAF）。
+    /// 在途与排队总数已达到紧急上限，载荷已 `mem::forget` 保活（零 UAF）。
     SkippedAtCap,
-    /// 派生销毁线程失败（载荷已 `mem::forget` 保活，零 UAF）。
+    /// 销毁线程池无可用工作线程（载荷已 `mem::forget` 保活，零 UAF）。
     SpawnFailed,
 }
 
-/// 销毁线程退出守卫：无论正常完成或 unwind，先归还并发令牌再通知等待方。
-struct TeardownCompletionGuard {
+struct TeardownJob<T> {
+    payload: T,
+    run: Box<dyn FnOnce(T) + Send + 'static>,
     done: Arc<(Mutex<bool>, Condvar)>,
-    permit: Option<TeardownPermit>,
 }
 
-impl Drop for TeardownCompletionGuard {
+struct VtTeardownPoolState<T> {
+    queue: VecDeque<TeardownJob<T>>,
+    active: usize,
+    shutdown: bool,
+}
+
+/// 销毁工作线程单任务完成守卫：无论正常返回或 unwind，先递减在途计数再唤醒调用方。
+struct WorkerJobGuard<T> {
+    inner: Arc<(Mutex<VtTeardownPoolState<T>>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl<T> Drop for WorkerJobGuard<T> {
     fn drop(&mut self) {
-        drop(self.permit.take());
-        let mut finished = lock(&self.done.0);
-        *finished = true;
-        drop(finished);
+        {
+            let mut state = lock(&self.inner.0);
+            state.active = state.active.saturating_sub(1);
+        }
+        {
+            let mut finished = lock(&self.done.0);
+            *finished = true;
+        }
         self.done.1.notify_all();
     }
 }
 
-/// 在并发闸门约束下于独立线程 `"rc-vt-teardown"` 中执行销毁闭包，最多同步等待 `sync_wait`：
-/// - 在窗口内完成：锁外 `join` 后返回 [`TeardownOutcome::Completed`]；
-/// - 超时未完成：分离销毁线程并立即返回 [`TeardownOutcome::DetachedTimeout`]；
-/// - 达到并发上限或 `spawn` 失败：刻意 `std::mem::forget(payload)` 守住零 UAF 安全底线，
-///   绝不回退到调用线程同步执行。
-pub(super) fn run_bounded_teardown<T, F>(
-    gate: &Arc<VtTeardownGate>,
-    sync_wait: Duration,
-    payload: T,
-    teardown_fn: F,
-) -> TeardownOutcome
-where
-    T: Send + 'static,
-    F: FnOnce(T) + Send + 'static,
-{
-    let Some(permit) = gate.try_acquire() else {
-        std::mem::forget(payload);
-        return TeardownOutcome::SkippedAtCap;
-    };
+/// 有界常驻 VideoToolbox 会话销毁线程池（固定 2–4 条常驻工作线程排空共享 `VecDeque`）。
+pub(super) struct VtTeardownPool<T: Send + 'static> {
+    inner: Arc<(Mutex<VtTeardownPoolState<T>>, Condvar)>,
+    max_in_flight: usize,
+    workers_started: usize,
+}
 
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let done_thread = Arc::clone(&done);
-    let payload_slot = Arc::new(Mutex::new(Some(payload)));
-    let thread_slot = Arc::clone(&payload_slot);
-
-    let spawn_res = std::thread::Builder::new()
-        .name("rc-vt-teardown".to_string())
-        .spawn(move || {
-            let _guard = TeardownCompletionGuard {
-                done: done_thread,
-                permit: Some(permit),
-            };
-            let maybe_payload = lock(&thread_slot).take();
-            if let Some(p) = maybe_payload {
-                teardown_fn(p);
+impl<T: Send + 'static> VtTeardownPool<T> {
+    pub(super) fn new(worker_count: usize, max_in_flight: usize) -> Self {
+        let inner = Arc::new((
+            Mutex::new(VtTeardownPoolState {
+                queue: VecDeque::new(),
+                active: 0,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut workers_started = 0usize;
+        for idx in 0..worker_count {
+            let worker_inner = Arc::clone(&inner);
+            match std::thread::Builder::new()
+                .name(format!("rc-vt-teardown-{idx}"))
+                .spawn(move || Self::worker_loop(worker_inner))
+            {
+                Ok(_) => workers_started += 1,
+                Err(err) => {
+                    eprintln!("[rc-encode-vt] failed to spawn rc-vt-teardown-{idx} worker ({err})");
+                }
             }
-        });
-
-    let handle = match spawn_res {
-        Ok(h) => {
-            drop(payload_slot);
-            h
         }
-        Err(err) => {
-            if let Some(p) = lock(&payload_slot).take() {
-                std::mem::forget(p);
-            }
-            eprintln!(
-                "[rc-encode-vt] failed to spawn rc-vt-teardown thread ({err}); \
-                 leaking stuck session payload to prevent UAF"
-            );
+        Self {
+            inner,
+            max_in_flight,
+            workers_started,
+        }
+    }
+
+    fn worker_loop(inner: Arc<(Mutex<VtTeardownPoolState<T>>, Condvar)>) {
+        loop {
+            let job = {
+                let mut state = lock(&inner.0);
+                loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        state.active = state.active.saturating_add(1);
+                        break Some(job);
+                    }
+                    if state.shutdown {
+                        break None;
+                    }
+                    state = inner.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let Some(job) = job else {
+                break;
+            };
+            let _guard = WorkerJobGuard {
+                inner: Arc::clone(&inner),
+                done: Arc::clone(&job.done),
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (job.run)(job.payload);
+            }));
+        }
+    }
+
+    /// 当前总在途数（执行中 + 队列中）。
+    pub(super) fn in_flight(&self) -> usize {
+        let state = lock(&self.inner.0);
+        state.active.saturating_add(state.queue.len())
+    }
+
+    /// 将销毁任务压入共享队列并最多同步等待 `sync_wait`：
+    /// - 窗口内完成：返回 [`TeardownOutcome::Completed`]；
+    /// - 超时未完成：任务保留在常驻线程池中继续排空，返回 [`TeardownOutcome::DetachedTimeout`]；
+    /// - 超过紧急上限或无可用工作线程：刻意 `std::mem::forget(payload)` 守住零 UAF 底线。
+    pub(super) fn submit<F>(
+        &self,
+        sync_wait: Duration,
+        payload: T,
+        teardown_fn: F,
+    ) -> TeardownOutcome
+    where
+        F: FnOnce(T) + Send + 'static,
+    {
+        if self.workers_started == 0 {
+            std::mem::forget(payload);
             return TeardownOutcome::SpawnFailed;
         }
-    };
-
-    let deadline = Instant::now()
-        .checked_add(sync_wait)
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
-    let mut finished = lock(&done.0);
-    while !*finished {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let mut state = lock(&self.inner.0);
+            if state.active.saturating_add(state.queue.len()) >= self.max_in_flight {
+                std::mem::forget(payload);
+                return TeardownOutcome::SkippedAtCap;
+            }
+            state.queue.push_back(TeardownJob {
+                payload,
+                run: Box::new(teardown_fn),
+                done: Arc::clone(&done),
+            });
         }
-        let (next_guard, _) = done
-            .1
-            .wait_timeout_while(finished, deadline - now, |done_flag| !*done_flag)
-            .unwrap_or_else(|e| e.into_inner());
-        finished = next_guard;
-    }
-    let is_done = *finished;
-    drop(finished);
+        self.inner.1.notify_one();
 
-    if is_done {
-        let _ = handle.join();
-        TeardownOutcome::Completed
-    } else {
-        drop(handle);
-        TeardownOutcome::DetachedTimeout
+        let deadline = Instant::now()
+            .checked_add(sync_wait)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+        let mut finished = lock(&done.0);
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next_guard, _) = done
+                .1
+                .wait_timeout_while(finished, deadline - now, |done_flag| !*done_flag)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = next_guard;
+        }
+        if *finished {
+            TeardownOutcome::Completed
+        } else {
+            TeardownOutcome::DetachedTimeout
+        }
     }
+}
+
+impl<T: Send + 'static> Drop for VtTeardownPool<T> {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.inner.0);
+            state.shutdown = true;
+        }
+        self.inner.1.notify_all();
+    }
+}
+
+/// 全局常驻 VideoToolbox 会话销毁线程池（4 条常驻工作线程 + 64 槽紧急队列上限）。
+fn global_vt_teardown_pool() -> &'static VtTeardownPool<VtTeardownPayload> {
+    static POOL: OnceLock<VtTeardownPool<VtTeardownPayload>> = OnceLock::new();
+    POOL.get_or_init(|| VtTeardownPool::new(VT_TEARDOWN_WORKER_COUNT, MAX_IN_FLIGHT_VT_TEARDOWNS))
 }
 
 impl Drop for CompressionSession {
@@ -940,9 +957,9 @@ impl Drop for CompressionSession {
         drop(old_sync);
         drop(old_pipelined);
 
-        // 2. 将会话句柄、回调邮箱、在途 CVPixelBuffer 守卫与乱序回调缓存整体移交独立销毁线程，
+        // 2. 将会话句柄、回调邮箱、在途 CVPixelBuffer 守卫与乱序回调缓存整体移交常驻销毁线程池，
         //    规避 macOS `VTCompressionSessionInvalidate` 内部 `VCPRateControlSessionCompleteFrames`
-        //    死锁拖死 `rc-host-encode` 线程。
+        //    死锁拖死 `rc-host-encode` 线程，且 >8 并发窗口销毁绝不泄漏显存。
         let payload = VtTeardownPayload {
             session: SendSessionPtr(self.session),
             shared: Arc::clone(&self.shared),
@@ -950,10 +967,10 @@ impl Drop for CompressionSession {
             ready_callbacks: std::mem::take(&mut self.ready_callbacks),
         };
 
-        let gate = global_vt_teardown_gate();
-        let outcome = run_bounded_teardown(gate, VT_TEARDOWN_SYNC_WAIT, payload, |payload| {
+        let pool = global_vt_teardown_pool();
+        let outcome = pool.submit(VT_TEARDOWN_SYNC_WAIT, payload, |payload| {
             // SAFETY: `payload.session` 是 `VTCompressionSessionCreate` 返回的 +1 拥有权句柄，
-            // 此时已由 `CompressionSession::drop` 唯一移交本线程。这里刻意不调用
+            // 此时已由 `CompressionSession::drop` 唯一移交本工作线程。这里刻意不调用
             // `VTCompressionSessionCompleteFrames`，避免强行冲刷异常 XPC 会话导致阻塞或撞上
             // `VCPRateControlSessionBeforeEmitEncodedFrame` `SIGABRT`。
             // 严格按序执行：
@@ -986,21 +1003,27 @@ impl Drop for CompressionSession {
         });
 
         match outcome {
-            TeardownOutcome::Completed | TeardownOutcome::SpawnFailed => {}
+            TeardownOutcome::Completed => {}
+            TeardownOutcome::SpawnFailed => {
+                eprintln!(
+                    "[rc-encode-vt] VTCompressionSession teardown pool has no workers; \
+                     leaking stuck session payload to prevent UAF"
+                );
+            }
             TeardownOutcome::DetachedTimeout => {
                 eprintln!(
                     "[rc-encode-vt] VTCompressionSession teardown timed out after {}ms; \
-                     detached rc-vt-teardown (in_flight={}/{})",
+                     queued in rc-vt-teardown pool (in_flight={}/{})",
                     VT_TEARDOWN_SYNC_WAIT.as_millis(),
-                    gate.in_flight(),
+                    pool.in_flight(),
                     MAX_IN_FLIGHT_VT_TEARDOWNS,
                 );
             }
             TeardownOutcome::SkippedAtCap => {
                 eprintln!(
-                    "[rc-encode-vt] VTCompressionSession teardown skipped at concurrency cap \
+                    "[rc-encode-vt] VTCompressionSession teardown skipped at emergency cap \
                      ({}/{}); leaking stuck session payload to prevent UAF",
-                    gate.in_flight(),
+                    pool.in_flight(),
                     MAX_IN_FLIGHT_VT_TEARDOWNS,
                 );
             }

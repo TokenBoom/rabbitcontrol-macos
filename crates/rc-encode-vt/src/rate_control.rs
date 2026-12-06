@@ -126,8 +126,14 @@ impl ContentAdaptiveRateController {
         self.frames_since_decay = 0;
     }
 
+    /// 动态窗口分辨率变更时同步更新帧像素总数，使 `crisp_text_floor_bps()` 与脏区占比跟踪新尺寸。
+    pub(crate) fn update_resolution(&mut self, resolution: rc_types::Resolution) {
+        self.frame_pixels =
+            u64::from(resolution.width.max(1)).saturating_mul(u64::from(resolution.height.max(1)));
+    }
+
     /// 保证局部文本锐利度的最低码率底线（永不超过 `ceiling_bps`）。
-    fn crisp_text_floor_bps(&self) -> u32 {
+    pub(crate) fn crisp_text_floor_bps(&self) -> u32 {
         let (per_pixel_num, per_pixel_den, min_bps, max_bps) = match self.codec {
             // HEVC 同画质效率更高：1080p ≈ 1.35 Mbps，2560×1662 ≈ 2.5 Mbps（在 <5% 脏区上等效 >50 Mbps 密度）
             rc_encode::Codec::Hevc => (65u64, 100u64, 800_000u64, 2_500_000u64),
@@ -402,6 +408,11 @@ impl MotionAdaptiveQpController {
         if applied || plan.target_qp.is_none() {
             self.active_offset = plan.next_offset;
         }
+    }
+
+    pub(crate) fn update_resolution(&mut self, resolution: rc_types::Resolution) {
+        self.frame_pixels =
+            u64::from(resolution.width.max(1)).saturating_mul(u64::from(resolution.height.max(1)));
     }
 
     pub(crate) fn sync_ceiling(&mut self, ceiling_bps: u32) {

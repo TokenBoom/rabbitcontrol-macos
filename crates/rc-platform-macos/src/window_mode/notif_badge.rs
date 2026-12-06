@@ -20,7 +20,9 @@ use regex::Regex;
 #[path = "notif_badge_monitor.rs"]
 mod monitor;
 
-pub use monitor::MacosNotificationBadgeMonitor;
+pub use monitor::{
+    insert_bounded_url_bundle_cache, MacosNotificationBadgeMonitor, MAX_URL_BUNDLE_CACHE_ENTRIES,
+};
 
 /// Dock 角标轮询间隔（2s）。
 pub const DOCK_BADGE_POLL_INTERVAL: Duration = Duration::from_secs(2);

@@ -5,21 +5,22 @@
 //! 与全屏 [`super::build_stream_with_options`] 完全平行隔离，零触碰既有全屏 `SckBackend` 热路径。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
-use objc2_core_foundation::CFString;
+use objc2_core_foundation::{CFString, CGPoint, CGRect, CGSize};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
-use objc2_core_video::kCVPixelFormatType_32BGRA;
+use objc2_core_video::{kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelFormatType_32BGRA};
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCFrameStatus, SCPresenterOverlayAlertSetting,
-    SCScreenshotManager, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
-    SCStreamOutputType, SCWindow,
+    SCScreenshotManager, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
+    SCStreamOutput, SCStreamOutputType, SCWindow,
 };
+use rc_pipeline::RectF;
 use rc_types::Resolution;
 
 use crate::window_sck::shadow_crop::{
@@ -30,9 +31,11 @@ use super::stream_handler::{
     frame_status_from_dict, host_time_us, image_buffer, minimum_frame_interval_us, nserror_message,
     pts_us, with_sample_attachment_dict,
 };
+#[cfg(test)]
+pub(crate) use super::window_bgra::crop_bgra_pixel_buffer;
 pub(crate) use super::window_bgra::{
-    crop_bgra_pixel_buffer, inspect_bgra_pixel_buffer, query_cg_window_info,
-    set_current_thread_window_qos, BgraInspectResult,
+    crop_bgra_pixel_buffer_with_pool, inspect_bgra_pixel_buffer, query_cg_window_info,
+    set_current_thread_window_qos, BgraCropPool, BgraInspectResult,
 };
 use super::{fetch_shareable_content, raw, PixelBufferHandle, PIXEL_FORMAT_420V};
 
@@ -442,33 +445,148 @@ impl Drop for WindowStreamHandles {
 }
 
 impl WindowStreamHandles {
-    /// 动态更新采集分辨率（`SCStream::updateConfiguration` 同步等待完成，有界超时 2s）。
-    pub(crate) fn update_dimensions(&self, res: Resolution) -> Result<(), String> {
+    /// 读取底层 `SCContentFilter::pointPixelScale` 当前实时缩放倍率（跨 1x/2x 屏拖动时自动更新）。
+    pub(crate) fn current_point_pixel_scale(&self) -> f32 {
+        read_filter_point_pixel_scale(&self.filter)
+    }
+
+    /// 动态更新采集分辨率；当 `reset_bgra_probe == true`（自定义弹窗 Resize）时同步复位
+    /// `sourceRect = CGRect::ZERO`、`32BGRA` 与 `shouldBeOpaque = false` 以便重新分析透明阴影边界。
+    pub(crate) fn update_dimensions_and_reset_probe(
+        &self,
+        res: Resolution,
+        reset_bgra_probe: bool,
+    ) -> Result<(), String> {
         // SAFETY: `self.config` 为本流独占的合法 `SCStreamConfiguration`，仅在 owning 线程修改。
         unsafe {
             self.config.setWidth(res.width as usize);
             self.config.setHeight(res.height as usize);
+            if reset_bgra_probe {
+                let has_source_rect: bool =
+                    msg_send![&*self.config, respondsToSelector: sel!(setSourceRect:)];
+                if has_source_rect {
+                    self.config.setSourceRect(CGRect::ZERO);
+                }
+                self.config.setPixelFormat(kCVPixelFormatType_32BGRA);
+                let has_opaque: bool =
+                    msg_send![&*self.config, respondsToSelector: sel!(setShouldBeOpaque:)];
+                if has_opaque {
+                    self.config.setShouldBeOpaque(false);
+                }
+            }
         }
         self.apply_updated_configuration()
     }
 
-    /// 热切换 `shouldBeOpaque = true`（用于自定义弹窗中心毛玻璃材质且透明边距 `< 4px` 场景）。
-    pub(crate) fn switch_should_be_opaque(&self, opaque: bool) -> Result<(), String> {
-        // SAFETY: 调用前通过 `respondsToSelector:` 校验 macOS 14+ 选择器存在。
-        let applied = unsafe {
-            let responds: bool =
+    /// 自定义弹窗首帧分析完成后切换为 GPU 零拷贝 `'420v'` + BT.709 + `shouldBeOpaque = true`；
+    /// 若携带 `gpu_crop = Some((content_inset, dst_res))` 且系统支持 `setSourceRect:`，同步开启
+    /// GPU 源矩形裁剪并更新输出尺寸。返回 `Ok(true)` 表示切换生效，`Ok(false)` 表示无 `setSourceRect:`
+    /// 需保留 CPU 裁剪池回退。
+    pub(crate) fn switch_to_nv12_opaque(
+        &self,
+        gpu_crop: Option<(RectF, Resolution)>,
+    ) -> Result<bool, String> {
+        // SAFETY: 读取只读 getter 与 macOS 静态常量；所有可选选择器先用 `respondsToSelector:` 校验。
+        let (prev_w, prev_h, prev_fmt, prev_opaque, prev_rect, has_source_rect, has_opaque) = unsafe {
+            let has_sr: bool = msg_send![&*self.config, respondsToSelector: sel!(setSourceRect:)];
+            let has_op: bool =
                 msg_send![&*self.config, respondsToSelector: sel!(setShouldBeOpaque:)];
-            if responds {
-                self.config.setShouldBeOpaque(opaque);
-                true
+            let prev_rect = if has_sr {
+                self.config.sourceRect()
+            } else {
+                CGRect::ZERO
+            };
+            let prev_op = if has_op {
+                self.config.shouldBeOpaque()
             } else {
                 false
-            }
+            };
+            (
+                self.config.width(),
+                self.config.height(),
+                self.config.pixelFormat(),
+                prev_op,
+                prev_rect,
+                has_sr,
+                has_op,
+            )
         };
-        if !applied {
-            return Ok(());
+
+        if let Some((inset, dst_res)) = gpu_crop {
+            if !has_source_rect
+                || !inset.x.is_finite()
+                || !inset.y.is_finite()
+                || !inset.width.is_finite()
+                || !inset.height.is_finite()
+                || inset.width <= 0.0
+                || inset.height <= 0.0
+            {
+                return Ok(false);
+            }
+            let rect = CGRect::new(
+                CGPoint::new(f64::from(inset.x.max(0.0)), f64::from(inset.y.max(0.0))),
+                CGSize::new(f64::from(inset.width), f64::from(inset.height)),
+            );
+            // SAFETY: 已校验 `setSourceRect:` 与 `setShouldBeOpaque:` 选择器存在；常量为只读静态 CFString。
+            unsafe {
+                self.config.setSourceRect(rect);
+                self.config.setWidth(dst_res.width as usize);
+                self.config.setHeight(dst_res.height as usize);
+                self.config.setPixelFormat(PIXEL_FORMAT_420V);
+                self.config
+                    .setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+                if has_opaque {
+                    self.config.setShouldBeOpaque(true);
+                }
+            }
+            match self.apply_updated_configuration() {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    // 回滚配置确保 CPU 裁剪回退路径与 SCStream 实际配置严格一致。
+                    // SAFETY: 恢复上方保存的合法旧配置。
+                    unsafe {
+                        self.config.setSourceRect(prev_rect);
+                        self.config.setWidth(prev_w);
+                        self.config.setHeight(prev_h);
+                        self.config.setPixelFormat(prev_fmt);
+                        if has_opaque {
+                            self.config.setShouldBeOpaque(prev_opaque);
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        } else {
+            // SAFETY: 已校验可选选择器存在；`kCVImageBufferYCbCrMatrix_ITU_R_709_2` 为只读静态 CFString。
+            unsafe {
+                if has_source_rect {
+                    self.config.setSourceRect(CGRect::ZERO);
+                }
+                self.config.setPixelFormat(PIXEL_FORMAT_420V);
+                self.config
+                    .setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+                if has_opaque {
+                    self.config.setShouldBeOpaque(true);
+                }
+            }
+            match self.apply_updated_configuration() {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    // 回滚配置确保后续重试或回退路径与 SCStream 实际配置严格一致。
+                    // SAFETY: 恢复上方保存的合法旧配置。
+                    unsafe {
+                        if has_source_rect {
+                            self.config.setSourceRect(prev_rect);
+                        }
+                        self.config.setPixelFormat(prev_fmt);
+                        if has_opaque {
+                            self.config.setShouldBeOpaque(prev_opaque);
+                        }
+                    }
+                    Err(err)
+                }
+            }
         }
-        self.apply_updated_configuration()
     }
 
     fn apply_updated_configuration(&self) -> Result<(), String> {
@@ -660,6 +778,88 @@ fn read_filter_point_pixel_scale(filter: &SCContentFilter) -> f32 {
     }
 }
 
+/// 多窗连续建流共享 `SCShareableContent` 的短 TTL 缓存时长（400ms）。
+pub(crate) const SHAREABLE_CONTENT_CACHE_TTL: Duration = Duration::from_millis(400);
+
+/// 轻量短 TTL 缓存容器（用于多窗并发打开复用 `SCShareableContent`，避免重复 WindowServer IPC）。
+pub(crate) struct ShareableContentCache<T> {
+    ttl: Duration,
+    entry: Option<(T, Instant)>,
+}
+
+impl<T: Clone> ShareableContentCache<T> {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self { ttl, entry: None }
+    }
+
+    pub(crate) fn get_if_fresh(&self, now: Instant) -> Option<T> {
+        let (ref val, fetched_at) = self.entry.as_ref()?;
+        if now.saturating_duration_since(*fetched_at) < self.ttl {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(&mut self, value: T, now: Instant) {
+        self.entry = Some((value, now));
+    }
+
+    /// 获取未过期缓存或在未命中 / `force_refresh == true` 时调用 `fetch` 刷新。
+    /// 返回 `(value, from_cache)`。
+    #[cfg(test)]
+    pub(crate) fn get_or_fetch_at<E>(
+        &mut self,
+        now: Instant,
+        force_refresh: bool,
+        fetch: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, bool), E> {
+        if !force_refresh {
+            if let Some(val) = self.get_if_fresh(now) {
+                return Ok((val, true));
+            }
+        }
+        let fresh = fetch()?;
+        self.insert(fresh.clone(), now);
+        Ok((fresh, false))
+    }
+}
+
+#[derive(Clone)]
+struct SendShareableContent(Retained<SCShareableContent>);
+
+// SAFETY: `SCShareableContent` 是不可变的 ScreenCaptureKit 快照对象，其 `retain`/`release`
+// 与只读 `windows()`/`displays()` 属性读取均线程安全，由外部 `Mutex` 串行化缓存访问。
+unsafe impl Send for SendShareableContent {}
+
+fn fetch_shareable_content_cached(
+    timeout: Duration,
+    force_refresh: bool,
+) -> Result<(Retained<SCShareableContent>, bool), String> {
+    static CACHE: OnceLock<Mutex<ShareableContentCache<SendShareableContent>>> = OnceLock::new();
+    let cache =
+        CACHE.get_or_init(|| Mutex::new(ShareableContentCache::new(SHAREABLE_CONTENT_CACHE_TTL)));
+    if !force_refresh {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(val) = guard.get_if_fresh(Instant::now()) {
+            return Ok((val.0, true));
+        }
+    }
+    // 锁外执行同步等待的 SCShareableContent IPC，避免阻塞同进程其余窗口建流线程。
+    let fresh = fetch_shareable_content(timeout)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(SendShareableContent(fresh.clone()), Instant::now());
+    Ok((fresh, false))
+}
+
+fn find_sc_window(content: &SCShareableContent, window_id: u32) -> Option<Retained<SCWindow>> {
+    // SAFETY: `windows` 为只读属性 getter；`windowID` 为纯 getter。
+    unsafe { content.windows() }
+        .to_vec()
+        .into_iter()
+        .find(|w| unsafe { w.windowID() } == window_id)
+}
+
 /// 构建并启动单应用窗口 `SCStream`。
 ///
 /// 严格先建 `SCContentFilter::initWithDesktopIndependentWindow(&sc_window)` 再读
@@ -682,18 +882,22 @@ pub(crate) fn open_window_stream(
     ),
     WindowOpenError,
 > {
-    let content = fetch_shareable_content(Duration::from_secs(3)).map_err(|msg| {
-        if query_cg_window_info(window_id).is_none() {
-            WindowOpenError::Closed(format!("窗口 {window_id} 已关闭且枚举失败: {msg}"))
-        } else {
-            WindowOpenError::Other(msg)
+    let (content, from_cache) = fetch_shareable_content_cached(Duration::from_secs(3), false)
+        .map_err(|msg| {
+            if query_cg_window_info(window_id).is_none() {
+                WindowOpenError::Closed(format!("窗口 {window_id} 已关闭且枚举失败: {msg}"))
+            } else {
+                WindowOpenError::Other(msg)
+            }
+        })?;
+    let mut sc_window = find_sc_window(&content, window_id);
+    if sc_window.is_none() && from_cache {
+        // 新弹出的窗口可能晚于 400ms 缓存快照出现：命中缓存未查到时强制刷新一次避免误判缺失。
+        if let Ok((fresh_content, _)) = fetch_shareable_content_cached(Duration::from_secs(3), true)
+        {
+            sc_window = find_sc_window(&fresh_content, window_id);
         }
-    })?;
-    // SAFETY: `windows` 为只读属性 getter；`windowID` 为纯 getter。
-    let sc_window: Option<Retained<SCWindow>> = unsafe { content.windows() }
-        .to_vec()
-        .into_iter()
-        .find(|w| unsafe { w.windowID() } == window_id);
+    }
 
     let Some(sc_window) = sc_window else {
         if query_cg_window_info(window_id).is_none() {

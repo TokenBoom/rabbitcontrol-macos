@@ -166,6 +166,16 @@ fn main() {
         // 在任何权限检测、WindowServer/CoreGraphics 初始化与 NSStatusItem 安装之前，
         // 率先以 Accessory 模式初始化 NSApplication 并挂载 Reopen 转发委托（配合 Info.plist LSUIElement 双重防占 Dock）。
         let _ = metal_attach::init_accessory_app_with_reopen_handler(Arc::new(launch_main_gui));
+        #[cfg(target_os = "macos")]
+        {
+            rc_platform_macos::recover_host_audio_mute_on_startup();
+            let rescued = rc_platform_macos::window_mode::recover_window_mode_on_startup();
+            if rescued > 0 {
+                eprintln!(
+                    "[rc-host-agent] 启动崩溃恢复已救回 {rescued} 个滞留虚拟屏窗口至主物理屏"
+                );
+            }
+        }
     }
     let secret_path = config_paths::ipc_secret_path();
     let ipc_secret = match read_or_create_ipc_secret(&secret_path) {
@@ -344,9 +354,9 @@ fn main() {
     } else {
         ByeReason::Normal
     };
-    // 停机前先停止网络监测器，避免退出清理期间触发重连；在主线程显式清理物理隐私幕布窗口，
-    // 并通知全局主线程派发器进入停机态，确保后台线程中的 `run_on_main_thread_bounded` 立即
-    // 返回而非白等 500ms 超时（P1-10）。
+    // 停机前先停止网络监测器，避免退出清理期间触发重连；在主线程显式清理物理隐私幕布窗口并立刻
+    // 通知全局主线程派发器进入停机态（`run_agent_app_loop` 已返回，后续 `rescue_*` 仅用纯 CG/AX
+    // 不依赖主线程派发器，避免 `stop_all` 期间后台线程再向已退出主循环死等超时）。
     net_monitor.stop();
     #[cfg(target_os = "macos")]
     rc_capture_macos::clear_privacy_curtain();

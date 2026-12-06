@@ -42,14 +42,20 @@ fn temp_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
+fn private_test_sock(tag: &str) -> PathBuf {
+    // SAFETY: `getuid()` 无前置条件且线程安全。
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!(
+        "/tmp/rc-d-{uid}/rc-{tag}-{}.sock",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ))
+}
+
 #[test]
 fn coordinator_allocates_bounded_slots_builds_app_wrapper_and_sweeps_stale() {
     let cache_root = temp_test_dir("slots").join("DockProxies");
     std::fs::create_dir_all(cache_root.join("stale-slot99")).expect("create stale dir");
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-mgr-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("mgr");
 
     let fixed_sha = Arc::new("1".repeat(64));
     let sha_clone = Arc::clone(&fixed_sha);
@@ -135,10 +141,7 @@ fn coordinator_allocates_bounded_slots_builds_app_wrapper_and_sweeps_stale() {
 #[test]
 fn self_update_sha_mismatch_refuses_to_spawn_new_proxy() {
     let cache_root = temp_test_dir("sha").join("DockProxies");
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-sha-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("sha");
     let current_sha = Arc::new(Mutex::new("a".repeat(64)));
     let sha_reader = Arc::clone(&current_sha);
 
@@ -273,10 +276,7 @@ fn concurrent_topology_updates_child_disconnect_reclaim_and_no_pending_leak() {
     }
 
     let cache_root = temp_test_dir("reclaim").join("DockProxies");
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-reclaim-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("reclaim");
     let fixed_sha = Arc::new("2".repeat(64));
     let sha_clone = Arc::clone(&fixed_sha);
 
@@ -409,10 +409,7 @@ fn topology_new_proxy_and_new_normal_window_queue_focus_and_handle_first_window_
     };
 
     let cache_root = temp_test_dir("focus-handover").join("DockProxies");
-    let sock = PathBuf::from(format!(
-        "/tmp/rc-focus-{}.sock",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let sock = private_test_sock("focus");
     let fixed_sha = Arc::new("3".repeat(64));
     let sha_clone = Arc::clone(&fixed_sha);
 
@@ -426,7 +423,8 @@ fn topology_new_proxy_and_new_normal_window_queue_focus_and_handle_first_window_
     let coord =
         DockProxyCoordinator::with_config(cfg, Arc::new(NoopActionSink)).expect("coordinator");
 
-    // 1. 首次拓扑新增代理应用：必须自动向子进程排入 FocusWindows。
+    // 1. 用户主动发起打开后首次拓扑新增代理应用：仅对显式 mark_user_initiated_open 排入一次 FocusWindows。
+    coord.mark_user_initiated_open("com.example.focus");
     coord
         .handle_topology_update(1, &[make_window(501, 1, "com.example.focus", "FocusApp")])
         .expect("topology 1");
@@ -460,13 +458,14 @@ fn topology_new_proxy_and_new_normal_window_queue_focus_and_handle_first_window_
     }
     assert!(
         saw_initial_focus,
-        "spawning a new proxy must emit FocusWindows"
+        "explicit user-initiated proxy spawn must emit FocusWindows"
     );
 
     // 2. 子进程上报 FirstWindowShown：父进程回调安全触发协同激活且连接保持存活。
     client.send_control(&ProxyToParentControl::FirstWindowShown { window_id: 501 });
 
-    // 3. 向已存活代理追加第二个正常窗口：必须再次触发 FocusWindows。
+    // 3. 向已存活代理追加第二个正常窗口（非用户主动点击通知/聚焦）：严禁无条件再次抢焦！
+    std::thread::sleep(Duration::from_millis(60));
     while ctrl_rx.try_recv().is_ok() {}
     coord
         .handle_topology_update(
@@ -478,21 +477,28 @@ fn topology_new_proxy_and_new_normal_window_queue_focus_and_handle_first_window_
         )
         .expect("topology 2");
 
-    let mut saw_second_focus = false;
-    let deadline2 = Instant::now() + Duration::from_secs(2);
+    let mut saw_unsolicited_focus = false;
+    let mut saw_second_window_spec = false;
+    let deadline2 = Instant::now() + Duration::from_millis(250);
     while Instant::now() < deadline2 {
-        match ctrl_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(ParentToProxyControl::FocusWindows { window_id: None }) => {
-                saw_second_focus = true;
-                break;
+        match ctrl_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ParentToProxyControl::FocusWindows { .. }) => {
+                saw_unsolicited_focus = true;
+            }
+            Ok(ParentToProxyControl::WindowTopologyItem { spec }) if spec.window_id == 502 => {
+                saw_second_window_spec = true;
             }
             Ok(_) => continue,
             Err(_) => break,
         }
     }
     assert!(
-        saw_second_focus,
-        "adding a new normal window to an existing proxy must emit FocusWindows"
+        saw_second_window_spec,
+        "second normal window spec must still be delivered"
+    );
+    assert!(
+        !saw_unsolicited_focus,
+        "background topology window addition must NOT unconditionally emit FocusWindows"
     );
 
     client.stop();
