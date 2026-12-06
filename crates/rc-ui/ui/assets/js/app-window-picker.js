@@ -8,15 +8,9 @@
   var CAPABILITIES_TIMEOUT_MS = 3000;
 
   var ERROR_MAPPINGS = [
-    [
-      ["window mode is not enabled", "window_mode_disabled", "window mode disabled", "window mode is not allowed"],
-      "对端暂未启用单应用模式（可能处于锁屏/登录界面或旧版客户端）"
-    ],
+    [["window mode is not enabled", "window_mode_disabled", "window mode disabled", "window mode is not allowed"], "对端暂未启用单应用模式（可能处于锁屏/登录界面或旧版客户端）"],
     [["watch-only", "watch_only", "read-only"], "当前处于观看只读模式，无法执行此操作，请先切换为完整控制"],
-    [
-      ["binary updated", "restart required", "binaryupdatedrestartrequired"],
-      "客户端已在后台更新，需重启应用后才能打开新的单应用窗口"
-    ],
+    [["binary updated", "restart required", "binaryupdatedrestartrequired"], "客户端已在后台更新，需重启应用后才能打开新的单应用窗口"],
     [["client locked"], "客户端已锁定，请先解锁后再操作"],
     [["no active session", "session closed", "not connected"], "当前无活动远控会话，请点击重新连接"],
     [["timed out", "timeout"], "请求超时，请检查网络连接后重试"],
@@ -125,25 +119,15 @@
 
   function computeDeviceKey(ctx, device) {
     var active = ctx && ctx.state && ctx.state.activeSession;
-    if (
-      active &&
-      active.active &&
-      active.deviceKey &&
-      (!device || ns.hasActiveSessionForDevice(ctx, device))
-    ) {
+    if (active && active.active && active.deviceKey && (!device || ns.hasActiveSessionForDevice(ctx, device))) {
       return normalizeDeviceKey(active.deviceKey);
     }
     if (device) {
-      var lanId =
-        device.isLan && String(device.id || "").indexOf("lan:") === 0 ? device.id : "";
-      var cand = device.deviceKey || lanId || device.deviceId || device.addr || device.id || "";
-      var norm = normalizeDeviceKey(cand);
+      var lanId = device.isLan && String(device.id || "").indexOf("lan:") === 0 ? device.id : "";
+      var norm = normalizeDeviceKey(device.deviceKey || lanId || device.deviceId || device.addr || device.id || "");
       if (norm) return norm;
     }
-    if (active && active.active) {
-      return normalizeDeviceKey(active.deviceKey || active.target || "");
-    }
-    return "";
+    return active && active.active ? normalizeDeviceKey(active.deviceKey || active.target || "") : "";
   }
 
   function synthesizeDeviceFromActiveSession(ctx) {
@@ -179,19 +163,11 @@
 
   function hasReadyConnection(ctx, device) {
     var active = ctx && ctx.state && ctx.state.activeSession;
-    return Boolean(
-      active &&
-        active.active &&
-        active.connected &&
-        (!device || ns.hasActiveSessionForDevice(ctx, device))
-    );
+    return Boolean(active && active.active && active.connected && (!device || ns.hasActiveSessionForDevice(ctx, device)));
   }
 
   function clearAwaitingAppsTimer() {
-    if (awaitingAppsTimer !== null) {
-      window.clearTimeout(awaitingAppsTimer);
-      awaitingAppsTimer = null;
-    }
+    if (awaitingAppsTimer !== null) { window.clearTimeout(awaitingAppsTimer); awaitingAppsTimer = null; }
   }
 
   function clearAppOpening(appId) {
@@ -1001,20 +977,15 @@
   }
 
   function onAppWindowSessionReady(ctx, expectedGen) {
-    if (!pickerState.open) return;
-    if (expectedGen != null && expectedGen !== pickerGen) return;
-    var device = currentDeviceForPicker(ctx);
-    if (!hasReadyConnection(ctx, device)) {
-      return;
-    }
+    if (!pickerState.open || (expectedGen != null && expectedGen !== pickerGen)) return;
+    if (!hasReadyConnection(ctx, currentDeviceForPicker(ctx))) return;
     pickerState.connecting = false;
     if (ns._pickerSecurity) ns._pickerSecurity.loadConfig(ctx);
     refreshStateAndApps(ctx);
   }
 
   function onAppWindowSessionFailed(ctx, err, expectedGen) {
-    if (!pickerState.open) return;
-    if (expectedGen != null && expectedGen !== pickerGen) return;
+    if (!pickerState.open || (expectedGen != null && expectedGen !== pickerGen)) return;
     refreshInFlight = false;
     clearAwaitingAppsTimer();
     clearAllOpeningApps();
@@ -1025,8 +996,7 @@
   }
 
   function onAppWindowSessionCancelled(ctx, expectedGen) {
-    if (!pickerState.open || !pickerState.connecting) return;
-    if (expectedGen != null && expectedGen !== pickerGen) return;
+    if (!pickerState.open || !pickerState.connecting || (expectedGen != null && expectedGen !== pickerGen)) return;
     closePicker(ctx);
   }
 
@@ -1184,37 +1154,21 @@
   }
 
   ns._picker = {
-    state: pickerState,
-    isSafePngBase64: isSafePngBase64,
-    isAppOpen: isAppOpen,
-    isAppOpening: isAppOpening,
-    isReadOnly: isReadOnly,
-    isRefreshInFlight: function () { return refreshInFlight; },
-    findAppById: findAppById,
-    currentDeviceForPicker: currentDeviceForPicker,
-    hasReadyConnection: hasReadyConnection,
-    closePicker: closePicker,
-    clearBannerError: clearBannerError,
-    handleRefreshClick: handleRefreshClick,
-    handleRetryConnect: handleRetryConnect,
-    handleEnterFullDesktop: handleEnterFullDesktop,
-    handleRestartApp: handleRestartApp,
-    handleRescueWindows: handleRescueWindows,
-    handleCloseAllApps: handleCloseAllApps,
-    handleOpenAppClick: handleOpenAppClick,
-    handleFocusWindowClick: handleFocusWindowClick,
-    handleCloseAppClick: handleCloseAppClick,
-    syncAudioConfig: syncAudioConfig,
-    syncDisplayScheme: syncDisplayScheme,
-    currentHintKey: currentHintKey,
-    dismiss1xHiDpiHint: dismiss1xHiDpiHint,
-    getActiveAppWindowCountForDevice: getActiveAppWindowCountForDevice
+    state: pickerState, isSafePngBase64: isSafePngBase64, isAppOpen: isAppOpen, isAppOpening: isAppOpening,
+    isReadOnly: isReadOnly, isRefreshInFlight: function () { return refreshInFlight; },
+    findAppById: findAppById, currentDeviceForPicker: currentDeviceForPicker,
+    hasReadyConnection: hasReadyConnection, closePicker: closePicker, clearBannerError: clearBannerError,
+    handleRefreshClick: handleRefreshClick, handleRetryConnect: handleRetryConnect,
+    handleEnterFullDesktop: handleEnterFullDesktop, handleRestartApp: handleRestartApp,
+    handleRescueWindows: handleRescueWindows, handleCloseAllApps: handleCloseAllApps,
+    handleOpenAppClick: handleOpenAppClick, handleFocusWindowClick: handleFocusWindowClick,
+    handleCloseAppClick: handleCloseAppClick, syncAudioConfig: syncAudioConfig,
+    syncDisplayScheme: syncDisplayScheme, currentHintKey: currentHintKey,
+    dismiss1xHiDpiHint: dismiss1xHiDpiHint, getActiveAppWindowCountForDevice: getActiveAppWindowCountForDevice
   };
 
   ns.getAppWindowPickerGen = function () { return pickerGen; };
-  ns.isAppWindowPickerOpen = function (expectedGen) {
-    return Boolean(pickerState.open && (expectedGen == null || pickerGen === expectedGen));
-  };
+  ns.isAppWindowPickerOpen = function (expectedGen) { return Boolean(pickerState.open && (expectedGen == null || pickerGen === expectedGen)); };
   ns.getActiveAppWindowCountForDevice = getActiveAppWindowCountForDevice;
   ns.openAppWindowPicker = openAppWindowPicker;
   ns.closeAppWindowPicker = closeAppWindowPicker;
