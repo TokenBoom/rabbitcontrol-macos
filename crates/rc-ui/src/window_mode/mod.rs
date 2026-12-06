@@ -761,5 +761,5 @@ pub(crate) fn persist_window_display_scheme_async_with_seq(app: &AppHandle, seq:
 mod tests;
 
 #[cfg(test)]
-#[path = "tests_extra.rs"]
-mod tests_extra;
+#[path = "extra_tests.rs"]
+mod extra_tests;

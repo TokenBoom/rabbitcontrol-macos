@@ -1006,4 +1006,4 @@ fn default_mock_devices() -> Vec<DeviceEntry> {
 pub(crate) mod tests;
 
 #[cfg(test)]
-mod tests_multi_session;
+mod multi_session_tests;
