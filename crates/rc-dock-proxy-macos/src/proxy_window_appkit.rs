@@ -206,31 +206,46 @@ pub(crate) fn drop_window_pipeline(pipelines: &WindowPipelineMap, wid: u32) {
     }
 }
 
+pub(crate) struct FocusWindowEntry {
+    pub(crate) window: Retained<NSWindow>,
+    pub(crate) view: Retained<ProxyInteractiveView>,
+    pub(crate) kind: WindowLevelKind,
+    pub(crate) z_order: i32,
+    pub(crate) window_id: u32,
+}
+
 pub(crate) fn show_and_deminiaturize_all_windows(
     mtm: MainThreadMarker,
     manager: &SharedManager,
 ) -> bool {
-    let mut entries: Vec<(Retained<NSWindow>, WindowLevelKind, i32, u32)> = {
+    let mut entries: Vec<FocusWindowEntry> = {
         let mgr = manager.borrow();
         mgr.windows
             .values()
-            .map(|w| (w.window.clone(), w.level_kind, w.z_order, w.window_id))
+            .map(|w| FocusWindowEntry {
+                window: w.window.clone(),
+                view: w.view.clone(),
+                kind: w.level_kind,
+                z_order: w.z_order,
+                window_id: w.window_id,
+            })
             .collect()
     };
     if entries.is_empty() {
         return false;
     }
-    entries.sort_by_key(|(_, _, z, wid)| (*z, *wid));
+    entries.sort_by_key(|e| (e.z_order, e.window_id));
     let app = NSApplication::sharedApplication(mtm);
     activate_self_app(&app);
-    for (win, kind, _, _) in entries {
-        if win.isMiniaturized() {
-            win.deminiaturize(None);
+    for entry in entries {
+        if entry.window.isMiniaturized() {
+            entry.window.deminiaturize(None);
         }
-        if kind == WindowLevelKind::Normal {
-            win.makeKeyAndOrderFront(None);
+        if entry.kind == WindowLevelKind::Normal {
+            entry.window.makeKeyAndOrderFront(None);
+            let _ = entry.window.makeFirstResponder(Some(&entry.view));
         } else {
-            win.orderFront(None);
+            entry.window.orderFront(None);
         }
     }
     true
@@ -415,11 +430,21 @@ define_class!(
             let wid = self.ivars().window_id;
             let info = {
                 let mgr = self.ivars().manager.borrow();
-                mgr.windows
-                    .get(&wid)
-                    .map(|w| (Arc::clone(&mgr.ipc), mgr.watch_only, w.container.clone()))
+                mgr.windows.get(&wid).map(|w| {
+                    (
+                        Arc::clone(&mgr.ipc),
+                        mgr.watch_only,
+                        w.window.clone(),
+                        w.view.clone(),
+                        w.container.clone(),
+                        w.level_kind,
+                    )
+                })
             };
-            if let Some((ipc, watch_only, container)) = info {
+            if let Some((ipc, watch_only, window, view, container, level_kind)) = info {
+                if level_kind == WindowLevelKind::Normal {
+                    let _ = window.makeFirstResponder(Some(&view));
+                }
                 container.set_window_active(true);
                 if !watch_only {
                     ipc.send_control(&ProxyToParentControl::FocusWindow { window_id: wid });

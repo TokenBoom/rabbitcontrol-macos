@@ -547,6 +547,9 @@ pub(crate) fn upsert_window_on_main(
         is_normal,
     );
     window.setContentView(Some(&container));
+    if is_normal {
+        window.setInitialFirstResponder(Some(&view));
+    }
 
     let delegate = RcProxyWindowDelegate::new(mtm, spec.window_id, Rc::clone(manager));
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -694,6 +697,7 @@ pub(crate) fn upsert_window_on_main(
                 let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
             } else {
                 win_to_show.orderFront(None);
+                let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
             }
         }
         if should_send_first_shown {
@@ -850,31 +854,44 @@ pub(crate) fn handle_parent_control_on_main(
         ParentToProxyControl::FocusWindows { window_id } => {
             let app = NSApplication::sharedApplication(mtm);
             activate_self_app(&app);
-            let mut wins_to_focus: Vec<(Retained<NSWindow>, WindowLevelKind, i32, u32)> = {
+            let mut wins_to_focus: Vec<crate::proxy_window_appkit::FocusWindowEntry> = {
                 let mgr = manager.borrow();
                 if let Some(wid) = window_id {
                     mgr.windows
                         .get(&wid)
-                        .map(|w| (w.window.clone(), w.level_kind, w.z_order, w.window_id))
+                        .map(|w| crate::proxy_window_appkit::FocusWindowEntry {
+                            window: w.window.clone(),
+                            view: w.view.clone(),
+                            kind: w.level_kind,
+                            z_order: w.z_order,
+                            window_id: w.window_id,
+                        })
                         .into_iter()
                         .collect()
                 } else {
                     mgr.windows
                         .values()
                         .filter(|w| w.level_kind != WindowLevelKind::OverlayPreview)
-                        .map(|w| (w.window.clone(), w.level_kind, w.z_order, w.window_id))
+                        .map(|w| crate::proxy_window_appkit::FocusWindowEntry {
+                            window: w.window.clone(),
+                            view: w.view.clone(),
+                            kind: w.level_kind,
+                            z_order: w.z_order,
+                            window_id: w.window_id,
+                        })
                         .collect()
                 }
             };
-            wins_to_focus.sort_by_key(|(_, _, z, wid)| (*z, *wid));
-            for (win, kind, _, _) in wins_to_focus {
-                if win.isMiniaturized() {
-                    win.deminiaturize(None);
+            wins_to_focus.sort_by_key(|e| (e.z_order, e.window_id));
+            for entry in wins_to_focus {
+                if entry.window.isMiniaturized() {
+                    entry.window.deminiaturize(None);
                 }
-                if kind == WindowLevelKind::Normal {
-                    win.makeKeyAndOrderFront(None);
+                if entry.kind == WindowLevelKind::Normal {
+                    entry.window.makeKeyAndOrderFront(None);
+                    let _ = entry.window.makeFirstResponder(Some(&entry.view));
                 } else {
-                    win.orderFront(None);
+                    entry.window.orderFront(None);
                 }
             }
         }

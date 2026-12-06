@@ -204,7 +204,7 @@ pub(crate) use crate::window_router::geometry::{
 /// 窗口静默输入路由器的底层操作系统交互抽象（生产为 [`CgWindowSystemOps`]，测试可注入假桩）。
 pub(crate) trait WindowSystemOps: Send {
     fn resolve_window(&self, window_id: u32) -> Option<WindowTargetInfo>;
-    fn topmost_window_at_point(&self, x: f64, y: f64) -> Option<WindowTargetInfo>;
+    fn topmost_window_at_point(&self, x: f64, y: f64, target_pid: i32) -> Option<WindowTargetInfo>;
     fn target_app_has_open_floating_popover(&self, pid: i32) -> bool;
     fn virtual_display_bounds(&self, display_id: u32) -> Option<WindowRect>;
     fn main_display_bounds(&self) -> WindowRect;
@@ -369,7 +369,7 @@ impl WindowSystemOps for CgWindowSystemOps {
         })
     }
 
-    fn topmost_window_at_point(&self, x: f64, y: f64) -> Option<WindowTargetInfo> {
+    fn topmost_window_at_point(&self, x: f64, y: f64, target_pid: i32) -> Option<WindowTargetInfo> {
         let list = copy_window_info_list(
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
             0,
@@ -383,23 +383,19 @@ impl WindowSystemOps for CgWindowSystemOps {
                 continue;
             };
             let layer = read_dict_i32(&dict, key_layer).unwrap_or(0);
-            if !(0..=105).contains(&layer) {
-                continue;
-            }
-            if let Some(alpha) = read_dict_f64(&dict, key_alpha) {
-                if alpha <= 0.01 {
-                    continue;
-                }
-            }
+            let pid = read_dict_i32(&dict, key_pid).unwrap_or(0);
+            let alpha = read_dict_f64(&dict, key_alpha).unwrap_or(1.0);
             let Some(bounds) = read_dict_bounds(&dict) else {
                 continue;
             };
+            if !super::geometry::is_topmost_hit_candidate(layer, pid, target_pid, alpha, bounds) {
+                continue;
+            }
             if !bounds.contains(x, y) {
                 continue;
             }
             let wid = read_dict_u32(&dict, key_num).unwrap_or(0);
-            let pid = read_dict_i32(&dict, key_pid).unwrap_or(0);
-            if wid != 0 && pid > 0 {
+            if wid != 0 {
                 return Some(WindowTargetInfo {
                     window_id: wid,
                     pid,
@@ -571,6 +567,9 @@ impl WindowSystemOps for CgWindowSystemOps {
             .map_err(|_| InputError::EventCreateFailed("window_unicode_down"))?;
         let up = CGEvent::new_keyboard_event(self.source.clone(), 0, false)
             .map_err(|_| InputError::EventCreateFailed("window_unicode_up"))?;
+        // 显式清空事件修饰位，避免私源残留修饰状态将 Unicode 文本误转为系统/应用快捷键吞掉。
+        down.set_flags(CGEventFlags::empty());
+        up.set_flags(CGEventFlags::empty());
         down.set_string_from_utf16_unchecked(utf16_chunk);
         up.set_string_from_utf16_unchecked(utf16_chunk);
         match target {

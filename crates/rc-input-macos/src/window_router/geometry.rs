@@ -28,10 +28,10 @@ pub const MAX_POPOVER_RESTORE_RETRIES: u32 = 10;
 pub const PASTE_CLIPBOARD_GRACE: Duration = Duration::from_millis(15);
 
 /// 点击被其他进程遮挡的窗口并激活/抬窗后的单次落位等待时长。
-pub const WINDOW_RAISE_SETTLE_STEP: Duration = Duration::from_millis(12);
+pub const WINDOW_RAISE_SETTLE_STEP: Duration = Duration::from_millis(15);
 
-/// 点击遮挡窗口后重新校验顶层窗口的最大尝试次数。
-pub const WINDOW_RAISE_VERIFY_ATTEMPTS: usize = 3;
+/// 点击遮挡窗口后重新校验顶层窗口的最大尝试次数（上限 8 × 15ms = 120ms，首轮露头即刻退出）。
+pub const WINDOW_RAISE_VERIFY_ATTEMPTS: usize = 8;
 
 /// `resolve_window(wid)` 热路径缓存 TTL（20ms，点击/缩放/移窗时立即失效）。
 pub const RESOLVE_WINDOW_CACHE_TTL: Duration = Duration::from_millis(20);
@@ -291,6 +291,43 @@ pub fn is_transient_floating_popover(layer: i32, width: f64, height: f64) -> boo
         // 仅放行中等尺寸瞬时 Popover，过滤大型常驻浮动面板/画中画窗口（防永久阻塞宿主光标归还）。
         width >= 84.0 && height >= 48.0 && width <= 600.0 && height <= 600.0
     }
+}
+
+/// 判定 `CGWindowListCopyWindowInfo` 中的在屏窗口是否应参与单应用点击顶层命中/遮挡判定。
+///
+/// macOS 系统外壳（如 `Dock/程序坞` layer=20、`NotificationCenter/通知中心` layer=23、
+/// `Window Server` 菜单栏 layer=24、`ControlCenter` layer=25）均位于 `layer >= 20` 且常驻全屏
+/// `alpha = 1.0` 穿透层。若把异进程 `layer >= 20` 窗口当成遮挡，所有 `layer == 0` 应用窗都永远
+/// 无法抬到其上方，导致点击被 100% 误判遮挡并丢弃。
+///
+/// 因此仅纳入：
+/// 1. 任意进程的常规/浮动/模态应用窗（`0..=19`，不含 `>= 20` 系统外壳），用于真实跨应用遮挡检测与抬窗验证；
+/// 2. 目标同进程的常规窗与浮动弹窗/右键菜单（`owner_pid == target_pid && (0..=105).contains(&layer)`），
+///    用于识别同进程浮层点击并禁止误抬主窗。
+#[must_use]
+pub fn is_topmost_hit_candidate(
+    layer: i32,
+    owner_pid: i32,
+    target_pid: i32,
+    alpha: f64,
+    bounds: WindowRect,
+) -> bool {
+    if owner_pid <= 0
+        || !alpha.is_finite()
+        || alpha <= 0.01
+        || !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+        || bounds.width <= 1.0
+        || bounds.height <= 1.0
+    {
+        return false;
+    }
+    if (0..=19).contains(&layer) {
+        return true;
+    }
+    owner_pid == target_pid && (20..=105).contains(&layer)
 }
 
 /// 判断键盘事件是否必须走全局 HID tap（而非静默 `CGEventPostToPid`）。

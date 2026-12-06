@@ -129,6 +129,7 @@ impl TopBarIconButton {
         // SAFETY: 主线程调用父类 `NSButton::initWithFrame:` 完成控件初始化。
         let btn: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         btn.setBordered(false);
+        btn.setRefusesFirstResponder(true);
         btn.setWantsLayer(true);
         if let Some(layer) = btn.layer() {
             layer.setCornerRadius(TOP_BAR_BUTTON_SIZE_PT * 0.5);

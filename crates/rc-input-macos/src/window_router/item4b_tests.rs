@@ -13,10 +13,10 @@ use crate::window_router::cg_bridge::{
 };
 use crate::window_router::threaded::{push_coalesced_cmd, RouterCmd, MAX_THREADED_ROUTER_CMDS};
 use crate::window_router::{
-    is_transient_floating_popover, modifiers_to_cg_flags, sweep_stale_dragout_temp_dirs,
-    MacosWindowInputRouter, WindowRect, WindowTargetInfo, MAX_POPOVER_RESTORE_RETRIES,
-    PASTE_CLIPBOARD_GRACE, POPOVER_CACHE_TTL, POPOVER_RESTORE_RETRY_DELAY,
-    RESOLVE_WINDOW_CACHE_TTL,
+    is_topmost_hit_candidate, is_transient_floating_popover, modifiers_to_cg_flags,
+    sweep_stale_dragout_temp_dirs, MacosWindowInputRouter, WindowRect, WindowTargetInfo,
+    MAX_POPOVER_RESTORE_RETRIES, PASTE_CLIPBOARD_GRACE, POPOVER_CACHE_TTL,
+    POPOVER_RESTORE_RETRY_DELAY, RESOLVE_WINDOW_CACHE_TTL,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +101,12 @@ impl WindowSystemOps for MockOps {
         st.windows.get(&window_id).copied()
     }
 
-    fn topmost_window_at_point(&self, _x: f64, _y: f64) -> Option<WindowTargetInfo> {
+    fn topmost_window_at_point(
+        &self,
+        _x: f64,
+        _y: f64,
+        _target_pid: i32,
+    ) -> Option<WindowTargetInfo> {
         let mut st = self.state.lock().unwrap();
         if let Some(next) = st.topmost_seq.pop_front() {
             next
@@ -1059,4 +1064,113 @@ fn p2_2_threaded_queue_caps_at_2048_dropping_oldest_droppable_and_preserving_rel
         )
     )));
     assert!(q.iter().any(|c| matches!(c, RouterCmd::ReleaseHeld(None))));
+}
+
+#[test]
+fn real_macos_shell_overlays_do_not_occlude_layer0_target_clicks() {
+    let full_screen = WindowRect::new(0.0, 0.0, 1512.0, 982.0);
+    let menu_bar = WindowRect::new(0.0, 0.0, 1512.0, 33.0);
+    let app_win = WindowRect::new(200.0, 200.0, 600.0, 400.0);
+    let popover = WindowRect::new(240.0, 240.0, 220.0, 180.0);
+    let target_pid = 4200;
+
+    // 1. 异进程 macOS 系统外壳（通知中心 layer=23、程序坞 layer=20、Window Server 菜单栏 layer=24、
+    //    ControlCenter layer=25、全屏覆盖 layer=105）绝不能参与遮挡判定，否则 100% 误杀点击！
+    assert!(!is_topmost_hit_candidate(
+        23,
+        720,
+        target_pid,
+        1.0,
+        full_screen
+    ));
+    assert!(!is_topmost_hit_candidate(
+        20,
+        668,
+        target_pid,
+        1.0,
+        full_screen
+    ));
+    assert!(!is_topmost_hit_candidate(
+        24, 416, target_pid, 1.0, menu_bar
+    ));
+    assert!(!is_topmost_hit_candidate(
+        25,
+        810,
+        target_pid,
+        1.0,
+        full_screen
+    ));
+    assert!(!is_topmost_hit_candidate(
+        105,
+        999,
+        target_pid,
+        1.0,
+        full_screen
+    ));
+    assert!(!is_topmost_hit_candidate(
+        -1,
+        999,
+        target_pid,
+        1.0,
+        full_screen
+    ));
+
+    // 2. 透明窗、退化 1x1 像素窗、非法 PID 与 NaN/+inf 均过滤。
+    assert!(!is_topmost_hit_candidate(0, 999, target_pid, 0.0, app_win));
+    assert!(!is_topmost_hit_candidate(0, 999, target_pid, 0.01, app_win));
+    assert!(!is_topmost_hit_candidate(
+        0,
+        999,
+        target_pid,
+        f64::NAN,
+        app_win,
+    ));
+    assert!(!is_topmost_hit_candidate(
+        0,
+        999,
+        target_pid,
+        f64::INFINITY,
+        app_win,
+    ));
+    assert!(!is_topmost_hit_candidate(
+        0,
+        999,
+        target_pid,
+        1.0,
+        WindowRect::new(f64::NAN, 0.0, 200.0, 200.0),
+    ));
+    assert!(!is_topmost_hit_candidate(
+        0,
+        999,
+        target_pid,
+        1.0,
+        WindowRect::new(0.0, 0.0, f64::INFINITY, 200.0),
+    ));
+    assert!(!is_topmost_hit_candidate(
+        0,
+        999,
+        target_pid,
+        1.0,
+        WindowRect::new(0.0, 0.0, 1.0, 1.0),
+    ));
+    assert!(!is_topmost_hit_candidate(0, 0, target_pid, 1.0, app_win));
+
+    // 3. 异进程常规/浮动/模态应用窗（0..=19）必须保留，用于真实跨应用遮挡检测与抬窗验证（STAB-P0-7）。
+    assert!(is_topmost_hit_candidate(0, 999, target_pid, 1.0, app_win));
+    assert!(is_topmost_hit_candidate(3, 999, target_pid, 1.0, app_win));
+    assert!(is_topmost_hit_candidate(8, 999, target_pid, 1.0, app_win));
+    assert!(is_topmost_hit_candidate(19, 999, target_pid, 1.0, app_win));
+    // 4. 目标同进程常规窗（layer == 0）与同进程浮动菜单/弹窗（1..=105）必须保留，保护菜单点击不误抬主窗。
+    assert!(is_topmost_hit_candidate(
+        0, target_pid, target_pid, 1.0, app_win,
+    ));
+    assert!(is_topmost_hit_candidate(
+        101, target_pid, target_pid, 1.0, popover,
+    ));
+    assert!(is_topmost_hit_candidate(
+        3, target_pid, target_pid, 1.0, popover,
+    ));
+    assert!(!is_topmost_hit_candidate(
+        106, target_pid, target_pid, 1.0, popover,
+    ));
 }

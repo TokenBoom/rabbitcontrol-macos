@@ -41,12 +41,12 @@ pub use drag_pasteboard::{
     MacosDragOutMonitor, WindowDragOutFile, MAX_DRAG_OUT_FILE_BYTES,
 };
 pub use geometry::{
-    is_plain_cmd_v, is_plain_cmd_w, is_system_global_shortcut, is_transient_floating_popover,
-    key_requires_hid_tap, map_window_normalized_point, modifiers_to_cg_flags, WindowContentInset,
-    WindowRect, WindowTargetInfo, MAX_POPOVER_RESTORE_RETRIES, MIN_MOUSE_DOWN_TO_UP,
-    MOUSE_UP_CURSOR_RESTORE_DELAY, PASTE_CLIPBOARD_GRACE, POPOVER_CACHE_TTL,
-    POPOVER_RESTORE_RETRY_DELAY, RESOLVE_WINDOW_CACHE_TTL, SCROLL_CURSOR_RESTORE_DELAY,
-    VIRTUAL_DISPLAY_CLAMP_INSET,
+    is_plain_cmd_v, is_plain_cmd_w, is_system_global_shortcut, is_topmost_hit_candidate,
+    is_transient_floating_popover, key_requires_hid_tap, map_window_normalized_point,
+    modifiers_to_cg_flags, WindowContentInset, WindowRect, WindowTargetInfo,
+    MAX_POPOVER_RESTORE_RETRIES, MIN_MOUSE_DOWN_TO_UP, MOUSE_UP_CURSOR_RESTORE_DELAY,
+    PASTE_CLIPBOARD_GRACE, POPOVER_CACHE_TTL, POPOVER_RESTORE_RETRY_DELAY,
+    RESOLVE_WINDOW_CACHE_TTL, SCROLL_CURSOR_RESTORE_DELAY, VIRTUAL_DISPLAY_CLAMP_INSET,
 };
 pub use threaded::MacosWindowInputRouter;
 
@@ -720,7 +720,7 @@ impl RouterCore {
         if pressed {
             // 若点击命中的最顶层窗口是同 PID 的浮动弹窗/菜单（layer > 0），严禁 raise `layer == 0` 主窗；
             // 若被宿主机其他进程窗口遮挡，先激活并抬窗，随后短暂落位并二次校验顶层窗口，防止点击误击宿主机本地应用（STAB-P0-7）。
-            let top = self.ops.topmost_window_at_point(px, py);
+            let top = self.ops.topmost_window_at_point(px, py, target.pid);
             let hits_same_pid_floating = top.is_some_and(|t| t.pid == target.pid && t.layer > 0);
             let already_top_same_window = top.is_some_and(|t| t.window_id == target.window_id);
             let occluded_by_other_process = top.is_some_and(|t| t.pid != target.pid);
@@ -735,7 +735,7 @@ impl RouterCore {
                     let mut uncovered = false;
                     for _ in 0..WINDOW_RAISE_VERIFY_ATTEMPTS {
                         self.ops.settle_sleep(WINDOW_RAISE_SETTLE_STEP);
-                        let after = self.ops.topmost_window_at_point(px, py);
+                        let after = self.ops.topmost_window_at_point(px, py, target.pid);
                         if after.map_or(true, |t| {
                             t.pid == target.pid || t.window_id == target.window_id
                         }) {

@@ -109,7 +109,12 @@ impl WindowSystemOps for FakeWindowOps {
             .copied()
     }
 
-    fn topmost_window_at_point(&self, _x: f64, _y: f64) -> Option<WindowTargetInfo> {
+    fn topmost_window_at_point(
+        &self,
+        _x: f64,
+        _y: f64,
+        _target_pid: i32,
+    ) -> Option<WindowTargetInfo> {
         self.state.lock().expect("lock").topmost
     }
 
@@ -721,8 +726,8 @@ impl WindowSystemOps for RealClockFakeOps {
     fn resolve_window(&self, window_id: u32) -> Option<WindowTargetInfo> {
         self.inner.resolve_window(window_id)
     }
-    fn topmost_window_at_point(&self, x: f64, y: f64) -> Option<WindowTargetInfo> {
-        self.inner.topmost_window_at_point(x, y)
+    fn topmost_window_at_point(&self, x: f64, y: f64, target_pid: i32) -> Option<WindowTargetInfo> {
+        self.inner.topmost_window_at_point(x, y, target_pid)
     }
     fn target_app_has_open_floating_popover(&self, pid: i32) -> bool {
         self.inner.target_app_has_open_floating_popover(pid)
