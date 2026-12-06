@@ -21,7 +21,7 @@ use super::auth::stop_auth_maintainer;
 use super::error::UiCommandError;
 use super::server_prefs::{apply_host_signal_client, shutdown_signal_client};
 use super::service_lifecycle::call_agent_ipc;
-use super::session::disconnect_active_session_blocking;
+use super::session::disconnect_all_sessions_blocking;
 use super::session_controls::stop_shortcut_tap_runtime;
 use super::session_routing::{
     build_owner_verifier, build_session_mtls_bundle, normalize_device_id_for_match,
@@ -214,8 +214,8 @@ pub(crate) fn shutdown_host_and_lan(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.keep_awake.stop();
     stop_shortcut_tap_runtime(&state);
-    // LIFE-P1-2：Cmd+Q / 托盘退出前有界同步等待 QUIC `Bye` 冲刷至被控端（上限 250ms），避免对端残留被控状态。
-    disconnect_active_session_blocking(app, Duration::from_millis(250));
+    // LIFE-P1-2 + P2-2：Cmd+Q / 托盘退出前并行有界等待全部并发会话 QUIC `Bye` 冲刷至被控端（共享上限 300ms）。
+    disconnect_all_sessions_blocking(app, Duration::from_millis(300));
     window::close_all_child_windows(app);
     // 退出前在主线程主动清理物理防窥隐私幕布，防止后续 `stop_host_service` join 线程时主队列已停而超时。
     #[cfg(target_os = "macos")]

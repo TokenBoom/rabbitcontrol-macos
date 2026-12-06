@@ -152,35 +152,47 @@ impl UiDockProxyActionSink {
 }
 
 impl DockProxyActionSink for UiDockProxyActionSink {
-    fn send_window_input(&self, window_id: u32, event: InputEvent) {
+    fn send_window_input_for_session(&self, sid: u64, window_id: u32, event: InputEvent) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
-            // PERF-P2-3：走独立 `active_input` 轻锁快路径，彻底绕开粗粒度 `st.session` 互斥锁。
-            st.send_window_input_fast(window_id, event);
+            st.send_window_input_fast(sid, window_id, event);
         });
     }
 
-    fn send_window_unicode_text(&self, window_id: u32, text: String) {
+    fn send_window_unicode_text_for_session(&self, sid: u64, window_id: u32, text: String) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
-            st.send_window_unicode_text_fast(window_id, text);
+            st.send_window_unicode_text_fast(sid, window_id, text);
         });
     }
 
-    fn send_window_ctrl(&self, msg: DisplayControlMsg) {
+    fn send_window_ctrl_for_session(&self, sid: u64, msg: DisplayControlMsg) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
             if st.is_client_locked() {
                 return;
             }
-            if !should_allow_window_ctrl(st.dock_proxies.is_watch_only(), &msg) {
+            if !should_allow_window_ctrl(st.dock_proxies.is_watch_only_for_session(sid), &msg) {
                 return;
             }
             if let DisplayControlMsg::WindowCloseAppReq { ref app_id, .. } = msg {
-                st.window_mode.untrack_desired_app(app_id);
+                st.window_mode.untrack_desired_app_for_session(sid, app_id);
             }
-            let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = st.get_session_entry(sid) else {
+                return;
+            };
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(active) = slot
+                .active
                 .as_ref()
                 .filter(|a| !a.disconnecting && should_allow_window_ctrl(a.watch_only, &msg))
             else {
@@ -190,14 +202,31 @@ impl DockProxyActionSink for UiDockProxyActionSink {
         });
     }
 
-    fn start_window_file_drop(&self, window_id: u32, x: i32, y: i32, path: PathBuf) {
+    fn start_window_file_drop_for_session(
+        &self,
+        sid: u64,
+        window_id: u32,
+        x: i32,
+        y: i32,
+        path: PathBuf,
+    ) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
-            if st.is_client_locked() {
+            if st.is_client_locked() || st.dock_proxies.is_watch_only_for_session(sid) {
                 return;
             }
-            let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting && !a.watch_only) {
+            let Some(entry) = st.get_session_entry(sid) else {
+                return;
+            };
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = slot
+                .active
+                .as_ref()
+                .filter(|a| !a.disconnecting && !a.watch_only)
+            {
                 let _ = active
                     .handle
                     .start_window_file_drop(window_id, x, y, path, None);
@@ -205,24 +234,36 @@ impl DockProxyActionSink for UiDockProxyActionSink {
         });
     }
 
-    fn cancel_window_file_drop(&self, blob_id: u64) {
+    fn cancel_window_file_drop_for_session(&self, sid: u64, blob_id: u64) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
             if st.is_client_locked() {
                 return;
             }
-            let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) {
+            let Some(entry) = st.get_session_entry(sid) else {
+                return;
+            };
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) {
                 let _ = active.handle.cancel_window_file_drop(blob_id);
             }
         });
     }
 
-    fn notify_window_idr_decoded(&self, stream_id: u8, frame_seq: u64) {
+    fn notify_window_idr_decoded_for_session(&self, sid: u64, stream_id: u8, frame_seq: u64) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
-            let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) {
+            let Some(entry) = st.get_session_entry(sid) else {
+                return;
+            };
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) {
                 active
                     .handle
                     .notify_window_idr_decoded(stream_id, frame_seq);
@@ -230,27 +271,33 @@ impl DockProxyActionSink for UiDockProxyActionSink {
         });
     }
 
-    fn on_toggle_audio_mute(&self) {
+    fn on_toggle_audio_mute_for_session(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
             if st.is_client_locked() {
                 return;
             }
-            // AUDIO-P0-1：观看只读模式下仍允许本地扬声器静音/取消静音（`SetAudioMuted`），
-            // 但严禁下发 `mute_host = true` 修改被控端宿主静音态。
+            let Some(entry) = st.get_session_entry(sid) else {
+                return;
+            };
+            let proxy_watch_only = st.dock_proxies.is_watch_only_for_session(sid);
             let session_watch_only = {
-                let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) else {
+                let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) else {
                     return;
                 };
-                st.dock_proxies.is_watch_only() || active.watch_only
+                proxy_watch_only || active.watch_only
             };
             let (enabled, mute_host, mode) = {
-                let mut cache = st
+                let mut caches = st
                     .window_mode
-                    .cache
+                    .caches
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                let cache = caches.entry_mut(sid);
                 cache.audio_enabled = !cache.audio_enabled;
                 if cache.audio_enabled && cache.audio_mode == WindowAudioMode::Muted {
                     cache.audio_mode = WindowAudioMode::SharedAppsOnly;
@@ -264,57 +311,65 @@ impl DockProxyActionSink for UiDockProxyActionSink {
                     effective_mute_host_for_toggle(session_watch_only, cache.mute_host);
                 (cache.audio_enabled, eff_mute_host, effective_mode)
             };
-            st.dock_proxies.set_audio_muted(!enabled);
-            let updated_session = {
-                let mut slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(active) = slot.as_mut().filter(|a| !a.disconnecting) {
+            st.dock_proxies.set_audio_muted_for_session(sid, !enabled);
+            {
+                let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut updated = false;
+                if let Some(active) = slot.active.as_mut().filter(|a| !a.disconnecting) {
                     active.meta.audio_enabled = enabled;
                     active
                         .handle
                         .send(SessionCommand::SetAudioMuted { muted: !enabled });
-                    let final_mute_host = effective_mute_host_for_toggle(
-                        session_watch_only || active.watch_only,
-                        mute_host,
-                    );
+                    let final_watch_only = session_watch_only || active.watch_only;
+                    let final_mute_host =
+                        effective_mute_host_for_toggle(final_watch_only, mute_host);
+                    let final_mode = if final_watch_only && mode == WindowAudioMode::SystemMix {
+                        WindowAudioMode::SharedAppsOnly
+                    } else {
+                        mode
+                    };
                     active
                         .handle
                         .send_window_ctrl(DisplayControlMsg::WindowAudioControl {
                             enabled,
                             mute_host: final_mute_host,
-                            mode,
+                            mode: final_mode,
                         });
-                    true
-                } else {
-                    false
+                    updated = true;
                 }
-            };
-            if updated_session {
-                let mut saved = st
-                    .last_session_params
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some((_, saved_meta)) = saved.as_mut() {
-                    saved_meta.audio_enabled = enabled;
+                if updated {
+                    if let Some((_, saved_meta)) = slot.last_session_params.as_mut() {
+                        saved_meta.audio_enabled = enabled;
+                    }
                 }
             }
-            let snap = st.window_mode.snapshot_incremental(&st.dock_proxies);
+            let snap = st
+                .window_mode
+                .snapshot_incremental_for_session(&st.dock_proxies, sid);
             let _ = app.emit("window-mode://state", &snap);
         });
     }
 
-    fn on_before_paste_shortcut(&self) {
+    fn on_before_paste_shortcut_for_session(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
-            if st.is_client_locked() || st.dock_proxies.is_watch_only() {
+            if st.is_client_locked() || st.dock_proxies.is_watch_only_for_session(sid) {
                 return;
             }
-            let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = st.get_session_entry(sid) else {
+                return;
+            };
+            // 先在叶锁内将单消费者出站剪贴板门控原子切换至当前单应用代理所属会话，再唤醒本地剪贴板即时泵送。
+            st.set_proxy_clipboard_focus(sid, None);
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = slot
+                .active
                 .as_ref()
                 .filter(|a| !a.disconnecting && !a.watch_only && a.meta.clipboard_enabled)
             {
-                // 立即唤醒会话循环执行一次本地剪贴板泵送（因已开启 `clipboard_enabled`，不会重置 epoch），
-                // 确保紧随其后的 `Cmd+V` 在被控端粘贴最新剪贴板内容。
                 active
                     .handle
                     .send(SessionCommand::SetClipboardEnabled { enabled: true });
@@ -337,51 +392,70 @@ impl DockProxyActionSink for UiDockProxyActionSink {
         });
     }
 
-    fn on_detach_window(&self, window_id: u32) {
+    fn on_detach_window_for_session(&self, sid: u64, window_id: u32) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
             if st.is_client_locked() {
                 return;
             }
             let outcome = {
-                let mut cache = st
+                let mut caches = st
                     .window_mode
-                    .cache
+                    .caches
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                resolve_detach_window_action(&mut cache, window_id)
+                caches
+                    .get_mut(sid)
+                    .map(|cache| resolve_detach_window_action(cache, window_id))
+                    .unwrap_or(DetachWindowOutcome {
+                        detached_window_ids: Vec::new(),
+                        stop_app_id: None,
+                    })
             };
             if outcome.detached_window_ids.is_empty() {
-                st.dock_proxies.unbind_local_window(window_id);
+                st.dock_proxies
+                    .unbind_local_window_for_session(sid, window_id);
             } else {
                 for wid in outcome.detached_window_ids {
-                    st.dock_proxies.unbind_local_window(wid);
+                    st.dock_proxies.unbind_local_window_for_session(sid, wid);
                 }
             }
             if let Some(app_id) = outcome.stop_app_id {
-                if !st.dock_proxies.is_watch_only() {
-                    let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(active) =
-                        slot.as_ref().filter(|a| !a.disconnecting && !a.watch_only)
-                    {
-                        active
-                            .handle
-                            .send_window_ctrl(DisplayControlMsg::WindowCloseAppReq {
-                                app_id,
-                                quit_app: false,
-                            });
+                if !st.dock_proxies.is_watch_only_for_session(sid) {
+                    if let Some(entry) = st.get_session_entry(sid) {
+                        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(active) = slot
+                            .active
+                            .as_ref()
+                            .filter(|a| !a.disconnecting && !a.watch_only)
+                        {
+                            active
+                                .handle
+                                .send_window_ctrl(DisplayControlMsg::WindowCloseAppReq {
+                                    app_id,
+                                    quit_app: false,
+                                });
+                        }
                     }
                 }
             }
-            let snap = st.window_mode.snapshot_incremental(&st.dock_proxies);
+            let snap = st
+                .window_mode
+                .snapshot_incremental_for_session(&st.dock_proxies, sid);
             let _ = app.emit("window-mode://state", &snap);
         });
     }
 
-    fn on_quit_remote_app(&self, app_id: &str) {
+    fn on_quit_remote_app_for_session(&self, sid: u64, app_id: &str) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
-            if st.is_client_locked() || st.dock_proxies.is_watch_only() {
+            if st.is_client_locked() || st.dock_proxies.is_watch_only_for_session(sid) {
                 return;
             }
             let trimmed = app_id.trim();
@@ -389,19 +463,26 @@ impl DockProxyActionSink for UiDockProxyActionSink {
                 return;
             }
             let detached_wids = {
-                let mut cache = st
+                let mut caches = st
                     .window_mode
-                    .cache
+                    .caches
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                resolve_proxy_closed_by_user(&mut cache, trimmed)
+                caches
+                    .get_mut(sid)
+                    .map(|cache| resolve_proxy_closed_by_user(cache, trimmed))
+                    .unwrap_or_default()
             };
             for wid in detached_wids {
-                st.dock_proxies.unbind_local_window(wid);
+                st.dock_proxies.unbind_local_window_for_session(sid, wid);
             }
-            {
-                let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting && !a.watch_only) {
+            if let Some(entry) = st.get_session_entry(sid) {
+                let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = slot
+                    .active
+                    .as_ref()
+                    .filter(|a| !a.disconnecting && !a.watch_only)
+                {
                     active
                         .handle
                         .send_window_ctrl(DisplayControlMsg::WindowCloseAppReq {
@@ -410,89 +491,157 @@ impl DockProxyActionSink for UiDockProxyActionSink {
                         });
                 }
             }
-            let snap = st.window_mode.snapshot_incremental(&st.dock_proxies);
+            let snap = st
+                .window_mode
+                .snapshot_incremental_for_session(&st.dock_proxies, sid);
             let _ = app.emit("window-mode://state", &snap);
         });
     }
 
-    fn on_set_privacy_mode(&self, mode: String) {
+    fn on_set_privacy_mode_for_session(&self, sid: u64, mode: String) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
-            super::security::handle_proxy_set_privacy_mode(app, mode);
+            super::security::handle_proxy_set_privacy_mode(app, sid, mode);
         });
     }
 
-    fn on_open_privacy_style_config(&self) {
-        self.with_app(|app| {
-            super::security::handle_proxy_open_main_prompt(app, "window-mode://open-privacy-style");
-        });
-    }
-
-    fn on_toggle_host_mute(&self) {
-        self.with_app(|app| {
-            super::security::handle_proxy_toggle_host_mute(app);
-        });
-    }
-
-    fn on_toggle_lock_on_exit(&self) {
-        self.with_app(|app| {
-            super::security::handle_proxy_toggle_lock_on_exit(app);
-        });
-    }
-
-    fn on_lock_remote_screen(&self) {
-        self.with_app(|app| {
-            super::security::handle_proxy_lock_remote_screen(app);
-        });
-    }
-
-    fn on_open_desktop_unlock(&self) {
+    fn on_open_privacy_style_config_for_session(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             super::security::handle_proxy_open_main_prompt(
                 app,
+                sid,
+                "window-mode://open-privacy-style",
+            );
+        });
+    }
+
+    fn on_toggle_host_mute_for_session(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
+        self.with_app(|app| {
+            super::security::handle_proxy_toggle_host_mute(app, sid);
+        });
+    }
+
+    fn on_toggle_lock_on_exit_for_session(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
+        self.with_app(|app| {
+            super::security::handle_proxy_toggle_lock_on_exit(app, sid);
+        });
+    }
+
+    fn on_lock_remote_screen_for_session(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
+        self.with_app(|app| {
+            super::security::handle_proxy_lock_remote_screen(app, sid);
+        });
+    }
+
+    fn on_open_desktop_unlock_for_session(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
+        self.with_app(|app| {
+            super::security::handle_proxy_open_main_prompt(
+                app,
+                sid,
                 "window-mode://open-desktop-unlock",
             );
         });
     }
 
-    fn on_proxy_closed_by_user(&self, app_id: &str) {
+    fn on_proxy_window_focus_changed_for_session(&self, sid: u64, window_id: u32, focused: bool) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
-            let detached_wids = {
-                let mut cache = st
-                    .window_mode
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                resolve_proxy_closed_by_user(&mut cache, app_id)
-            };
-            for wid in detached_wids {
-                st.dock_proxies.unbind_local_window(wid);
-            }
-            if st.is_client_locked() {
-                return;
-            }
-            let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = slot.as_ref().filter(|a| !a.disconnecting && !a.watch_only) {
-                active
-                    .handle
-                    .send_window_ctrl(DisplayControlMsg::WindowCloseAppReq {
-                        app_id: app_id.to_string(),
-                        quit_app: false,
-                    });
+            if focused && !st.is_client_locked() && !st.dock_proxies.is_watch_only_for_session(sid)
+            {
+                st.set_proxy_clipboard_focus(sid, Some(window_id));
+            } else {
+                st.clear_proxy_clipboard_focus_if_match(sid, Some(window_id));
             }
         });
     }
 
-    fn on_proxy_list_changed(&self, active_apps: Vec<String>) {
+    fn on_proxy_closed_by_user_for_session(&self, sid: u64, app_id: &str) {
+        if sid == 0 {
+            return;
+        }
+        self.with_app(|app| {
+            let st = app.state::<AppState>();
+            st.clear_proxy_clipboard_focus_if_sid(sid);
+            let detached_wids = {
+                let mut caches = st
+                    .window_mode
+                    .caches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                caches
+                    .get_mut(sid)
+                    .map(|cache| resolve_proxy_closed_by_user(cache, app_id))
+                    .unwrap_or_default()
+            };
+            for wid in detached_wids {
+                st.dock_proxies.unbind_local_window_for_session(sid, wid);
+            }
+            if st.is_client_locked() {
+                return;
+            }
+            if let Some(entry) = st.get_session_entry(sid) {
+                let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = slot
+                    .active
+                    .as_ref()
+                    .filter(|a| !a.disconnecting && !a.watch_only)
+                {
+                    active
+                        .handle
+                        .send_window_ctrl(DisplayControlMsg::WindowCloseAppReq {
+                            app_id: app_id.to_string(),
+                            quit_app: false,
+                        });
+                }
+            }
+        });
+    }
+
+    fn on_proxy_list_changed_for_session(&self, sid: u64, active_apps: Vec<String>) {
+        if sid == 0 {
+            return;
+        }
         self.with_app(|app| {
             let st = app.state::<AppState>();
             let is_empty = active_apps.is_empty();
-            let _ = app.emit("window-mode://active-apps", &active_apps);
-            let snap = st.window_mode.snapshot_incremental(&st.dock_proxies);
+            let _ = app.emit(
+                "window-mode://active-apps",
+                serde_json::json!({
+                    "sessionId": sid,
+                    "apps": &active_apps,
+                }),
+            );
+            let snap = st
+                .window_mode
+                .snapshot_incremental_for_session(&st.dock_proxies, sid);
             let _ = app.emit("window-mode://state", &snap);
             if is_empty {
-                super::events::mute_audio_if_idle_tools_only(&st);
-                super::events::maybe_disconnect_idle_window_mode_session(app);
+                st.clear_proxy_clipboard_focus_if_sid(sid);
+                super::events::mute_audio_if_idle_tools_only(&st, sid);
+                let app_idle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    super::events::maybe_disconnect_idle_window_mode_session(&app_idle, sid);
+                });
                 let app_fin = app.clone();
                 let _ = app.run_on_main_thread(move || {
                     crate::main_app::finalize_after_child_window_destroyed(&app_fin, "");

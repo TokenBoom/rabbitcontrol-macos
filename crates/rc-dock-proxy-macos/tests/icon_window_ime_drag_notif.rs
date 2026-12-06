@@ -286,6 +286,7 @@ fn notification_bundle_guard_and_reopen_suppression_window() {
     // 测试二进制并非 `.app` bundle：强守卫必须返回 false，投递通知静默跳过绝不崩溃！
     assert!(!is_bundled_app());
     present_remote_notification(RemoteNotificationRequest {
+        session_id: 0,
         app_id: "com.tencent.xinWeChat".to_string(),
         window_id: Some(88),
         app_name: "微信".to_string(),

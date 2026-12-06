@@ -1,32 +1,36 @@
 //! 应用状态管理（T21 API 契约 §6 / `08-ui-design.md` §6.0 & §8.1）。
 //!
-//! 持有当前唯一活动会话（代际号 + `SessionHandle` + `CAMetalLayer` 保活租约状态机 +
-//! 最新 stage 物理矩形）以及 §6.0 mock 设备表单一数据源。
+//! 持有并发多设备远控会话注册表（`sessions: RwLock<SessionRegistry>`）、每会话高频键鼠快路径表
+//! （`input_targets: RwLock<HashMap<u64, ActiveInputTarget>>`）、进程级出站剪贴板单消费者仲裁器
+//! （`ClipboardOutboundBroker`）以及 §6.0 mock 设备表单一数据源。
 //!
-//! 全模块 `#![deny(unsafe_code)]`：通过 [`rc_ui::session_bridge::LayerLease`] 持有底层
-//! 渲染器强引用，确保任意派发到主线程的 `attach_layer` / `sync_layer_frame` / `detach_layer`
-//! 闭包执行时 `CAMetalLayer` 必然存活；通过会话代际号 `id` 防止旧会话闭包误操作新会话。
+//! 严格锁序 DAG（严禁反向嵌套或持表锁期间锁 `entry.state`）：
+//! `Level 0 (io/mutation locks)` → `Level 1 (prefs/server/host)` → `Level 2 (sessions)`
+//! → `Level 3 (entry.state)` → `Level 4 (input_targets / window_mode.cache)` → `Level 5 (shortcut_tap)`。
 
 #![deny(unsafe_code)]
 
+pub(crate) mod registry;
 mod runtime;
 mod session_sync;
 
+pub use registry::*;
 pub use runtime::*;
 pub use session_sync::*;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rc_ui::app_prefs::{self, AppPrefs};
 use rc_ui::auth_client::{self, AuthMaintainerHandle, AuthSessionManager};
 use rc_ui::cert_manager::{self, CertManager};
 use rc_ui::input_bridge::UiInputEvent;
 use rc_ui::lan_discovery::LanDiscoveryHandle;
+use rc_ui::model::ConnectTarget;
 use rc_ui::server_config::{self, ServerConfig};
-use rc_ui::session_bridge::SessionUpdate;
-use rc_ui::ui_error::UiError;
+use rc_ui::session_bridge::ClipboardOutboundBroker;
 
 /// §6.0 侧栏设备条目（IPC 序列化字段与 `mock.js` 保持一致）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -53,6 +57,13 @@ pub struct AutoReconnectActiveGuard {
     token: u64,
 }
 
+impl AutoReconnectActiveGuard {
+    /// 构造自动重连任务活跃令牌守卫。
+    pub fn new(active: Arc<AtomicU64>, token: u64) -> Self {
+        Self { active, token }
+    }
+}
+
 impl Drop for AutoReconnectActiveGuard {
     fn drop(&mut self) {
         let _ = self
@@ -61,12 +72,45 @@ impl Drop for AutoReconnectActiveGuard {
     }
 }
 
+/// 出站剪贴板焦点归属（Level 5 叶锁保护，串行化 S1 桌面窗、单应用 Dock 代理窗与新会话激活三方竞争）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardFocusOwner {
+    /// 当前无任何远控窗口持有本机出站剪贴板所有权。
+    None,
+    /// 指定 `sid` 的 S1 桌面窗口持有出站剪贴板所有权。
+    SessionWindow(u64),
+    /// 指定 `sid` 的单应用 Dock 代理窗口持有出站剪贴板所有权（含可选 `window_id` 防止同会话多代理窗失焦乱序误清）。
+    DockProxy {
+        /// 代理窗口所属会话槽位 ID。
+        sid: u64,
+        /// 代理窗口对应的远端窗口 ID（`BeforePasteShortcut` 触发时可能为 `None`）。
+        window_id: Option<u32>,
+    },
+}
+
+impl ClipboardFocusOwner {
+    fn sid(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::SessionWindow(sid) | Self::DockProxy { sid, .. } => sid,
+        }
+    }
+}
+
 /// Tauri 全局托管应用状态。
 pub struct AppState {
-    /// 当前唯一活动会话。
-    pub session: Mutex<Option<ActiveSession>>,
-    /// 高频键鼠输入快路径目标（与 `AppState::session`、`prefs`、`server`、`auth` 锁解耦）。
-    pub active_input: Mutex<Option<ActiveInputTarget>>,
+    /// 并发多设备远控会话注册表（`sid -> Arc<SessionEntry>`）。
+    pub sessions: RwLock<SessionRegistry>,
+    /// 按 `sid` 分桶的高频键鼠输入快路径表（与 `sessions`、`entry.state`、`prefs`、`server`、`auth` 锁解耦）。
+    pub input_targets: RwLock<HashMap<u64, ActiveInputTarget>>,
+    /// 当前获焦 S1 会话窗口的 `sid`（`0` 表示当前无获焦 S1 窗口，供全局系统快捷键拦截与剪贴板门控路由）。
+    pub focused_session_id: AtomicU64,
+    /// 最近一次获焦 S1 会话窗口的 `sid`（`0` 表示无历史记录，用于非严格只读兜底）。
+    pub last_focused_session_id: AtomicU64,
+    /// 出站剪贴板焦点归属（Level 5 叶锁，严禁在持锁期间获取 Level 0–4 锁）。
+    pub clipboard_focus: Mutex<ClipboardFocusOwner>,
+    /// 进程级出站剪贴板单消费者仲裁器（供所有并发 `SessionEntry` 的 `ClipboardOutboundGate` 共享）。
+    pub clipboard_broker: Arc<ClipboardOutboundBroker>,
     /// `prefs.client_lock_enabled` 的无锁镜像，供输入快路径零锁校验应用内安全锁定状态。
     pub client_locked: AtomicBool,
     /// macOS 系统锁屏/休眠/会话切离的无锁镜像（独立于 `client_locked`，SEC-P0-3）。
@@ -75,18 +119,6 @@ pub struct AppState {
     pub os_lock_observer: Mutex<Option<rc_dock_proxy_macos::OsLockObserver>>,
     /// `gate_state() == Authenticated` 的无锁镜像，供输入快路径避免每次鼠标移动争用 `server`/`auth` 锁。
     pub input_gate_ok: AtomicBool,
-    /// 最近一次会话状态更新快照，附带会话代际号 `sid`（Review M8 + U-H2 / U-H3：
-    /// 锁序恒为 `session -> last_session_update`，防旧会话快照串台或泄露过期 `Ended`）。
-    pub last_session_update: Mutex<Option<(u64, SessionUpdate)>>,
-    /// 绑定 `session_open_epoch` 的最近一次不可恢复会话终态错误（供晚挂载 S1 窗口通过 `session_snapshot` 补领失败面板）。
-    pub last_terminal_error: Mutex<Option<(u64, String, Option<UiError>)>>,
-    /// 会话打开代次计数器（H9：`open_session` 与 `disconnect_active_session` 递增，
-    /// 使在途 `request_connect` 在被更新请求或关窗取消后自动作废）。
-    pub session_open_epoch: AtomicU64,
-    /// 当前正在执行信令/安全协商的会话代次（`0` 表示无在途协商）。
-    pub connecting_epoch: AtomicU64,
-    /// 记录最近一次由 `close_session_window` 主动关闭的代次，避免异步 `WindowEvent::Destroyed` 二次递增 `session_open_epoch` 或误杀新会话窗。
-    pub programmatic_close_epoch: AtomicU64,
     /// 本机被控端运行时状态（一体化 All-in-One 模式）。
     pub host: Mutex<HostRuntime>,
     /// 局域网多播发现后台线程句柄。
@@ -121,26 +153,12 @@ pub struct AppState {
     pub main_hidden_to_tray: AtomicBool,
     /// 前台 GUI 单实例唤醒用 `gui.sock` IPC 服务句柄（供 `rc-host-agent` 直接唤起已运行主窗口）。
     pub gui_ipc: Mutex<Option<rc_ui::service_ipc::IpcServer>>,
-    /// macOS 系统快捷键主动拦截器（开启「发送系统快捷键到被控端」且 S1 窗口获焦时生效）。
+    /// macOS 系统快捷键主动拦截器（开启「发送系统快捷键到被控端」且任意可控 S1 窗口存在时生效，Level 5 叶锁）。
     #[cfg(target_os = "macos")]
     pub shortcut_tap: Mutex<Option<rc_input_macos::SystemShortcutTap>>,
     /// macOS 系统快捷键拦截器状态代次（用于淘汰并发 `stop` / `disable` 期间在途的 `SystemShortcutTap::spawn`）。
     #[cfg(target_os = "macos")]
     pub shortcut_tap_epoch: AtomicU64,
-    /// 最近一次建立的活动会话连接参数（供 `ByeReason::SessionSwitching` / 自动重连 / 切换模式复用，不含口令出参）。
-    pub last_session_params: Mutex<Option<(bool, ActiveSessionMeta)>>,
-    /// 自动重连退避期唤醒信号（切网恢复或用户点击「立即重试」时递增序列并通知条件变量）。
-    pub auto_reconnect_wake: Arc<(Mutex<u64>, Condvar)>,
-    /// 当前活跃自动重连任务的单调递增令牌（`0` 表示空闲，非零为任务专属 `task_token`）。
-    pub auto_reconnect_active: Arc<AtomicU64>,
-    /// 自动重连任务令牌单调递增序列。
-    pub auto_reconnect_token_seq: AtomicU64,
-    /// 当前活跃自动重连任务绑定的 `session_open_epoch`（用于区分在途旧代次与当前代次）。
-    pub auto_reconnect_epoch: AtomicU64,
-    /// 当前自动重连任务的最新状态 `(epoch, attempt, reason)`（供 `session_snapshot` 与 `focus_session_window` 补发，同时串行化抢占）。
-    pub auto_reconnect_status: Mutex<Option<(u64, u32, String)>>,
-    /// 当前连续自动重连已消耗的尝试次数（每次收到 `Negotiated` 或用户发起新连接/断开后清零）。
-    pub auto_reconnect_attempts: AtomicU32,
     /// 本机网络路由切换监测器句柄（随 `AppState` 生命周期驻留并在退出时干净回收）。
     pub network_monitor: Mutex<Option<rc_ui::network_monitor::NetworkMonitorHandle>>,
     /// 最近一次网络路由变更触发信令快重连 / 自动重连唤醒的单调时间戳（用于 3 秒抖动合并冷却）。
@@ -151,8 +169,6 @@ pub struct AppState {
     pub self_update_running: Arc<AtomicBool>,
     /// 本机自更新取消标志。
     pub self_update_cancel: Arc<AtomicBool>,
-    /// 当前活动会话对端被控端上报的版本与更新能力元数据（绑定会话代际号 `sid`）。
-    pub host_version: Mutex<Option<(u64, rc_ui::updater::RemoteHostVersion)>>,
     /// W3 终端密码登录钥匙串异步串行工作器。
     pub keychain: rc_ui::keychain::KeychainWorker,
     /// 防系统休眠（caffeinate）进程句柄管理器。
@@ -161,8 +177,10 @@ pub struct AppState {
     pub dock_proxies: Arc<rc_dock_proxy_macos::DockProxyCoordinator>,
     /// 单应用无缝窗口模式状态缓存与重连重放运行时。
     pub window_mode: crate::window_mode::WindowModeRuntime,
-    /// 单调递增会话代际号分配器（从 1 开始）。
+    /// 单调递增稳定会话槽位 ID 分配器（从 1 开始）。
     next_session_id: AtomicU64,
+    /// 单调递增底层连接句柄代际号分配器（从 1 开始，跨自动重连与热切严格递增，P0-5）。
+    next_handle_gen: AtomicU64,
     /// §6.0 mock 设备表（侧栏 3 台）。
     devices: Vec<DeviceEntry>,
     /// 未收录 DOM `KeyboardEvent.code` 的静默丢弃计数（T21 §6）。
@@ -222,7 +240,7 @@ impl Drop for AppState {
 }
 
 impl AppState {
-    /// 构造默认应用状态（空会话 + 预生成临时验证码的被控端运行时 + 加载本地服务器配置 + 应用偏好 + 认证与证书管理器）。
+    /// 构造默认应用状态（空会话注册表 + 预生成临时验证码的被控端运行时 + 加载本地服务器配置 + 应用偏好 + 认证与证书管理器）。
     pub fn new() -> Self {
         let initial_server_cfg =
             server_config::load_from_path(&server_config::default_config_path());
@@ -288,17 +306,16 @@ impl AppState {
                 .current_session()
                 .is_some_and(|sess| !sess.must_change_password);
         Self {
-            session: Mutex::new(None),
-            active_input: Mutex::new(None),
+            sessions: RwLock::new(SessionRegistry::new()),
+            input_targets: RwLock::new(HashMap::new()),
+            focused_session_id: AtomicU64::new(0),
+            last_focused_session_id: AtomicU64::new(0),
+            clipboard_focus: Mutex::new(ClipboardFocusOwner::None),
+            clipboard_broker: Arc::new(ClipboardOutboundBroker::new()),
             client_locked: AtomicBool::new(initial_locked),
             os_screen_locked: AtomicBool::new(false),
             os_lock_observer: Mutex::new(None),
             input_gate_ok: AtomicBool::new(initial_gate_ok),
-            last_session_update: Mutex::new(None),
-            last_terminal_error: Mutex::new(None),
-            session_open_epoch: AtomicU64::new(0),
-            connecting_epoch: AtomicU64::new(0),
-            programmatic_close_epoch: AtomicU64::new(0),
             host: Mutex::new(host_rt),
             lan: Mutex::new(None),
             server: Mutex::new(ServerRuntime::new(initial_server_cfg)),
@@ -320,24 +337,17 @@ impl AppState {
             shortcut_tap: Mutex::new(None),
             #[cfg(target_os = "macos")]
             shortcut_tap_epoch: AtomicU64::new(0),
-            last_session_params: Mutex::new(None),
-            auto_reconnect_wake: Arc::new((Mutex::new(0), Condvar::new())),
-            auto_reconnect_active: Arc::new(AtomicU64::new(0)),
-            auto_reconnect_token_seq: AtomicU64::new(0),
-            auto_reconnect_epoch: AtomicU64::new(0),
-            auto_reconnect_status: Mutex::new(None),
-            auto_reconnect_attempts: AtomicU32::new(0),
             network_monitor: Mutex::new(None),
             network_reconnect_last_trigger: Mutex::new(None),
             latest_release: Mutex::new(None),
             self_update_running: Arc::new(AtomicBool::new(false)),
             self_update_cancel: Arc::new(AtomicBool::new(false)),
-            host_version: Mutex::new(None),
             keychain: rc_ui::keychain::KeychainWorker::new(),
             keep_awake: rc_ui::power::KeepAwakeManager::new(),
             dock_proxies,
             window_mode,
             next_session_id: AtomicU64::new(1),
+            next_handle_gen: AtomicU64::new(1),
             devices: default_mock_devices(),
             dropped_unmapped_keys: AtomicU64::new(0),
             test_temp_dir,
@@ -348,6 +358,92 @@ impl AppState {
     #[cfg(test)]
     pub fn new_for_test() -> Self {
         tests::build_app_state_for_test()
+    }
+
+    /// 分配下一个唯一的稳定会话槽位 ID。
+    pub fn next_session_id(&self) -> u64 {
+        self.next_session_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 分配下一个全局单调递增的底层连接句柄代际号（P0-5）。
+    pub fn next_handle_gen(&self) -> u64 {
+        self.next_handle_gen.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 按 `sid` 获取会话槽位强引用（短持 `sessions.read()` 后立即释放）。
+    pub fn get_session_entry(&self, sid: u64) -> Option<Arc<SessionEntry>> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sid)
+    }
+
+    /// 克隆全部已注册会话槽位（按 `sid` 升序排列，供锁外安全遍历）。
+    pub fn all_session_entries(&self) -> Vec<Arc<SessionEntry>> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .all_entries()
+    }
+
+    /// 若注册表恰有唯一一条会话槽位则返回之。
+    pub fn single_session_entry(&self) -> Option<Arc<SessionEntry>> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .single_entry()
+    }
+
+    /// 按三键等价匹配查找已注册的同设备槽位（仅访问注册表内只读索引，不锁 `entry.state`）。
+    pub fn find_session_entry_by_identity(
+        &self,
+        raw_target: &str,
+        parsed: &ConnectTarget,
+        device_key: &str,
+        relay_target_id: Option<&str>,
+    ) -> Option<Arc<SessionEntry>> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .find_by_identity(raw_target, parsed, device_key, relay_target_id)
+    }
+
+    /// 导出全部活跃/协商中/重连中会话的只读快照列表（按 `sid` 升序）。
+    pub fn active_sessions_list(&self) -> Vec<ActiveSessionInfo> {
+        self.all_session_entries()
+            .into_iter()
+            .map(|entry| entry.session_info())
+            .filter(|info| info.active)
+            .collect()
+    }
+
+    /// 获取指定 `sid` 会话的只读状态快照。
+    pub fn session_info_for_sid(&self, sid: u64) -> ActiveSessionInfo {
+        self.get_session_entry(sid)
+            .map(|entry| entry.session_info())
+            .unwrap_or_else(|| ActiveSessionInfo::inactive_for_sid(sid))
+    }
+
+    /// 兼容旧版只读查询：优先返回当前获焦/最近获焦会话，否则返回首个活跃会话或非活跃快照。
+    pub fn active_session_info(&self) -> ActiveSessionInfo {
+        let focused = self.focused_session_id();
+        if focused != 0 {
+            let info = self.session_info_for_sid(focused);
+            if info.active {
+                return info;
+            }
+        }
+        let last_focused = self.last_focused_session_id.load(Ordering::Acquire);
+        if last_focused != 0 && last_focused != focused {
+            let info = self.session_info_for_sid(last_focused);
+            if info.active {
+                return info;
+            }
+        }
+        self.active_sessions_list()
+            .into_iter()
+            .next()
+            .unwrap_or_else(ActiveSessionInfo::inactive)
     }
 
     /// 判断是否处于后台系统服务代理模式。
@@ -380,6 +476,7 @@ impl AppState {
     pub fn set_os_screen_locked(&self, locked: bool) {
         if locked {
             self.release_active_inputs();
+            self.clear_clipboard_focus();
         }
         self.os_screen_locked.store(locked, Ordering::Release);
         self.dock_proxies
@@ -406,17 +503,145 @@ impl AppState {
         self.main_hidden_to_tray.store(hidden, Ordering::Release);
     }
 
-    /// 判断当前是否存在活跃出站远控会话（已建立、协商中或自动重连中）。
+    /// 判断当前是否存在任意活跃出站远控会话（已建立、协商中、自动重连中或单应用代理运行中）。
     pub fn has_outbound_session_activity(&self) -> bool {
-        let has_session = self
-            .session
+        let any_entry = self
+            .all_session_entries()
+            .iter()
+            .any(|e| e.has_outbound_activity());
+        any_entry || self.dock_proxies.has_active_proxies()
+    }
+
+    /// 读取当前获焦的 S1 会话 ID（`0` 表示当前无获焦 S1 窗口）。
+    pub fn focused_session_id(&self) -> u64 {
+        self.focused_session_id.load(Ordering::Acquire)
+    }
+
+    /// 标记指定 `sid` 的 S1 会话窗口成为当前获焦会话，并在叶锁内串行同步全部出站剪贴板门控。
+    pub fn set_focused_session(&self, sid: u64) {
+        self.focused_session_id.store(sid, Ordering::Release);
+        if sid != 0 {
+            self.last_focused_session_id.store(sid, Ordering::Release);
+        }
+        let entries = self.all_session_entries();
+        let mut owner = self
+            .clipboard_focus
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        has_session
-            || self.is_connecting_current_epoch()
-            || self.is_auto_reconnect_active()
-            || self.dock_proxies.has_active_proxies()
+            .unwrap_or_else(|e| e.into_inner());
+        *owner = if sid == 0 {
+            ClipboardFocusOwner::None
+        } else {
+            ClipboardFocusOwner::SessionWindow(sid)
+        };
+        Self::apply_clipboard_focus_gates(&entries, *owner);
+    }
+
+    /// 若当前获焦 S1 会话仍是 `sid` 则原子归零并返回 `true`，同时仅当剪贴板归属仍为 `SessionWindow(sid)` 时释放门控（绝不误伤已抢先获焦的新 S1 窗或 Dock 代理窗）。
+    pub fn clear_focused_session_if_sid(&self, sid: u64) -> bool {
+        let cleared = self
+            .focused_session_id
+            .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        let entries = self.all_session_entries();
+        let mut owner = self
+            .clipboard_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *owner == ClipboardFocusOwner::SessionWindow(sid) {
+            *owner = ClipboardFocusOwner::None;
+        }
+        Self::apply_clipboard_focus_gates(&entries, *owner);
+        cleared
+    }
+
+    /// 标记指定 `sid` 的单应用 Dock 代理窗口持有出站剪贴板焦点（供 `FocusWindow` 与 `BeforePasteShortcut` 调用）。
+    pub fn set_proxy_clipboard_focus(&self, sid: u64, window_id: Option<u32>) {
+        if sid == 0 || self.is_client_locked() || self.dock_proxies.is_watch_only_for_session(sid) {
+            return;
+        }
+        let entries = self.all_session_entries();
+        let mut owner = self
+            .clipboard_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *owner = match (*owner, window_id) {
+            (
+                ClipboardFocusOwner::DockProxy {
+                    sid: cur_sid,
+                    window_id: Some(cur_wid),
+                },
+                None,
+            ) if cur_sid == sid => ClipboardFocusOwner::DockProxy {
+                sid,
+                window_id: Some(cur_wid),
+            },
+            (_, wid) => ClipboardFocusOwner::DockProxy {
+                sid,
+                window_id: wid,
+            },
+        };
+        Self::apply_clipboard_focus_gates(&entries, *owner);
+    }
+
+    /// 仅当当前剪贴板焦点属于 `DockProxy { sid, window_id }`（或 `window_id` 为 `None` 的通配归属）时释放门控，杜绝同会话多代理窗失焦乱序误清。
+    pub fn clear_proxy_clipboard_focus_if_match(&self, sid: u64, window_id: Option<u32>) {
+        let entries = self.all_session_entries();
+        let mut owner = self
+            .clipboard_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = match (*owner, window_id) {
+            (
+                ClipboardFocusOwner::DockProxy {
+                    sid: cur_sid,
+                    window_id: cur_wid,
+                },
+                Some(target_wid),
+            ) => cur_sid == sid && (cur_wid.is_none() || cur_wid == Some(target_wid)),
+            (ClipboardFocusOwner::DockProxy { sid: cur_sid, .. }, None) => cur_sid == sid,
+            _ => false,
+        };
+        if matches {
+            *owner = ClipboardFocusOwner::None;
+        }
+        Self::apply_clipboard_focus_gates(&entries, *owner);
+    }
+
+    /// 无条件释放指定 `sid` 持有的任意单应用 Dock 代理剪贴板焦点（供代理全部关闭、会话断开或切换只读时调用）。
+    pub fn clear_proxy_clipboard_focus_if_sid(&self, sid: u64) {
+        self.clear_proxy_clipboard_focus_if_match(sid, None);
+    }
+
+    /// 清空当前所有出站剪贴板焦点归属并关闭全部会话出站门控（供系统锁屏/安全锁定调用）。
+    pub fn clear_clipboard_focus(&self) {
+        let entries = self.all_session_entries();
+        let mut owner = self
+            .clipboard_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *owner = ClipboardFocusOwner::None;
+        Self::apply_clipboard_focus_gates(&entries, *owner);
+    }
+
+    /// 在叶锁内按当前剪贴板焦点归属同步新激活 `entry` 的出站剪贴板门控（杜绝激活与切焦竞争）。
+    pub fn sync_new_entry_clipboard_gate(&self, entry: &SessionEntry) {
+        let owner = *self
+            .clipboard_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        entry
+            .clipboard_outbound_gate
+            .set_allowed(owner.sid() != 0 && owner.sid() == entry.sid);
+    }
+
+    /// 仅根据已采集的会话列表与 `ClipboardFocusOwner` 无锁更新各会话出站剪贴板门控。
+    fn apply_clipboard_focus_gates(entries: &[Arc<SessionEntry>], owner: ClipboardFocusOwner) {
+        let active_sid = owner.sid();
+        for entry in entries {
+            entry
+                .clipboard_outbound_gate
+                .set_allowed(active_sid != 0 && entry.sid == active_sid);
+        }
     }
 
     /// 切换用户态/系统托管模式后，同步将认证存储、证书目录、服务器配置与偏好切换至当前激活目录。
@@ -453,15 +678,11 @@ impl AppState {
             rc_ui::proxy::set_global_proxy_config(loaded_prefs.proxy.clone());
             let custom_pw = loaded_prefs.custom_host_password.clone();
             let allow_assist = loaded_prefs.allow_remote_assist;
-            let locked = loaded_prefs.client_lock_enabled;
             let scheme = crate::window_mode::commands::parse_display_scheme(Some(
                 loaded_prefs.window_display_scheme.as_str(),
             ));
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded_prefs;
-            // 在 `prefs_io_lock` 内刷新原子意图槽，立即作废重绑前仍在排队等待 `prefs_io_lock` 的旧路径写盘任务，
-            // 且不干扰重绑释放锁之后发起的新用户偏好切换。
             let _ = self.window_mode.record_display_scheme_pref_intent(scheme);
-            self.set_app_client_locked(locked);
             let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
             if host.handle.is_none() {
                 host.allow_remote_assist = allow_assist;
@@ -479,40 +700,75 @@ impl AppState {
         self.sync_input_gates();
     }
 
-    /// 设置当前高频输入快路径目标。
+    /// 注册/覆盖指定 `sid` 的高频键鼠输入快路径目标（强制 `handle_gen` 单调递增，防并发激活乱序覆盖新会话）。
     pub fn set_active_input(&self, target: ActiveInputTarget) {
-        *self.active_input.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+        let mut guard = self
+            .input_targets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&target.sid)
+            .is_some_and(|cur| cur.handle_gen >= target.handle_gen)
+        {
+            return;
+        }
+        guard.insert(target.sid, target);
     }
 
-    /// 清空高频输入快路径目标。
-    pub fn clear_active_input(&self) {
-        *self.active_input.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    /// 若当前输入快路径目标仍绑定指定会话 `sid`，则原子清空（避免误伤新建会话）。
+    /// 清空指定 `sid` 的高频键鼠输入快路径目标。
     pub fn clear_active_input_if_sid(&self, sid: u64) {
-        let mut guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|t| t.sid == sid) {
-            *guard = None;
+        self.input_targets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&sid);
+    }
+
+    /// 仅当输入目标仍匹配 `(sid, handle_gen)` 时原子移除（防旧连接收尾误删重连新连接的目标，P0-5）。
+    pub fn clear_active_input_if_gen(&self, sid: u64, handle_gen: u64) {
+        let mut guard = self
+            .input_targets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(&sid).is_some_and(|t| t.handle_gen == handle_gen) {
+            guard.remove(&sid);
         }
     }
 
-    /// 排空当前活动会话已记录的按住键鼠并补发配对抬起事件（必须在置位 `watch_only = true` 之前调用）。
-    pub fn release_active_inputs(&self) {
+    /// 清空所有会话的高频键鼠输入快路径目标（登出 / 切服 / 锁定全量清理）。
+    pub fn clear_all_active_inputs(&self) {
+        self.input_targets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// 仅排空指定 `sid` 已记录的按住键鼠并补发配对抬起事件（单窗失焦或切换为只读前调用）。
+    pub fn release_session_inputs(&self, sid: u64) {
         let target = {
-            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
+            let guard = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&sid).cloned()
         };
         if let Some(target) = target {
             target.release_all_held();
         }
     }
 
-    /// 同步更新当前输入快路径目标的 `watch_only` 镜像位（按会话 `sid` 校验）。
+    /// 排空全部并发会话已记录的按住键鼠并补发配对抬起事件（系统锁屏 / 应用安全锁定时调用）。
+    pub fn release_active_inputs(&self) {
+        let targets: Vec<ActiveInputTarget> = {
+            let guard = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        };
+        for target in targets {
+            target.release_all_held();
+        }
+    }
+
+    /// 同步更新指定 `sid` 输入快路径目标的 `watch_only` 镜像位。
     pub fn set_active_input_watch_only(&self, sid: u64, enabled: bool) {
         let target = {
-            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().filter(|t| t.sid == sid).cloned()
+            let guard = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&sid).cloned()
         };
         if let Some(target) = target {
             target.set_watch_only(enabled);
@@ -531,39 +787,36 @@ impl AppState {
         self.input_gate_ok.store(authed, Ordering::Release);
     }
 
-    /// 单应用窗口高频键鼠输入快路径（绕开 `AppState::session` 粗锁，PERF-P2-3）。
-    pub fn send_window_input_fast(&self, window_id: u32, event: rc_input::InputEvent) {
-        if self.is_client_locked() {
+    /// 单应用窗口高频键鼠输入快路径（按 `sid` 定向查 `input_targets.read()`，零 `sessions` / `entry.state` 锁争用）。
+    pub fn send_window_input_fast(&self, sid: u64, window_id: u32, event: rc_input::InputEvent) {
+        if self.is_client_locked() || sid == 0 {
             return;
         }
         let target = {
-            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
+            let guard = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&sid).cloned()
         };
         if let Some(target) = target {
             target.send_window_input(window_id, event);
         }
     }
 
-    /// 单应用窗口本地 IME Unicode 文本快路径（绕开 `AppState::session` 粗锁）。
-    pub fn send_window_unicode_text_fast(&self, window_id: u32, text: String) {
-        if self.is_client_locked() {
+    /// 单应用窗口本地 IME Unicode 文本快路径（按 `sid` 定向查 `input_targets.read()`）。
+    pub fn send_window_unicode_text_fast(&self, sid: u64, window_id: u32, text: String) {
+        if self.is_client_locked() || sid == 0 {
             return;
         }
         let target = {
-            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
+            let guard = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&sid).cloned()
         };
         if let Some(target) = target {
             target.send_window_unicode_text(window_id, text);
         }
     }
 
-    /// 高频键鼠输入快路径：
-    /// 1) 原子检查 `client_locked` 与 `input_gate_ok`（零 `prefs`/`server`/`auth` 锁争用；仅在门禁未就绪时回退慢路径给出准确报错）；
-    /// 2) 仅短持独立 `active_input` 锁克隆 [`ActiveInputTarget`] 并立即放锁（与 `AppState::session` 彻底解耦）；
-    /// 3) 直接投递至 [`SessionInputHandle`] 并按需计数未收录键码。
-    pub fn send_input_fast(&self, ev: &UiInputEvent) -> Result<(), String> {
+    /// S1 桌面高频键鼠输入快路径（按窗口权威 `sid` 经共享 `RwLock::read` 投递，多路并发零互阻）。
+    pub fn send_input_fast(&self, sid: u64, ev: &UiInputEvent) -> Result<(), String> {
         if self.is_client_locked() {
             return Err("客户端已锁定，请先输入安全密码解锁".to_string());
         }
@@ -572,9 +825,12 @@ impl AppState {
             self.require_authenticated()?;
             self.input_gate_ok.store(true, Ordering::Release);
         }
+        if sid == 0 {
+            return Ok(());
+        }
         let target = {
-            let guard = self.active_input.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
+            let guard = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&sid).cloned()
         };
         let Some(target) = target else {
             return Ok(());
@@ -693,190 +949,6 @@ impl AppState {
         }
     }
 
-    /// 唤醒处于自动重连退避期的后台任务（切网恢复或用户点击「立即重试」时调用）。
-    pub fn wake_auto_reconnect(&self) {
-        let (lock, cv) = &*self.auto_reconnect_wake;
-        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *seq = seq.wrapping_add(1);
-        cv.notify_all();
-    }
-
-    /// 当前会话代次是否正处于活跃自动重连中。
-    pub fn is_auto_reconnect_active(&self) -> bool {
-        self.auto_reconnect_active.load(Ordering::Acquire) != 0
-            && self.auto_reconnect_epoch.load(Ordering::Acquire)
-                == self.session_open_epoch.load(Ordering::Acquire)
-    }
-
-    /// 抢占当前会话代次的自动重连任务令牌；若同代次已有活跃任务或当前代次已过期则返回 `None`。
-    /// 若槽位中残留旧代次正在退出的任务令牌，则直接接管为新令牌（旧守卫退出时 CAS 自动失败，绝不误清）。
-    pub fn try_acquire_auto_reconnect(
-        &self,
-        expected_epoch: u64,
-        initial_attempt: u32,
-        initial_reason: String,
-    ) -> Option<AutoReconnectActiveGuard> {
-        let mut status_guard = self
-            .auto_reconnect_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.session_open_epoch.load(Ordering::Acquire) != expected_epoch {
-            return None;
-        }
-        let mut my_token = self
-            .auto_reconnect_token_seq
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        if my_token == 0 {
-            my_token = self
-                .auto_reconnect_token_seq
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1);
-        }
-        loop {
-            let cur = self.auto_reconnect_active.load(Ordering::Acquire);
-            if cur == 0 {
-                self.auto_reconnect_epoch
-                    .store(expected_epoch, Ordering::Release);
-                if self
-                    .auto_reconnect_active
-                    .compare_exchange(0, my_token, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    break;
-                }
-            } else {
-                let cur_ep = self.auto_reconnect_epoch.load(Ordering::Acquire);
-                if cur_ep == expected_epoch {
-                    return None;
-                }
-                if self.session_open_epoch.load(Ordering::Acquire) != expected_epoch {
-                    return None;
-                }
-                self.auto_reconnect_epoch
-                    .store(expected_epoch, Ordering::Release);
-                if self
-                    .auto_reconnect_active
-                    .compare_exchange(cur, my_token, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-        }
-        *status_guard = Some((expected_epoch, initial_attempt, initial_reason));
-        Some(AutoReconnectActiveGuard {
-            active: Arc::clone(&self.auto_reconnect_active),
-            token: my_token,
-        })
-    }
-
-    /// 更新当前自动重连任务的最新尝试次数与原因。
-    pub fn update_auto_reconnect_status(&self, epoch: u64, attempt: u32, reason: String) {
-        let mut guard = self
-            .auto_reconnect_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.session_open_epoch.load(Ordering::Acquire) == epoch {
-            *guard = Some((epoch, attempt, reason));
-        }
-    }
-
-    /// 读取当前会话代次的自动重连尝试次数与原因（供 `session_snapshot` / `focus_session_window` 补发）。
-    pub fn current_auto_reconnect_status(&self, max_attempts: u32) -> (u32, String) {
-        let cur_epoch = self.session_open_epoch.load(Ordering::Acquire);
-        let guard = self
-            .auto_reconnect_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((ep, attempt, ref reason)) = *guard {
-            if ep == cur_epoch {
-                return (attempt.clamp(1, max_attempts.max(1)), reason.clone());
-            }
-        }
-        let attempts = self.auto_reconnect_attempts.load(Ordering::Acquire);
-        (
-            attempts.clamp(1, max_attempts.max(1)),
-            "网络中断，正在自动重连".to_string(),
-        )
-    }
-
-    /// 当前会话代次是否处于信令/安全协商期。
-    pub fn is_connecting_current_epoch(&self) -> bool {
-        let cur = self.session_open_epoch.load(Ordering::Acquire);
-        cur != 0 && self.connecting_epoch.load(Ordering::Acquire) == cur
-    }
-
-    /// 原子清零指定代次的信令/安全协商期标记（仅匹配 `epoch` 时归零，防旧请求误清新一代次）。
-    pub fn clear_connecting_epoch(&self, epoch: u64) {
-        let _ =
-            self.connecting_epoch
-                .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire);
-    }
-
-    /// 在当前代次仍等于 `epoch` 时记录不可恢复终态错误（供晚加载 S1 窗口通过 `session_snapshot` 补领失败面板）。
-    #[cfg(test)]
-    pub fn record_terminal_error_if_epoch(&self, epoch: u64, reason: String) {
-        self.record_terminal_error_with_ui_if_epoch(epoch, reason, None);
-    }
-
-    /// 在当前代次仍等于 `epoch` 时记录带结构化 [`UiError`] 的不可恢复终态错误。
-    pub fn record_terminal_error_with_ui_if_epoch(
-        &self,
-        epoch: u64,
-        reason: String,
-        ui_error: Option<UiError>,
-    ) {
-        let mut guard = self
-            .last_terminal_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if self.session_open_epoch.load(Ordering::Acquire) == epoch {
-            *guard = Some((epoch, reason, ui_error));
-        }
-    }
-
-    /// 清空已记录的会话终态错误。
-    pub fn clear_terminal_error(&self) {
-        *self
-            .last_terminal_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    /// 获取当前活动会话状态只读快照（未连接或已发起断开时返回 `active: false`；自动重连中返回 `reconnecting` 快照；信令协商期返回 `connecting` 快照）。
-    pub fn active_session_info(&self) -> ActiveSessionInfo {
-        let slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = slot.as_ref() {
-            return active.info();
-        }
-        drop(slot);
-        if self.is_auto_reconnect_active() {
-            if let Some((watch_only, ref meta)) = *self
-                .last_session_params
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-            {
-                return ActiveSessionInfo::reconnecting_from_meta(watch_only, meta);
-            }
-        }
-        if self.is_connecting_current_epoch() {
-            if let Some((watch_only, ref meta)) = *self
-                .last_session_params
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-            {
-                return ActiveSessionInfo::connecting_from_meta(watch_only, meta);
-            }
-        }
-        ActiveSessionInfo::inactive()
-    }
-
-    /// 分配下一个唯一的会话代际号。
-    pub fn next_session_id(&self) -> u64 {
-        self.next_session_id.fetch_add(1, Ordering::Relaxed)
-    }
-
     /// 返回 §6.0 mock 设备列表副本。
     pub fn devices(&self) -> Vec<DeviceEntry> {
         self.devices.clone()
@@ -931,4 +1003,7 @@ fn default_mock_devices() -> Vec<DeviceEntry> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod tests_multi_session;

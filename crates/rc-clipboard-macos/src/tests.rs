@@ -444,6 +444,235 @@ fn async_backend_factory_error_throttles_without_busy_spin_and_recovers() {
     }));
 }
 
+#[test]
+fn async_backend_multi_handle_isolation_prevents_cross_session_leak_and_clears_stale_dedup() {
+    let shared = Arc::new(Mutex::new(MockClipboardState {
+        change_count: 42,
+        text: Some("pre-existing".to_string()),
+        ..Default::default()
+    }));
+    let gate = Arc::new(MockClipboardGate::new());
+    let s_clone = Arc::clone(&shared);
+    let g_clone = Arc::clone(&gate);
+
+    let worker = PasteboardWorker::spawn(
+        false,
+        Box::new(move || {
+            Ok(Box::new(MockClipboardBackend {
+                shared: Arc::clone(&s_clone),
+                gate: Arc::clone(&g_clone),
+            }))
+        }),
+    );
+
+    let mut handle_a = worker.acquire_handle();
+    let mut handle_b = worker.acquire_handle();
+    let mut handle_host = worker.acquire_handle();
+
+    let mut ch_a = ClipboardChannel::new(ClipboardConfig::default());
+    let mut ch_b = ClipboardChannel::new(ClipboardConfig::default());
+    let mut ch_host = ClipboardChannel::new(ClipboardConfig::default());
+
+    // 1) CB6 首拍建立基线，且三路 local_copy_generation 完全一致
+    assert_eq!(
+        ch_a.pump_local(&mut handle_a, 1_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(
+        ch_b.pump_local(&mut handle_b, 1_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(
+        ch_host.pump_local(&mut handle_host, 1_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    let gen0 = handle_a.local_copy_generation().unwrap();
+    assert_eq!(handle_b.local_copy_generation(), Some(gen0));
+    assert_eq!(handle_host.local_copy_generation(), Some(gen0));
+
+    // 2) 远端 A 写入敏感内容 -> 仅触发 A 自身 CB5 回声抑制，绝不触发 B 或本机 Host 外发！
+    assert_eq!(
+        ch_a.on_peer_text(&mut handle_a, "secret-from-a").unwrap(),
+        ClipboardAction::WrittenLocal("secret-from-a".to_string())
+    );
+    assert_eq!(
+        ch_a.pump_local(&mut handle_a, 200_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(ch_a.stats().echo_suppressed, 1);
+    assert_eq!(
+        ch_b.pump_local(&mut handle_b, 200_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(
+        ch_host.pump_local(&mut handle_host, 200_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(handle_a.local_copy_generation(), Some(gen0));
+    assert_eq!(handle_b.local_copy_generation(), Some(gen0));
+    assert_eq!(handle_host.local_copy_generation(), Some(gen0));
+
+    assert!(wait_until(Duration::from_millis(500), || {
+        shared.lock().unwrap().written_history == vec!["secret-from-a".to_string()]
+    }));
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        ch_b.pump_local(&mut handle_b, 400_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(
+        ch_host.pump_local(&mut handle_host, 400_000).unwrap(),
+        ClipboardAction::Idle
+    );
+
+    // 3) 远端 B 写入 "from-b" 后，A 的旧 last_written("secret-from-a") 被外部写失效通知清除，
+    //    随后远端 A 再次发送 "secret-from-a" 时不得被 CB7 误吞，且仍绝不触发 A/Host 外发。
+    assert_eq!(
+        ch_b.on_peer_text(&mut handle_b, "from-b").unwrap(),
+        ClipboardAction::WrittenLocal("from-b".to_string())
+    );
+    assert_eq!(
+        ch_a.pump_local(&mut handle_a, 500_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(
+        ch_a.on_peer_text(&mut handle_a, "secret-from-a").unwrap(),
+        ClipboardAction::WrittenLocal("secret-from-a".to_string()),
+        "B 覆盖本机剪贴板后，A 再次发送旧文本不得被 CB7 误判重复"
+    );
+    assert!(wait_until(Duration::from_millis(500), || {
+        shared
+            .lock()
+            .unwrap()
+            .written_history
+            .last()
+            .map(String::as_str)
+            == Some("secret-from-a")
+            && shared.lock().unwrap().written_history.len() >= 2
+    }));
+
+    // 4) 真正的本机外部复制发生后，三路同步观测到相同的 local_copy_generation 递增并读到新文本。
+    {
+        let mut st = shared.lock().unwrap();
+        st.change_count += 1;
+        st.text = Some("real-local-mac-copy".to_string());
+    }
+    assert!(wait_until(Duration::from_millis(500), || {
+        handle_a.local_copy_generation() == Some(gen0 + 1)
+    }));
+    assert_eq!(handle_b.local_copy_generation(), Some(gen0 + 1));
+    assert_eq!(handle_host.local_copy_generation(), Some(gen0 + 1));
+    assert_eq!(
+        handle_a.read_text().unwrap().as_deref(),
+        Some("real-local-mac-copy")
+    );
+    assert_eq!(
+        handle_b.read_text().unwrap().as_deref(),
+        Some("real-local-mac-copy")
+    );
+    assert_eq!(
+        handle_host.read_text().unwrap().as_deref(),
+        Some("real-local-mac-copy")
+    );
+
+    drop(handle_a);
+    drop(handle_b);
+    drop(handle_host);
+    stop_worker_cleanly(&worker);
+}
+
+#[test]
+fn async_backend_host_overwritten_before_pump_never_leaks_prior_local_text_and_same_tick_cb7_works()
+{
+    let shared = Arc::new(Mutex::new(MockClipboardState {
+        change_count: 10,
+        text: Some("initial".to_string()),
+        ..Default::default()
+    }));
+    let gate = Arc::new(MockClipboardGate::new());
+    let s_clone = Arc::clone(&shared);
+    let g_clone = Arc::clone(&gate);
+
+    let worker = PasteboardWorker::spawn(
+        false,
+        Box::new(move || {
+            Ok(Box::new(MockClipboardBackend {
+                shared: Arc::clone(&s_clone),
+                gate: Arc::clone(&g_clone),
+            }))
+        }),
+    );
+
+    // 1) P0-1 回归：先由 B 激活并完成 worker 基线初始化，再产生一次本机复制，使 st.local_latest_text 非空；
+    let mut handle_b = worker.acquire_handle();
+    let mut ch_b = ClipboardChannel::new(ClipboardConfig::default());
+    assert_eq!(
+        ch_b.pump_local(&mut handle_b, 1_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    {
+        let mut st = shared.lock().unwrap();
+        st.change_count += 1;
+        st.text = Some("secret-before-host".to_string());
+    }
+    assert!(wait_until(Duration::from_millis(500), || {
+        handle_b.local_copy_generation() == Some(1)
+    }));
+
+    // 2) 新接入 HostHandle 建立 CB6 基线，收到远端写入后不先 pump，立刻被 B 覆盖写入：
+    //    Host 下一次 pump 必须返回 Idle（绝不外发 "secret-before-host"），且 non_text_dropped == 0！
+    let mut handle_host = worker.acquire_handle();
+    let mut ch_host = ClipboardChannel::new(ClipboardConfig::default());
+    assert_eq!(
+        ch_host.pump_local(&mut handle_host, 2_000).unwrap(),
+        ClipboardAction::Idle
+    );
+    assert_eq!(
+        ch_host
+            .on_peer_text(&mut handle_host, "from-controller")
+            .unwrap(),
+        ClipboardAction::WrittenLocal("from-controller".to_string())
+    );
+    assert_eq!(
+        ch_b.on_peer_text(&mut handle_b, "from-b").unwrap(),
+        ClipboardAction::WrittenLocal("from-b".to_string())
+    );
+    assert_eq!(
+        ch_host.pump_local(&mut handle_host, 200_000).unwrap(),
+        ClipboardAction::Idle,
+        "P0-1: 被他路覆盖的未消费自写绝不得触发旧 local_latest_text 隐私外发"
+    );
+    assert_eq!(ch_host.stats().non_text_dropped, 0);
+
+    // 3) P1-1 回归：write_text 之后 st.local_latest_text 必须立刻作废，避免旧本机文本被失焦句柄复活读出。
+    assert_eq!(handle_host.read_text().unwrap(), None);
+
+    // 4) P2-2 回归：同拍不经 pump_local，B 覆盖写入后 Host 再次收到 "from-controller" 不得被 CB7 误吞。
+    assert_eq!(
+        ch_host
+            .on_peer_text(&mut handle_host, "from-controller")
+            .unwrap(),
+        ClipboardAction::WrittenLocal("from-controller".to_string())
+    );
+    assert_eq!(
+        ch_b.on_peer_text(&mut handle_b, "overwrite-same-tick")
+            .unwrap(),
+        ClipboardAction::WrittenLocal("overwrite-same-tick".to_string())
+    );
+    assert_eq!(
+        ch_host
+            .on_peer_text(&mut handle_host, "from-controller")
+            .unwrap(),
+        ClipboardAction::WrittenLocal("from-controller".to_string()),
+        "P2-2: 同拍未 pump 前已被他路覆盖，重发同文本不得命中陈旧 CB7 去重"
+    );
+
+    drop(handle_host);
+    drop(handle_b);
+    stop_worker_cleanly(&worker);
+}
+
 /// 真机剪贴板读写回环（`#[ignore]`：无需 TCC，但会覆盖当前登录会话的真实剪贴板）。
 ///
 /// 验证：

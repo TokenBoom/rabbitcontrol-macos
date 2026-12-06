@@ -273,8 +273,9 @@
       syncMgrBanner();
 
       if (dom.titleEl && state.viewMode === 'list') {
+        var listDevSuffix = sessionState.deviceName ? ' · ' + sessionState.deviceName : '';
         dom.titleEl.textContent = '终端远控';
-        document.title = '终端远控 — RabbitControl';
+        document.title = '终端远控' + listDevSuffix + ' — RabbitControl';
       }
 
       if (dom.createBtn) {

@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rc_tools::PortMapRuleSnapshot;
 use rc_ui::app_prefs::{self, ConnectionMode};
 use rc_ui::config_paths;
 use rc_ui::model::{self, ConnectTarget};
@@ -18,9 +17,13 @@ use rc_ui::session_bridge::{SessionUpdate, UiSessionConfig};
 use rc_ui::signal_client::WolAckResult;
 use rc_ui::ui_error::{self, codes, ErrorPlatform, IntoUiError};
 use rc_ui::upnp::UpnpStatus;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
-use crate::state::{self, ActiveSessionInfo, ActiveSessionMeta, AppGateState, AppState};
+use crate::main_app::emit_router;
+use crate::state::{self, ActiveSessionMeta, AppGateState, AppState, SessionEntry};
+use crate::window::labels::{
+    has_other_windows_for_session, resolve_command_session_id, WindowLabel,
+};
 
 use super::error::{
     classify_macos_session_or_signal_error, session_ended_with_error, UiCommandError,
@@ -29,12 +32,10 @@ use super::error::{
 use super::host::{
     local_controller_identity, persist_prefs_mutation, sync_prefs_from_disk_if_proxy,
 };
-use super::service_lifecycle::{
-    call_agent_ipc, has_any_session_or_tool_window, notify_background_services_reload_sync,
-};
+use super::service_lifecycle::{call_agent_ipc, notify_background_services_reload_sync};
 use super::session::{
-    activate_session_with_cfg, cancel_auto_reconnect, resolve_session_initial_bitrate_bps,
-    save_last_session_params, teardown_session_and_wait, ConnectingEpochGuard,
+    activate_session_with_cfg, cancel_entry_auto_reconnect, resolve_session_initial_bitrate_bps,
+    teardown_session_and_wait, ConnectingEpochGuard,
 };
 use super::session_routing::{
     effective_target_for_mode, prepare_session_security, resolve_endpoint_and_grant,
@@ -444,16 +445,18 @@ fn resolve_reconnect_target(
     Ok(parsed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconnect_with_saved_params(
     app: &AppHandle,
     state: &AppState,
+    entry: &Arc<SessionEntry>,
     my_epoch: u64,
     watch_only: bool,
     mut meta: ActiveSessionMeta,
     prefer_device_id_upgrade: bool,
     takeover: bool,
 ) -> Result<(), String> {
-    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+    if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Ok(());
     }
     let effective_target = resolve_reconnect_target(state, &mut meta, prefer_device_id_upgrade)?;
@@ -475,13 +478,14 @@ async fn reconnect_with_saved_params(
 
     let (connect_addr, relay_grant) = resolve_endpoint_and_grant(
         state,
+        Some(entry),
         effective_target,
         force_relay,
         takeover,
         Some(my_epoch),
     )
     .await?;
-    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+    if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Ok(());
     }
 
@@ -502,11 +506,12 @@ async fn reconnect_with_saved_params(
     .await
     .map_err(|e| format!("准备重连安全配置异常：{e}"))??;
 
-    if state.session_open_epoch.load(Ordering::Acquire) != my_epoch {
+    if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Ok(());
     }
 
-    if meta.tools_only && app.get_webview_window("session").is_some() {
+    let session_label = WindowLabel::Session(entry.sid).to_label_string();
+    if meta.tools_only && app.get_webview_window(&session_label).is_some() {
         meta.tools_only = false;
         meta.media_active = true;
     }
@@ -536,6 +541,7 @@ async fn reconnect_with_saved_params(
         prefer_hardware: meta.prefer_hardware,
         prefer_hardware_decode: meta.prefer_hardware,
         clipboard_enabled: meta.clipboard_enabled,
+        clipboard_outbound_gate: Some(Arc::clone(&entry.clipboard_outbound_gate)),
         audio_enabled: if meta.tools_only {
             false
         } else {
@@ -560,7 +566,7 @@ async fn reconnect_with_saved_params(
         self_os,
     };
 
-    activate_session_with_cfg(app, state, my_epoch, ui_cfg, watch_only, meta, None)
+    activate_session_with_cfg(app, state, entry, my_epoch, ui_cfg, watch_only, meta, None).await
 }
 
 /// 自动重连退避序列（8 次 / 约 49 秒）。
@@ -572,18 +578,21 @@ pub(crate) const AUTO_RECONNECT_MAX_ATTEMPTS: u32 = AUTO_RECONNECT_BACKOFFS_SECS
 /// 切网或用户点击「立即重试」唤醒后的短防抖延迟（500ms）。
 const AUTO_RECONNECT_WAKE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// 启动后台无感自动重连任务（退避 `[1s, 2s, 3s, 5s, 8s, 10s, 10s, 10s]`，支持切网与「立即重试」唤醒；
-/// 8 次耗尽后仅推送不可恢复 `Ended` 与 `inactive` 并记录终态错误，绝不自动关闭 S1 窗口）。
+/// 启动指定 `sid` 槽位的独立后台无感自动重连任务（仅判定本路 `sid` 关联窗口存活，绝不影响其他并发会话，P1-6）。
 pub(crate) fn spawn_auto_reconnect_task(
     app: AppHandle,
+    sid: u64,
     expected_epoch: u64,
     initial_reason: String,
 ) {
     let st = app.state::<AppState>();
-    let start_idx = st.auto_reconnect_attempts.load(Ordering::Acquire) as usize;
+    let Some(entry) = st.get_session_entry(sid) else {
+        return;
+    };
+    let start_idx = entry.auto_reconnect_attempts.load(Ordering::Acquire) as usize;
     let initial_attempt = ((start_idx + 1) as u32).min(AUTO_RECONNECT_MAX_ATTEMPTS);
     let Some(guard) =
-        st.try_acquire_auto_reconnect(expected_epoch, initial_attempt, initial_reason.clone())
+        entry.try_acquire_auto_reconnect(expected_epoch, initial_attempt, initial_reason.clone())
     else {
         return;
     };
@@ -593,46 +602,68 @@ pub(crate) fn spawn_auto_reconnect_task(
         let st = app_bg.state::<AppState>();
         struct ReconnectingBannerGuard<'a> {
             st: &'a AppState,
+            entry: &'a SessionEntry,
             expected_epoch: u64,
         }
         impl Drop for ReconnectingBannerGuard<'_> {
             fn drop(&mut self) {
-                if self.st.session_open_epoch.load(Ordering::Acquire) == self.expected_epoch {
-                    self.st.dock_proxies.set_reconnecting(false, 0, 0);
+                if self.entry.open_epoch.load(Ordering::Acquire) == self.expected_epoch {
+                    self.st
+                        .dock_proxies
+                        .set_reconnecting_for_session(self.entry.sid, false, 0, 0);
                 }
             }
         }
         let _banner_guard = ReconnectingBannerGuard {
             st: &st,
+            entry: &entry,
             expected_epoch,
         };
         let max_attempts = AUTO_RECONNECT_MAX_ATTEMPTS;
-        let start_idx = st.auto_reconnect_attempts.load(Ordering::Acquire) as usize;
+        let claim_seq = entry.claim_seq.load(Ordering::Acquire);
+        let start_idx = entry.auto_reconnect_attempts.load(Ordering::Acquire) as usize;
         let mut last_err = initial_reason;
+        let session_label = WindowLabel::Session(sid).to_label_string();
+        let session_still_wanted = || {
+            has_other_windows_for_session(&app_bg, &st, sid, "")
+                || st.window_mode.is_picker_open_for_session(sid)
+                || st.window_mode.has_desired_apps_for_session(sid)
+        };
 
         for (idx, &delay_secs) in AUTO_RECONNECT_BACKOFFS_SECS
             .iter()
             .enumerate()
             .skip(start_idx)
         {
-            if st.session_open_epoch.load(Ordering::Acquire) != expected_epoch
-                || !has_any_session_or_tool_window(&app_bg)
+            if entry.open_epoch.load(Ordering::Acquire) != expected_epoch
+                || !session_still_wanted()
                 || st.is_quitting()
                 || st.gate_state() != AppGateState::Authenticated
             {
+                drop(guard);
+                if super::session::cleanup_empty_slot_if_unused(
+                    &app_bg,
+                    &st,
+                    &entry,
+                    expected_epoch,
+                    claim_seq,
+                ) {
+                    emit_router::emit_active_sessions_snapshot(&app_bg, &st, Some(sid));
+                }
                 return;
             }
-            let Some((watch_only, mut meta)) = st
-                .last_session_params
+            let Some((watch_only, mut meta)) = entry
+                .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .last_session_params
                 .clone()
             else {
                 last_err = "暂无可重连的历史远控会话参数".to_string();
                 break;
             };
 
-            let has_session_window = app_bg.get_webview_window("session").is_some();
+            let has_session_window = app_bg.get_webview_window(&session_label).is_some();
             {
                 let prefs_snap = st.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 meta.fps = prefs_snap.fps.max(1);
@@ -649,27 +680,25 @@ pub(crate) fn spawn_auto_reconnect_task(
             meta.phase = "reconnecting".to_string();
             meta.connected = false;
             meta.tool_permissions = state::ToolPermissionsSnapshot::default();
-            save_last_session_params(&st, watch_only, meta.clone());
+            entry.save_last_params(watch_only, meta.clone());
 
             let attempt = (idx + 1) as u32;
-            st.update_auto_reconnect_status(expected_epoch, attempt, last_err.clone());
+            entry.update_auto_reconnect_status(expected_epoch, attempt, last_err.clone());
             st.dock_proxies
-                .set_reconnecting(true, attempt, max_attempts);
-            let _ = app_bg.emit(
-                "session://update",
+                .set_reconnecting_for_session(sid, true, attempt, max_attempts);
+            emit_router::emit_session_update(
+                &app_bg,
+                sid,
                 &SessionUpdate::Reconnecting {
                     attempt,
                     max_attempts,
                     reason: last_err.clone(),
                 },
+                None,
             );
-            let _ = app_bg.emit(
-                "session://active-state",
-                &ActiveSessionInfo::reconnecting_from_meta(watch_only, &meta),
-            );
+            emit_router::emit_active_sessions_snapshot(&app_bg, &st, Some(sid));
 
-            // 使用条件变量等待本轮退避：被切网或用户「立即重试」唤醒时缩短至 500ms 立刻尝试。
-            let wake_pair = Arc::clone(&st.auto_reconnect_wake);
+            let wake_pair = Arc::clone(&entry.auto_reconnect_wake);
             let wait_dur = Duration::from_secs(delay_secs);
             let woken_early = tauri::async_runtime::spawn_blocking(move || {
                 let (lock, cv) = &*wake_pair;
@@ -683,10 +712,20 @@ pub(crate) fn spawn_auto_reconnect_task(
             .await
             .unwrap_or(false);
 
-            if st.session_open_epoch.load(Ordering::Acquire) != expected_epoch
-                || !has_any_session_or_tool_window(&app_bg)
+            if entry.open_epoch.load(Ordering::Acquire) != expected_epoch
+                || !session_still_wanted()
                 || st.is_quitting()
             {
+                drop(guard);
+                if super::session::cleanup_empty_slot_if_unused(
+                    &app_bg,
+                    &st,
+                    &entry,
+                    expected_epoch,
+                    claim_seq,
+                ) {
+                    emit_router::emit_active_sessions_snapshot(&app_bg, &st, Some(sid));
+                }
                 return;
             }
             if woken_early {
@@ -694,18 +733,31 @@ pub(crate) fn spawn_auto_reconnect_task(
                     std::thread::sleep(AUTO_RECONNECT_WAKE_DEBOUNCE);
                 })
                 .await;
-                if st.session_open_epoch.load(Ordering::Acquire) != expected_epoch
-                    || !has_any_session_or_tool_window(&app_bg)
+                if entry.open_epoch.load(Ordering::Acquire) != expected_epoch
+                    || !session_still_wanted()
                     || st.is_quitting()
                 {
+                    drop(guard);
+                    if super::session::cleanup_empty_slot_if_unused(
+                        &app_bg,
+                        &st,
+                        &entry,
+                        expected_epoch,
+                        claim_seq,
+                    ) {
+                        emit_router::emit_active_sessions_snapshot(&app_bg, &st, Some(sid));
+                    }
                     return;
                 }
             }
 
-            st.auto_reconnect_attempts.store(attempt, Ordering::Release);
+            entry
+                .auto_reconnect_attempts
+                .store(attempt, Ordering::Release);
             match reconnect_with_saved_params(
                 &app_bg,
                 &st,
+                &entry,
                 expected_epoch,
                 watch_only,
                 meta,
@@ -730,29 +782,46 @@ pub(crate) fn spawn_auto_reconnect_task(
             }
         }
 
-        // 8 次全部耗尽：仅在代次未变更时记录终态错误、释放活跃令牌并通知终态失败与非活动态，绝不自动关闭 S1 窗口。
-        if st.session_open_epoch.load(Ordering::Acquire) == expected_epoch {
+        if entry.open_epoch.load(Ordering::Acquire) == expected_epoch {
             let reason = format!("自动重连失败（已重试 {max_attempts} 次）：{last_err}");
             let ended = session_ended_with_error(reason.clone(), false);
             let ui_err = match &ended {
                 SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
                 _ => None,
             };
-            st.auto_reconnect_attempts.store(0, Ordering::Release);
-            st.record_terminal_error_with_ui_if_epoch(expected_epoch, reason, ui_err);
+            entry.auto_reconnect_attempts.store(0, Ordering::Release);
+            entry.record_terminal_error_with_ui_if_epoch(expected_epoch, reason, ui_err);
             drop(guard);
-            crate::window_mode::on_session_ended_terminal(&app_bg, &st);
-            let _ = app_bg.emit("session://active-state", &ActiveSessionInfo::inactive());
-            let _ = app_bg.emit("session://update", &ended);
+            let app_wm = app_bg.clone();
+            let entry_wm = Arc::clone(&entry);
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if entry_wm.open_epoch.load(Ordering::Acquire) != expected_epoch {
+                    return;
+                }
+                let st_wm = app_wm.state::<AppState>();
+                crate::window_mode::on_session_ended_terminal(&app_wm, &st_wm, sid);
+                super::session::cleanup_empty_slot_if_unused(
+                    &app_wm,
+                    &st_wm,
+                    &entry_wm,
+                    expected_epoch,
+                    claim_seq,
+                );
+            })
+            .await;
+            emit_router::emit_active_sessions_snapshot(&app_bg, &st, Some(sid));
+            emit_router::emit_session_update(&app_bg, sid, &ended, None);
         }
     });
 }
 
-/// IPC 命令：在远端触发 `ByeReason::SessionSwitching`（macOS 登录界面切换桌面）或连接失败后复用上次参数重新连接。
+/// IPC 命令：在远端触发 `ByeReason::SessionSwitching` 或连接失败后复用指定 `sid` 槽位上次参数重新连接。
 #[tauri::command]
 pub async fn reconnect_last_session(
     takeover: Option<bool>,
+    session_id: Option<u64>,
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), UiCommandError> {
     state
@@ -761,19 +830,23 @@ pub async fn reconnect_last_session(
     state
         .require_authenticated()
         .map_err(UiCommandError::from_auth_gate_error)?;
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
+    let entry = state
+        .get_session_entry(sid)
+        .ok_or_else(|| UiCommandError::from_validation_error("暂无可重连的历史远控会话参数"))?;
     let (watch_only, mut meta) = {
-        let guard = state
-            .last_session_params
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
+            .last_session_params
             .clone()
             .ok_or_else(|| UiCommandError::from_validation_error("暂无可重连的历史远控会话参数"))?
     };
 
-    let my_epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    cancel_auto_reconnect(&state);
-    state.clear_terminal_error();
+    let my_epoch = entry.open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let claim_seq = entry.claim_seq.load(Ordering::Acquire);
+    cancel_entry_auto_reconnect(&state, &entry);
+    entry.clear_terminal_error();
 
     let prefs_snap = state
         .prefs
@@ -788,37 +861,37 @@ pub async fn reconnect_last_session(
     meta.mtls_active = false;
     meta.peer_cert_fingerprint = None;
     meta.tool_permissions = state::ToolPermissionsSnapshot::default();
-    save_last_session_params(&state, watch_only, meta.clone());
-    let _connecting_guard = ConnectingEpochGuard::begin(&state, my_epoch);
+    entry.save_last_params(watch_only, meta.clone());
+    let _connecting_guard = ConnectingEpochGuard::begin(Arc::clone(&entry), my_epoch);
 
     let previous = {
-        let mut slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        state.clear_active_input();
-        state::clear_session_snapshot_locked(&state.last_session_update);
-        *state.host_version.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        slot.take()
+        let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        slot.last_session_update = None;
+        slot.host_version = None;
+        slot.active.take()
     };
+    state.clear_active_input_if_sid(sid);
     if let Some(old) = previous {
         let _ = old.handle.tools().detach_all_terminals();
-        let _ = app.emit("portmap://update", &Vec::<PortMapRuleSnapshot>::new());
+        emit_router::emit_portmap_update(&app, sid, &[]);
         teardown_session_and_wait(&app, old).await;
     }
 
-    let _ = app.emit(
-        "session://active-state",
-        &ActiveSessionInfo::connecting_from_meta(watch_only, &meta),
-    );
-    let _ = app.emit(
-        "session://update",
+    emit_router::emit_active_sessions_snapshot(&app, &state, Some(sid));
+    emit_router::emit_session_update(
+        &app,
+        sid,
         &SessionUpdate::Connecting {
             phase: rc_ui::session_bridge::ConnectPhase::Connecting,
             watch_only,
         },
+        None,
     );
 
     if let Err(err) = reconnect_with_saved_params(
         &app,
         &state,
+        &entry,
         my_epoch,
         watch_only,
         meta,
@@ -827,17 +900,29 @@ pub async fn reconnect_last_session(
     )
     .await
     {
-        state.clear_connecting_epoch(my_epoch);
-        if state.session_open_epoch.load(Ordering::Acquire) == my_epoch {
+        entry.clear_connecting_epoch(my_epoch);
+        if entry.open_epoch.load(Ordering::Acquire) == my_epoch {
             let ended = session_ended_with_error(err.clone(), false);
             let ui_err = match &ended {
                 SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
                 _ => None,
             };
-            state.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
-            crate::window_mode::on_session_ended_terminal(&app, &state);
-            let _ = app.emit("session://active-state", &ActiveSessionInfo::inactive());
-            let _ = app.emit("session://update", &ended);
+            entry.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
+            let app_wm = app.clone();
+            let entry_wm = Arc::clone(&entry);
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if entry_wm.open_epoch.load(Ordering::Acquire) != my_epoch {
+                    return;
+                }
+                let st_wm = app_wm.state::<AppState>();
+                crate::window_mode::on_session_ended_terminal(&app_wm, &st_wm, sid);
+                super::session::cleanup_empty_slot_if_unused(
+                    &app_wm, &st_wm, &entry_wm, my_epoch, claim_seq,
+                );
+            })
+            .await;
+            emit_router::emit_active_sessions_snapshot(&app, &state, Some(sid));
+            emit_router::emit_session_update(&app, sid, &ended, None);
         }
         return Err(UiCommandError::from_session_or_signal_error(err));
     }
@@ -878,6 +963,7 @@ use rc_ui::network_monitor::should_trigger_network_reconnect;
 /// 1) 仅在 `has_connectivity == true` 时调用 `notify_network_changed()`（重置 `RuntimePathMonitor`
 ///    退避并触发切网快速直连复探；断网态跳过，避免对着无网路由调度无效 P2P 复探）；
 /// 2) 无论是否有网均发送 `SessionCommand::ProbeNow`（立即触发当前链路快检探针，加速断网死链感知）。
+#[cfg(test)]
 pub(crate) fn notify_active_session_network_changed<H: NetworkChangeSessionTarget>(
     session_slot: &std::sync::Mutex<Option<state::ActiveSession<H>>>,
     has_connectivity: bool,
@@ -916,7 +1002,16 @@ where
             lan.clear_and_refresh();
         }
     }
-    let _ = notify_active_session_network_changed(&st.session, ev.has_connectivity);
+    let entries = st.all_session_entries();
+    for entry in &entries {
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) {
+            if ev.has_connectivity {
+                active.handle.notify_network_changed();
+            }
+            active.handle.send_probe_now();
+        }
+    }
 
     let should_reconnect = {
         let mut last = st
@@ -932,7 +1027,9 @@ where
     if !st.is_service_proxy() {
         trigger_signal_reconnect("network_route_changed");
     }
-    st.wake_auto_reconnect();
+    for entry in &entries {
+        entry.wake_auto_reconnect();
+    }
     true
 }
 
@@ -952,11 +1049,13 @@ pub(crate) fn handle_network_route_changed(st: &AppState, ev: &NetworkChangeEven
     });
 }
 
-/// IPC 命令：立即重试连接（若处于自动重连退避期则立刻唤醒；否则直接复用上次连接参数立即重连）。
+/// IPC 命令：立即重试指定 `sid` 会话的连接（若处于自动重连退避期则立刻唤醒；否则直接复用上次连接参数立即重连）。
 #[tauri::command]
 pub async fn trigger_reconnect_now(
     takeover: Option<bool>,
+    session_id: Option<u64>,
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), UiCommandError> {
     state
@@ -965,10 +1064,16 @@ pub async fn trigger_reconnect_now(
     state
         .require_authenticated()
         .map_err(UiCommandError::from_auth_gate_error)?;
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
     let use_takeover = takeover.unwrap_or(false);
-    if !use_takeover && state.is_auto_reconnect_active() {
-        state.wake_auto_reconnect();
-        return Ok(());
+    if !use_takeover {
+        if let Some(entry) = state.get_session_entry(sid) {
+            if entry.is_auto_reconnect_active() {
+                entry.wake_auto_reconnect();
+                return Ok(());
+            }
+        }
     }
-    reconnect_last_session(Some(use_takeover), app, state).await
+    reconnect_last_session(Some(use_takeover), Some(sid), app, window, state).await
 }

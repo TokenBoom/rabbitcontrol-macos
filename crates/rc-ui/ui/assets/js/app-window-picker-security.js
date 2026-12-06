@@ -36,6 +36,24 @@
     return ns._picker;
   }
 
+  function resolvePickerSessionId(ctx, c) {
+    if (ns._pickerMulti && typeof ns._pickerMulti.resolvePickerSessionId === "function") {
+      var dev = c && typeof c.currentDeviceForPicker === "function" ? c.currentDeviceForPicker(ctx) : null;
+      return ns._pickerMulti.resolvePickerSessionId(ctx, c && c.state, dev);
+    }
+    if (c && c.state && Number.isInteger(Number(c.state.sessionId)) && Number(c.state.sessionId) > 0) {
+      return Number(c.state.sessionId);
+    }
+    return null;
+  }
+
+  function isStaleSecurityReq(ctx, reqGen, targetSid) {
+    if (typeof ns.getAppWindowPickerGen === "function" && reqGen !== ns.getAppWindowPickerGen()) {
+      return true;
+    }
+    return Boolean(targetSid && resolvePickerSessionId(ctx, pickerCore()) !== targetSid);
+  }
+
   function normPrivacyMode(raw) {
     return raw === "privacy" || raw === "black" ? raw : "off";
   }
@@ -81,44 +99,21 @@
   }
 
   function compressImageFileToDataUrl(file, cb) {
-    var reader = new FileReader();
-    reader.onload = function () {
-      var img = new Image();
-      img.onload = function () {
-        var maxW = 1280;
-        var maxH = 720;
-        var scale = Math.min(1, maxW / Math.max(1, img.width), maxH / Math.max(1, img.height));
-        var w = Math.max(2, Math.round(img.width * scale));
-        var h = Math.max(2, Math.round(img.height * scale));
-        var canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        var ctx2d = canvas.getContext("2d");
-        ctx2d.drawImage(img, 0, 0, w, h);
-        var quality = 0.78;
-        var out = canvas.toDataURL("image/jpeg", quality);
-        while (out.length > 220000 && quality > 0.25) {
-          quality -= 0.1;
-          out = canvas.toDataURL("image/jpeg", quality);
-        }
-        cb(null, out);
-      };
-      img.onerror = function () { cb("无法解析所选图片文件"); };
-      img.src = String(reader.result || "");
-    };
-    reader.onerror = function () { cb("读取图片文件失败"); };
-    reader.readAsDataURL(file);
+    ns._pickerMulti.compressImageFileToDataUrl(file, cb);
   }
 
   function loadSecurityConfig(ctx) {
     if (!ctx || !ctx.IS_TAURI || !ctx.Bridge || typeof ctx.Bridge.windowModeGetSecurityConfig !== "function") {
       return;
     }
+    var c0 = pickerCore();
+    var reqSid = resolvePickerSessionId(ctx, c0);
+    var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
     secState.loadConfigSeq += 1;
     var reqSeq = secState.loadConfigSeq;
-    ctx.Bridge.windowModeGetSecurityConfig()
+    ctx.Bridge.windowModeGetSecurityConfig(reqSid)
       .then(function (cfg) {
-        if (reqSeq !== secState.loadConfigSeq) return;
+        if (reqSeq !== secState.loadConfigSeq || isStaleSecurityReq(ctx, reqGen, reqSid)) return;
         if (!cfg || typeof cfg !== "object") return;
         secState.savedPrivacyMode = normPrivacyMode(cfg.savedPrivacyMode);
         secState.savedPrivacyPreset = normPrivacyPreset(cfg.savedPrivacyPreset);
@@ -170,13 +165,17 @@
       ns.toast(ctx, normMode === "privacy" ? "已开启隐私屏保" : normMode === "black" ? "已开启黑屏防窥" : "已关闭防窥模式");
       return;
     }
+    var targetSid = resolvePickerSessionId(ctx, c);
+    var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
     ctx.Bridge.setSessionPrivacyMode(
       normMode,
       effPreset,
       effPreset === "custom" ? (customDataUrl || secState.customImageDataUrl || null) : null,
-      true
+      true,
+      targetSid
     )
       .then(function () {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         ns.toast(
           ctx,
           normMode === "privacy"
@@ -187,6 +186,7 @@
         );
       })
       .catch(function (err) {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         c.state.privacyMode = prevMode;
         c.state.privacyPreset = prevPreset;
         secState.savedPrivacyMode = prevSavedMode;
@@ -216,11 +216,20 @@
       ns.toast(ctx, muted ? "已开启被控端静音运行" : "已恢复被控端本机外放");
       return;
     }
-    ctx.Bridge.setSessionHostMute(Boolean(muted), Boolean(c.state.hostRestoreAudioOnExit), true)
+    var targetSid = resolvePickerSessionId(ctx, c);
+    var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
+    ctx.Bridge.setSessionHostMute(
+      Boolean(muted),
+      Boolean(c.state.hostRestoreAudioOnExit),
+      true,
+      targetSid
+    )
       .then(function () {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         ns.toast(ctx, muted ? "已开启被控端静音运行" : "已恢复被控端本机外放");
       })
       .catch(function (err) {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         c.state.hostSystemMuted = prev;
         if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
           ns._pickerRender.renderPicker(ctx);
@@ -245,11 +254,15 @@
       ns.toast(ctx, enabled ? "已开启断开后自动锁屏" : "已关闭断开后自动锁屏");
       return;
     }
-    ctx.Bridge.windowModeSetLockOnExit(Boolean(enabled))
+    var targetSid = resolvePickerSessionId(ctx, c);
+    var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
+    ctx.Bridge.windowModeSetLockOnExit(Boolean(enabled), targetSid)
       .then(function () {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         ns.toast(ctx, enabled ? "已开启远程结束后被控端自动锁屏" : "已关闭远程结束后被控端自动锁屏");
       })
       .catch(function (err) {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         c.state.lockOnExit = prev;
         if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
           ns._pickerRender.renderPicker(ctx);
@@ -269,8 +282,15 @@
       ns.toast(ctx, "锁屏指令将在远控连接后生效");
       return;
     }
-    ctx.Bridge.sessionCommand({ type: "lock_remote_screen" })
+    var targetSid = resolvePickerSessionId(ctx, c);
+    if (!targetSid) {
+      ns.toast(ctx, "当前无活动远控会话");
+      return;
+    }
+    var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
+    ctx.Bridge.sessionCommand({ type: "lock_remote_screen" }, targetSid)
       .then(function () {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         secState.popoverOpen = false;
         secState.stylePanelOpen = false;
         ns.toast(ctx, "已发送锁屏指令至被控端");
@@ -279,6 +299,7 @@
         }
       })
       .catch(function (err) {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         ns.toast(ctx, "发送锁屏指令失败：" + String(err || "未知错误"));
       });
   }
@@ -308,13 +329,17 @@
     if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
 
     var targetMode = secState.savedPrivacyMode === "black" ? "black" : "privacy";
+    var targetSid = resolvePickerSessionId(ctx, c);
+    var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
     ctx.Bridge.windowModeUnlockDesktop(
       password,
       username || null,
       Boolean(secState.unlockRemember),
       Boolean(secState.unlockEnablePrivacyAfter),
-      secState.unlockEnablePrivacyAfter ? targetMode : null
+      secState.unlockEnablePrivacyAfter ? targetMode : null,
+      targetSid
     ).catch(function (err) {
+      if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
       secState.unlockSubmitting = false;
       secState.unlockError = String(err || "提交解锁请求失败");
       if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
@@ -332,12 +357,16 @@
     if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
 
     var targetMode = secState.savedPrivacyMode === "black" ? "black" : "privacy";
+    var targetSid = resolvePickerSessionId(ctx, c);
+    var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
     ctx.Bridge.windowModeUnlockDesktopWithSavedPassword(
       username || null,
       Boolean(secState.unlockEnablePrivacyAfter),
-      secState.unlockEnablePrivacyAfter ? targetMode : null
+      secState.unlockEnablePrivacyAfter ? targetMode : null,
+      targetSid
     )
       .then(function (submitted) {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         if (!submitted) {
           secState.unlockSubmitting = false;
           secState.hasSavedPassword = false;
@@ -346,6 +375,7 @@
         }
       })
       .catch(function (err) {
+        if (isStaleSecurityReq(ctx, reqGen, targetSid)) return;
         secState.unlockSubmitting = false;
         secState.unlockError = String(err || "读取钥匙串密码失败");
         if (ns._pickerRender) ns._pickerRender.renderPicker(ctx);
@@ -525,7 +555,10 @@
       fileInput.addEventListener("change", function () {
         var file = fileInput.files && fileInput.files[0];
         if (!file) return;
+        var reqGen = typeof ns.getAppWindowPickerGen === "function" ? ns.getAppWindowPickerGen() : 0;
+        var reqSid = resolvePickerSessionId(ctx, pickerCore());
         compressImageFileToDataUrl(file, function (err, dataUrl) {
+          if (isStaleSecurityReq(ctx, reqGen, reqSid)) return;
           if (err || !dataUrl) {
             ns.toast(ctx, err || "处理自定义屏保图片失败");
             return;
@@ -888,7 +921,10 @@
     secState.stylePanelOpen = false;
     secState.unlockSubmitting = false;
     secState.unlockError = "";
+    secState.unlockRemember = false;
     secState.unlockPrivacyDefaultInit = false;
+    secState.pendingFocusPassword = false;
+    secState.pendingOpenStylePanel = false;
     clearCooldownTimer();
   }
 
@@ -899,6 +935,17 @@
     if (typeof Bridge.onWindowModeDesktopUnlockResult === "function") {
       Bridge.onWindowModeDesktopUnlockResult(function (res) {
         if (!res || typeof res !== "object") return;
+        var c = pickerCore();
+        if (!c || !c.state || !c.state.open) return;
+        if (c.state.connecting && !c.hasReadyConnection(ctx, c.currentDeviceForPicker(ctx))) return;
+        var evSid =
+          ns._pickerMulti && typeof ns._pickerMulti.parsePositiveSid === "function"
+            ? ns._pickerMulti.parsePositiveSid(
+                res.sessionId !== undefined ? res.sessionId : res.session_id
+              )
+            : null;
+        var curSid = resolvePickerSessionId(ctx, c);
+        if (evSid && (!curSid || evSid !== curSid)) return;
         secState.unlockSubmitting = false;
         if (res.ok) {
           secState.unlockError = "";
@@ -917,7 +964,6 @@
             loadSecurityConfig(ctx);
           }
         }
-        var c = pickerCore();
         if (c && c.state && c.state.open && ns._pickerRender) {
           ns._pickerRender.renderPicker(ctx);
         }
@@ -925,20 +971,36 @@
     }
 
     if (typeof Bridge.onWindowModeOpenPrivacyStyle === "function") {
-      Bridge.onWindowModeOpenPrivacyStyle(function () {
-        secState.pendingOpenStylePanel = true;
+      Bridge.onWindowModeOpenPrivacyStyle(function (payload) {
         if (typeof ns.openAppWindowPicker === "function") {
-          ns.openAppWindowPicker(ctx, null, { useActiveSession: true, forceOpen: true });
+          var resolved =
+            ns._pickerMulti && typeof ns._pickerMulti.resolveTargetFromEventPayload === "function"
+              ? ns._pickerMulti.resolveTargetFromEventPayload(ctx, payload)
+              : { device: null, sessionId: null };
+          ns.openAppWindowPicker(ctx, resolved.device, {
+            useActiveSession: !resolved.device,
+            forceOpen: true,
+            sessionId: resolved.sessionId,
+            openStylePanel: true
+          });
         }
       });
     }
 
     if (typeof Bridge.onWindowModeOpenDesktopUnlock === "function") {
-      Bridge.onWindowModeOpenDesktopUnlock(function () {
-        secState.pendingFocusPassword = true;
+      Bridge.onWindowModeOpenDesktopUnlock(function (payload) {
         secState.unlockError = "";
         if (typeof ns.openAppWindowPicker === "function") {
-          ns.openAppWindowPicker(ctx, null, { useActiveSession: true, forceOpen: true });
+          var resolved =
+            ns._pickerMulti && typeof ns._pickerMulti.resolveTargetFromEventPayload === "function"
+              ? ns._pickerMulti.resolveTargetFromEventPayload(ctx, payload)
+              : { device: null, sessionId: null };
+          ns.openAppWindowPicker(ctx, resolved.device, {
+            useActiveSession: !resolved.device,
+            forceOpen: true,
+            sessionId: resolved.sessionId,
+            focusPassword: true
+          });
         }
       });
     }
@@ -949,9 +1011,12 @@
     secState.stylePanelOpen = false;
     secState.unlockSubmitting = false;
     secState.unlockError = "";
+    secState.unlockRemember = false;
     secState.hasSavedPassword = false;
     secState.unlockCooldownUntil = 0;
     secState.unlockPrivacyDefaultInit = false;
+    secState.pendingFocusPassword = false;
+    secState.pendingOpenStylePanel = false;
     secState.loadConfigSeq += 1;
     clearCooldownTimer();
     if (!st) return;

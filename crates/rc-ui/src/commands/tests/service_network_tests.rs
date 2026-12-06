@@ -26,9 +26,9 @@ use crate::commands::server_prefs::sanitize_app_prefs_for_ui;
 use crate::commands::service_lifecycle::{
     acquire_cross_process_udp_port_lease_at, complete_uninstall_to_standalone_with,
     dispatch_gui_ipc_request, CrossProcessUdpPortLeaseGuard, GuiIpcActions, GuiIpcContext,
-    UninstallToStandaloneActions, AUXILIARY_WINDOW_LABELS, SESSION_AND_TOOL_LABELS,
+    UninstallToStandaloneActions,
 };
-use crate::commands::session::save_last_session_params;
+use crate::state::{SessionEntry, SessionTargetIdentity};
 use rc_ui::network_monitor::{should_trigger_network_reconnect, NETWORK_RECONNECT_COOLDOWN};
 
 #[test]
@@ -45,14 +45,25 @@ fn failed_session_preserves_last_session_params_and_persists_upnp_pref() {
         phase: "connecting".to_string(),
         ..Default::default()
     };
-    save_last_session_params(&state, false, meta.clone());
+    let entry = Arc::new(SessionEntry::new(
+        1,
+        &state.clipboard_broker,
+        SessionTargetIdentity::from_meta(&meta),
+    ));
+    entry.save_last_params(false, meta.clone());
+    state
+        .sessions
+        .write()
+        .unwrap()
+        .insert(Arc::clone(&entry), SessionTargetIdentity::from_meta(&meta));
 
-    // 即使活动会话槽为空（模拟连接失败态），last_session_params 仍完整保留本次目标参数。
-    assert!(state.session.lock().unwrap().is_none());
-    let saved = state
-        .last_session_params
+    // 即使活动会话槽为空（模拟连接失败态），entry.state.last_session_params 仍完整保留本次目标参数。
+    assert!(entry.state.lock().unwrap().active.is_none());
+    let saved = entry
+        .state
         .lock()
         .unwrap()
+        .last_session_params
         .clone()
         .expect("last_session_params must be preserved on failure");
     assert!(!saved.0);
@@ -682,12 +693,14 @@ fn gui_ipc_request_lazy_queries_and_takeover_semantics() {
 
 #[test]
 fn auxiliary_window_labels_include_settings_while_session_tool_labels_exclude_it() {
-    assert!(!SESSION_AND_TOOL_LABELS.contains(&"settings"));
-    assert!(AUXILIARY_WINDOW_LABELS.contains(&"settings"));
-    for label in SESSION_AND_TOOL_LABELS {
-        assert!(AUXILIARY_WINDOW_LABELS.contains(&label));
+    assert!(!crate::window::labels::WindowLabel::Settings.is_session_or_tool());
+    assert!(crate::window::labels::WindowLabel::Settings.is_auxiliary());
+    for label in ["session-1", "terminal-1", "transfer-1", "portmap-1"] {
+        let parsed = crate::window::labels::WindowLabel::parse(label).unwrap();
+        assert!(parsed.is_session_or_tool());
+        assert!(parsed.is_auxiliary());
     }
-    assert!(!AUXILIARY_WINDOW_LABELS.contains(&"controlled"));
+    assert!(crate::window::labels::WindowLabel::parse("controlled").is_none());
 }
 
 #[test]
@@ -875,22 +888,42 @@ fn network_change_wiring_notifies_active_session_and_skips_disconnecting() {
     assert!(!notify_active_session_network_changed(&slot, false));
     assert!(events.lock().unwrap().is_empty());
 
-    // 4) handle_network_route_changed 在独立与代理模式下对 offline -> online 均安全唤醒自动重连退避序列。
+    // 4) handle_network_route_changed 在独立与代理模式下对 offline -> online 均安全唤醒所有会话槽位的自动重连退避序列。
     let online_ev = NetworkChangeEvent {
         had_connectivity: false,
         has_connectivity: true,
         fingerprint: vec!["10.88.0.2".to_string()],
     };
     let state = AppState::new_for_test();
-    let before_seq = *state.auto_reconnect_wake.0.lock().unwrap();
+    let e1 = Arc::new(SessionEntry::new(
+        1,
+        &state.clipboard_broker,
+        SessionTargetIdentity::default(),
+    ));
+    let e2 = Arc::new(SessionEntry::new(
+        2,
+        &state.clipboard_broker,
+        SessionTargetIdentity::default(),
+    ));
+    {
+        let mut reg = state.sessions.write().unwrap();
+        reg.insert(Arc::clone(&e1), SessionTargetIdentity::default());
+        reg.insert(Arc::clone(&e2), SessionTargetIdentity::default());
+    }
+    let before_seq1 = *e1.auto_reconnect_wake.0.lock().unwrap();
+    let before_seq2 = *e2.auto_reconnect_wake.0.lock().unwrap();
     handle_network_route_changed(&state, &online_ev);
-    let after_seq = *state.auto_reconnect_wake.0.lock().unwrap();
-    assert_eq!(after_seq, before_seq.wrapping_add(1));
+    let after_seq1 = *e1.auto_reconnect_wake.0.lock().unwrap();
+    let after_seq2 = *e2.auto_reconnect_wake.0.lock().unwrap();
+    assert_eq!(after_seq1, before_seq1.wrapping_add(1));
+    assert_eq!(after_seq2, before_seq2.wrapping_add(1));
 
     state.set_service_proxy(true);
     handle_network_route_changed(&state, &online_ev);
-    let after_proxy_seq = *state.auto_reconnect_wake.0.lock().unwrap();
-    assert_eq!(after_proxy_seq, after_seq.wrapping_add(1));
+    let after_proxy_seq1 = *e1.auto_reconnect_wake.0.lock().unwrap();
+    let after_proxy_seq2 = *e2.auto_reconnect_wake.0.lock().unwrap();
+    assert_eq!(after_proxy_seq1, after_seq1.wrapping_add(1));
+    assert_eq!(after_proxy_seq2, after_seq2.wrapping_add(1));
 }
 
 #[test]
@@ -926,8 +959,18 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
 
     // 2) 独立模式完整路径：online -> offline 不调用 trigger_reconnect 也不唤醒 auto_reconnect。
     let state = AppState::new_for_test();
+    let entry = Arc::new(SessionEntry::new(
+        1,
+        &state.clipboard_broker,
+        SessionTargetIdentity::default(),
+    ));
+    state
+        .sessions
+        .write()
+        .unwrap()
+        .insert(Arc::clone(&entry), SessionTargetIdentity::default());
     let mut signal_reasons: Vec<String> = Vec::new();
-    let seq0 = *state.auto_reconnect_wake.0.lock().unwrap();
+    let seq0 = *entry.auto_reconnect_wake.0.lock().unwrap();
 
     let triggered_offline =
         handle_network_route_changed_with(&state, &online_to_offline, t0, |reason| {
@@ -935,7 +978,7 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
         });
     assert!(!triggered_offline);
     assert!(signal_reasons.is_empty());
-    assert_eq!(*state.auto_reconnect_wake.0.lock().unwrap(), seq0);
+    assert_eq!(*entry.auto_reconnect_wake.0.lock().unwrap(), seq0);
 
     // 3) 首次 online -> online 路由切换放行。
     let t1 = t0 + Duration::from_millis(500);
@@ -946,11 +989,11 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
     assert!(triggered_first);
     assert_eq!(signal_reasons, vec!["network_route_changed"]);
     assert_eq!(
-        *state.auto_reconnect_wake.0.lock().unwrap(),
+        *entry.auto_reconnect_wake.0.lock().unwrap(),
         seq0.wrapping_add(1)
     );
 
-    // 4) 3 秒冷却窗口内的连续 online -> online 抖动（1.5s / 2.999s）被合并抑制，避免重置退避与空耗尝试次数。
+    // 4) 3 秒冷却窗口内的连续 online -> online 抖动被合并抑制。
     let t_flap_1 = t1 + Duration::from_millis(1_500);
     let triggered_flap_1 =
         handle_network_route_changed_with(&state, &online_to_online, t_flap_1, |reason| {
@@ -966,7 +1009,7 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
     assert!(!triggered_flap_2);
     assert_eq!(signal_reasons.len(), 1);
     assert_eq!(
-        *state.auto_reconnect_wake.0.lock().unwrap(),
+        *entry.auto_reconnect_wake.0.lock().unwrap(),
         seq0.wrapping_add(1)
     );
 
@@ -979,11 +1022,11 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
     assert!(triggered_after);
     assert_eq!(signal_reasons.len(), 2);
     assert_eq!(
-        *state.auto_reconnect_wake.0.lock().unwrap(),
+        *entry.auto_reconnect_wake.0.lock().unwrap(),
         seq0.wrapping_add(2)
     );
 
-    // 6) 冷却期内先断网（跳过），再真实 offline -> online 恢复（即使距上次触发仅 500ms）应立即放行并刷新冷却起点。
+    // 6) 冷却期内先断网（跳过），再真实 offline -> online 恢复立即放行并刷新冷却起点。
     let t_drop = t_after_cooldown + Duration::from_millis(200);
     assert!(!handle_network_route_changed_with(
         &state,
@@ -999,7 +1042,7 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
     assert!(triggered_recover);
     assert_eq!(signal_reasons.len(), 3);
     assert_eq!(
-        *state.auto_reconnect_wake.0.lock().unwrap(),
+        *entry.auto_reconnect_wake.0.lock().unwrap(),
         seq0.wrapping_add(3)
     );
 
@@ -1013,7 +1056,7 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
     ));
     assert_eq!(signal_reasons.len(), 3);
     assert_eq!(
-        *state.auto_reconnect_wake.0.lock().unwrap(),
+        *entry.auto_reconnect_wake.0.lock().unwrap(),
         seq0.wrapping_add(3)
     );
 
@@ -1028,7 +1071,7 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
     ));
     assert_eq!(signal_reasons.len(), 3);
     assert_eq!(
-        *state.auto_reconnect_wake.0.lock().unwrap(),
+        *entry.auto_reconnect_wake.0.lock().unwrap(),
         seq0.wrapping_add(4)
     );
     assert!(!handle_network_route_changed_with(
@@ -1038,7 +1081,7 @@ fn network_route_change_skips_offline_coalesces_flaps_and_allows_immediate_recov
         |reason| signal_reasons.push(reason.to_string()),
     ));
     assert_eq!(
-        *state.auto_reconnect_wake.0.lock().unwrap(),
+        *entry.auto_reconnect_wake.0.lock().unwrap(),
         seq0.wrapping_add(4)
     );
 }

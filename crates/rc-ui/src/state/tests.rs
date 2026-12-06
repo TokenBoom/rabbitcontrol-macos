@@ -8,7 +8,7 @@ use rc_ui::app_prefs::{AppPrefs, ConnectionMode};
 use rc_ui::host_bridge::{self, HostApprovalPrompt, HostUpdate};
 use rc_ui::metal_attach::Frame;
 use rc_ui::server_config::ServerConfig;
-use rc_ui::session_bridge::{LayerLease, SessionCommand, SessionHandle};
+use rc_ui::session_bridge::{LayerLease, SessionCommand, SessionHandle, SessionUpdate};
 
 pub(crate) fn build_app_state_for_test() -> AppState {
     use rand::rngs::OsRng;
@@ -26,6 +26,48 @@ pub(crate) fn build_app_state_for_test() -> AppState {
         certs_dir,
         Some(temp_dir),
     )
+}
+
+pub(crate) fn insert_active_session_for_test(
+    state: &AppState,
+    active: ActiveSession,
+) -> Arc<SessionEntry> {
+    let sid = active.id;
+    let ident = SessionTargetIdentity::from_meta(&active.meta);
+    let entry = Arc::new(SessionEntry::new(
+        sid,
+        &state.clipboard_broker,
+        ident.clone(),
+    ));
+    state.set_active_input(active.input_target());
+    {
+        let mut slot = entry.state.lock().unwrap();
+        slot.active = Some(active);
+    }
+    state
+        .sessions
+        .write()
+        .unwrap()
+        .insert(Arc::clone(&entry), ident);
+    entry
+}
+
+pub(crate) fn insert_empty_session_entry_for_test(
+    state: &AppState,
+    sid: u64,
+    ident: SessionTargetIdentity,
+) -> Arc<SessionEntry> {
+    let entry = Arc::new(SessionEntry::new(
+        sid,
+        &state.clipboard_broker,
+        ident.clone(),
+    ));
+    state
+        .sessions
+        .write()
+        .unwrap()
+        .insert(Arc::clone(&entry), ident);
+    entry
 }
 
 fn prepare_stage_rect<H>(
@@ -152,7 +194,7 @@ fn failed_attach_resets_layer_state_so_teardown_skips_detach() {
     let (lease, dropped) = make_lease(0x1001);
     let fallback = sample_frame(1920.0, 1080.0);
 
-    let (sid, attach_lease, frame) = slot
+    let (sid, _gen, attach_lease, frame) = slot
         .lock()
         .unwrap()
         .as_mut()
@@ -185,7 +227,7 @@ fn concurrent_replacement_during_attach_requests_immediate_detach_with_live_leas
     let (lease, dropped) = make_lease(0x1002);
     let fallback = sample_frame(1280.0, 720.0);
 
-    let (sid, attach_lease, frame) = slot
+    let (sid, _gen, attach_lease, frame) = slot
         .lock()
         .unwrap()
         .as_mut()
@@ -229,7 +271,7 @@ fn queued_main_thread_ops_keep_layer_alive_and_skip_after_teardown() {
     ));
     let (lease_a, dropped_a) = make_lease(0x2001);
     let frame = sample_frame(1920.0, 1080.0);
-    let (sid_a, attach_lease_a, _) = slot
+    let (sid_a, _gen_a, attach_lease_a, _) = slot
         .lock()
         .unwrap()
         .as_mut()
@@ -264,7 +306,7 @@ fn queued_main_thread_ops_keep_layer_alive_and_skip_after_teardown() {
     // 场景 B：begin_attach 排队后尚未执行即发生 teardown。
     let (lease_b, dropped_b) = make_lease(0x2002);
     *slot.lock().unwrap() = Some(ActiveSession::new(2, FakeSessionHandle::default(), false));
-    let (sid_b, queued_attach_lease, queued_frame) = slot
+    let (sid_b, _gen_b, queued_attach_lease, queued_frame) = slot
         .lock()
         .unwrap()
         .as_mut()
@@ -297,7 +339,7 @@ fn disconnect_race_with_open_session_prevents_uaf_and_wrong_session_disconnect()
     let (lease_1, dropped_1) = make_lease(0x3001);
     let frame = sample_frame(1920.0, 1080.0);
 
-    let (sid_1, attach_lease_1, _) = slot
+    let (sid_1, _gen_1, attach_lease_1, _) = slot
         .lock()
         .unwrap()
         .as_mut()
@@ -360,7 +402,7 @@ fn disconnect_without_replacement_sends_to_matching_session() {
     let (lease, dropped) = make_lease(0x3002);
     let frame = sample_frame(1920.0, 1080.0);
 
-    let (sid, attach_lease, _) = slot
+    let (sid, _gen, attach_lease, _) = slot
         .lock()
         .unwrap()
         .as_mut()
@@ -653,78 +695,83 @@ fn active_session_info_exposes_media_phase_and_connection_mode() {
 
     // Reconnecting snapshot falls back to last_session_params while auto_reconnect_active is non-zero at current epoch.
     let app_state = AppState::new_for_test();
-    *app_state.last_session_params.lock().unwrap() = Some((false, active.meta.clone()));
-    assert!(!app_state.active_session_info().active);
+    let entry = insert_empty_session_entry_for_test(
+        &app_state,
+        9,
+        SessionTargetIdentity::from_meta(&active.meta),
+    );
+    entry.save_last_params(false, active.meta.clone());
+    assert!(!entry.session_info().active);
 
-    app_state.auto_reconnect_active.store(1, Ordering::Release);
-    let reconn = app_state.active_session_info();
+    entry.auto_reconnect_active.store(1, Ordering::Release);
+    let reconn = entry.session_info();
     assert!(reconn.active);
     assert!(!reconn.connected);
+    assert_eq!(reconn.session_id, 9);
     assert_eq!(reconn.phase, "reconnecting");
     assert_eq!(reconn.connection_mode, ConnectionMode::P2pOnly);
     assert!(!reconn.media_active);
 
     // wake_auto_reconnect increments wake sequence monotonically.
-    let before = *app_state.auto_reconnect_wake.0.lock().unwrap();
-    app_state.wake_auto_reconnect();
-    let after = *app_state.auto_reconnect_wake.0.lock().unwrap();
+    let before = *entry.auto_reconnect_wake.0.lock().unwrap();
+    entry.wake_auto_reconnect();
+    let after = *entry.auto_reconnect_wake.0.lock().unwrap();
     assert_eq!(after, before.wrapping_add(1));
 }
 
 #[test]
 fn auto_reconnect_active_guard_token_cas_does_not_clobber_successor() {
     let state = AppState::new_for_test();
-    state.session_open_epoch.store(1, Ordering::Release);
+    let entry = insert_empty_session_entry_for_test(&state, 11, SessionTargetIdentity::default());
+    entry.open_epoch.store(1, Ordering::Release);
 
     // Task A acquires token for epoch 1.
-    let guard_a = state
+    let guard_a = entry
         .try_acquire_auto_reconnect(1, 1, "网络中断".to_string())
         .expect("Task A should acquire epoch 1");
     let token_a = guard_a.token;
     assert_ne!(token_a, 0);
-    assert!(state.is_auto_reconnect_active());
+    assert!(entry.is_auto_reconnect_active());
 
     // Same-epoch duplicate acquisition must be rejected.
-    assert!(state
+    assert!(entry
         .try_acquire_auto_reconnect(1, 1, "重复".to_string())
         .is_none());
 
     // Epoch advances to 2 (e.g. user reconnected or switched mode) while Task A is still unwinding.
-    state.session_open_epoch.store(2, Ordering::Release);
+    entry.open_epoch.store(2, Ordering::Release);
     assert!(
-        !state.is_auto_reconnect_active(),
+        !entry.is_auto_reconnect_active(),
         "old epoch token must not report active for new epoch 2"
     );
 
     // Task B for epoch 2 takes over cleanly even before Task A drops.
-    let guard_b = state
+    let guard_b = entry
         .try_acquire_auto_reconnect(2, 1, "新会话断开".to_string())
         .expect("Task B should take over stale token");
     let token_b = guard_b.token;
     assert!(token_b > token_a);
-    assert_eq!(state.auto_reconnect_active.load(Ordering::Acquire), token_b);
-    assert!(state.is_auto_reconnect_active());
+    assert_eq!(entry.auto_reconnect_active.load(Ordering::Acquire), token_b);
+    assert!(entry.is_auto_reconnect_active());
 
     // Task A finally exits and drops its guard: CAS(token_a -> 0) must NOT clobber Task B.
     drop(guard_a);
     assert_eq!(
-        state.auto_reconnect_active.load(Ordering::Acquire),
+        entry.auto_reconnect_active.load(Ordering::Acquire),
         token_b,
         "stale Task A drop must not clear Task B token"
     );
-    assert!(state.is_auto_reconnect_active());
+    assert!(entry.is_auto_reconnect_active());
 
     // Task B exits and drops its guard: CAS(token_b -> 0) clears cleanly.
     drop(guard_b);
-    assert_eq!(state.auto_reconnect_active.load(Ordering::Acquire), 0);
-    assert!(!state.is_auto_reconnect_active());
+    assert_eq!(entry.auto_reconnect_active.load(Ordering::Acquire), 0);
+    assert!(!entry.is_auto_reconnect_active());
 }
 
 #[test]
 fn active_session_info_reports_connecting_during_signaling_negotiation() {
     let state = AppState::new_for_test();
-    let epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-
     let headless_meta = ActiveSessionMeta {
         target: "604928235".to_string(),
         device_key: "604928235".to_string(),
@@ -735,12 +782,18 @@ fn active_session_info_reports_connecting_during_signaling_negotiation() {
         connection_mode: ConnectionMode::Auto,
         ..Default::default()
     };
-    *state.last_session_params.lock().unwrap() = Some((false, headless_meta));
-    assert!(!state.active_session_info().active);
+    let entry = insert_empty_session_entry_for_test(
+        &state,
+        12,
+        SessionTargetIdentity::from_meta(&headless_meta),
+    );
+    let epoch = entry.open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    entry.save_last_params(false, headless_meta);
+    assert!(!entry.session_info().active);
 
     // Entering signaling negotiation sets connecting_epoch = current epoch.
-    state.connecting_epoch.store(epoch, Ordering::Release);
-    let info = state.active_session_info();
+    entry.connecting_epoch.store(epoch, Ordering::Release);
+    let info = entry.session_info();
     assert!(info.active);
     assert!(!info.connected);
     assert_eq!(info.phase, "connecting");
@@ -754,22 +807,23 @@ fn active_session_info_reports_connecting_during_signaling_negotiation() {
     assert_eq!(info.connection_mode, ConnectionMode::Auto);
 
     // Desktop meta sets media_active=true.
-    state
-        .last_session_params
+    entry
+        .state
         .lock()
         .unwrap()
+        .last_session_params
         .as_mut()
         .unwrap()
         .1
         .tools_only = false;
-    let desktop_info = state.active_session_info();
+    let desktop_info = entry.session_info();
     assert!(desktop_info.active);
     assert!(desktop_info.media_active);
     assert_eq!(desktop_info.phase, "connecting");
 
     // Clearing connecting_epoch restores inactive when slot is None.
-    state.clear_connecting_epoch(epoch);
-    assert!(!state.active_session_info().active);
+    entry.clear_connecting_epoch(epoch);
+    assert!(!entry.session_info().active);
 }
 
 #[test]
@@ -847,33 +901,39 @@ fn send_input_fast_dispatches_without_blocking_on_session_prefs_or_server_locks(
         ..Default::default()
     });
     let active = ActiveSession::new(77, Arc::new(handle), false);
-    state.set_active_input(active.input_target());
     active.handle.set_watch_only(true);
-    drop(active);
+    let entry = insert_active_session_for_test(&state, active);
 
-    // 模拟其他后台线程/IPC 正在长期占用 session、prefs、server 三把锁：
+    // 模拟其他后台线程/IPC 正在长期占用 sessions、entry.state、prefs、server 四把锁：
     // send_input_fast 仍必须在零阻塞下完成门禁检查与分发。
-    let _sess_g = state.session.lock().unwrap();
+    let _sess_reg_g = state.sessions.write().unwrap();
+    let _entry_g = entry.state.lock().unwrap();
     let _prefs_g = state.prefs.lock().unwrap();
     let _srv_g = state.server.lock().unwrap();
 
-    let res = state.send_input_fast(&UiInputEvent::MouseMove {
-        x: 100.0,
-        y: 100.0,
-        stage_w: 800.0,
-        stage_h: 600.0,
-    });
+    let res = state.send_input_fast(
+        77,
+        &UiInputEvent::MouseMove {
+            x: 100.0,
+            y: 100.0,
+            stage_w: 800.0,
+            stage_h: 600.0,
+        },
+    );
     assert!(res.is_ok());
 
     // 锁定时原子快路径立即拦截，不回落慢路径触碰 prefs 锁。
     state.client_locked.store(true, Ordering::Release);
     let locked_err = state
-        .send_input_fast(&UiInputEvent::MouseMove {
-            x: 10.0,
-            y: 10.0,
-            stage_w: 800.0,
-            stage_h: 600.0,
-        })
+        .send_input_fast(
+            77,
+            &UiInputEvent::MouseMove {
+                x: 10.0,
+                y: 10.0,
+                stage_w: 800.0,
+                stage_h: 600.0,
+            },
+        )
         .expect_err("client_locked=true 必须拒收输入");
     assert!(locked_err.contains("已锁定"));
 }

@@ -21,7 +21,7 @@ use super::host::{
     start_host_service_with_policy, sync_prefs_from_disk_if_proxy, sync_standalone_status_bar,
 };
 use super::service_lifecycle::{call_agent_ipc, notify_background_services_reload};
-use super::session::disconnect_active_session;
+use super::session::disconnect_all_sessions;
 use super::session_controls::stop_shortcut_tap_runtime;
 use super::session_routing::{
     local_device_id_snapshot, normalize_device_id_for_match, refresh_host_security_runtime,
@@ -484,7 +484,7 @@ pub async fn save_security_prefs(
     let app_for_blocking = app.clone();
     let snap = tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_blocking.state::<AppState>();
-        let snap = {
+        let next = {
             let prefs_path = app_prefs::default_prefs_path();
             let _io = state
                 .prefs_io_lock
@@ -503,55 +503,56 @@ pub async fn save_security_prefs(
             patch.apply_to(&mut next)?;
             app_prefs::save_to_path(&prefs_path, &next)?;
             *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-            if state.gate_state() == AppGateState::Authenticated && !state.is_service_proxy() {
-                let host_missing = state
-                    .host
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .handle
-                    .is_none();
-                if host_missing {
-                    let perms = permissions::check_permissions();
-                    if permissions::ensure_host_ready(&perms).is_ok() {
-                        let default_addr = host_bridge::default_host_listen_addr();
-                        let _ = start_host_service_with_policy(
-                            &state,
-                            default_addr,
-                            true,
-                            next.allow_remote_assist,
+            next
+        };
+        if state.gate_state() == AppGateState::Authenticated && !state.is_service_proxy() {
+            let host_missing = state
+                .host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle
+                .is_none();
+            if host_missing {
+                let perms = permissions::check_permissions();
+                if permissions::ensure_host_ready(&perms).is_ok() {
+                    let default_addr = host_bridge::default_host_listen_addr();
+                    let _ = start_host_service_with_policy(
+                        &state,
+                        default_addr,
+                        true,
+                        next.allow_remote_assist,
+                    );
+                }
+            } else {
+                if !next.allow_remote_assist {
+                    let cancelled_gen = {
+                        let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
+                        host.allow_remote_assist = false;
+                        let cancelled = host.pending_approval.take().map(|p| p.generation);
+                        if let Some(handle) = host.handle.as_ref() {
+                            if let Some(gen) = cancelled {
+                                let _ = handle.respond_approval(gen, false);
+                            }
+                            handle.set_allow_remote_assist(false);
+                        }
+                        cancelled
+                    };
+                    if let Some(generation) = cancelled_gen {
+                        let _ = app_for_blocking.emit(
+                            "host://update",
+                            &HostUpdate::ApprovalCancelled { generation },
                         );
                     }
-                } else {
-                    if !next.allow_remote_assist {
-                        let cancelled_gen = {
-                            let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
-                            host.allow_remote_assist = false;
-                            let cancelled = host.pending_approval.take().map(|p| p.generation);
-                            if let Some(handle) = host.handle.as_ref() {
-                                if let Some(gen) = cancelled {
-                                    let _ = handle.respond_approval(gen, false);
-                                }
-                                handle.set_allow_remote_assist(false);
-                            }
-                            cancelled
-                        };
-                        if let Some(generation) = cancelled_gen {
-                            let _ = app_for_blocking.emit(
-                                "host://update",
-                                &HostUpdate::ApprovalCancelled { generation },
-                            );
-                        }
-                    }
-                    refresh_host_security_runtime(&state);
                 }
+                refresh_host_security_runtime(&state);
             }
-            SecurityPrefsSnapshot {
-                default_encrypt_connection: next.default_encrypt_connection,
-                allow_remote_assist: next.allow_remote_assist,
-                allow_assist_file_transfer: next.allow_assist_file_transfer,
-                show_lan_devices: next.show_lan_devices,
-                cert_status: state.cert_status(),
-            }
+        }
+        let snap = SecurityPrefsSnapshot {
+            default_encrypt_connection: next.default_encrypt_connection,
+            allow_remote_assist: next.allow_remote_assist,
+            allow_assist_file_transfer: next.allow_assist_file_transfer,
+            show_lan_devices: next.show_lan_devices,
+            cert_status: state.cert_status(),
         };
         if let Some(allow) = assist_changed {
             sync_assist_state_to_server(&app_for_blocking, &state, allow);
@@ -714,7 +715,7 @@ pub async fn lock_client(
         // 复核原子锁定位避免与紧随其后的 `unlock_client` 交错误关窗。
         if state.client_locked.load(Ordering::Acquire) {
             stop_shortcut_tap_runtime(&state);
-            disconnect_active_session(&app_bg);
+            disconnect_all_sessions(&app_bg);
             window::close_all_child_windows(&app_bg);
         }
         let status = build_client_lock_status(&state);

@@ -1,0 +1,372 @@
+//! Phase 1B 多设备并发会话核心单元测试（独立测试文件，遵守单文件 1200 行上限）。
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use rc_ui::input_bridge::UiInputEvent;
+use rc_ui::model;
+use rc_ui::session_bridge::{SessionHandle, SessionUpdate, UiSessionConfig};
+
+use super::registry::{ReserveSlotOutcome, SessionTargetIdentity, MAX_CONCURRENT_SESSIONS};
+use super::tests::insert_active_session_for_test;
+use super::{ActiveSession, AppState};
+
+#[test]
+fn reserve_or_find_slot_dedups_by_three_keys_and_enforces_concurrent_cap() {
+    let state = AppState::new_for_test();
+    let parsed_lan = model::parse_connect_input("192.168.1.50:9901").unwrap();
+    let parsed_did = model::parse_connect_input("604928235").unwrap();
+
+    // 1. 首次通过 LAN IP 建槽（携带 relay_target_id = "604928235"）。
+    let entry_1 = {
+        let mut reg = state.sessions.write().unwrap();
+        match reg.reserve_or_find_slot(
+            "192.168.1.50:9901",
+            &parsed_lan,
+            "lan:604928235",
+            Some("604928235"),
+            || state.next_session_id(),
+            &state.clipboard_broker,
+        ) {
+            ReserveSlotOutcome::Created(e) => e,
+            _ => panic!("expected Created for first device"),
+        }
+    };
+    let sid_1 = entry_1.sid;
+
+    // 2. 用 9 位设备码再次发起连接（不同 device_key / target，但 9 位码等价）-> 必须原子命中同一槽位。
+    {
+        let mut reg = state.sessions.write().unwrap();
+        match reg.reserve_or_find_slot(
+            "604 928 235",
+            &parsed_did,
+            "604928235",
+            Some("604928235"),
+            || state.next_session_id(),
+            &state.clipboard_broker,
+        ) {
+            ReserveSlotOutcome::Existing(e) => assert_eq!(e.sid, sid_1),
+            _ => panic!("expected Existing via 9-digit relay_target_id dedup"),
+        }
+    }
+
+    // 3. 填满至 MAX_CONCURRENT_SESSIONS（含 entry_1 共 6 路）。
+    for idx in 1..MAX_CONCURRENT_SESSIONS {
+        let target = format!("192.168.1.{}:9901", 60 + idx);
+        let parsed = model::parse_connect_input(&target).unwrap();
+        let mut reg = state.sessions.write().unwrap();
+        match reg.reserve_or_find_slot(
+            &target,
+            &parsed,
+            &target,
+            None,
+            || state.next_session_id(),
+            &state.clipboard_broker,
+        ) {
+            ReserveSlotOutcome::Created(e) => assert!(e.sid > sid_1),
+            _ => panic!("expected Created for slot {idx}"),
+        }
+    }
+    assert_eq!(
+        state.sessions.read().unwrap().len(),
+        MAX_CONCURRENT_SESSIONS
+    );
+
+    // 4. 第 7 台新设备触发硬上限拒绝。
+    {
+        let target7 = "192.168.1.99:9901";
+        let parsed7 = model::parse_connect_input(target7).unwrap();
+        let mut reg = state.sessions.write().unwrap();
+        match reg.reserve_or_find_slot(
+            target7,
+            &parsed7,
+            target7,
+            None,
+            || state.next_session_id(),
+            &state.clipboard_broker,
+        ) {
+            ReserveSlotOutcome::LimitReached { max } => assert_eq!(max, MAX_CONCURRENT_SESSIONS),
+            _ => panic!("expected LimitReached at 7th concurrent session"),
+        }
+    }
+
+    // 5. remove_if_unchanged 在并发复用（claim_seq 递增）时绝不误删活槽位；仅当 (open_epoch, claim_seq) 严格匹配才原子回收并递增 open_epoch。
+    let ep1 = entry_1.open_epoch.load(Ordering::Acquire);
+    let claim_after_dedup = entry_1.claim_seq.load(Ordering::Acquire);
+    // 旧 claim_seq=1 必须被拒绝
+    assert!(state
+        .sessions
+        .write()
+        .unwrap()
+        .remove_if_unchanged(sid_1, &entry_1, ep1, 1)
+        .is_none());
+    // 匹配当前 (ep1, claim_after_dedup) 才成功回收，且递增 open_epoch 使并发持有者感知失效
+    assert!(state
+        .sessions
+        .write()
+        .unwrap()
+        .remove_if_unchanged(sid_1, &entry_1, ep1, claim_after_dedup)
+        .is_some());
+    assert_eq!(entry_1.open_epoch.load(Ordering::Acquire), ep1 + 1);
+    let reopened_sid = {
+        let mut reg = state.sessions.write().unwrap();
+        match reg.reserve_or_find_slot(
+            "192.168.1.50:9901",
+            &parsed_lan,
+            "lan:604928235",
+            Some("604928235"),
+            || state.next_session_id(),
+            &state.clipboard_broker,
+        ) {
+            ReserveSlotOutcome::Created(e) => e.sid,
+            _ => panic!("expected Created after removing sid_1"),
+        }
+    };
+    assert!(reopened_sid > sid_1);
+}
+
+#[test]
+fn clipboard_focus_gates_enforce_single_active_consumer_and_survive_out_of_order_blur() {
+    let state = AppState::new_for_test();
+    let e1 = Arc::new(super::SessionEntry::new(
+        1,
+        &state.clipboard_broker,
+        SessionTargetIdentity::default(),
+    ));
+    let e2 = Arc::new(super::SessionEntry::new(
+        2,
+        &state.clipboard_broker,
+        SessionTargetIdentity::default(),
+    ));
+    {
+        let mut reg = state.sessions.write().unwrap();
+        reg.insert(Arc::clone(&e1), SessionTargetIdentity::default());
+        reg.insert(Arc::clone(&e2), SessionTargetIdentity::default());
+    }
+
+    // 1. 聚焦会话 1 -> 仅会话 1 出站门控打开。
+    state.set_focused_session(1);
+    assert_eq!(state.focused_session_id(), 1);
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+
+    // 2. 切焦到会话 2 -> 仅会话 2 打开，会话 1 立即关闭。
+    state.set_focused_session(2);
+    assert_eq!(state.focused_session_id(), 2);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(e2.clipboard_outbound_gate.is_allowed());
+
+    // 3. 会话 1 迟到的 Focused(false) 到达 -> CAS 返回 false，绝不误伤已获焦的会话 2！
+    assert!(!state.clear_focused_session_if_sid(1));
+    assert_eq!(state.focused_session_id(), 2);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(e2.clipboard_outbound_gate.is_allowed());
+
+    // 4. 会话 2 正常失焦 -> CAS 返回 true，聚焦归零，两路门控均关闭。
+    assert!(state.clear_focused_session_if_sid(2));
+    assert_eq!(state.focused_session_id(), 0);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+}
+
+#[test]
+fn per_session_handle_gen_blocks_stale_reconnect_poller_and_input_cleanup_aba() {
+    let state = AppState::new_for_test();
+    state.client_locked.store(false, Ordering::Release);
+    state.input_gate_ok.store(true, Ordering::Release);
+
+    let h1 = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    }));
+    let h2 = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    }));
+
+    let active_gen1 = ActiveSession::with_handle_gen(10, 100, h1, false);
+    let entry = insert_active_session_for_test(&state, active_gen1);
+    let epoch1 = entry.open_epoch.load(Ordering::Acquire);
+    assert!(entry.resolve_update_emit(100, epoch1, false));
+    assert!(!entry.resolve_update_emit(99, epoch1, true));
+
+    // 同 sid=10 重连升级为 handle_gen=101。
+    let active_gen2 = ActiveSession::with_handle_gen(10, 101, h2, false);
+    state.set_active_input(active_gen2.input_target());
+    {
+        let mut slot = entry.state.lock().unwrap();
+        slot.active = Some(active_gen2);
+    }
+
+    // 旧代际 handle_gen=100 即使携带 Ended 也必须被拦截。
+    assert!(!entry.resolve_update_emit(100, epoch1, false));
+    assert!(!entry.resolve_update_emit(100, epoch1, true));
+    assert!(entry.resolve_update_emit(101, epoch1, false));
+
+    // 即使 active==None，只要 open_epoch 已递增（新重连已开始），旧 epoch1 的 Ended 也绝不得覆盖新连接！
+    {
+        let mut slot = entry.state.lock().unwrap();
+        slot.active = None;
+    }
+    entry.open_epoch.fetch_add(1, Ordering::AcqRel);
+    assert!(!entry.resolve_update_emit(101, epoch1, true));
+
+    // set_active_input 强制 handle_gen 单调递增：迟到的 gen=100 绝不能覆写 gen=101！
+    let h_stale = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    }));
+    let stale_target = ActiveSession::with_handle_gen(10, 100, h_stale, false).input_target();
+    state.set_active_input(stale_target);
+    assert_eq!(
+        state
+            .input_targets
+            .read()
+            .unwrap()
+            .get(&10)
+            .unwrap()
+            .handle_gen,
+        101
+    );
+
+    // 旧代际异步清理 clear_active_input_if_gen(10, 100) 不得误删 gen=101 的输入快路径目标。
+    state.clear_active_input_if_gen(10, 100);
+    assert!(state.input_targets.read().unwrap().contains_key(&10));
+    assert_eq!(
+        state
+            .input_targets
+            .read()
+            .unwrap()
+            .get(&10)
+            .unwrap()
+            .handle_gen,
+        101
+    );
+
+    // 正确代际清理才会摘除。
+    state.clear_active_input_if_gen(10, 101);
+    assert!(!state.input_targets.read().unwrap().contains_key(&10));
+}
+
+#[test]
+fn multi_session_input_targets_and_release_session_inputs_are_isolated() {
+    let state = AppState::new_for_test();
+    state.client_locked.store(false, Ordering::Release);
+    state.input_gate_ok.store(true, Ordering::Release);
+
+    let h1 = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    }));
+    let h2 = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    }));
+    insert_active_session_for_test(&state, ActiveSession::new(1, h1, false));
+    insert_active_session_for_test(&state, ActiveSession::new(2, h2, false));
+
+    let key_down = UiInputEvent::Key {
+        code: "KeyA".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: false,
+    };
+    state.send_input_fast(1, &key_down).expect("send to sid 1");
+    state.send_input_fast(2, &key_down).expect("send to sid 2");
+
+    // 仅释放 sid=1 的按住键 -> sid=2 持有的按键不受影响。
+    state.release_session_inputs(1);
+    let remaining_sid1 = state
+        .input_targets
+        .read()
+        .unwrap()
+        .get(&1)
+        .unwrap()
+        .held
+        .lock()
+        .unwrap()
+        .drain_release_events();
+    let remaining_sid2 = state
+        .input_targets
+        .read()
+        .unwrap()
+        .get(&2)
+        .unwrap()
+        .held
+        .lock()
+        .unwrap()
+        .drain_release_events();
+    assert!(remaining_sid1.is_empty());
+    assert_eq!(remaining_sid2.len(), 1);
+}
+
+#[test]
+fn emit_router_injects_session_id_into_session_update_json() {
+    let upd = SessionUpdate::MediaState { paused: true };
+    let val = crate::main_app::emit_router::serialize_scoped_session_update(&upd, 42, None);
+    assert_eq!(val.get("sessionId"), Some(&serde_json::json!(42)));
+    assert_eq!(val.get("kind"), Some(&serde_json::json!("media_state")));
+}
+
+#[test]
+fn clipboard_focus_owner_serializes_s1_dock_proxy_multi_window_and_lock() {
+    let state = AppState::new_for_test();
+    let e1 = Arc::new(super::SessionEntry::new(
+        1,
+        &state.clipboard_broker,
+        SessionTargetIdentity::default(),
+    ));
+    let e2 = Arc::new(super::SessionEntry::new(
+        2,
+        &state.clipboard_broker,
+        SessionTargetIdentity::default(),
+    ));
+    {
+        let mut reg = state.sessions.write().unwrap();
+        reg.insert(Arc::clone(&e1), SessionTargetIdentity::default());
+        reg.insert(Arc::clone(&e2), SessionTargetIdentity::default());
+    }
+
+    // 1. S1(1) 获焦，随后 DockProxy(2, win=10) 抢焦，S1(1) 迟到的 Blur 绝不误清 DockProxy(2)。
+    state.set_focused_session(1);
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+
+    state.set_proxy_clipboard_focus(2, Some(10));
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(e2.clipboard_outbound_gate.is_allowed());
+
+    assert!(state.clear_focused_session_if_sid(1));
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(e2.clipboard_outbound_gate.is_allowed());
+
+    // 2. 同会话 DockProxy(2) 的另一窗口 win=11 获焦后，win=10 迟到的 Blur 绝不误清 win=11。
+    state.set_proxy_clipboard_focus(2, Some(11));
+    state.set_proxy_clipboard_focus(2, None); // BeforePasteShortcut 保留 win=11 归属
+    state.clear_proxy_clipboard_focus_if_match(2, Some(10));
+    assert!(e2.clipboard_outbound_gate.is_allowed());
+
+    // 3. win=11 正常失焦（切回本机应用）-> 门控归零，杜绝粘滞泄漏！
+    state.clear_proxy_clipboard_focus_if_match(2, Some(11));
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+
+    // 4. 新会话激活前若 DockProxy(1, win=20) 已获焦，sync_new_entry_clipboard_gate 精确放行。
+    state.set_proxy_clipboard_focus(1, Some(20));
+    e1.clipboard_outbound_gate.set_allowed(false);
+    state.sync_new_entry_clipboard_gate(&e1);
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+
+    // 5. OS 锁屏 -> 清空焦点归属并关闭全部出站剪贴板门控。
+    state.set_os_screen_locked(true);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+}

@@ -373,6 +373,9 @@
       }
     }
     ctx.state.deviceId = id;
+    if (typeof ns.syncPrimaryActiveSession === "function") {
+      ns.syncPrimaryActiveSession(ctx);
+    }
     /* 侧栏无该设备行时保留原选中项（避免主窗出现「无任何高亮」的破态） */
     var key = inSidebar(ctx, id) ? "device:" + id : ctx.state.sidebarKey;
     go(ctx, route || "p1", key);
@@ -416,11 +419,17 @@
         var preferred = ns.findPreferredSidebarDevice(ctx);
         if (preferred) {
           ctx.state.deviceId = preferred.id;
+          if (typeof ns.syncPrimaryActiveSession === "function") {
+            ns.syncPrimaryActiveSession(ctx);
+          }
           if (ctx.state.route === "p1") {
             go(ctx, "p1", "device:" + preferred.id);
           }
         } else {
           ctx.state.deviceId = null;
+          if (typeof ns.syncPrimaryActiveSession === "function") {
+            ns.syncPrimaryActiveSession(ctx);
+          }
           if (ctx.state.route === "p1") {
             go(ctx, "p3", "all");
           }
@@ -546,6 +555,9 @@
           selectDevice(ctx, nextPreferred.id, "p1");
         } else {
           ctx.state.deviceId = null;
+          if (typeof ns.syncPrimaryActiveSession === "function") {
+            ns.syncPrimaryActiveSession(ctx);
+          }
           if (typeof ns.closeAppWindowPicker === "function") {
             ns.closeAppWindowPicker(ctx);
           }
@@ -557,6 +569,9 @@
         return;
       }
       ctx.state.deviceId = nextPreferred ? nextPreferred.id : null;
+      if (typeof ns.syncPrimaryActiveSession === "function") {
+        ns.syncPrimaryActiveSession(ctx);
+      }
       if (typeof ns.closeAppWindowPicker === "function") {
         ns.closeAppWindowPicker(ctx);
       }

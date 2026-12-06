@@ -1037,6 +1037,16 @@ body {
   display: none;
 }
 
+.p2__session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p2__session-list[hidden] {
+  display: none;
+}
+
 .p2__session-info {
   display: inline-flex;
   align-items: center;

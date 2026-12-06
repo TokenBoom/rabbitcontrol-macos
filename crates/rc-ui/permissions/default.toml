@@ -89,6 +89,8 @@ commands.allow = [
   "save_stream_prefs",
   "get_device_snapshots",
   "get_active_session_info",
+  "list_active_sessions",
+  "disconnect_session",
   "refresh_device_id",
   "set_session_relay_mode",
   "set_session_connection_mode",

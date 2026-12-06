@@ -70,10 +70,12 @@
     remoteSession.watchOnly = nextWatch;
     remoteSession.phase = nextPhase;
     if (nextName) remoteSession.deviceName = nextName;
-    setHeaderDeviceName(
-      'tr-remote-name',
-      nextActive ? (nextName || remoteSession.deviceName || '远程设备') : '未连接远端'
-    );
+    var remoteTitleName = nextActive ? nextName || remoteSession.deviceName || '远程设备' : '未连接远端';
+    setHeaderDeviceName('tr-remote-name', remoteTitleName);
+    document.title =
+      nextActive && remoteTitleName && remoteTitleName !== '未连接远端'
+        ? '文件传输 · ' + remoteTitleName + ' — RabbitControl'
+        : '文件传输 — RabbitControl';
 
     if (!nextActive) {
       remoteSession.allowFileTransfer = true;
@@ -213,6 +215,7 @@
       if (connName) {
         remoteSession.deviceName = String(connName);
         setHeaderDeviceName('tr-remote-name', String(connName));
+        document.title = '文件传输 · ' + String(connName) + ' — RabbitControl';
       }
       resetRemotePaneDisconnected('正在建立安全连接…', false);
       return;
@@ -273,6 +276,7 @@
       remoteSession.phase = 'ended';
       remoteSession.endedReason = reason;
       setHeaderDeviceName('tr-remote-name', '未连接远端');
+      document.title = '文件传输 — RabbitControl';
       resetRemotePaneDisconnected(reason, true);
       return;
     }
@@ -289,6 +293,7 @@
       if (dName) {
         remoteSession.deviceName = String(dName);
         setHeaderDeviceName('tr-remote-name', String(dName));
+        document.title = '文件传输 · ' + String(dName) + ' — RabbitControl';
       }
       if (!remoteSession.watchOnly && remoteSession.allowFileTransfer) {
         syncTransferBanner();
@@ -433,6 +438,7 @@
     if (IS_TAURI) {
       setHeaderDeviceName('tr-local-name', '本机');
       setHeaderDeviceName('tr-remote-name', '未连接远端');
+      document.title = '文件传输 — RabbitControl';
       renderPane(panes.local);
       renderPane(panes.remote);
       renderQueue();

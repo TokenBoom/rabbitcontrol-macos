@@ -638,40 +638,22 @@ pub fn consume_tray_perm_check() -> bool {
     removed_file || had_pending
 }
 
-/// S1 远控会话与 W2/W3/W4 远控工具窗口 label 列表（决定远控会话生命周期与断线自动重连）。
-pub(super) const SESSION_AND_TOOL_LABELS: [&str; 4] =
-    ["session", "terminal", "transfer", "portmap"];
-
-/// 全部前台辅助子窗口 label 列表（在远控窗口外另含 W1 `"settings"`，用于 Dock 图标与代理前台存活判定）。
-pub(super) const AUXILIARY_WINDOW_LABELS: [&str; 5] =
-    ["session", "terminal", "transfer", "portmap", "settings"];
-
-fn has_matching_window(app: &AppHandle, labels: &[&str], excluding_label: &str) -> bool {
-    labels
-        .iter()
-        .any(|&label| label != excluding_label && app.get_webview_window(label).is_some())
-}
-
-/// 判断除 `excluding_label` 外是否仍有 S1 远控窗口、W2/W3/W4 工具窗口或单应用 Dock 代理打开（用于 `Destroyed` 回调防竞态与会话断连判定）。
-pub(crate) fn has_other_session_or_tool_windows(app: &AppHandle, excluding_label: &str) -> bool {
-    has_matching_window(app, &SESSION_AND_TOOL_LABELS, excluding_label)
-        || app.state::<AppState>().dock_proxies.has_active_proxies()
-}
-
-/// 判断当前是否仍有 S1 远控窗口、任一 W2/W3/W4 工具窗口或单应用 Dock 代理打开。
+/// 判断当前是否仍有任意动态 S1 远控窗口、W2/W3/W4 工具窗口或单应用 Dock 代理打开。
 pub(crate) fn has_any_session_or_tool_window(app: &AppHandle) -> bool {
-    has_other_session_or_tool_windows(app, "")
+    let state = app.state::<AppState>();
+    crate::window::labels::has_any_session_or_tool_window(app, &state)
 }
 
-/// 判断除 `excluding_label` 外是否仍有任意辅助子窗口或单应用 Dock 代理打开（含 W1 `"settings"`、S1 与 W2–W4）。
+/// 判断除 `excluding_label` 外是否仍有任意辅助子窗口或单应用 Dock 代理打开（含 W1 `"settings"`、全部 S1 与 W2–W4）。
 pub(crate) fn has_other_auxiliary_windows(app: &AppHandle, excluding_label: &str) -> bool {
-    has_matching_window(app, &AUXILIARY_WINDOW_LABELS, excluding_label)
-        || app.state::<AppState>().dock_proxies.has_active_proxies()
+    let state = app.state::<AppState>();
+    crate::window::labels::has_other_auxiliary_windows(app, &state, excluding_label)
 }
 
-/// 判断当前是否仍有任意辅助子窗口打开（含 W1 `"settings"`、S1 与 W2–W4）。
+/// 判断当前是否仍有任意辅助子窗口打开（含 W1 `"settings"`、全部 S1 与 W2–W4）。
 pub(crate) fn has_any_auxiliary_window(app: &AppHandle) -> bool {
-    has_other_auxiliary_windows(app, "")
+    let state = app.state::<AppState>();
+    crate::window::labels::has_any_auxiliary_window(app, &state)
 }
 
 /// IPC 命令：彻底「整体退出」RabbitControl（同时终止系统后台服务与控制端界面，不触发自动重启）。

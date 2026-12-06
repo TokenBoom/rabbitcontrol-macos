@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use rc_tools::{FileEntry, TransferItem};
 use rc_ui::session_bridge::ToolClientHandle;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::state::AppState;
+use crate::window::labels::resolve_command_session_id;
 
-use super::error::{active_session_file_transfer_allowed, UiCommandError};
+use super::error::{session_file_transfer_allowed, UiCommandError};
 use super::host::sync_prefs_from_disk_if_proxy;
 use super::prefs_general::is_macos_package_bundle;
 
@@ -22,14 +23,18 @@ pub struct LocalDirSnapshot {
     pub entries: Vec<FileEntry>,
 }
 
-/// 在极短单次持锁窗口内取出当前活动会话的工具操作句柄及其归一化设备持久化键。
-pub(super) fn active_session_tools_with_portmap_key(
+/// 在极短单次持锁窗口内取出指定 `sid` 会话的工具操作句柄及其归一化设备持久化键。
+pub(super) fn session_tools_with_portmap_key(
     state: &AppState,
+    sid: u64,
 ) -> Result<(ToolClientHandle, Option<String>), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
-    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(active) = slot.as_ref() else {
+    let Some(entry) = state.get_session_entry(sid) else {
+        return Err("请先建立远控会话".to_string());
+    };
+    let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = slot.active.as_ref() else {
         return Err("请先建立远控会话".to_string());
     };
     if active.disconnecting || !active.handle.is_running() {
@@ -47,9 +52,9 @@ pub(super) fn active_session_tools_with_portmap_key(
     Ok((active.handle.tools(), key))
 }
 
-/// 在极短持锁窗口内取出当前活动会话的工具操作句柄；无活动会话、未通过门禁、正在断开或处于只读观看模式时返回可读错误。
-pub(super) fn active_session_tools(state: &AppState) -> Result<ToolClientHandle, String> {
-    active_session_tools_with_portmap_key(state).map(|(tools, _)| tools)
+/// 在极短持锁窗口内取出指定 `sid` 会话的工具操作句柄。
+pub(super) fn session_tools(state: &AppState, sid: u64) -> Result<ToolClientHandle, String> {
+    session_tools_with_portmap_key(state, sid).map(|(tools, _)| tools)
 }
 
 /// 列举本机目录的纯同步实现（在 `spawn_blocking` 中执行，避免阻塞 UI 主线程）。
@@ -155,14 +160,18 @@ pub async fn file_rename_local(
     .map_err(|e| format!("重命名本地文件任务异常：{e}"))?
 }
 
-/// IPC 命令：请求列举远端目录（结果通过 `"file://event"` 推送，H12 经 `spawn_blocking` 投递专用文件工作线程）。
+/// IPC 命令：请求列举远端目录（结果通过 `"file://event"` 定向推送至 `transfer-{sid}`）。
 #[tauri::command]
 pub async fn file_list_remote(
     path: Option<String>,
+    session_id: Option<u64>,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), UiCommandError> {
-    let allow_ft = active_session_file_transfer_allowed(&state);
-    let tools = active_session_tools(&state)
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
+    let allow_ft = session_file_transfer_allowed(&state, sid);
+    let tools = session_tools(&state, sid)
         .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
     tauri::async_runtime::spawn_blocking(move || tools.file_list_remote(path))
         .await
@@ -173,20 +182,24 @@ pub async fn file_list_remote(
             )
         })?
         .map_err(|e| {
-            let cur_allow_ft = active_session_file_transfer_allowed(&state);
+            let cur_allow_ft = session_file_transfer_allowed(&state, sid);
             UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
         })
 }
 
-/// IPC 命令：请求在远端创建目录（结果通过 `"file://event"` 推送，H12 经 `spawn_blocking` 投递专用文件工作线程）。
+/// IPC 命令：请求在远端创建目录（结果通过 `"file://event"` 定向推送）。
 #[tauri::command]
 pub async fn file_mkdir_remote(
     parent: String,
     name: String,
+    session_id: Option<u64>,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), UiCommandError> {
-    let allow_ft = active_session_file_transfer_allowed(&state);
-    let tools = active_session_tools(&state)
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
+    let allow_ft = session_file_transfer_allowed(&state, sid);
+    let tools = session_tools(&state, sid)
         .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
     tauri::async_runtime::spawn_blocking(move || tools.file_mkdir_remote(parent, name))
         .await
@@ -197,19 +210,23 @@ pub async fn file_mkdir_remote(
             )
         })?
         .map_err(|e| {
-            let cur_allow_ft = active_session_file_transfer_allowed(&state);
+            let cur_allow_ft = session_file_transfer_allowed(&state, sid);
             UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
         })
 }
 
-/// IPC 命令：请求删除远端文件或目录（结果通过 `"file://event"` 推送）。
+/// IPC 命令：请求删除远端文件或目录（结果通过 `"file://event"` 定向推送）。
 #[tauri::command]
 pub async fn file_delete_remote(
     path: String,
+    session_id: Option<u64>,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), UiCommandError> {
-    let allow_ft = active_session_file_transfer_allowed(&state);
-    let tools = active_session_tools(&state)
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
+    let allow_ft = session_file_transfer_allowed(&state, sid);
+    let tools = session_tools(&state, sid)
         .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
     tauri::async_runtime::spawn_blocking(move || tools.file_delete_remote(path))
         .await
@@ -220,20 +237,24 @@ pub async fn file_delete_remote(
             )
         })?
         .map_err(|e| {
-            let cur_allow_ft = active_session_file_transfer_allowed(&state);
+            let cur_allow_ft = session_file_transfer_allowed(&state, sid);
             UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
         })
 }
 
-/// IPC 命令：请求重命名远端文件或目录（结果通过 `"file://event"` 推送）。
+/// IPC 命令：请求重命名远端文件或目录（结果通过 `"file://event"` 定向推送）。
 #[tauri::command]
 pub async fn file_rename_remote(
     path: String,
     new_name: String,
+    session_id: Option<u64>,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), UiCommandError> {
-    let allow_ft = active_session_file_transfer_allowed(&state);
-    let tools = active_session_tools(&state)
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
+    let allow_ft = session_file_transfer_allowed(&state, sid);
+    let tools = session_tools(&state, sid)
         .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
     tauri::async_runtime::spawn_blocking(move || tools.file_rename_remote(path, new_name))
         .await
@@ -244,7 +265,7 @@ pub async fn file_rename_remote(
             )
         })?
         .map_err(|e| {
-            let cur_allow_ft = active_session_file_transfer_allowed(&state);
+            let cur_allow_ft = session_file_transfer_allowed(&state, sid);
             UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
         })
 }
@@ -254,10 +275,14 @@ pub async fn file_rename_remote(
 pub async fn file_upload(
     local_path: String,
     remote_dir: String,
+    session_id: Option<u64>,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<u64, UiCommandError> {
-    let allow_ft = active_session_file_transfer_allowed(&state);
-    let tools = active_session_tools(&state)
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
+    let allow_ft = session_file_transfer_allowed(&state, sid);
+    let tools = session_tools(&state, sid)
         .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
     tauri::async_runtime::spawn_blocking(move || tools.file_upload(&local_path, &remote_dir))
         .await
@@ -268,7 +293,7 @@ pub async fn file_upload(
             )
         })?
         .map_err(|e| {
-            let cur_allow_ft = active_session_file_transfer_allowed(&state);
+            let cur_allow_ft = session_file_transfer_allowed(&state, sid);
             UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
         })
 }
@@ -278,12 +303,16 @@ pub async fn file_upload(
 pub async fn file_download(
     remote_path: String,
     local_dir: String,
+    session_id: Option<u64>,
     app: AppHandle,
+    window: WebviewWindow,
 ) -> Result<u64, UiCommandError> {
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
     let (allow_ft, tools) = {
         let state = app.state::<AppState>();
-        let allow_ft = active_session_file_transfer_allowed(&state);
-        let tools = active_session_tools(&state)
+        let allow_ft = session_file_transfer_allowed(&state, sid);
+        let tools = session_tools(&state, sid)
             .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
         (allow_ft, tools)
     };
@@ -345,24 +374,37 @@ pub async fn file_download(
     })?
     .map_err(|e| {
         let state = app.state::<AppState>();
-        let cur_allow_ft = active_session_file_transfer_allowed(&state);
+        let cur_allow_ft = session_file_transfer_allowed(&state, sid);
         UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
     })
 }
 
 /// IPC 命令：取消进行中的文件传输任务（H12）。
 #[tauri::command]
-pub async fn file_cancel(id: u64, state: State<'_, AppState>) -> Result<(), String> {
-    let tools = active_session_tools(&state)?;
+pub async fn file_cancel(
+    id: u64,
+    session_id: Option<u64>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let tools = session_tools(&state, sid)?;
     tauri::async_runtime::spawn_blocking(move || tools.file_cancel(id))
         .await
         .map_err(|e| format!("取消文件传输任务异常：{e}"))?
 }
 
-/// IPC 命令：获取当前文件传输队列快照（无活动会话时返回空表；读取轻量缓存副本，永不阻塞）。
+/// IPC 命令：获取指定 `sid` 会话的文件传输队列快照（无活动会话时返回空表；读取轻量缓存副本，永不阻塞）。
 #[tauri::command]
-pub fn file_list_transfers(state: State<'_, AppState>) -> Vec<TransferItem> {
-    match active_session_tools(&state) {
+pub fn file_list_transfers(
+    session_id: Option<u64>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Vec<TransferItem> {
+    let Ok(sid) = resolve_command_session_id(&window, session_id) else {
+        return Vec::new();
+    };
+    match session_tools(&state, sid) {
         Ok(tools) => tools.file_list_transfers(),
         Err(_) => Vec::new(),
     }
@@ -370,8 +412,13 @@ pub fn file_list_transfers(state: State<'_, AppState>) -> Vec<TransferItem> {
 
 /// IPC 命令：清除已终态的文件传输任务记录（H12）。
 #[tauri::command]
-pub async fn file_clear_finished(state: State<'_, AppState>) -> Result<(), String> {
-    let tools = active_session_tools(&state)?;
+pub async fn file_clear_finished(
+    session_id: Option<u64>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let tools = session_tools(&state, sid)?;
     tauri::async_runtime::spawn_blocking(move || tools.file_clear_finished())
         .await
         .map_err(|e| format!("清理已完成传输记录任务异常：{e}"))?
@@ -379,8 +426,14 @@ pub async fn file_clear_finished(state: State<'_, AppState>) -> Result<(), Strin
 
 /// IPC 命令：移除单条文件传输任务记录（H12）。
 #[tauri::command]
-pub async fn file_remove_transfer(id: u64, state: State<'_, AppState>) -> Result<(), String> {
-    let tools = active_session_tools(&state)?;
+pub async fn file_remove_transfer(
+    id: u64,
+    session_id: Option<u64>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let tools = session_tools(&state, sid)?;
     tauri::async_runtime::spawn_blocking(move || tools.file_remove_transfer(id))
         .await
         .map_err(|e| format!("移除传输记录任务异常：{e}"))?

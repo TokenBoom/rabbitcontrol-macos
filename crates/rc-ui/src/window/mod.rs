@@ -1,16 +1,31 @@
-//! 多窗口创建（设计文档 §8.3）。
+//! 多窗口创建与动态多会话窗口生命周期（设计文档 §8.3）。
 //!
-//! 主窗口由 `tauri.conf.json` 的 `app.windows[0]` 定义；本模块负责按需创建
-//! 独立工具窗口（W1 设置 / W2 文件传输 / W3 终端 / W4 端口映射）与会话窗口（S1）。
+//! 主窗口由 `tauri.conf.json` 的 `app.windows[0]` 定义；本模块负责按需创建：
+//! - 全局唯一 W1 设置窗口（`"settings"`）；
+//! - 按会话 ID 绑定的动态远控桌面窗口（`"session-{sid}"`）及工具窗口
+//!   （`"transfer-{sid}"` / `"terminal-{sid}"` / `"portmap-{sid}"`）。
 //!
-//! 窗口已存在时只聚焦、不重建（`WebviewWindowBuilder` 对同 label 重复创建会报错）。
+//! 同 label 窗口已存在时只聚焦、不重建；多路并发 S1 窗口采用 `(+28, +28)` 逻辑像素级联排布
+//! 并钳制于当前显示器边界内（P2-1）。
+
+pub(crate) mod labels;
 
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
-use crate::state::{self, AppState};
+use crate::main_app::emit_router;
+use crate::state::AppState;
+use labels::{
+    open_session_windows, resolve_command_session_id, WindowLabel, SESSION_DEFAULT_H,
+    SESSION_DEFAULT_W, SESSION_MIN_H, SESSION_MIN_W,
+};
+
+pub(crate) use labels::{
+    close_all_child_windows, close_all_session_and_tool_windows as close_session_and_tool_windows,
+    close_windows_for_session,
+};
 
 /// S1 会话窗口顶部工具条逻辑高度（与 `tokens.css` 的 `--session-bar-h: 48px` 一致）。
 pub(crate) const SESSION_TOOLBAR_HEIGHT: f64 = 48.0;
@@ -25,15 +40,14 @@ const MAIN_MIN_H: f64 = 540.0;
 const MAIN_LARGE_W: f64 = 1120.0;
 const MAIN_LARGE_H: f64 = 720.0;
 
-/// S1 会话窗口默认与最小逻辑尺寸。
-const SESSION_DEFAULT_W: f64 = 1160.0;
-const SESSION_DEFAULT_H: f64 = 760.0;
-const SESSION_MIN_W: f64 = 640.0;
-const SESSION_MIN_H: f64 = 440.0;
-
 /// 无法读取显示器尺寸时的逻辑分辨率兜底（14" MacBook Pro）。
 const FALLBACK_MONITOR_W: f64 = 1512.0;
 const FALLBACK_MONITOR_H: f64 = 982.0;
+
+/// 多路并发 S1 窗口每级逻辑像素级联偏移（P2-1）。
+const CASCADE_STEP_LOGICAL_PX: f64 = 28.0;
+/// 级联偏移周期（最多 6 级后回绕，防止在多路反复开关后越界）。
+const CASCADE_WRAP_STEPS: usize = 6;
 
 /// 工具窗口种类（对应设计文档 §2 窗口清单的 W1–W4 与 S1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,82 +77,125 @@ impl ToolWindow {
         }
     }
 
-    /// 窗口 label（Tauri 内唯一标识）。
-    fn label(self) -> &'static str {
+    /// 绑定 `sid` 构造强类型 [`WindowLabel`]（`Settings` 无需 `sid`）。
+    fn into_label(self, sid: u64) -> WindowLabel {
         match self {
-            Self::Settings => "settings",
-            Self::Transfer => "transfer",
-            Self::Terminal => "terminal",
-            Self::PortMap => "portmap",
-            Self::Session => "session",
+            Self::Settings => WindowLabel::Settings,
+            Self::Transfer => WindowLabel::Transfer(sid),
+            Self::Terminal => WindowLabel::Terminal(sid),
+            Self::PortMap => WindowLabel::PortMap(sid),
+            Self::Session => WindowLabel::Session(sid),
         }
-    }
-
-    /// 窗口标题。
-    fn title(self) -> &'static str {
-        match self {
-            Self::Settings => "设置",
-            Self::Transfer => "文件传输",
-            Self::Terminal => "终端远控",
-            Self::PortMap => "端口映射",
-            Self::Session => "远程桌面",
-        }
-    }
-
-    /// 页面相对路径（位于 `ui/` 下）。
-    fn url(self) -> &'static str {
-        match self {
-            Self::Settings => "settings.html",
-            Self::Transfer => "transfer.html",
-            Self::Terminal => "terminal.html",
-            Self::PortMap => "portmap.html",
-            Self::Session => "session.html",
-        }
-    }
-
-    /// 窗口尺寸与最小尺寸（§2 窗口清单）。
-    fn geometry(self) -> (f64, f64, f64, f64, bool) {
-        match self {
-            Self::Settings => (660.0, 640.0, 660.0, 640.0, false),
-            Self::Transfer => (1400.0, 860.0, 1120.0, 720.0, true),
-            Self::Terminal => (960.0, 640.0, 680.0, 460.0, true),
-            Self::PortMap => (1280.0, 780.0, 960.0, 600.0, true),
-            Self::Session => (
-                SESSION_DEFAULT_W,
-                SESSION_DEFAULT_H,
-                SESSION_MIN_W,
-                SESSION_MIN_H,
-                true,
-            ),
-        }
-    }
-
-    /// 是否需要透明 WebView（S1 会话窗口启用 `drawsBackground = NO`，
-    /// 使挂在 `WryWebViewParent.layer` 底层 `index 0` / `zPosition = -1` 的
-    /// 零拷贝 `CAMetalLayer` 透过透明 `.sn-stage` 呈现实时视频）。
-    fn is_transparent(self) -> bool {
-        matches!(self, Self::Session)
     }
 }
 
-/// 创建（或聚焦）一个工具窗口（可选自定义相对 URL，供会话窗口透传 `?watch=1`）。
-fn show_tool_window_with_url(app: &AppHandle, kind: ToolWindow, url: &str) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window(kind.label()) {
-        // 已存在：聚焦并置前，避免重复创建同名窗口报错。
+/// 计算级联窗口在显示器工作区内的安全逻辑左上角坐标（纯函数，便于单测）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_cascaded_window_origin(
+    base_x: f64,
+    base_y: f64,
+    win_w: f64,
+    win_h: f64,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+    cascade_index: usize,
+) -> (f64, f64) {
+    let step = (cascade_index % CASCADE_WRAP_STEPS) as f64 * CASCADE_STEP_LOGICAL_PX;
+    let max_x = (mon_x + mon_w - win_w).max(mon_x);
+    let max_y = (mon_y + mon_h - win_h).max(mon_y);
+    let x = (base_x + step).clamp(mon_x, max_x);
+    let y = (base_y + step).clamp(mon_y, max_y);
+    (x, y)
+}
+
+/// 读取窗口所在显示器的逻辑原点与逻辑尺寸（物理像素除以 `scale_factor`）。
+fn monitor_logical_rect(win: &WebviewWindow) -> Option<(f64, f64, f64, f64)> {
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten())?;
+    let scale = monitor.scale_factor();
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let pos = monitor.position();
+    let size = monitor.size();
+    let x = f64::from(pos.x) / scale;
+    let y = f64::from(pos.y) / scale;
+    let w = f64::from(size.width) / scale;
+    let h = f64::from(size.height) / scale;
+    if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        Some((x, y, w, h))
+    } else {
+        None
+    }
+}
+
+/// 将窗口左上角位置按 `cascade_index` 偏移并钳制在显示器逻辑矩形内（P2-1）。
+fn apply_cascade_or_clamp_position(win: &WebviewWindow, cascade_index: usize) {
+    let Some((mon_x, mon_y, mon_w, mon_h)) = monitor_logical_rect(win) else {
+        return;
+    };
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let Ok(pos) = win.outer_position() else {
+        return;
+    };
+    let Ok(size) = win.outer_size() else {
+        return;
+    };
+    let cur_x = f64::from(pos.x) / scale;
+    let cur_y = f64::from(pos.y) / scale;
+    let win_w = f64::from(size.width) / scale;
+    let win_h = f64::from(size.height) / scale;
+    let (nx, ny) = compute_cascaded_window_origin(
+        cur_x,
+        cur_y,
+        win_w,
+        win_h,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+        cascade_index,
+    );
+    let _ = win.set_position(LogicalPosition::new(nx, ny));
+}
+
+/// 按强类型 [`WindowLabel`] 创建（或聚焦）窗口，返回 `Ok(true)` 表示新建、`Ok(false)` 表示复用聚焦。
+fn show_window_by_label(
+    app: &AppHandle,
+    target: WindowLabel,
+    url: &str,
+    title: &str,
+    cascade_index: usize,
+) -> Result<bool, String> {
+    let label_str = target.to_label_string();
+    if let Some(existing) = app.get_webview_window(&label_str) {
+        let _ = existing.unminimize();
         existing.show().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(());
+        return Ok(false);
     }
 
-    let (width, height, min_width, min_height, resizable) = kind.geometry();
-    let mut builder = WebviewWindowBuilder::new(app, kind.label(), WebviewUrl::App(url.into()))
-        .title(kind.title())
+    let (width, height, min_width, min_height, resizable) = target.geometry();
+    let mut builder = WebviewWindowBuilder::new(app, &label_str, WebviewUrl::App(url.into()))
+        .title(title)
         .inner_size(width, height)
         .min_inner_size(min_width, min_height)
         .resizable(resizable)
         .center();
 
-    if kind.is_transparent() {
+    if target.is_transparent() {
         builder = builder.transparent(true);
     }
 
@@ -152,55 +209,66 @@ fn show_tool_window_with_url(app: &AppHandle, kind: ToolWindow, url: &str) -> Re
     }
 
     let win = builder.build().map_err(|e| e.to_string())?;
-    let _ = win.set_focus();
-    Ok(())
-}
-
-/// 创建（或聚焦）一个工具窗口。
-fn show_tool_window(app: &AppHandle, kind: ToolWindow) -> Result<(), String> {
-    show_tool_window_with_url(app, kind, kind.url())
-}
-
-/// 根据是否观看模式构造会话窗口页面 URL（U-M7）。
-fn session_window_url(watch_only: bool) -> &'static str {
-    if watch_only {
-        "session.html?watch=1"
-    } else {
-        "session.html"
+    if cascade_index > 0 {
+        apply_cascade_or_clamp_position(&win, cascade_index);
     }
+    let _ = win.set_focus();
+    Ok(true)
 }
 
-/// IPC 命令：打开工具窗口（W1–W4 或 S1）。
+/// 读取指定 `sid` 会话的展示设备名（用于格式化窗口标题）。
+fn session_device_name(state: &AppState, sid: u64) -> String {
+    let Some(entry) = state.get_session_entry(sid) else {
+        return String::new();
+    };
+    let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = st.active.as_ref() {
+        return active.meta.device_name.clone();
+    }
+    if let Some((_, ref meta)) = st.last_session_params {
+        return meta.device_name.clone();
+    }
+    String::new()
+}
+
+/// IPC 命令：打开工具窗口（W1 设置 或 绑定 `sessionId` 的 W2–W4 / S1）。
 ///
 /// 门禁规则：除 `"settings"` 外，其余工具/会话窗口均要求 `gate == Authenticated`。
-/// 前端通过 `invoke("open_tool_window", { kind: "settings" })` 调用。
 #[tauri::command]
-pub fn open_tool_window(
+pub async fn open_tool_window(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     kind: String,
+    session_id: Option<u64>,
 ) -> Result<(), String> {
     state.require_unlocked()?;
     if kind.trim().eq_ignore_ascii_case("app-windows") {
         state.require_authenticated()?;
+        let resolved_sid = resolve_command_session_id(&window, session_id).ok();
         crate::commands::show_and_focus_main_window(&app);
         let _ = app.emit_to(
             "main",
             "window-mode://open-picker-request",
-            serde_json::json!({}),
+            serde_json::json!({ "sessionId": resolved_sid }),
         );
         return Ok(());
     }
     let kind = ToolWindow::parse(&kind).ok_or_else(|| format!("未知窗口类型：{kind}"))?;
-    if kind != ToolWindow::Settings {
-        state.require_authenticated()?;
+    if kind == ToolWindow::Settings {
+        let wl = WindowLabel::Settings;
+        let _ = show_window_by_label(&app, wl, &wl.url(false), &wl.format_title(""), 0)?;
+        return Ok(());
     }
-    if matches!(
-        kind,
-        ToolWindow::Transfer | ToolWindow::Terminal | ToolWindow::PortMap
-    ) {
-        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_ref().filter(|s| !s.disconnecting) {
+
+    state.require_authenticated()?;
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let Some(entry) = state.get_session_entry(sid) else {
+        return Err("目标远控会话不存在或已断开".to_string());
+    };
+    let device_name = {
+        let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = st.active.as_ref().filter(|s| !s.disconnecting) {
             let perms = active.meta.tool_permissions;
             match kind {
                 ToolWindow::Transfer if !perms.allow_file_transfer => {
@@ -214,61 +282,80 @@ pub fn open_tool_window(
                 }
                 _ => {}
             }
+            active.meta.device_name.clone()
+        } else if let Some((_, ref meta)) = st.last_session_params {
+            meta.device_name.clone()
+        } else {
+            String::new()
         }
+    };
+
+    if kind == ToolWindow::Session {
+        return focus_session_window_for_sid(app, sid).await;
     }
-    show_tool_window(&app, kind)
+
+    let wl = kind.into_label(sid);
+    if kind == ToolWindow::PortMap && app.get_webview_window(&wl.to_label_string()).is_none() {
+        entry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .portmap_window_ready = false;
+    }
+    let _ = show_window_by_label(&app, wl, &wl.url(false), &wl.format_title(&device_name), 0)?;
+    Ok(())
 }
 
-/// 打开（或聚焦）远控会话窗口（S1）：
-/// - 若当前无活动会话，先清空残留的 `last_session_update` 快照，防新窗口拉到旧会话 `Ended`（U-H2）；
-/// - `watch_only == true` 时通过 `?watch=1` 启动只读观看态（U-M7）。
+/// 打开（或聚焦）指定 `sid` 的远控会话窗口（`session-{sid}`）：
+/// - 若该槽位当前无活动会话，先清空残留的 `last_session_update` 快照，防新窗口拉到旧会话 `Ended`（U-H2）；
+/// - `watch_only == true` 时通过 `?sid={sid}&watch=1` 启动只读观看态（U-M7）；
+/// - 若已有其他打开的 S1 窗口，则自动按 `(+28, +28)` 逻辑像素级联错开（P2-1）。
 pub(crate) fn ensure_session_window(
     app: &AppHandle,
     state: &AppState,
+    sid: u64,
     watch_only: bool,
 ) -> Result<(), String> {
-    state::clear_session_snapshot_if_idle(&state.session, &state.last_session_update);
-    let url = session_window_url(watch_only);
-    show_tool_window_with_url(app, ToolWindow::Session, url)
+    if let Some(entry) = state.get_session_entry(sid) {
+        let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active.is_none() {
+            st.last_session_update = None;
+        }
+    }
+    let device_name = session_device_name(state, sid);
+    let wl = WindowLabel::Session(sid);
+    let cascade_index = open_session_windows(app)
+        .iter()
+        .filter(|(s, _)| *s != sid)
+        .count();
+    let _ = show_window_by_label(
+        app,
+        wl,
+        &wl.url(watch_only),
+        &wl.format_title(&device_name),
+        cascade_index,
+    )?;
+    Ok(())
 }
 
-/// IPC 命令：打开远控会话窗口（S1）。
-///
-/// - 门禁规则：要求 `gate == Authenticated`；
-/// - 若当前无活动会话，先清空残留的 `last_session_update` 快照，防新窗口拉到旧会话 `Ended`（U-H2）；
-/// - `watch_only == Some(true)` 时通过 `?watch=1` 启动只读观看态（U-M7）。
+/// IPC 命令：打开指定 `sid` 的远控会话窗口（S1）。
 #[tauri::command]
 pub fn open_session_window(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
+    session_id: Option<u64>,
     watch_only: Option<bool>,
 ) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
-    ensure_session_window(&app, &state, watch_only.unwrap_or(false))
+    let sid = resolve_command_session_id(&window, session_id)?;
+    ensure_session_window(&app, &state, sid, watch_only.unwrap_or(false))
 }
 
 /// 读取窗口所在显示器的逻辑尺寸（物理像素除以 `scale_factor`）。
 fn monitor_logical_size(win: &WebviewWindow) -> Option<(f64, f64)> {
-    let monitor = win
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| win.primary_monitor().ok().flatten())?;
-    let scale = monitor.scale_factor();
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let size = monitor.size();
-    let w = f64::from(size.width) / scale;
-    let h = f64::from(size.height) / scale;
-    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
-        Some((w, h))
-    } else {
-        None
-    }
+    monitor_logical_rect(win).map(|(_, _, w, h)| (w, h))
 }
 
 /// 读取窗口当前内部逻辑尺寸（物理像素除以 `scale_factor`）。
@@ -290,12 +377,6 @@ fn window_logical_inner_size(win: &WebviewWindow) -> Option<(f64, f64)> {
 }
 
 /// 根据显示器逻辑分辨率计算主窗口启动最佳尺寸。
-///
-/// - 异常/非正数显示器尺寸安全回退到 `1000×660`；
-/// - 2K/4K 大屏（`monitor_w >= 2200 && monitor_h >= 1200`）小幅提升至 `1120×720`；
-/// - 标准笔记本 / 1080p 屏幕目标 `1000×660`（受限于显示器 `78%×78%`）；
-/// - 紧凑屏幕（如 `1280×720` / `1366×768`）等比收窄至显示器 `82%×80%` 以内，
-///   保底不低于 `820×540` 且绝不超过显示器本身尺寸。
 #[allow(dead_code)]
 pub(crate) fn compute_optimal_main_window_size(monitor_w: f64, monitor_h: f64) -> (f64, f64) {
     if !monitor_w.is_finite() || !monitor_h.is_finite() || monitor_w <= 0.0 || monitor_h <= 0.0 {
@@ -352,15 +433,6 @@ pub(crate) fn adapt_main_window_on_startup(app: &AppHandle) {
 }
 
 /// 计算 S1 会话窗口贴合远端视频分辨率的零黑边逻辑尺寸。
-///
-/// 保证窗口内部视频舞台 `(win_w, win_h - toolbar_h)` 与 `video_w / video_h` 宽高比偏差
-/// 小于 `1.5 px`（在正常宽高比区间内实测 `<= 0.5 px`），同时满足最小窗口限制
-/// `[640×440]` 与显示器安全工作区上限 `monitor_w * 0.88` × `monitor_h * 0.86`。
-///
-/// - `current_size == None`：首次进入远控自动贴合，舞台尺寸目标不超过
-///   `min(video_w, monitor_w * 0.82)` 与 `min(video_h, monitor_h * 0.82 - toolbar_h)`；
-/// - `current_size == Some((cur_w, cur_h))`：用户点击「一键消除黑边」，基于当前窗口
-///   收窄存在黑边的一侧（若触发最小尺寸则改为等比放大另一侧），并等比收敛到显示器上限内。
 #[allow(dead_code)]
 pub(crate) fn compute_fit_session_window_size(
     video_w: u32,
@@ -418,7 +490,6 @@ pub(crate) fn compute_fit_session_window_size(
             let cur_stage_w = cur_w.max(1.0);
             let cur_stage_h = (cur_h - toolbar_h).max(1.0);
             if cur_stage_w / cur_stage_h > aspect {
-                // 左右黑边（pillarbox）：优先收窄宽度；若低于最小宽度则改为增高。
                 let target_w = cur_stage_h * aspect;
                 if target_w < min_w {
                     (min_w, min_w / aspect)
@@ -426,7 +497,6 @@ pub(crate) fn compute_fit_session_window_size(
                     (target_w, cur_stage_h)
                 }
             } else {
-                // 上下黑边（letterbox）：优先收窄高度；若低于最小高度则改为增宽。
                 let target_h = cur_stage_w / aspect;
                 if target_h + toolbar_h < min_h {
                     (min_stage_h * aspect, min_stage_h)
@@ -437,7 +507,6 @@ pub(crate) fn compute_fit_session_window_size(
         }
     };
 
-    // 若低于最小边界且放大后仍在显示器上限内，则等比放大以满足最小窗口尺寸。
     if stage_w < min_w {
         let scale = min_w / stage_w;
         if stage_h * scale <= max_stage_h {
@@ -453,7 +522,6 @@ pub(crate) fn compute_fit_session_window_size(
         }
     }
 
-    // 等比收敛到显示器工作区上限内。
     if stage_w > max_stage_w {
         let scale = max_stage_w / stage_w;
         stage_w *= scale;
@@ -465,7 +533,6 @@ pub(crate) fn compute_fit_session_window_size(
         stage_h *= scale;
     }
 
-    // 先对短边（约束边）取整，再由精确宽高比推导长边并取整，保证双轴误差 <= 0.5 px。
     if aspect >= 1.0 {
         let mut win_h = (stage_h + toolbar_h).round().clamp(min_h, max_h);
         let mut win_w = ((win_h - toolbar_h).max(1.0) * aspect).round();
@@ -497,19 +564,22 @@ pub(crate) fn compute_fit_session_window_size(
     }
 }
 
-/// 将 `"session"` 窗口尺寸调整为与远端视频分辨率严格等比贴合（零黑边）。
+/// 将指定 `sid` 的 `"session-{sid}"` 窗口尺寸调整为与远端视频分辨率严格等比贴合（零黑边）。
 ///
 /// - 全屏态直接返回 `Ok` 空操作，不与系统全屏争抢尺寸；
-/// - `preserve_current_scale == false`（首次 `Negotiated` 自动贴合）完成后居中窗口；
-/// - `preserve_current_scale == true`（一键消除黑边）基于当前窗口大小收窄黑边侧，不强制移动位置。
+/// - `preserve_current_scale == false`（首次 `Negotiated` 自动贴合）：
+///   仅当全局仅此 1 个 S1 窗口时居中，多路并发时保留级联位置并钳制于显示器边界内（P2-1）；
+/// - `preserve_current_scale == true`（一键消除黑边）：基于当前窗口大小收窄黑边侧，不强制移动位置。
 #[allow(dead_code)]
 pub(crate) fn fit_session_window_to_video(
     app: &AppHandle,
+    sid: u64,
     video_w: u32,
     video_h: u32,
     preserve_current_scale: bool,
 ) -> Result<(f64, f64), String> {
-    let Some(win) = app.get_webview_window(ToolWindow::Session.label()) else {
+    let label = WindowLabel::Session(sid).to_label_string();
+    let Some(win) = app.get_webview_window(&label) else {
         return Err("会话窗口未打开".to_string());
     };
     if win.is_fullscreen().unwrap_or(false) {
@@ -535,48 +605,59 @@ pub(crate) fn fit_session_window_to_video(
     win.set_size(LogicalSize::new(w, h))
         .map_err(|e| e.to_string())?;
     if !preserve_current_scale {
-        let _ = win.center();
+        if open_session_windows(app).len() <= 1 {
+            let _ = win.center();
+        } else {
+            apply_cascade_or_clamp_position(&win, 0);
+        }
     }
     Ok((w, h))
 }
 
-/// 格式化 S1 会话窗口标题（如 `"Studio Mac — 显示屏1"`；空名称回退 `"远程桌面"`）。
-fn format_session_window_title(device_name: &str) -> String {
-    let trimmed = device_name.trim();
-    if trimmed.is_empty() {
-        ToolWindow::Session.title().to_string()
-    } else {
-        format!("{trimmed} — 显示屏1")
-    }
-}
-
-/// 更新 `"session"` 窗口标题为 `<device_name> — 显示屏1`（窗口不存在时静默忽略）。
+/// 更新指定 `sid` 的 S1 会话窗口标题为 `<device_name> — 显示屏1`（窗口不存在时静默忽略）。
 #[allow(dead_code)]
-pub(crate) fn set_session_window_title(app: &AppHandle, device_name: &str) {
-    if let Some(win) = app.get_webview_window(ToolWindow::Session.label()) {
-        let _ = win.set_title(&format_session_window_title(device_name));
+pub(crate) fn set_session_window_title(app: &AppHandle, sid: u64, device_name: &str) {
+    let wl = WindowLabel::Session(sid);
+    let label = wl.to_label_string();
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_title(&wl.format_title(device_name));
     }
 }
 
-/// IPC 命令：将已打开的 S1 会话窗口恢复最小化并显示聚焦到前台；
-/// 若当前活动会话是以无头工具模式建立（尚未创建 S1 窗口），则按需创建 S1 窗口并补挂离屏 Metal 图层。
+/// IPC 命令：将指定 `sid` 已打开的 S1 会话窗口恢复最小化并显示聚焦到前台；
+/// 若该会话当前以无头工具模式建立（尚未创建 S1 窗口），则按需创建 `session-{sid}` 并补挂离屏 Metal 图层。
 #[allow(dead_code)]
 #[tauri::command]
-pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
+pub async fn focus_session_window(
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    {
+        let st = app.state::<AppState>();
+        st.require_unlocked()?;
+        st.require_authenticated()?;
+    }
+    let sid = resolve_command_session_id(&window, session_id)?;
+    focus_session_window_for_sid(app, sid).await
+}
+
+async fn focus_session_window_for_sid(app: AppHandle, sid: u64) -> Result<(), String> {
     let st = app.state::<AppState>();
-    st.require_unlocked()?;
-    st.require_authenticated()?;
-    if let Some(win) = app.get_webview_window(ToolWindow::Session.label()) {
+    let label = WindowLabel::Session(sid).to_label_string();
+    if let Some(win) = app.get_webview_window(&label) {
         let _ = win.unminimize();
         win.show().map_err(|e| e.to_string())?;
         win.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    // 先读出窗口构造元数据，待 `ensure_session_window` 成功后再推进 `begin_attach` 或原地热升级，
-    // 防止窗口创建失败导致 `layer_state` 永久滞留在 `Attaching` 或状态错乱。
+    let Some(entry) = st.get_session_entry(sid) else {
+        return Err("会话窗口未打开".to_string());
+    };
+
     enum FocusTarget {
         Active {
-            sid: u64,
+            handle_gen: u64,
             watch_only: bool,
             device_name: String,
             video_size: Option<(u32, u32)>,
@@ -587,18 +668,17 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
             is_reconnecting: bool,
             watch_only: bool,
             device_name: String,
-            active_info: state::ActiveSessionInfo,
         },
     }
 
     let focus_target = {
-        let slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = slot.as_ref() {
+        let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.active.as_ref() {
             if active.disconnecting {
                 return Err("会话窗口未打开".to_string());
             }
             FocusTarget::Active {
-                sid: active.id,
+                handle_gen: active.handle_gen,
                 watch_only: active.watch_only,
                 device_name: active.meta.device_name.clone(),
                 video_size: active.video_size,
@@ -606,46 +686,35 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
                 prefer_hardware: active.meta.prefer_hardware,
             }
         } else {
-            drop(slot);
-            let is_reconnecting = st.is_auto_reconnect_active();
-            let is_connecting = !is_reconnecting && st.is_connecting_current_epoch();
+            let is_reconnecting = entry.is_auto_reconnect_active();
+            let is_connecting = !is_reconnecting && entry.is_connecting_current_epoch();
             if !(is_reconnecting || is_connecting) {
                 return Err("会话窗口未打开".to_string());
             }
-            let mut saved = st
-                .last_session_params
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some((watch_only, ref mut meta)) = *saved else {
+            let Some((watch_only, ref mut meta)) = slot.last_session_params else {
                 return Err("会话窗口未打开".to_string());
             };
             meta.tools_only = false;
             meta.media_active = true;
-            let active_info = if is_reconnecting {
-                state::ActiveSessionInfo::reconnecting_from_meta(watch_only, meta)
-            } else {
-                state::ActiveSessionInfo::connecting_from_meta(watch_only, meta)
-            };
             FocusTarget::Pending {
                 is_reconnecting,
                 watch_only,
                 device_name: meta.device_name.clone(),
-                active_info,
             }
         }
     };
 
-    let (sid, watch_only, device_name, video_size, needs_upgrade, prefer_hardware) =
+    let (handle_gen, watch_only, device_name, video_size, needs_upgrade, prefer_hardware) =
         match focus_target {
             FocusTarget::Active {
-                sid,
+                handle_gen,
                 watch_only,
                 device_name,
                 video_size,
                 needs_upgrade,
                 prefer_hardware,
             } => (
-                sid,
+                handle_gen,
                 watch_only,
                 device_name,
                 video_size,
@@ -656,56 +725,70 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
                 is_reconnecting,
                 watch_only,
                 device_name,
-                active_info,
             } => {
-                ensure_session_window(&app, &st, watch_only)?;
-                set_session_window_title(&app, &device_name);
-                let _ = app.emit("session://active-state", &active_info);
+                ensure_session_window(&app, &st, sid, watch_only)?;
+                set_session_window_title(&app, sid, &device_name);
+                emit_router::emit_active_sessions_snapshot(&app, &st, Some(sid));
                 if is_reconnecting {
                     let max_attempts = crate::commands::AUTO_RECONNECT_MAX_ATTEMPTS;
-                    let (attempt, reason) = st.current_auto_reconnect_status(max_attempts);
-                    let _ = app.emit(
-                        "session://update",
+                    let (attempt, reason) = entry.current_auto_reconnect_status(max_attempts);
+                    emit_router::emit_session_update(
+                        &app,
+                        sid,
                         &rc_ui::session_bridge::SessionUpdate::Reconnecting {
                             attempt,
                             max_attempts,
                             reason,
                         },
+                        None,
                     );
-                    st.wake_auto_reconnect();
+                    entry.wake_auto_reconnect();
                 } else {
-                    let _ = app.emit(
-                        "session://update",
+                    emit_router::emit_session_update(
+                        &app,
+                        sid,
                         &rc_ui::session_bridge::SessionUpdate::Connecting {
                             phase: rc_ui::session_bridge::ConnectPhase::Connecting,
                             watch_only,
                         },
+                        None,
                     );
                 }
                 return Ok(());
             }
         };
-    ensure_session_window(&app, &st, watch_only)?;
-    set_session_window_title(&app, &device_name);
+
+    ensure_session_window(&app, &st, sid, watch_only)?;
+    set_session_window_title(&app, sid, &device_name);
     if let Some((vw, vh)) = video_size {
         if vw > 0 && vh > 0 {
-            let _ = fit_session_window_to_video(&app, vw, vh, false);
+            let _ = fit_session_window_to_video(&app, sid, vw, vh, false);
         }
     }
     let preallocated_surface = if needs_upgrade {
-        crate::commands::preallocate_metal_layer_for_session(&app, prefer_hardware)
-            .map(rc_ui::metal_attach::MainThreadMetalLayer::into_render_surface)
+        let app_pre = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::commands::preallocate_metal_layer_for_session(&app_pre, prefer_hardware)
+                .map(rc_ui::metal_attach::MainThreadMetalLayer::into_render_surface)
+        })
+        .await
+        .ok()
+        .flatten()
     } else {
         None
     };
     let still_refine_cmd = needs_upgrade
         .then(|| crate::commands::still_refinement_command_for_desktop_open(&st, false))
         .flatten();
-    let wm_audio_enabled = st.window_mode.is_audio_enabled();
-    let (attach_req, emitted_info) = {
-        let mut slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = slot.as_mut().filter(|a| a.id == sid && !a.disconnecting) {
-            let mut info_to_emit = None;
+    let wm_audio_enabled = st.window_mode.is_audio_enabled_for_session(sid);
+    let (attach_req, upgraded) = {
+        let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot
+            .active
+            .as_mut()
+            .filter(|a| a.handle_gen == handle_gen && !a.disconnecting)
+        {
+            let mut did_upgrade = false;
             if needs_upgrade && !active.meta.media_active {
                 if let Some(cmd) = still_refine_cmd {
                     active.handle.send(cmd);
@@ -715,13 +798,12 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
                 active.meta.audio_enabled = active.meta.audio_enabled && wm_audio_enabled;
                 active.meta.media_active = true;
                 active.meta.tools_only = false;
-                *st.last_session_params
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some((active.watch_only, active.meta.clone()));
-                info_to_emit = Some(active.info());
+                let watch = active.watch_only;
+                let meta_clone = active.meta.clone();
+                slot.last_session_params = Some((watch, meta_clone));
+                did_upgrade = true;
             }
-            // 从无头工具会话升级为 S1 远控窗口：按当前会话静音偏好同步远端音频状态、同步最新显示器列表。
+            let active = slot.active.as_mut().expect("active present");
             active.handle.send(
                 rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
                     muted: !active.meta.audio_enabled,
@@ -740,16 +822,16 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
                 .handle
                 .layer_lease()
                 .and_then(|lease| active.begin_attach(lease, fallback));
-            (req, info_to_emit)
+            (req, did_upgrade)
         } else {
-            (None, None)
+            (None, false)
         }
     };
-    if let Some(info) = emitted_info {
-        let _ = app.emit("session://active-state", &info);
+    if upgraded {
+        emit_router::emit_active_sessions_snapshot(&app, &st, Some(sid));
     }
-    if let Some((sid, lease, frame)) = attach_req {
-        crate::attach_layer_on_main_thread(&app, sid, lease, frame);
+    if let Some((req_sid, req_gen, lease, frame)) = attach_req {
+        crate::attach_layer_on_main_thread(&app, req_sid, req_gen, lease, frame);
     }
     let app_tap = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -759,64 +841,62 @@ pub fn focus_session_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-const SESSION_AND_TOOL_WINDOW_KINDS: [ToolWindow; 4] = [
-    ToolWindow::Session,
-    ToolWindow::Transfer,
-    ToolWindow::Terminal,
-    ToolWindow::PortMap,
-];
-
-const ALL_CHILD_WINDOW_KINDS: [ToolWindow; 5] = [
-    ToolWindow::Settings,
-    ToolWindow::Session,
-    ToolWindow::Transfer,
-    ToolWindow::Terminal,
-    ToolWindow::PortMap,
-];
-
-fn close_tool_windows(app: &AppHandle, kinds: &'static [ToolWindow]) {
-    let app_main = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        for kind in kinds {
-            if let Some(win) = app_main.get_webview_window(kind.label()) {
-                let _ = win.destroy();
-            }
-        }
-    });
+/// 在主线程异步销毁仍属于 `(sid, expected_epoch)` 且当前无活动会话的 S1 窗口，
+/// 若全局无其他打开的 S1 窗口则将焦点交回主窗口。
+pub(crate) fn destroy_session_window_if_epoch(app: &AppHandle, sid: u64, expected_epoch: u64) {
+    destroy_session_windows_if_epoch_inner(app, sid, expected_epoch, false);
 }
 
-/// 关闭所有已打开的 S1 远控与 W2–W4 远控工具窗口（登出、切换服务器、踢线等场景调用，保留 W1 设置窗口避免打断配置流程）。
-pub(crate) fn close_session_and_tool_windows(app: &AppHandle) {
-    close_tool_windows(app, &SESSION_AND_TOOL_WINDOW_KINDS);
-}
-
-/// 关闭全部已打开的子窗口（含 W1 设置、S1 远控与 W2–W4 工具窗口；用于应用退出清理与安全锁定）。
-pub(crate) fn close_all_child_windows(app: &AppHandle) {
-    close_tool_windows(app, &ALL_CHILD_WINDOW_KINDS);
-}
-
-/// 在主线程异步销毁仍属于 `expected_epoch` 且当前无活动会话的 S1 窗口，并将焦点交回主窗口（避免同步 IPC 回调自销毁死锁或早期连接失败残留空白窗口）。
-pub(crate) fn destroy_session_window_if_epoch(app: &AppHandle, expected_epoch: u64) {
+fn destroy_session_windows_if_epoch_inner(
+    app: &AppHandle,
+    sid: u64,
+    expected_epoch: u64,
+    close_tool_windows: bool,
+) {
     let st = app.state::<AppState>();
-    st.programmatic_close_epoch
-        .store(expected_epoch, std::sync::atomic::Ordering::Release);
+    if let Some(entry) = st.get_session_entry(sid) {
+        entry
+            .programmatic_close_epoch
+            .store(expected_epoch, std::sync::atomic::Ordering::Release);
+    }
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || {
         let st = app_main.state::<AppState>();
-        let still_same_epoch = st
-            .session_open_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
-            == expected_epoch;
-        let has_session = st
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        if still_same_epoch && !has_session {
-            if let Some(win) = app_main.get_webview_window(ToolWindow::Session.label()) {
-                let _ = win.destroy();
+        let should_destroy = match st.get_session_entry(sid) {
+            Some(entry) => {
+                let still_same_epoch =
+                    entry.open_epoch.load(std::sync::atomic::Ordering::Acquire) == expected_epoch;
+                let has_active = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active
+                    .is_some();
+                still_same_epoch && !has_active
             }
-            if !st.is_main_hidden_to_tray() {
+            None => true,
+        };
+        if should_destroy {
+            let labels_to_close: &[WindowLabel] = if close_tool_windows {
+                &[
+                    WindowLabel::Session(sid),
+                    WindowLabel::Terminal(sid),
+                    WindowLabel::Transfer(sid),
+                    WindowLabel::PortMap(sid),
+                ]
+            } else {
+                &[WindowLabel::Session(sid)]
+            };
+            for wl in labels_to_close {
+                let label = wl.to_label_string();
+                if let Some(win) = app_main.get_webview_window(&label) {
+                    let _ = win.destroy();
+                }
+            }
+            let other_sessions_open = open_session_windows(&app_main)
+                .iter()
+                .any(|(other_sid, _)| *other_sid != sid);
+            if !other_sessions_open && !st.is_main_hidden_to_tray() {
                 if let Some(main_win) = app_main.get_webview_window("main") {
                     let _ = main_win.unminimize();
                     let _ = main_win.show();
@@ -827,35 +907,52 @@ pub(crate) fn destroy_session_window_if_epoch(app: &AppHandle, expected_epoch: u
     });
 }
 
-/// 纯逻辑判定：`close_session_window` 在存在其他共享工具窗/单应用代理且未显式请求锁屏断连时，
-/// 应仅销毁 `"session"` 窗口由 `WindowEvent::Destroyed` 平滑降级回 `tools_only`（MODE-P1-1）。
+/// 纯逻辑判定：`close_session_window` 在同一会话仍存在其他共享工具窗/单应用代理且未显式请求锁屏断连时，
+/// 应仅销毁 `"session-{sid}"` 窗口由 `WindowEvent::Destroyed` 平滑降级回 `tools_only`（MODE-P1-1 / P1-6）。
 #[must_use]
 pub(crate) fn should_downgrade_session_window_on_close(
     lock_remote: Option<bool>,
-    has_other_session_or_tool_windows: bool,
+    has_other_windows_for_this_session: bool,
 ) -> bool {
-    lock_remote != Some(true) && has_other_session_or_tool_windows
+    lock_remote != Some(true) && has_other_windows_for_this_session
 }
 
-/// IPC 命令：关闭 S1 窗口；若仍有单应用代理或工具窗共享会话且未显式请求断连锁屏则平滑降级回 `tools_only`，
-/// 否则断开当前远控会话、异步在主线程销毁 S1 窗口并将焦点交回主窗口（MODE-P1-1）。
+/// IPC 命令：关闭指定 `sid` 的 S1 窗口；若本会话仍有单应用代理/选择器/工具窗共享连接且未显式请求断连锁屏，
+/// 则平滑降级回 `tools_only`；否则在阻塞池仅断开该路会话、销毁 `session-{sid}`，绝不影响其他并发会话（MODE-P1-1）。
 #[allow(dead_code)]
 #[tauri::command]
-pub fn close_session_window(lock_remote: Option<bool>, app: AppHandle) -> Result<(), String> {
-    let st = app.state::<AppState>();
-    st.require_unlocked()?;
-    st.require_authenticated()?;
-    if should_downgrade_session_window_on_close(
-        lock_remote,
-        crate::commands::has_other_session_or_tool_windows(&app, ToolWindow::Session.label()),
-    ) {
+pub async fn close_session_window(
+    lock_remote: Option<bool>,
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    let (sid, label, should_downgrade) = {
+        let st = app.state::<AppState>();
+        st.require_unlocked()?;
+        st.require_authenticated()?;
+        let sid = resolve_command_session_id(&window, session_id)?;
+        let label = WindowLabel::Session(sid).to_label_string();
+        let has_other = labels::has_other_windows_for_session(&app, &st, sid, &label)
+            || st.window_mode.is_picker_open_for_session(sid)
+            || st.window_mode.has_desired_apps_for_session(sid);
+        (
+            sid,
+            label,
+            should_downgrade_session_window_on_close(lock_remote, has_other),
+        )
+    };
+    if should_downgrade {
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Some(win) = app_main.get_webview_window(ToolWindow::Session.label()) {
+            if let Some(win) = app_main.get_webview_window(&label) {
                 let _ = win.destroy();
             }
             let st_main = app_main.state::<AppState>();
-            if !st_main.is_main_hidden_to_tray() {
+            let other_sessions_open = open_session_windows(&app_main)
+                .iter()
+                .any(|(other_sid, _)| *other_sid != sid);
+            if !other_sessions_open && !st_main.is_main_hidden_to_tray() {
                 if let Some(main_win) = app_main.get_webview_window("main") {
                     let _ = main_win.unminimize();
                     let _ = main_win.show();
@@ -865,45 +962,69 @@ pub fn close_session_window(lock_remote: Option<bool>, app: AppHandle) -> Result
         });
         return Ok(());
     }
-    let close_epoch = crate::commands::disconnect_active_session_with_lock(&app, lock_remote);
-    destroy_session_window_if_epoch(&app, close_epoch);
+    let app_bg = app.clone();
+    let close_epoch = tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::disconnect_session_with_lock(&app_bg, sid, lock_remote)
+    })
+    .await
+    .map_err(|e| format!("关闭会话窗口任务异常：{e}"))?;
+    destroy_session_windows_if_epoch_inner(&app, sid, close_epoch, true);
     Ok(())
 }
 
-/// IPC 命令：一键消除 S1 会话窗口黑边（按当前已协商视频分辨率贴合窗口比例）。
+/// IPC 命令：一键消除指定 `sid` 的 S1 会话窗口黑边（按当前已协商视频分辨率贴合窗口比例）。
 #[allow(dead_code)]
 #[tauri::command]
-pub fn fit_session_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub fn fit_session_window(
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     state.require_authenticated()?;
-    let video_size = {
-        let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().and_then(|active| active.video_size)
-    };
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let video_size = state.get_session_entry(sid).and_then(|entry| {
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        slot.active.as_ref().and_then(|active| active.video_size)
+    });
     let Some((vw, vh)) = video_size else {
         return Err("当前会话尚未协商画面分辨率".to_string());
     };
-    fit_session_window_to_video(&app, vw, vh, true)?;
+    fit_session_window_to_video(&app, sid, vw, vh, true)?;
     Ok(())
 }
 
-/// 查询 S1 会话窗口当前是否处于 macOS 原生全屏状态。
+/// 查询指定 `sid` 的 S1 会话窗口当前是否处于 macOS 原生全屏状态。
 #[allow(dead_code)]
 #[tauri::command]
-pub fn is_session_fullscreen(app: AppHandle) -> Result<bool, String> {
+pub fn is_session_fullscreen(
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<bool, String> {
     app.state::<AppState>().require_authenticated()?;
-    let Some(win) = app.get_webview_window(ToolWindow::Session.label()) else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let label = WindowLabel::Session(sid).to_label_string();
+    let Some(win) = app.get_webview_window(&label) else {
         return Ok(false);
     };
     win.is_fullscreen()
         .map_err(|e| format!("查询会话窗口全屏状态失败: {e}"))
 }
 
-/// 设置 S1 会话窗口原生全屏状态（保持同一 NSWindow 与 sibling CAMetalLayer 可见）。
+/// 设置指定 `sid` 的 S1 会话窗口原生全屏状态（保持同一 NSWindow 与 sibling CAMetalLayer 可见）。
 #[allow(dead_code)]
 #[tauri::command]
-pub fn set_session_fullscreen(fullscreen: bool, app: AppHandle) -> Result<bool, String> {
+pub fn set_session_fullscreen(
+    fullscreen: bool,
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<bool, String> {
     app.state::<AppState>().require_authenticated()?;
-    let Some(win) = app.get_webview_window(ToolWindow::Session.label()) else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let label = WindowLabel::Session(sid).to_label_string();
+    let Some(win) = app.get_webview_window(&label) else {
         return Err("会话窗口未打开".to_string());
     };
     win.set_fullscreen(fullscreen)
@@ -911,12 +1032,18 @@ pub fn set_session_fullscreen(fullscreen: bool, app: AppHandle) -> Result<bool, 
     Ok(fullscreen)
 }
 
-/// 切换 S1 会话窗口原生全屏状态并返回切换后的目标状态。
+/// 切换指定 `sid` 的 S1 会话窗口原生全屏状态并返回切换后的目标状态。
 #[allow(dead_code)]
 #[tauri::command]
-pub fn toggle_session_fullscreen(app: AppHandle) -> Result<bool, String> {
+pub fn toggle_session_fullscreen(
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<bool, String> {
     app.state::<AppState>().require_authenticated()?;
-    let Some(win) = app.get_webview_window(ToolWindow::Session.label()) else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let label = WindowLabel::Session(sid).to_label_string();
+    let Some(win) = app.get_webview_window(&label) else {
         return Err("会话窗口未打开".to_string());
     };
     let current = win

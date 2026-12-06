@@ -122,42 +122,33 @@
   }
 
   function applyActiveSessionState(ctx, raw) {
-    var s = raw && typeof raw === "object" ? raw : {};
-    var prev = ctx.state.activeSession;
-    var nextActive = Boolean(s.active);
-    var nextMediaActive = Boolean(s.mediaActive !== undefined ? s.mediaActive : s.media_active);
-    if (nextActive) {
-      ctx.runtime.lastActiveWasDesktop = nextMediaActive;
-    } else if (prev && prev.active) {
-      ctx.runtime.lastActiveWasDesktop = Boolean(prev.mediaActive);
+    if (Array.isArray(raw) && typeof ns.applyActiveSessionsList === "function") {
+      ns.applyActiveSessionsList(ctx, raw);
+      return;
     }
-    ctx.state.activeSession = {
-      active: nextActive,
-      target: s.target ? String(s.target) : "",
-      deviceKey: s.deviceKey
-        ? String(s.deviceKey)
-        : s.device_key
-          ? String(s.device_key)
-          : "",
-      deviceName: s.deviceName
-        ? String(s.deviceName)
-        : s.device_name
-          ? String(s.device_name)
-          : "",
-      watchOnly: Boolean(s.watchOnly !== undefined ? s.watchOnly : s.watch_only),
-      connected: Boolean(s.connected),
-      mediaActive: nextMediaActive,
-      phase: s.phase ? String(s.phase) : "",
-      connectionMode: s.connectionMode
-        ? String(s.connectionMode)
-        : s.connection_mode
-          ? String(s.connection_mode)
-          : "auto",
-      transport: s.transport ? String(s.transport) : null,
-      toolPermissions: ns.normalizeToolPermissions(
-        nextActive ? s.toolPermissions || s.tool_permissions : null
-      )
-    };
+    var item =
+      typeof ns.normalizeActiveSessionInfo === "function"
+        ? ns.normalizeActiveSessionInfo(raw)
+        : raw && typeof raw === "object"
+          ? raw
+          : { active: false, sessionId: 0 };
+    if (typeof ns.applyActiveSessionsList === "function") {
+      var list = Array.isArray(ctx.state.activeSessions) ? ctx.state.activeSessions.slice() : [];
+      if (item.sessionId > 0) {
+        list = list.filter(function (s) {
+          return s && s.sessionId !== item.sessionId;
+        });
+        if (item.active) list.push(item);
+        ns.applyActiveSessionsList(ctx, list);
+        return;
+      }
+      if (!item.active) {
+        ns.applyActiveSessionsList(ctx, []);
+        return;
+      }
+    }
+    ctx.state.activeSession = item;
+    ctx.runtime.lastActiveWasDesktop = Boolean(item && item.mediaActive);
     ns.paintSidebarRows(ctx);
     if (ctx.state.route === "p1") renderP1(ctx);
     syncP1ToolPermissions(ctx);
@@ -183,17 +174,47 @@
     });
   }
 
-  function focusSessionWindow(ctx) {
+  function resolveSessionTargetSid(ctx, sidOrDevice) {
+    if (typeof sidOrDevice === "number" && Number.isInteger(sidOrDevice) && sidOrDevice > 0) {
+      return sidOrDevice;
+    }
+    var sess = null;
+    if (sidOrDevice && typeof sidOrDevice === "object") {
+      if (Number.isInteger(Number(sidOrDevice.sessionId)) && Number(sidOrDevice.sessionId) > 0) {
+        return Number(sidOrDevice.sessionId);
+      }
+      sess =
+        typeof ns.findActiveSessionForDevice === "function"
+          ? ns.findActiveSessionForDevice(ctx, sidOrDevice)
+          : null;
+    } else {
+      var curDev = ns.findDevice(ctx, ctx.state.deviceId);
+      sess =
+        typeof ns.findActiveSessionForDevice === "function"
+          ? ns.findActiveSessionForDevice(ctx, curDev) || ns.findActiveSessionForDevice(ctx, null)
+          : ctx.state.activeSession;
+    }
+    return sess && sess.sessionId > 0 ? sess.sessionId : null;
+  }
+
+  function focusSessionWindow(ctx, sidOrDevice) {
+    var targetSid = resolveSessionTargetSid(ctx, sidOrDevice);
+    if (ctx.IS_TAURI && !targetSid) {
+      ns.toast(ctx, "当前无活动远控会话");
+      return;
+    }
     if (ctx.IS_TAURI && typeof ctx.Bridge.focusSessionWindow === "function") {
-      ctx.Bridge.focusSessionWindow().catch(function (err) {
+      ctx.Bridge.focusSessionWindow(targetSid).catch(function (err) {
         ns.toast(ctx, "显示远控窗口失败：" + err);
       });
       return;
     }
     if (ctx.IS_TAURI && typeof ctx.Bridge.openSessionWindow === "function") {
-      ctx.Bridge.openSessionWindow(
-        Boolean(ctx.state.activeSession && ctx.state.activeSession.watchOnly)
-      ).catch(function (err) {
+      var sess =
+        targetSid && typeof ns.findActiveSessionById === "function"
+          ? ns.findActiveSessionById(ctx, targetSid)
+          : ctx.state.activeSession;
+      ctx.Bridge.openSessionWindow(Boolean(sess && sess.watchOnly), targetSid).catch(function (err) {
         ns.toast(ctx, "显示远控窗口失败：" + err);
       });
       return;
@@ -202,9 +223,26 @@
   }
 
   function disconnectActiveSession(ctx, options) {
-    var silentSuccess = Boolean(options && options.silentSuccess);
-    if (ctx.IS_TAURI && typeof ctx.Bridge.sessionCommand === "function") {
-      ctx.Bridge.sessionCommand({ type: "disconnect" })
+    var opts = options || {};
+    var silentSuccess = Boolean(opts.silentSuccess);
+    var targetSid = resolveSessionTargetSid(
+      ctx,
+      opts.sessionId != null ? opts.sessionId : opts.device || null
+    );
+    if (ctx.IS_TAURI && !targetSid) {
+      if (!silentSuccess) {
+        ns.toast(ctx, "当前无活动远控会话");
+      }
+      return;
+    }
+    var callPromise = null;
+    if (ctx.IS_TAURI && targetSid && typeof ctx.Bridge.disconnectSession === "function") {
+      callPromise = ctx.Bridge.disconnectSession(targetSid, null);
+    } else if (ctx.IS_TAURI && targetSid && typeof ctx.Bridge.sessionCommand === "function") {
+      callPromise = ctx.Bridge.sessionCommand({ type: "disconnect" }, targetSid);
+    }
+    if (callPromise) {
+      callPromise
         .then(function () {
           if (!silentSuccess) {
             ns.toast(ctx, "已断开远程控制");
@@ -224,7 +262,7 @@
         });
       return;
     }
-    applyActiveSessionState(ctx, { active: false });
+    applyActiveSessionState(ctx, { active: false, sessionId: targetSid || 0 });
     if (!silentSuccess) {
       ns.toast(ctx, "已断开远程控制");
     }
@@ -349,7 +387,7 @@
     if (!device) return;
     if (!device.deviceId || typeof ctx.Bridge.forceDisconnectRemoteDevice !== "function") {
       if (ns.hasActiveSessionForDevice(ctx, device)) {
-        disconnectActiveSession(ctx);
+        disconnectActiveSession(ctx, { device: device });
       }
       return;
     }
@@ -478,7 +516,11 @@
       device && typeof ns.getActiveAppWindowCountForDevice === "function"
         ? ns.getActiveAppWindowCountForDevice(ctx, device)
         : 0;
-    var hasDesktopMedia = Boolean(ctx.state.activeSession && ctx.state.activeSession.mediaActive);
+    var deviceSess =
+      device && typeof ns.findActiveSessionForDevice === "function"
+        ? ns.findActiveSessionForDevice(ctx, device)
+        : ctx.state.activeSession;
+    var hasDesktopMedia = Boolean(deviceSess && deviceSess.mediaActive);
 
     if (hasRemoteControllers) {
       if (dom.p1BannerTag) dom.p1BannerTag.textContent = "被控中";
@@ -641,10 +683,10 @@
             typeof ctx.Bridge.forceDisconnectRemoteDevice === "function" &&
             ns.hasActiveSessionForDevice(ctx, device)
           ) {
-            disconnectActiveSession(ctx, { silentSuccess: true });
+            disconnectActiveSession(ctx, { silentSuccess: true, device: device });
           }
         } else {
-          disconnectActiveSession(ctx);
+          disconnectActiveSession(ctx, { device: device });
         }
       });
     }
@@ -685,7 +727,8 @@
     if (dom.p1FocusSession) {
       dom.p1FocusSession.addEventListener("click", function (e) {
         e.stopPropagation();
-        focusSessionWindow(ctx);
+        var device = ns.findDevice(ctx, ctx.state.deviceId);
+        focusSessionWindow(ctx, device);
       });
     }
 

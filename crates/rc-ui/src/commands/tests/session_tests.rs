@@ -13,7 +13,8 @@ use rc_ui::model::{self};
 use rc_ui::session_bridge::{SessionCommand, SessionHandle, SessionUpdate, UiSessionConfig};
 use rc_ui::ui_error::{self, codes, ErrorPlatform};
 
-use crate::state::{ActiveSession, ActiveSessionMeta, AppState};
+use crate::state::tests::{insert_active_session_for_test, insert_empty_session_entry_for_test};
+use crate::state::{ActiveSession, ActiveSessionMeta, AppState, SessionTargetIdentity};
 
 use rc_input::batch::modifier_bits as rc_mod;
 
@@ -24,11 +25,11 @@ use crate::commands::error::{
 };
 use crate::commands::network_reconnect::AUTO_RECONNECT_MAX_ATTEMPTS;
 use crate::commands::session::{
-    parse_connect_target, resolve_session_initial_bitrate_bps, save_last_session_params,
+    parse_connect_target, resolve_session_initial_bitrate_bps,
     still_refinement_command_for_desktop_open, OpenSessionRequest,
 };
-use crate::commands::session_controls::ensure_active_session_not_watch_only;
-use crate::commands::session_modes::{
+use crate::commands::session_controls::ensure_session_not_watch_only;
+use crate::commands::session_dispatch::{
     css_rect_to_physical_frame, forward_session_command_inner, map_web_input_event,
     map_web_input_event_for_video, prepare_disconnect_command, resolve_session_snapshot,
     resolve_session_snapshot_with_aux, validate_map_form, DisconnectCommandOutcome, MapForm,
@@ -484,35 +485,34 @@ fn headless_reuse_matches_same_target_across_phases_without_teardown() {
 #[test]
 fn session_snapshot_returns_reconnecting_connecting_and_terminal_error_for_current_epoch() {
     let state = AppState::new_for_test();
-    let epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    save_last_session_params(
-        &state,
-        true,
-        ActiveSessionMeta {
-            target: "604928235".to_string(),
-            device_key: "604928235".to_string(),
-            device_name: "Studio Mac".to_string(),
-            ..Default::default()
-        },
-    );
+    let meta = ActiveSessionMeta {
+        target: "604928235".to_string(),
+        device_key: "604928235".to_string(),
+        device_name: "Studio Mac".to_string(),
+        ..Default::default()
+    };
+    let entry =
+        insert_empty_session_entry_for_test(&state, 1, SessionTargetIdentity::from_meta(&meta));
+    let epoch = entry.open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    entry.save_last_params(true, meta);
 
     // 1) 信令协商期返回 Connecting（携带 watch_only）。
-    state.connecting_epoch.store(epoch, Ordering::Release);
+    entry.connecting_epoch.store(epoch, Ordering::Release);
     assert_eq!(
-        resolve_session_snapshot(&state).0,
+        resolve_session_snapshot(&state, 1).0,
         Some(SessionUpdate::Connecting {
             phase: rc_ui::session_bridge::ConnectPhase::Connecting,
             watch_only: true,
         })
     );
-    state.clear_connecting_epoch(epoch);
+    entry.clear_connecting_epoch(epoch);
 
     // 2) 自动重连期返回 Reconnecting（携带最新 attempt/max_attempts/reason）。
-    let reconn_guard = state
+    let reconn_guard = entry
         .try_acquire_auto_reconnect(epoch, 2, "对端短暂失联".to_string())
         .expect("acquire reconnect");
     assert_eq!(
-        resolve_session_snapshot(&state).0,
+        resolve_session_snapshot(&state, 1).0,
         Some(SessionUpdate::Reconnecting {
             attempt: 2,
             max_attempts: AUTO_RECONNECT_MAX_ATTEMPTS,
@@ -522,9 +522,9 @@ fn session_snapshot_returns_reconnecting_connecting_and_terminal_error_for_curre
     drop(reconn_guard);
 
     // 3) 快速/早期失败写入当前 epoch 终态错误后，晚加载 S1 通过 session_snapshot 可 100% 补领 Ended（附带结构化 UiError）。
-    state.record_terminal_error_if_epoch(epoch, "对端设备离线".to_string());
+    entry.record_terminal_error_with_ui_if_epoch(epoch, "对端设备离线".to_string(), None);
     assert_eq!(
-        resolve_session_snapshot(&state).0,
+        resolve_session_snapshot(&state, 1).0,
         Some(SessionUpdate::Ended {
             reason: "对端设备离线".to_string(),
             recoverable: false,
@@ -533,40 +533,41 @@ fn session_snapshot_returns_reconnecting_connecting_and_terminal_error_for_curre
     );
 
     // 4) 进入新一代次后，旧 epoch 终态错误绝不会串台返回给新窗口。
-    let _next_epoch = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    assert_eq!(resolve_session_snapshot(&state).0, None);
+    let _next_epoch = entry.open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    assert_eq!(resolve_session_snapshot(&state, 1).0, None);
 }
 
 #[test]
 fn disconnect_command_on_empty_slot_cancels_auto_reconnect_and_connecting_epoch() {
     let state = AppState::new_for_test();
-    let epoch1 = state.session_open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    let reconn_guard = state
+    let entry = insert_empty_session_entry_for_test(&state, 2, SessionTargetIdentity::default());
+    let epoch1 = entry.open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    let reconn_guard = entry
         .try_acquire_auto_reconnect(epoch1, 3, "网络波动".to_string())
         .expect("acquire auto reconnect");
-    state.auto_reconnect_attempts.store(3, Ordering::Release);
-    state.connecting_epoch.store(epoch1, Ordering::Release);
-    state.record_terminal_error_if_epoch(epoch1, "旧失败".to_string());
-    let wake_before = *state.auto_reconnect_wake.0.lock().unwrap();
+    entry.auto_reconnect_attempts.store(3, Ordering::Release);
+    entry.connecting_epoch.store(epoch1, Ordering::Release);
+    entry.record_terminal_error_with_ui_if_epoch(epoch1, "旧失败".to_string(), None);
+    let wake_before = *entry.auto_reconnect_wake.0.lock().unwrap();
 
-    let outcome = prepare_disconnect_command(&state, false);
-    assert!(matches!(outcome, DisconnectCommandOutcome::EmptySlot));
-    assert_eq!(state.session_open_epoch.load(Ordering::Acquire), epoch1 + 1);
-    assert_eq!(state.connecting_epoch.load(Ordering::Acquire), 0);
-    assert_eq!(state.auto_reconnect_attempts.load(Ordering::Acquire), 0);
-    assert!(state.last_terminal_error.lock().unwrap().is_none());
+    let outcome = prepare_disconnect_command(&state, 2, false);
+    assert!(matches!(outcome, DisconnectCommandOutcome::EmptySlot(_)));
+    assert_eq!(entry.open_epoch.load(Ordering::Acquire), epoch1 + 1);
+    assert_eq!(entry.connecting_epoch.load(Ordering::Acquire), 0);
+    assert_eq!(entry.auto_reconnect_attempts.load(Ordering::Acquire), 0);
+    assert!(entry.state.lock().unwrap().last_terminal_error.is_none());
     assert!(
-        !state.is_auto_reconnect_active(),
+        !entry.is_auto_reconnect_active(),
         "Disconnect 后即使旧任务尚未 drop 守卫，is_auto_reconnect_active 也必须立即为 false"
     );
     assert!(
-        *state.auto_reconnect_wake.0.lock().unwrap() > wake_before,
+        *entry.auto_reconnect_wake.0.lock().unwrap() > wake_before,
         "Disconnect 必须唤醒退避睡眠中的自动重连任务"
     );
-    assert!(!state.active_session_info().active);
+    assert!(!entry.session_info().active);
 
     drop(reconn_guard);
-    assert_eq!(state.auto_reconnect_active.load(Ordering::Acquire), 0);
+    assert_eq!(entry.auto_reconnect_active.load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -755,15 +756,15 @@ fn watch_only_guards_host_controls_and_lock_on_exit() {
     let mut active = ActiveSession::new(101, std::sync::Arc::new(handle), true);
     active.meta.audio_enabled = true;
     active.meta.clipboard_enabled = true;
-    *state.session.lock().unwrap() = Some(active);
+    insert_active_session_for_test(&state, active);
 
-    let err_ctrl = ensure_active_session_not_watch_only(&state, "防窥隐私设置").unwrap_err();
+    let err_ctrl = ensure_session_not_watch_only(&state, 101, "防窥隐私设置").unwrap_err();
     assert!(
         err_ctrl.contains("观看模式"),
         "watch_only control guard must reject: {err_ctrl}"
     );
 
-    let err_lock = forward_session_command_inner(&state, SessionCommand::LockRemoteScreen)
+    let err_lock = forward_session_command_inner(&state, 101, SessionCommand::LockRemoteScreen)
         .expect_err("watch_only must reject LockRemoteScreen");
     assert!(
         err_lock.contains("观看模式"),
@@ -771,7 +772,7 @@ fn watch_only_guards_host_controls_and_lock_on_exit() {
     );
 
     // 观看模式即使设置 lock_on_exit=true，断开也绝不锁定被控端。
-    let outcome = prepare_disconnect_command(&state, true);
+    let outcome = prepare_disconnect_command(&state, 101, true);
     assert!(matches!(outcome, DisconnectCommandOutcome::SentNow));
 }
 
@@ -787,15 +788,16 @@ fn forward_session_command_syncs_active_meta_and_last_session_params() {
     active.meta.audio_enabled = true;
     active.meta.clipboard_enabled = true;
     active.meta.bitrate_bps = 8_000_000;
-    *state.session.lock().unwrap() = Some(active);
+    let entry = insert_active_session_for_test(&state, active);
 
     let no_info =
-        forward_session_command_inner(&state, SessionCommand::SetBitrate { bps: 4_000_000 })
+        forward_session_command_inner(&state, 202, SessionCommand::SetBitrate { bps: 4_000_000 })
             .expect("set_bitrate");
     assert!(no_info.is_none());
 
     forward_session_command_inner(
         &state,
+        202,
         SessionCommand::SetStreamParams {
             width: 1280,
             height: 720,
@@ -805,23 +807,25 @@ fn forward_session_command_syncs_active_meta_and_last_session_params() {
     .expect("set_stream_params");
 
     let info_audio =
-        forward_session_command_inner(&state, SessionCommand::SetAudioMuted { muted: true })
+        forward_session_command_inner(&state, 202, SessionCommand::SetAudioMuted { muted: true })
             .expect("set_audio_muted")
             .expect("audio change emits ActiveSessionInfo");
     assert!(!info_audio.audio_enabled);
 
     let info_clip = forward_session_command_inner(
         &state,
+        202,
         SessionCommand::SetClipboardEnabled { enabled: false },
     )
     .expect("set_clipboard_enabled")
     .expect("clipboard change emits ActiveSessionInfo");
     assert!(!info_clip.clipboard_enabled);
 
-    let (_, saved_meta) = state
-        .last_session_params
+    let (_, saved_meta) = entry
+        .state
         .lock()
         .unwrap()
+        .last_session_params
         .clone()
         .expect("last_session_params must be updated");
     assert_eq!(saved_meta.bitrate_bps, 4_000_000);
@@ -831,7 +835,7 @@ fn forward_session_command_syncs_active_meta_and_last_session_params() {
     assert!(!saved_meta.audio_enabled);
     assert!(!saved_meta.clipboard_enabled);
 
-    let cur_info = state.active_session_info();
+    let cur_info = entry.session_info();
     assert!(!cur_info.audio_enabled);
     assert!(!cur_info.clipboard_enabled);
 }
@@ -919,9 +923,9 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         scale_pct: 200,
         rgba_b64: None,
     });
-    *state.session.lock().unwrap() = Some(active);
+    let entry = insert_active_session_for_test(&state, active);
 
-    let (_snap, aux) = resolve_session_snapshot_with_aux(&state);
+    let (_snap, aux) = resolve_session_snapshot_with_aux(&state, 303);
     assert!(aux.display_config.is_some());
     assert!(aux.privacy_state.is_some());
     assert!(aux.host_mute_state.is_some());
@@ -942,14 +946,15 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
     }
 
     // disconnecting 后禁止重放任何陈旧辅助状态。
-    state
-        .session
+    entry
+        .state
         .lock()
         .unwrap()
+        .active
         .as_mut()
         .unwrap()
         .disconnecting = true;
-    let (_snap2, aux2) = resolve_session_snapshot_with_aux(&state);
+    let (_snap2, aux2) = resolve_session_snapshot_with_aux(&state, 303);
     assert!(aux2.display_config.is_none());
     assert!(aux2.network_diagnostics.is_none());
     assert!(aux2.cursor_shape_state.is_none());
@@ -957,7 +962,7 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
 
 #[test]
 fn poller_excludes_network_diagnostics_from_top_snapshot_and_clears_on_reconnecting() {
-    use crate::commands::session_modes::should_emit_snap_before_aux;
+    use crate::commands::session_dispatch::should_emit_snap_before_aux;
     use crate::main_app::{is_cacheable_session_snapshot, sync_network_diagnostics_cache};
     use crate::state::CachedSessionAuxUpdates;
     use rc_ui::hud::HudSnapshot;
@@ -1077,6 +1082,7 @@ fn still_refinement_live_sync_and_command_dispatch() {
     assert!(!sync_live_still_refinement(&state, false));
     assert!(forward_session_command_inner(
         &state,
+        401,
         SessionCommand::SetStillRefinementEnabled { enabled: false }
     )
     .is_err());
@@ -1089,7 +1095,7 @@ fn still_refinement_live_sync_and_command_dispatch() {
     });
     let mut tools_active = ActiveSession::new(401, std::sync::Arc::new(tools_handle), false);
     tools_active.meta.tools_only = true;
-    *state.session.lock().unwrap() = Some(tools_active);
+    insert_active_session_for_test(&state, tools_active);
     assert!(!sync_live_still_refinement(&state, false));
 
     // 桌面活动会话同步成功，并允许 via session_command 热切。
@@ -1101,19 +1107,21 @@ fn still_refinement_live_sync_and_command_dispatch() {
     });
     let mut desktop_active = ActiveSession::new(402, std::sync::Arc::new(desktop_handle), false);
     desktop_active.meta.tools_only = false;
-    *state.session.lock().unwrap() = Some(desktop_active);
+    let desktop_entry = insert_active_session_for_test(&state, desktop_active);
 
     assert!(sync_live_still_refinement(&state, true));
     assert!(forward_session_command_inner(
         &state,
+        402,
         SessionCommand::SetStillRefinementEnabled { enabled: false }
     )
     .is_ok());
 
-    state
-        .session
+    desktop_entry
+        .state
         .lock()
         .unwrap()
+        .active
         .as_mut()
         .unwrap()
         .disconnecting = true;

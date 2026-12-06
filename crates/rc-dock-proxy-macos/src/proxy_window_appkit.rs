@@ -460,11 +460,12 @@ define_class!(
                 let mgr = self.ivars().manager.borrow();
                 mgr.windows
                     .get(&wid)
-                    .map(|w| (w.view.clone(), w.container.clone()))
+                    .map(|w| (Arc::clone(&mgr.ipc), w.view.clone(), w.container.clone()))
             };
-            if let Some((view, container)) = info {
+            if let Some((ipc, view, container)) = info {
                 view.release_all_pressed_inputs();
                 container.set_window_active(false);
+                ipc.send_control(&ProxyToParentControl::BlurWindow { window_id: wid });
             }
         }
 

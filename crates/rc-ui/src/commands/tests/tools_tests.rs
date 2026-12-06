@@ -8,9 +8,7 @@ use rc_ui::app_prefs::{self, TerminalPrefsPatch};
 use crate::state::AppState;
 
 use crate::commands::server_prefs::save_terminal_prefs_to_path;
-use crate::commands::tools_file::{
-    active_session_tools, file_list_local_inner, file_mkdir_local_inner,
-};
+use crate::commands::tools_file::{file_list_local_inner, file_mkdir_local_inner, session_tools};
 use crate::commands::tools_portmap::{persist_portmaps_to_path, validate_portmap_add};
 use crate::commands::tools_terminal::{
     decode_terminal_input_payload, load_cached_remote_font_from_dir,
@@ -112,7 +110,7 @@ fn local_file_commands_work_without_session_and_remote_tools_require_session() {
         .any(|e| e.name == "sub_folder" && e.is_dir));
 
     let state = AppState::new_for_test();
-    let err = active_session_tools(&state)
+    let err = session_tools(&state, 1)
         .err()
         .expect("remote tools must fail when unauthenticated or no session is active");
     assert_eq!(err, "请先配置并连接 RabbitControl 服务器");
@@ -134,7 +132,7 @@ fn active_session_tools_requires_auth_and_persists_portmaps() {
     let prefs_path = dir.join("prefs.json");
 
     let state = AppState::new_for_test();
-    let err = active_session_tools(&state)
+    let err = session_tools(&state, 1)
         .err()
         .expect("unauthenticated must fail");
     assert!(err.contains("配置并连接") || err.contains("登录"));
@@ -278,16 +276,19 @@ fn terminal_font_disk_cache_roundtrip_eviction_and_rejects_traversal() {
     assert!(terminal_font_cache_path(&base, "bad/id").is_err());
     assert!(terminal_font_cache_path(&base, "").is_err());
 
-    for i in 0..10 {
+    let total_fonts = MAX_DISK_CACHED_TERMINAL_FONTS + 4;
+    for i in 0..total_fonts {
         let id = format!("font_id_{i:02}");
         let data = vec![b'A' + (i as u8); 32];
         save_cached_remote_font_to_dir(&base, &id, &data).expect("save cached font");
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    let latest_idx = total_fonts - 1;
+    let latest_id = format!("font_id_{latest_idx:02}");
     let loaded_latest =
-        load_cached_remote_font_from_dir(&base, "font_id_09").expect("latest must exist");
-    assert_eq!(loaded_latest, vec![b'A' + 9; 32]);
+        load_cached_remote_font_from_dir(&base, &latest_id).expect("latest must exist");
+    assert_eq!(loaded_latest, vec![b'A' + (latest_idx as u8); 32]);
 
     let cached_count = std::fs::read_dir(&base)
         .expect("read cache dir")
@@ -300,4 +301,107 @@ fn terminal_font_disk_cache_roundtrip_eviction_and_rejects_traversal() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+struct EngineRestoreAdapter(std::sync::Mutex<rc_tools::PortMapClientEngine>);
+
+impl crate::commands::tools_portmap::PortMapRestoreOps for EngineRestoreAdapter {
+    fn list_rules(&self) -> Vec<rc_tools::PortMapRuleSnapshot> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list_rules()
+    }
+
+    fn add_rule_with_enabled(
+        &self,
+        name: String,
+        local_port: u16,
+        target_addr: String,
+        target_port: u16,
+        enabled: bool,
+    ) -> Result<
+        (
+            rc_tools::PortMapRuleSnapshot,
+            Vec<rc_tools::PortMapRuleSnapshot>,
+        ),
+        String,
+    > {
+        let mut engine = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let added =
+            engine.add_rule_with_enabled(name, local_port, target_addr, target_port, enabled)?;
+        let all = engine.list_rules();
+        Ok((added, all))
+    }
+
+    fn toggle_rule(
+        &self,
+        id: u64,
+        enabled: bool,
+    ) -> Result<
+        (
+            rc_tools::PortMapRuleSnapshot,
+            Vec<rc_tools::PortMapRuleSnapshot>,
+        ),
+        String,
+    > {
+        let mut engine = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let updated = engine.set_rule_enabled(id, enabled)?;
+        let all = engine.list_rules();
+        Ok((updated, all))
+    }
+}
+
+#[test]
+fn restore_saved_portmaps_auto_pauses_conflicting_local_port() {
+    // 模拟设备 A 已占用本地端口，设备 B 协商恢复同端口已启用规则时应自动暂停并上报冲突。
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied listener");
+    let conflict_port = occupied.local_addr().expect("occupied addr").port();
+
+    let free_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free probe");
+    let free_port = free_probe.local_addr().expect("free addr").port();
+    drop(free_probe);
+
+    let adapter = EngineRestoreAdapter(std::sync::Mutex::new(rc_tools::PortMapClientEngine::new()));
+    let saved = vec![
+        app_prefs::SavedPortMapRule {
+            name: "冲突规则".to_string(),
+            local_port: conflict_port,
+            target_addr: "127.0.0.1".to_string(),
+            target_port: 8080,
+            enabled: true,
+        },
+        app_prefs::SavedPortMapRule {
+            name: "正常规则".to_string(),
+            local_port: free_port,
+            target_addr: "127.0.0.1".to_string(),
+            target_port: 9090,
+            enabled: true,
+        },
+    ];
+
+    let conflicts =
+        crate::commands::tools_portmap::restore_saved_portmaps_into_tools(&adapter, saved);
+    assert_eq!(conflicts.len(), 1, "expected exactly 1 port conflict");
+    assert_eq!(conflicts[0].0, conflict_port);
+    assert_eq!(conflicts[0].1, "冲突规则");
+    assert!(!conflicts[0].2.is_empty());
+
+    let rules = crate::commands::tools_portmap::PortMapRestoreOps::list_rules(&adapter);
+    assert_eq!(rules.len(), 2);
+    let conflict_rule = rules
+        .iter()
+        .find(|r| r.name == "冲突规则")
+        .expect("conflict rule preserved");
+    assert!(
+        !conflict_rule.enabled,
+        "conflicting rule must be auto-paused rather than left failing"
+    );
+    let ok_rule = rules
+        .iter()
+        .find(|r| r.name == "正常规则")
+        .expect("non-conflicting rule preserved");
+    assert!(ok_rule.enabled, "non-conflicting rule must stay enabled");
+
+    drop(occupied);
 }

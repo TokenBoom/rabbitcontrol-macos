@@ -71,6 +71,10 @@ fn main() {
         .setup(move |app| {
             let app_for_standalone_upd = app.handle().clone();
             rc_ui::updater_macos::register_standalone_pre_restart_hook(Arc::new(move || {
+                commands::disconnect_all_sessions_blocking(
+                    &app_for_standalone_upd,
+                    Duration::from_millis(300),
+                );
                 let st = app_for_standalone_upd.state::<AppState>();
                 st.dock_proxies.shutdown_all();
                 let handle_opt = {
@@ -218,14 +222,31 @@ fn main() {
                             requires_password,
                         } => {
                             let st = app_cb.state::<AppState>();
-                            if st.gate_state() != AppGateState::Authenticated {
+                            if st.is_client_locked()
+                                || st.gate_state() != AppGateState::Authenticated
+                            {
                                 commands::show_and_focus_main_window(&app_cb);
                                 return;
                             }
-                            let info = st.active_session_info();
-                            if info.active && info.target.as_deref() == Some(target.as_str()) {
-                                let _ = window::focus_session_window(app_cb.clone());
-                                return;
+                            if let Ok(parsed) = rc_ui::model::parse_connect_input(&target) {
+                                let relay_id = match &parsed {
+                                    rc_ui::model::ConnectTarget::DeviceId(id) => Some(id.as_str()),
+                                    _ => None,
+                                };
+                                if let Some(entry) = st.find_session_entry_by_identity(
+                                    &target, &parsed, &target, relay_id,
+                                ) {
+                                    let info = entry.session_info();
+                                    if info.active && info.media_active && info.connected {
+                                        let _ = window::ensure_session_window(
+                                            &app_cb,
+                                            &st,
+                                            entry.sid,
+                                            info.watch_only,
+                                        );
+                                        return;
+                                    }
+                                }
                             }
                             commands::show_and_focus_main_window(&app_cb);
                             let _ = app_cb.emit(
@@ -315,13 +336,41 @@ fn main() {
                         st.set_main_hidden_to_tray(true);
                         api.prevent_close();
                         let _ = win.hide();
-                        // LIFE-P0-2：主窗口隐藏到托盘时强制关闭单应用选择器并断开空闲无头会话。
-                        st.window_mode.set_picker_open(false);
+                        // LIFE-P0-2：主窗口隐藏到托盘时强制关闭单应用选择器，并在后台阻塞池断开对应空闲选择器会话（绝不误伤其他无头任务、绝不阻塞主线程）。
+                        let was_picker_open = st.window_mode.is_picker_open();
+                        let prev_picker_sid = st.window_mode.set_picker_open(false, None);
                         let _ =
                             app_handle.emit("window-mode://picker-force-close", serde_json::json!({}));
-                        crate::window_mode::events::maybe_disconnect_idle_window_mode_session(
-                            app_handle,
-                        );
+                        let idle_sids: Vec<u64> = if let Some(prev_sid) = prev_picker_sid {
+                            vec![prev_sid]
+                        } else if was_picker_open {
+                            st.all_session_entries()
+                                .into_iter()
+                                .filter(|entry| {
+                                    let slot =
+                                        entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    slot.active.as_ref().is_some_and(|a| a.meta.picker_owned)
+                                        || slot
+                                            .last_session_params
+                                            .as_ref()
+                                            .is_some_and(|(_, m)| m.picker_owned)
+                                })
+                                .map(|entry| entry.sid)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if !idle_sids.is_empty() {
+                            let app_idle = app_handle.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                for sid in idle_sids {
+                                    crate::window_mode::events::maybe_disconnect_idle_window_mode_session(
+                                        &app_idle,
+                                        sid,
+                                    );
+                                }
+                            });
+                        }
                         #[cfg(target_os = "macos")]
                         {
                             let _ = app_handle
@@ -332,13 +381,45 @@ fn main() {
                         st.set_main_hidden_to_tray(true);
                         api.prevent_close();
                         let _ = win.hide();
-                        // LIFE-P0-2：主窗口隐藏时强制关闭单应用选择器，若已无活跃代理/工具窗则顺势收口。
-                        st.window_mode.set_picker_open(false);
+                        // LIFE-P0-2：主窗口隐藏时强制关闭单应用选择器，并在后台阻塞池收口空闲选择器会话（绝不误伤其他无头任务、绝不阻塞主线程）。
+                        let was_picker_open = st.window_mode.is_picker_open();
+                        let prev_picker_sid = st.window_mode.set_picker_open(false, None);
                         let _ =
                             app_handle.emit("window-mode://picker-force-close", serde_json::json!({}));
-                        crate::window_mode::events::maybe_disconnect_idle_window_mode_session(
-                            app_handle,
-                        );
+                        let idle_sids: Vec<u64> = if let Some(prev_sid) = prev_picker_sid {
+                            vec![prev_sid]
+                        } else if was_picker_open {
+                            st.all_session_entries()
+                                .into_iter()
+                                .filter(|entry| {
+                                    let slot =
+                                        entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    slot.active.as_ref().is_some_and(|a| a.meta.picker_owned)
+                                        || slot
+                                            .last_session_params
+                                            .as_ref()
+                                            .is_some_and(|(_, m)| m.picker_owned)
+                                })
+                                .map(|entry| entry.sid)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if !idle_sids.is_empty() {
+                            let app_idle = app_handle.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                for sid in idle_sids {
+                                    crate::window_mode::events::maybe_disconnect_idle_window_mode_session(
+                                        &app_idle,
+                                        sid,
+                                    );
+                                }
+                                let app_fin = app_idle.clone();
+                                let _ = app_idle.run_on_main_thread(move || {
+                                    finalize_after_child_window_destroyed(&app_fin, "");
+                                });
+                            });
+                        }
                         finalize_after_child_window_destroyed(app_handle, "");
                     }
                     MainWindowCloseAction::QuitForeground => {
@@ -349,141 +430,257 @@ fn main() {
                     }
                 }
             }
-            WindowEvent::Focused(focused) if win.label() == "session" => {
-                let st = win.app_handle().state::<AppState>();
-                commands::notify_session_window_focus(&st, *focused);
-            }
-            WindowEvent::Destroyed => match win.label() {
-                "session" => {
-                    let ah = win.app_handle();
-                    let st = ah.state::<AppState>();
-                    commands::stop_shortcut_tap_runtime(&st);
-                    st.clear_terminal_error();
-                    let has_active_proxies = st.dock_proxies.has_active_proxies();
-                    let has_open_tools = ah.get_webview_window("terminal").is_some()
-                        || ah.get_webview_window("transfer").is_some()
-                        || ah.get_webview_window("portmap").is_some()
-                        || has_active_proxies;
-                    if has_open_tools {
-                        // 仍有终端/文件传输/端口映射/单应用窗口在使用同一会话：降级回无头模式（摘除 Metal 图层并暂停全屏视频推流），不断开底层连接。
-                        let (detach_lease, emitted_info) = {
-                            let mut slot = st.session.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(active) = slot.as_mut() {
-                                if !has_active_proxies {
-                                    active.handle.send(
-                                        rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
-                                            muted: true,
-                                        },
-                                    );
-                                }
-                                active.handle.send(
-                                    rc_client_core::session_bridge::SessionCommand::SetMediaPaused {
-                                        paused: true,
-                                    },
-                                );
-                                active.meta.media_active = false;
-                                active.meta.tools_only = true;
-                                *st.last_session_params
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) =
-                                    Some((active.watch_only, active.meta.clone()));
-                                let info = active.info();
-                                (active.reset_layer_for_headless(), Some(info))
-                            } else {
-                                drop(slot);
-                                let mut saved = st
-                                    .last_session_params
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                let info = if let Some((watch_only, ref mut meta)) = *saved {
-                                    meta.media_active = false;
-                                    meta.tools_only = true;
-                                    if st.is_auto_reconnect_active() {
-                                        Some(state::ActiveSessionInfo::reconnecting_from_meta(
-                                            watch_only, meta,
-                                        ))
-                                    } else if st.is_connecting_current_epoch() {
-                                        Some(state::ActiveSessionInfo::connecting_from_meta(
-                                            watch_only, meta,
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-                                (None, info)
-                            }
-                        };
-                        if let Some(info) = emitted_info {
-                            let _ = ah.emit("session://active-state", &info);
-                        }
-                        if let Some(lease) = detach_lease {
-                            let _ = ah.run_on_main_thread(move || {
-                                metal_attach::detach_leased_layer(&lease);
-                                std::thread::spawn(move || drop(lease));
-                            });
-                        }
-                    } else {
-                        let cur_epoch = st
-                            .session_open_epoch
-                            .load(std::sync::atomic::Ordering::Acquire);
-                        let prog_epoch = st
-                            .programmatic_close_epoch
-                            .load(std::sync::atomic::Ordering::Acquire);
-                        let has_session = st
-                            .session
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_some();
-                        let reconnecting = st.is_auto_reconnect_active();
-                        let connecting = st.is_connecting_current_epoch();
-                        if has_session || reconnecting || connecting || cur_epoch != prog_epoch {
-                            commands::disconnect_active_session(ah);
-                        }
-                    }
-                    finalize_after_child_window_destroyed(ah, "session");
-                }
-                "terminal" | "transfer" | "portmap" => {
-                    let ah = win.app_handle();
-                    let label = win.label();
-                    if label == "terminal" {
-                        commands::detach_active_terminals(ah);
-                    }
-                    if !commands::has_other_session_or_tool_windows(ah, label) {
-                        commands::disconnect_active_session(ah);
-                    }
-                    finalize_after_child_window_destroyed(ah, label);
-                }
-                "settings" => {
-                    let ah = win.app_handle();
-                    // 关闭 W1 设置窗口绝不触发 `disconnect_active_session`（避免误断活跃的远控/无头会话），
-                    // 仅在主窗口已隐藏且已无其他辅助子窗口或活跃远控会话时收口 Dock / 前台进程。
-                    finalize_after_child_window_destroyed(ah, "settings");
-                }
-                "main" => {
+            WindowEvent::Focused(focused) => {
+                if let Some(crate::window::labels::WindowLabel::Session(sid)) =
+                    crate::window::labels::WindowLabel::parse(win.label())
+                {
                     let st = win.app_handle().state::<AppState>();
-                    let keep_bg = !st.is_quitting()
-                        && (st.is_service_proxy() || st.dock_proxies.has_active_proxies());
-                    if !keep_bg {
-                        st.mark_quitting();
-                        st.dock_proxies.shutdown_all();
-                        commands::stop_gui_ipc(&st);
-                        commands::shutdown_host_and_lan(win.app_handle());
-                        metal_attach::remove_status_bar();
+                    if *focused {
+                        st.set_focused_session(sid);
+                        let controllable = st.get_session_entry(sid).is_some_and(|e| {
+                            let slot = e.state.lock().unwrap_or_else(|er| er.into_inner());
+                            slot.active
+                                .as_ref()
+                                .is_some_and(|a| !a.disconnecting && !a.watch_only)
+                        });
+                        commands::notify_session_window_focus(&st, controllable);
+                    } else {
+                        let cleared = st.clear_focused_session_if_sid(sid);
+                        st.release_session_inputs(sid);
+                        if cleared {
+                            commands::notify_session_window_focus(&st, false);
+                        }
                     }
                 }
-                _ => {}
-            },
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
-                if win.label() == "session" =>
-            {
-                let is_fs = win.is_fullscreen().unwrap_or(false);
-                let _ = win.app_handle().emit_to(
-                    "session",
-                    "session://fullscreen-changed",
-                    serde_json::json!({ "fullscreen": is_fs }),
-                );
+            }
+            WindowEvent::Destroyed => {
+                let label = win.label();
+                match crate::window::labels::WindowLabel::parse(label) {
+                    Some(crate::window::labels::WindowLabel::Session(sid)) => {
+                        let ah = win.app_handle();
+                        let st = ah.state::<AppState>();
+                        if st.clear_focused_session_if_sid(sid) {
+                            commands::notify_session_window_focus(&st, false);
+                        }
+                        st.release_session_inputs(sid);
+                        let has_other_for_sid =
+                            crate::window::labels::has_other_windows_for_session(
+                                ah, &st, sid, label,
+                            ) || st.window_mode.is_picker_open_for_session(sid)
+                                || st.window_mode.has_desired_apps_for_session(sid);
+                        if let Some(entry) = st.get_session_entry(sid) {
+                            entry.clear_terminal_error();
+                            if has_other_for_sid {
+                                // 本会话仍有终端/文件传输/端口映射/单应用窗口共享连接：降级回无头模式，不断开底层连接。
+                                let has_active_proxies_for_sid =
+                                    st.dock_proxies.has_active_proxies_for_session(sid);
+                                let (detach_lease, changed) = {
+                                    let mut slot =
+                                        entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(active) = slot.active.as_mut() {
+                                        if !has_active_proxies_for_sid {
+                                            active.handle.send(
+                                                rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
+                                                    muted: true,
+                                                },
+                                            );
+                                        }
+                                        active.handle.send(
+                                            rc_client_core::session_bridge::SessionCommand::SetMediaPaused {
+                                                paused: true,
+                                            },
+                                        );
+                                        active.meta.media_active = false;
+                                        active.meta.tools_only = true;
+                                        let watch = active.watch_only;
+                                        let meta_clone = active.meta.clone();
+                                        let lease = active.reset_layer_for_headless();
+                                        slot.last_session_params = Some((watch, meta_clone));
+                                        (lease, true)
+                                    } else if let Some((_, ref mut meta)) = slot.last_session_params
+                                    {
+                                        meta.media_active = false;
+                                        meta.tools_only = true;
+                                        (None, true)
+                                    } else {
+                                        (None, false)
+                                    }
+                                };
+                                if changed {
+                                    emit_active_sessions_snapshot(ah, &st, Some(sid));
+                                }
+                                if let Some(lease) = detach_lease {
+                                    let _ = ah.run_on_main_thread(move || {
+                                        metal_attach::detach_leased_layer(&lease);
+                                        std::thread::spawn(move || drop(lease));
+                                    });
+                                }
+                            } else {
+                                let cur_epoch = entry
+                                    .open_epoch
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                                let cur_claim = entry
+                                    .claim_seq
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                                let prog_epoch = entry
+                                    .programmatic_close_epoch
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                                let has_session = entry
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .active
+                                    .is_some();
+                                let reconnecting = entry.is_auto_reconnect_active();
+                                let connecting = entry.is_connecting_current_epoch();
+                                if has_session
+                                    || reconnecting
+                                    || connecting
+                                    || cur_epoch != prog_epoch
+                                {
+                                    // 延迟至下一主线程 runloop（此时 Tauri 已将销毁窗口移出 webview_windows()）再派发阻塞池复核并断开。
+                                    let ah_next = ah.clone();
+                                    let entry_disc = std::sync::Arc::clone(&entry);
+                                    let _ = ah.run_on_main_thread(move || {
+                                        tauri::async_runtime::spawn_blocking(move || {
+                                            let st_disc = ah_next.state::<AppState>();
+                                            let still_unused =
+                                                !crate::window::labels::has_other_windows_for_session(
+                                                    &ah_next, &st_disc, sid, "",
+                                                ) && !st_disc
+                                                    .window_mode
+                                                    .is_picker_open_for_session(sid)
+                                                    && !st_disc
+                                                        .window_mode
+                                                        .has_desired_apps_for_session(sid);
+                                            if still_unused {
+                                                let _ = commands::disconnect_session_if_unchanged(
+                                                    &ah_next,
+                                                    &entry_disc,
+                                                    cur_epoch,
+                                                    cur_claim,
+                                                    None,
+                                                );
+                                            }
+                                            let ah_fin = ah_next.clone();
+                                            let _ = ah_next.run_on_main_thread(move || {
+                                                finalize_after_child_window_destroyed(&ah_fin, "");
+                                            });
+                                        });
+                                    });
+                                } else {
+                                    let removed = st
+                                        .sessions
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove_if_unchanged(sid, &entry, cur_epoch, cur_claim)
+                                        .is_some();
+                                    if removed {
+                                        emit_active_sessions_snapshot(ah, &st, Some(sid));
+                                    }
+                                }
+                            }
+                        }
+                        let app_tap = ah.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let st_tap = app_tap.state::<AppState>();
+                            let _ = commands::sync_shortcut_tap_runtime(&app_tap, &st_tap);
+                        });
+                        finalize_after_child_window_destroyed(ah, label);
+                    }
+                    Some(
+                        crate::window::labels::WindowLabel::Terminal(sid)
+                        | crate::window::labels::WindowLabel::Transfer(sid)
+                        | crate::window::labels::WindowLabel::PortMap(sid),
+                    ) => {
+                        let ah = win.app_handle();
+                        let st = ah.state::<AppState>();
+                        if matches!(
+                            crate::window::labels::WindowLabel::parse(label),
+                            Some(crate::window::labels::WindowLabel::Terminal(_))
+                        ) {
+                            commands::detach_terminals_for_session(ah, sid);
+                        } else if matches!(
+                            crate::window::labels::WindowLabel::parse(label),
+                            Some(crate::window::labels::WindowLabel::PortMap(_))
+                        ) {
+                            if let Some(entry) = st.get_session_entry(sid) {
+                                entry
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .portmap_window_ready = false;
+                            }
+                        }
+                        if !crate::window::labels::has_other_windows_for_session(
+                            ah, &st, sid, label,
+                        ) && !st.window_mode.is_picker_open_for_session(sid)
+                            && !st.window_mode.has_desired_apps_for_session(sid)
+                        {
+                            if let Some(entry) = st.get_session_entry(sid) {
+                                let cur_epoch = entry
+                                    .open_epoch
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                                let cur_claim = entry
+                                    .claim_seq
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                                // 延迟至下一主线程 runloop（此时 Tauri 已将销毁窗口移出 webview_windows()）再派发阻塞池复核并断开。
+                                let ah_next = ah.clone();
+                                let _ = ah.run_on_main_thread(move || {
+                                    tauri::async_runtime::spawn_blocking(move || {
+                                        let st_disc = ah_next.state::<AppState>();
+                                        let still_unused =
+                                            !crate::window::labels::has_other_windows_for_session(
+                                                &ah_next, &st_disc, sid, "",
+                                            ) && !st_disc.window_mode.is_picker_open_for_session(sid)
+                                                && !st_disc
+                                                    .window_mode
+                                                    .has_desired_apps_for_session(sid);
+                                        if still_unused {
+                                            let _ = commands::disconnect_session_if_unchanged(
+                                                &ah_next, &entry, cur_epoch, cur_claim, None,
+                                            );
+                                        }
+                                        let ah_fin = ah_next.clone();
+                                        let _ = ah_next.run_on_main_thread(move || {
+                                            finalize_after_child_window_destroyed(&ah_fin, "");
+                                        });
+                                    });
+                                });
+                            }
+                        }
+                        finalize_after_child_window_destroyed(ah, label);
+                    }
+                    Some(crate::window::labels::WindowLabel::Settings) => {
+                        let ah = win.app_handle();
+                        finalize_after_child_window_destroyed(ah, "settings");
+                    }
+                    Some(crate::window::labels::WindowLabel::Main) => {
+                        let st = win.app_handle().state::<AppState>();
+                        let keep_bg = !st.is_quitting()
+                            && (st.is_service_proxy() || st.dock_proxies.has_active_proxies());
+                        if !keep_bg {
+                            st.mark_quitting();
+                            st.dock_proxies.shutdown_all();
+                            commands::stop_gui_ipc(&st);
+                            commands::shutdown_host_and_lan(win.app_handle());
+                            metal_attach::remove_status_bar();
+                        }
+                    }
+                    None => {}
+                }
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(crate::window::labels::WindowLabel::Session(sid)) =
+                    crate::window::labels::WindowLabel::parse(win.label())
+                {
+                    let is_fs = win.is_fullscreen().unwrap_or(false);
+                    let _ = win.app_handle().emit_to(
+                        win.label(),
+                        "session://fullscreen-changed",
+                        serde_json::json!({ "sessionId": sid, "fullscreen": is_fs }),
+                    );
+                }
             }
             _ => {}
         })
@@ -499,6 +696,7 @@ fn main() {
             commands::session::list_devices,
             commands::session::parse_connect_target,
             commands::session::open_session,
+            commands::session::disconnect_session,
             commands::session_modes::set_session_relay_mode,
             commands::session_modes::set_session_connection_mode,
             commands::session_modes::set_session_codec_pref,
@@ -512,8 +710,8 @@ fn main() {
             commands::network_reconnect::save_proxy_prefs,
             commands::network_reconnect::request_device_wol,
             commands::network_reconnect::trigger_reconnect_now,
-            commands::session_modes::session_command,
-            commands::session_modes::session_snapshot,
+            commands::session_dispatch::session_command,
+            commands::session_dispatch::session_snapshot,
             commands::server_prefs::get_app_prefs,
             commands::updater::get_app_info,
             commands::updater::check_for_updates,
@@ -528,6 +726,7 @@ fn main() {
             commands::server_prefs::save_stream_prefs,
             commands::server_prefs::get_device_snapshots,
             commands::server_prefs::get_active_session_info,
+            commands::server_prefs::list_active_sessions,
             commands::server_prefs::refresh_device_id,
             commands::auth::get_gate_status,
             commands::auth::probe_and_save_server,
@@ -568,10 +767,10 @@ fn main() {
             commands::session_controls::create_session_virtual_display,
             commands::session_controls::remove_session_virtual_display,
             commands::network_reconnect::reconnect_last_session,
-            commands::session_modes::send_input_event,
-            commands::session_modes::stage_rect,
-            commands::session_modes::validate_map_form,
-            commands::session_modes::copy_text,
+            commands::session_dispatch::send_input_event,
+            commands::session_dispatch::stage_rect,
+            commands::session_dispatch::validate_map_form,
+            commands::session_dispatch::copy_text,
             commands::host::check_permissions,
             commands::host::request_screen_recording_permission,
             commands::host::open_permission_settings,

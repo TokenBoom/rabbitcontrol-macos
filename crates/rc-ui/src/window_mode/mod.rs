@@ -11,13 +11,14 @@
 #![deny(missing_docs)]
 
 pub(crate) mod commands;
+pub(crate) mod cursor;
 pub(crate) mod events;
 pub(crate) mod security;
 pub(crate) mod sink;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use tauri::{AppHandle, Manager};
 
 pub(crate) use events::{
     handle_virtual_display_error, handle_window_session_update, is_window_mode_update,
-    on_session_attached, on_session_ended_terminal, on_session_replaced_for_new_connect,
+    on_session_attached_for_epoch, on_session_ended_terminal, on_session_replaced_for_new_connect,
 };
 pub(crate) use sink::UiDockProxyActionSink;
 
@@ -158,7 +159,7 @@ pub(crate) struct WindowModeCache {
     /// 本次活动会话内是否曾由单应用窗口模式显式向宿主机发起过 `VirtualDisplay` 请求
     ///（用于区分窗口模式隔离虚拟屏失败与全屏桌面自建虚拟屏失败，防止全屏错误误回滚窗口偏好）。
     pub(crate) window_mode_vd_requested: bool,
-    pub(crate) replayed_for_sid: Option<u64>,
+    pub(crate) replayed_for_handle_gen: Option<(u64, u64)>,
     pub(crate) cursor_kind_by_shape_id: HashMap<u64, &'static str>,
     pub(crate) last_forwarded_cursor_kind: Option<&'static str>,
     pub(crate) host_screen_locked: bool,
@@ -194,7 +195,7 @@ impl Default for WindowModeCache {
             audio_mode: WindowAudioMode::SharedAppsOnly,
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             window_mode_vd_requested: false,
-            replayed_for_sid: None,
+            replayed_for_handle_gen: None,
             cursor_kind_by_shape_id: HashMap::new(),
             last_forwarded_cursor_kind: None,
             host_screen_locked: false,
@@ -213,11 +214,69 @@ impl Default for WindowModeCache {
     }
 }
 
-/// 挂载在 [`crate::state::AppState`] 中的单应用窗口模式运行时状态容器。
+/// 前端单应用选择器关闭标记值（存入 `picker_slot`）。
+const PICKER_SLOT_CLOSED: u64 = 0;
+/// 前端单应用选择器已打开但尚未拿到无头建连返回 `sid` 时的占位标记值。
+const PICKER_SLOT_OPEN_UNBOUND: u64 = u64::MAX;
+/// 每会话 `WindowModeCache` 映射表的软上限，避免异常路径残留导致无限增长。
+const MAX_CACHED_WINDOW_MODE_SESSIONS: usize = 32;
+
+/// 按会话槽位 `sid` 隔离存储的单应用窗口模式缓存集合。
+#[derive(Debug, Clone)]
+pub(crate) struct WindowModeCaches {
+    pub(crate) default_display_scheme: WindowDisplaySchemeMode,
+    pub(crate) by_sid: HashMap<u64, WindowModeCache>,
+}
+
+impl WindowModeCaches {
+    pub(crate) fn new(default_display_scheme: WindowDisplaySchemeMode) -> Self {
+        Self {
+            default_display_scheme,
+            by_sid: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, sid: u64) -> Option<&WindowModeCache> {
+        (sid != 0).then(|| self.by_sid.get(&sid)).flatten()
+    }
+
+    pub(crate) fn get_mut(&mut self, sid: u64) -> Option<&mut WindowModeCache> {
+        (sid != 0).then(|| self.by_sid.get_mut(&sid)).flatten()
+    }
+
+    pub(crate) fn entry_mut(&mut self, sid: u64) -> &mut WindowModeCache {
+        if !self.by_sid.contains_key(&sid) && self.by_sid.len() >= MAX_CACHED_WINDOW_MODE_SESSIONS {
+            if let Some(evict_sid) = self
+                .by_sid
+                .iter()
+                .filter(|(&k, c)| {
+                    k != sid
+                        && c.desired_open_apps.is_empty()
+                        && c.topology.is_empty()
+                        && c.detached_window_ids.is_empty()
+                })
+                .map(|(&k, _)| k)
+                .min()
+            {
+                self.by_sid.remove(&evict_sid);
+            }
+        }
+        let default_scheme = self.default_display_scheme;
+        self.by_sid.entry(sid).or_insert_with(|| WindowModeCache {
+            session_id: (sid != 0).then_some(sid),
+            display_scheme: default_scheme,
+            ..WindowModeCache::default()
+        })
+    }
+}
+
+/// 挂载在 [`crate::state::AppState`] 中的单应用窗口模式运行时状态容器（支持 1-to-N 多设备并发单应用窗口）。
 pub struct WindowModeRuntime {
     pub(crate) app_handle: Arc<OnceLock<AppHandle>>,
-    pub(crate) cache: Mutex<WindowModeCache>,
-    pub(crate) picker_open: AtomicBool,
+    pub(crate) caches: Mutex<WindowModeCaches>,
+    /// 单一原子槽编码前端单应用选择器开合与当前查看的 `sid`：
+    /// `0` 表示关闭；`u64::MAX` 表示已打开但目标会话尚未完成无头建连；`1..u64::MAX` 表示已绑定具体 `sid`。
+    pub(crate) picker_slot: AtomicU64,
     /// 单一原子槽打包 `(seq << 1) | bit`（bit: `0 = PhysicalScreen`, `1 = VirtualDisplay`），
     /// 由 `window_mode_set_display_scheme`（仅 `!rescue`）与 `poller` 的 `VirtualDisplayError` 回退共用，
     /// 彻底消除并发 `spawn_blocking` 写盘反写竞态与双原子撕裂。
@@ -291,16 +350,11 @@ impl WindowModeRuntime {
             coordinator.set_client_locked(true);
         }
 
-        let initial_cache = WindowModeCache {
-            display_scheme: initial_display_scheme,
-            ..WindowModeCache::default()
-        };
-
         (
             Self {
                 app_handle,
-                cache: Mutex::new(initial_cache),
-                picker_open: AtomicBool::new(false),
+                caches: Mutex::new(WindowModeCaches::new(initial_display_scheme)),
+                picker_slot: AtomicU64::new(PICKER_SLOT_CLOSED),
                 display_scheme_pref_intent: AtomicU64::new(encode_display_scheme_bit(
                     initial_display_scheme,
                 )),
@@ -309,82 +363,135 @@ impl WindowModeRuntime {
         )
     }
 
-    /// 在 Tauri `.setup()` 阶段绑定 `AppHandle` 并注册 `UNUserNotificationCenter` 点击跳转与未打开应用拉起回调。
+    /// 在 Tauri `.setup()` 阶段绑定 `AppHandle` 并注册按 `session_id` 路由的 `UNUserNotificationCenter` 点击跳转与拉起回调。
     pub fn bind_app_handle(&self, app: AppHandle, coordinator: Arc<DockProxyCoordinator>) {
         let app_for_notif = app.clone();
         let _ = self.app_handle.set(app);
-        rc_dock_proxy_macos::configure_with_coordinator_and_fallback(
+        rc_dock_proxy_macos::configure_with_coordinator_for_sessions(
             coordinator,
-            Some(Arc::new(move |app_id, _window_id, _fallback_name| {
-                events::handle_unopened_app_notification_click(&app_for_notif, &app_id);
+            Some(Arc::new(move |sid, app_id, _window_id, _fallback_name| {
+                events::handle_unopened_app_notification_click(&app_for_notif, sid, &app_id);
             })),
         );
     }
 
-    fn build_snapshot(
+    fn build_snapshot_for_session(
         &self,
         coordinator: &DockProxyCoordinator,
+        sid: u64,
         include_icons: bool,
     ) -> WindowModeStateSnapshot {
-        let active_apps = coordinator.active_app_ids();
-        let watch_only = coordinator.is_watch_only();
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        WindowModeStateSnapshot {
-            session_id: cache.session_id,
-            device_key: cache.device_key.clone(),
-            capabilities_received: cache.capabilities_received,
-            capabilities: cache.capabilities,
-            apps: cache.apps.clone(),
-            icons: if include_icons {
-                cache.icons_base64.clone()
-            } else {
-                HashMap::new()
-            },
-            active_apps,
-            desired_apps: cache.desired_open_apps.clone(),
-            audio_enabled: cache.audio_enabled,
-            mute_host: cache.mute_host,
-            audio_mode: cache.audio_mode,
-            display_scheme: cache.display_scheme,
-            badges: cache.badges.clone(),
-            topology: cache.topology.clone(),
-            watch_only,
-            host_screen_locked: cache.host_screen_locked,
-            host_login_window: cache.host_login_window,
-            host_lock_username: cache.host_lock_username.clone(),
-            supports_desktop_unlock: cache.supports_desktop_unlock,
-            can_desktop_unlock: cache.supports_desktop_unlock && !watch_only,
-            privacy_mode: cache.privacy_mode.clone(),
-            privacy_preset: cache.privacy_preset.clone(),
-            privacy_supported: cache.privacy_supported,
-            host_system_muted: cache.host_system_muted,
-            host_restore_audio_on_exit: cache.host_restore_audio_on_exit,
-            lock_on_exit: cache.lock_on_exit,
-            transport_label: cache.transport_label.clone(),
-            peer_fingerprint: cache.peer_fingerprint.clone(),
+        let (active_apps, watch_only) = if sid != 0 {
+            (
+                coordinator.active_app_ids_for_session(sid),
+                coordinator.is_watch_only_for_session(sid),
+            )
+        } else {
+            (Vec::new(), false)
+        };
+        let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = caches.get(sid) {
+            WindowModeStateSnapshot {
+                session_id: cache.session_id.or(Some(sid)),
+                device_key: cache.device_key.clone(),
+                capabilities_received: cache.capabilities_received,
+                capabilities: cache.capabilities,
+                apps: cache.apps.clone(),
+                icons: if include_icons {
+                    cache.icons_base64.clone()
+                } else {
+                    HashMap::new()
+                },
+                active_apps,
+                desired_apps: cache.desired_open_apps.clone(),
+                audio_enabled: cache.audio_enabled,
+                mute_host: cache.mute_host,
+                audio_mode: cache.audio_mode,
+                display_scheme: cache.display_scheme,
+                badges: cache.badges.clone(),
+                topology: cache.topology.clone(),
+                watch_only,
+                host_screen_locked: cache.host_screen_locked,
+                host_login_window: cache.host_login_window,
+                host_lock_username: cache.host_lock_username.clone(),
+                supports_desktop_unlock: cache.supports_desktop_unlock,
+                can_desktop_unlock: cache.supports_desktop_unlock && !watch_only,
+                privacy_mode: cache.privacy_mode.clone(),
+                privacy_preset: cache.privacy_preset.clone(),
+                privacy_supported: cache.privacy_supported,
+                host_system_muted: cache.host_system_muted,
+                host_restore_audio_on_exit: cache.host_restore_audio_on_exit,
+                lock_on_exit: cache.lock_on_exit,
+                transport_label: cache.transport_label.clone(),
+                peer_fingerprint: cache.peer_fingerprint.clone(),
+            }
+        } else {
+            let def = WindowModeCache {
+                session_id: (sid != 0).then_some(sid),
+                display_scheme: caches.default_display_scheme,
+                ..WindowModeCache::default()
+            };
+            WindowModeStateSnapshot {
+                session_id: def.session_id,
+                device_key: None,
+                capabilities_received: false,
+                capabilities: def.capabilities,
+                apps: Vec::new(),
+                icons: HashMap::new(),
+                active_apps,
+                desired_apps: Vec::new(),
+                audio_enabled: def.audio_enabled,
+                mute_host: def.mute_host,
+                audio_mode: def.audio_mode,
+                display_scheme: def.display_scheme,
+                badges: HashMap::new(),
+                topology: Vec::new(),
+                watch_only,
+                host_screen_locked: false,
+                host_login_window: false,
+                host_lock_username: None,
+                supports_desktop_unlock: false,
+                can_desktop_unlock: false,
+                privacy_mode: def.privacy_mode,
+                privacy_preset: def.privacy_preset,
+                privacy_supported: def.privacy_supported,
+                host_system_muted: false,
+                host_restore_audio_on_exit: def.host_restore_audio_on_exit,
+                lock_on_exit: def.lock_on_exit,
+                transport_label: String::new(),
+                peer_fingerprint: None,
+            }
         }
     }
 
-    /// 构建供前端拉取（`window_mode_get_state`）的单应用窗口模式完整状态快照（含全量静态图标）。
+    /// 构建供前端拉取（`window_mode_get_state`）的指定会话单应用窗口模式完整状态快照（含全量静态图标）。
     #[must_use]
-    pub fn snapshot(&self, coordinator: &DockProxyCoordinator) -> WindowModeStateSnapshot {
-        self.build_snapshot(coordinator, true)
-    }
-
-    /// 构建供 `"window-mode://state"` 增量事件广播的轻量状态快照（省略全量 `icons` 映射，PERF-P1-3）。
-    #[must_use]
-    pub fn snapshot_incremental(
+    pub fn snapshot_for_session(
         &self,
         coordinator: &DockProxyCoordinator,
+        sid: u64,
     ) -> WindowModeStateSnapshot {
-        self.build_snapshot(coordinator, false)
+        self.build_snapshot_for_session(coordinator, sid, true)
     }
 
-    /// 查询当前单应用窗口模式缓存的音频推送开关（供桌面热升级尊重单应用静音偏好，AUDIO-P0-1）。
+    /// 构建供 `"window-mode://state"` 增量事件广播的指定会话轻量状态快照（省略全量 `icons` 映射，PERF-P1-3）。
     #[must_use]
-    pub(crate) fn is_audio_enabled(&self) -> bool {
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.audio_enabled
+    pub fn snapshot_incremental_for_session(
+        &self,
+        coordinator: &DockProxyCoordinator,
+        sid: u64,
+    ) -> WindowModeStateSnapshot {
+        self.build_snapshot_for_session(coordinator, sid, false)
+    }
+
+    /// 查询指定 `sid` 会话单应用窗口模式缓存的音频推送开关（供桌面热升级尊重单应用静音偏好，AUDIO-P0-1）。
+    #[must_use]
+    pub(crate) fn is_audio_enabled_for_session(&self, sid: u64) -> bool {
+        if sid == 0 {
+            return true;
+        }
+        let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        caches.get(sid).map_or(true, |c| c.audio_enabled)
     }
 
     /// 原子记录最新一次应持久化的显示方案意图并返回单调非零写入代次 `seq`。
@@ -423,89 +530,152 @@ impl WindowModeRuntime {
         }
     }
 
-    /// 在切换配置存储目录并已在 `prefs_io_lock` 内刷新意图槽后，仅在无活动会话时同步空闲缓存显示方案。
+    /// 在切换配置存储目录并已在 `prefs_io_lock` 内刷新意图槽后，同步空闲默认显示方案。
     pub(crate) fn sync_idle_display_scheme_cache(&self, mode: WindowDisplaySchemeMode) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.session_id.is_none() {
-            cache.display_scheme = mode;
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        caches.default_display_scheme = mode;
+        for cache in caches.by_sid.values_mut() {
+            if cache.session_id.is_none() {
+                cache.display_scheme = mode;
+            }
         }
     }
 
-    /// 更新前端应用窗口选择器模态框的开合状态。
-    pub(crate) fn set_picker_open(&self, open: bool) {
-        self.picker_open.store(open, Ordering::Release);
+    /// 原子更新前端应用窗口选择器模态框的开合与绑定 `sid` 状态。
+    ///
+    /// 返回因关闭或切换目标而被释放的前任绑定 `sid`（若有），供调用方顺势执行空闲无头会话收口。
+    pub(crate) fn set_picker_open(&self, open: bool, sid: Option<u64>) -> Option<u64> {
+        let clean_sid = sid.filter(|&s| s > 0 && s != PICKER_SLOT_OPEN_UNBOUND);
+        if open {
+            let next = clean_sid.unwrap_or(PICKER_SLOT_OPEN_UNBOUND);
+            let prev = self.picker_slot.swap(next, Ordering::AcqRel);
+            (prev != PICKER_SLOT_CLOSED && prev != PICKER_SLOT_OPEN_UNBOUND && prev != next)
+                .then_some(prev)
+        } else if let Some(target) = clean_sid {
+            let _ = self.picker_slot.compare_exchange(
+                target,
+                PICKER_SLOT_CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            // 仅当选择器确绑定至 `target` 时才关闭，绝不误关处于 `OPEN_UNBOUND` 或其他设备的选择器；
+            // 始终返回 `Some(target)` 供调用方检查旧 `target` 是否已空闲。
+            Some(target)
+        } else {
+            let prev = self.picker_slot.swap(PICKER_SLOT_CLOSED, Ordering::AcqRel);
+            (prev != PICKER_SLOT_CLOSED && prev != PICKER_SLOT_OPEN_UNBOUND).then_some(prev)
+        }
     }
 
-    /// 查询前端应用窗口选择器模态框当前是否处于打开态。
-    #[must_use]
-    pub(crate) fn is_picker_open(&self) -> bool {
-        self.picker_open.load(Ordering::Acquire)
-    }
-
-    /// 查询当前是否仍有用户期望保持打开的单应用列表。
-    #[must_use]
-    pub(crate) fn has_desired_apps(&self) -> bool {
-        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        !cache.desired_open_apps.is_empty()
-    }
-
-    /// 记录用户期望打开的 `app_id`（幂等去重，保序）。
-    pub(crate) fn track_desired_app(&self, app_id: &str) {
-        if app_id.is_empty() {
+    /// 当选择器当前处于尚未绑定 `sid` 的过渡态（`OPEN_UNBOUND`）时，原子将其绑定至刚就绪的 `sid`。
+    pub(crate) fn bind_unbound_picker_to_session(&self, sid: u64) {
+        if sid == 0 || sid == PICKER_SLOT_OPEN_UNBOUND {
             return;
         }
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.picker_slot.compare_exchange(
+            PICKER_SLOT_OPEN_UNBOUND,
+            sid,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// 仅当选择器当前绑定至 `sid`（或 `sid == 0` 全量清空）时复位选择器开合态，绝不误关其他设备选择器。
+    pub(crate) fn clear_picker_if_sid(&self, sid: u64) {
+        if sid == 0 {
+            self.picker_slot
+                .store(PICKER_SLOT_CLOSED, Ordering::Release);
+            return;
+        }
+        let _ = self.picker_slot.compare_exchange(
+            sid,
+            PICKER_SLOT_CLOSED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// 查询前端应用窗口选择器模态框当前是否处于打开态（含无头建连尚未绑定 `sid` 的过渡态）。
+    #[must_use]
+    pub(crate) fn is_picker_open(&self) -> bool {
+        self.picker_slot.load(Ordering::Acquire) != PICKER_SLOT_CLOSED
+    }
+
+    /// 读取前端应用窗口选择器当前绑定的会话 `sid`（关闭或尚未绑定 `sid` 时返回 `None`）。
+    #[must_use]
+    pub(crate) fn picker_session_id(&self) -> Option<u64> {
+        let v = self.picker_slot.load(Ordering::Acquire);
+        (v != PICKER_SLOT_CLOSED && v != PICKER_SLOT_OPEN_UNBOUND).then_some(v)
+    }
+
+    /// 查询前端应用窗口选择器当前是否正绑定并展示指定 `sid` 会话。
+    #[must_use]
+    pub(crate) fn is_picker_open_for_session(&self, sid: u64) -> bool {
+        sid != 0 && self.picker_slot.load(Ordering::Acquire) == sid
+    }
+
+    /// 查询指定 `sid` 会话当前是否仍有用户期望保持打开的单应用列表。
+    #[must_use]
+    pub(crate) fn has_desired_apps_for_session(&self, sid: u64) -> bool {
+        if sid == 0 {
+            return false;
+        }
+        let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        caches
+            .get(sid)
+            .is_some_and(|c| !c.desired_open_apps.is_empty())
+    }
+
+    /// 为指定 `sid` 会话记录用户期望打开的 `app_id`（幂等去重，保序）。
+    pub(crate) fn track_desired_app_for_session(&self, sid: u64, app_id: &str) {
+        if sid == 0 || app_id.is_empty() {
+            return;
+        }
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = caches.entry_mut(sid);
         if !cache.desired_open_apps.iter().any(|id| id == app_id) {
             cache.desired_open_apps.push(app_id.to_string());
         }
     }
 
-    /// 移除不再需要保持打开的 `app_id`。
-    pub(crate) fn untrack_desired_app(&self, app_id: &str) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.desired_open_apps.retain(|id| id != app_id);
+    /// 为指定 `sid` 会话移除不再需要保持打开的 `app_id`。
+    pub(crate) fn untrack_desired_app_for_session(&self, sid: u64, app_id: &str) {
+        if sid == 0 || app_id.is_empty() {
+            return;
+        }
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = caches.get_mut(sid) {
+            cache.desired_open_apps.retain(|id| id != app_id);
+        }
     }
 
-    /// 清除指定应用下已本地分离的窗口抑制记录（重新打开、关闭或退出该应用时调用）。
-    pub(crate) fn clear_detached_windows_for_app(&self, app_id: &str) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.detached_window_ids.retain(|_, aid| aid != app_id);
+    /// 清除指定 `sid` 会话下指定应用的已本地分离窗口抑制记录（重新打开、关闭或退出该应用时调用）。
+    pub(crate) fn clear_detached_windows_for_app(&self, sid: u64, app_id: &str) {
+        if sid == 0 || app_id.is_empty() {
+            return;
+        }
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = caches.get_mut(sid) {
+            cache.detached_window_ids.retain(|_, aid| aid != app_id);
+        }
     }
 
-    /// 清空全部期望打开应用与会话期临时拓扑缓存（终态断开、锁屏或登出时调用）。
-    pub(crate) fn clear_session_runtime(&self) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.session_id = None;
-        cache.device_key = None;
-        cache.capabilities_received = false;
-        cache.capabilities = WindowModeCapabilities::default();
-        cache.apps.clear();
-        cache.icons_base64.clear();
-        cache.icons_png_bytes.clear();
-        cache.badges.clear();
-        cache.topology.clear();
-        cache.detached_window_ids.clear();
-        cache.desired_open_apps.clear();
-        cache.window_mode_vd_requested = false;
-        cache.replayed_for_sid = None;
-        cache.cursor_kind_by_shape_id.clear();
-        cache.last_forwarded_cursor_kind = None;
-        cache.host_screen_locked = false;
-        cache.host_login_window = false;
-        cache.host_lock_username = None;
-        cache.supports_desktop_unlock = false;
-        cache.privacy_mode = "off".to_string();
-        cache.host_system_muted = false;
-        cache.transport_label.clear();
-        cache.peer_fingerprint = None;
+    /// 清空指定 `sid`（或 `sid == 0` 全部会话）的期望打开应用与会话期临时拓扑缓存（终态断开、锁屏或登出时调用）。
+    pub(crate) fn clear_session_runtime(&self, sid: u64) {
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        if sid == 0 {
+            caches.by_sid.clear();
+        } else {
+            caches.by_sid.remove(&sid);
+        }
     }
 
     /// 重置重连重放标记（保留 `desired_open_apps` 与音频/显示方案供新会话自动重放）。
-    /// 仅清空与旧会话强绑定的瞬态拓扑/能力/光标/安全缓存字段（调用方已持有 `cache` 锁）。
+    /// 仅清空与旧会话强绑定的瞬态拓扑/能力/光标/安全缓存字段（调用方已持有 `caches` 锁）。
     pub(crate) fn reset_cache_for_new_session(cache: &mut WindowModeCache) {
         cache.capabilities_received = false;
         cache.window_mode_vd_requested = false;
-        cache.replayed_for_sid = None;
+        cache.replayed_for_handle_gen = None;
         cache.topology.clear();
         cache.detached_window_ids.clear();
         cache.cursor_kind_by_shape_id.clear();
@@ -521,9 +691,11 @@ impl WindowModeRuntime {
     }
 
     #[cfg(test)]
-    pub(crate) fn prepare_for_new_session_replay(&self) {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        Self::reset_cache_for_new_session(&mut cache);
+    pub(crate) fn prepare_for_new_session_replay(&self, sid: u64) {
+        let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = caches.get_mut(sid) {
+            Self::reset_cache_for_new_session(cache);
+        }
     }
 }
 
@@ -587,3 +759,7 @@ pub(crate) fn persist_window_display_scheme_async_with_seq(app: &AppHandle, seq:
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_extra.rs"]
+mod tests_extra;

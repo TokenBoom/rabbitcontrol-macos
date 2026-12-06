@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use crate::ipc::{ParentToProxyControl, ProxySecurityState, ProxyToParentControl};
 use crate::ipc_security::current_uid;
+use crate::manager_session::{decode_proxy_key, DEFAULT_SESSION_ID};
 use rc_client_core::display_ctrl::DisplayControlMsg;
 use rc_input::InputEvent;
 use sha2::{Digest, Sha256};
 
-/// 固定有界 Dock 代理槽位上限（`slot0..slot7`，避免无限 Bundle ID 污染 LaunchServices DB）。
-pub const MAX_DOCK_PROXY_SLOTS: usize = 8;
+/// 固定有界 Dock 代理槽位上限（`slot0..slot15`，支撑多设备并发单应用代理同时避免无限污染 LaunchServices DB）。
+pub const MAX_DOCK_PROXY_SLOTS: usize = 16;
 
 /// 代理窗口激活抢焦的 4 档重试延迟（毫秒：`60 / 140 / 260 / 480ms`）。
 pub const ACTIVATE_RETRY_DELAYS_MS: [u64; 4] = [60, 140, 260, 480];
@@ -30,7 +31,7 @@ pub const PROXY_EXEC_NAME: &str = "RabbitControlProxy";
 pub enum DockProxyError {
     /// 客户端处于锁定状态，禁止拉起或交互代理窗口。
     ClientLocked,
-    /// 所有 8 个固定槽位均已占满。
+    /// 所有固定槽位（`MAX_DOCK_PROXY_SLOTS` = 16）均已占满。
     SlotsExhausted,
     /// 自更新已在磁盘替换应用二进制，拒绝跨版本混跑（需重启 RabbitControl）。
     BinaryUpdatedRestartRequired {
@@ -106,6 +107,103 @@ pub trait DockProxyActionSink: Send + Sync {
     fn on_proxy_closed_by_user(&self, _app_id: &str) {}
     /// 活跃代理应用列表发生变化时通知 UI。
     fn on_proxy_list_changed(&self, _active_apps: Vec<String>) {}
+
+    /// 按会话路由：发送窗口键鼠输入事件（默认委托至单会话方法）。
+    fn send_window_input_for_session(&self, _session_id: u64, window_id: u32, event: InputEvent) {
+        self.send_window_input(window_id, event);
+    }
+    /// 按会话路由：发送本地 IME 提交的 Unicode 文本（默认委托至单会话方法）。
+    fn send_window_unicode_text_for_session(&self, _session_id: u64, window_id: u32, text: String) {
+        self.send_window_unicode_text(window_id, text);
+    }
+    /// 按会话路由：发送窗口控制面 `DisplayControlMsg`（默认委托至单会话方法）。
+    fn send_window_ctrl_for_session(&self, _session_id: u64, msg: DisplayControlMsg) {
+        self.send_window_ctrl(msg);
+    }
+    /// 按会话路由：发起本地拖入文件流传输（默认委托至单会话方法）。
+    fn start_window_file_drop_for_session(
+        &self,
+        _session_id: u64,
+        window_id: u32,
+        x: i32,
+        y: i32,
+        path: PathBuf,
+    ) {
+        self.start_window_file_drop(window_id, x, y, path);
+    }
+    /// 按会话路由：取消正在接收的远端拖出文件流（默认委托至单会话方法）。
+    fn cancel_window_file_drop_for_session(&self, _session_id: u64, blob_id: u64) {
+        self.cancel_window_file_drop(blob_id);
+    }
+    /// 按会话路由：通知核心会话指定窗口流已成功解码 IDR（默认委托至单会话方法）。
+    fn notify_window_idr_decoded_for_session(
+        &self,
+        _session_id: u64,
+        stream_id: u8,
+        frame_seq: u64,
+    ) {
+        self.notify_window_idr_decoded(stream_id, frame_seq);
+    }
+    /// 按会话路由：用户点击悬浮栏静音切换按钮（默认委托至单会话方法）。
+    fn on_toggle_audio_mute_for_session(&self, _session_id: u64) {
+        self.on_toggle_audio_mute();
+    }
+    /// 按会话路由：`Cmd+V` 粘贴快捷键前请求刷新剪贴板同步（默认委托至单会话方法）。
+    fn on_before_paste_shortcut_for_session(&self, _session_id: u64) {
+        self.on_before_paste_shortcut();
+    }
+    /// 按会话路由：用户请求唤起主控面板（默认委托至单会话方法）。
+    fn on_open_main_panel_for_session(&self, _session_id: u64) {
+        self.on_open_main_panel();
+    }
+    /// 按会话路由：用户请求将指定窗口从独立代理分离回主控制面板（默认委托至单会话方法）。
+    fn on_detach_window_for_session(&self, _session_id: u64, window_id: u32) {
+        self.on_detach_window(window_id);
+    }
+    /// 按会话路由：用户请求退出当前代理对应的远端应用（默认委托至单会话方法）。
+    fn on_quit_remote_app_for_session(&self, _session_id: u64, app_id: &str) {
+        self.on_quit_remote_app(app_id);
+    }
+    /// 按会话路由：用户从代理安全菜单切换被控端防窥模式（默认委托至单会话方法）。
+    fn on_set_privacy_mode_for_session(&self, _session_id: u64, mode: String) {
+        self.on_set_privacy_mode(mode);
+    }
+    /// 按会话路由：用户请求唤起主面板并打开隐私屏保样式配置（默认委托至单会话方法）。
+    fn on_open_privacy_style_config_for_session(&self, _session_id: u64) {
+        self.on_open_privacy_style_config();
+    }
+    /// 按会话路由：用户从代理安全菜单切换被控端本机静音运行（默认委托至单会话方法）。
+    fn on_toggle_host_mute_for_session(&self, _session_id: u64) {
+        self.on_toggle_host_mute();
+    }
+    /// 按会话路由：用户从代理安全菜单切换远控结束自动锁屏（默认委托至单会话方法）。
+    fn on_toggle_lock_on_exit_for_session(&self, _session_id: u64) {
+        self.on_toggle_lock_on_exit();
+    }
+    /// 按会话路由：用户从代理安全菜单请求立即锁定被控端屏幕（默认委托至单会话方法）。
+    fn on_lock_remote_screen_for_session(&self, _session_id: u64) {
+        self.on_lock_remote_screen();
+    }
+    /// 按会话路由：用户点击锁屏横幅「输入密码解锁」（默认委托至单会话方法）。
+    fn on_open_desktop_unlock_for_session(&self, _session_id: u64) {
+        self.on_open_desktop_unlock();
+    }
+    /// 按会话路由：用户主动关闭或退出代理进程时回调（默认委托至单会话方法）。
+    fn on_proxy_closed_by_user_for_session(&self, _session_id: u64, app_id: &str) {
+        self.on_proxy_closed_by_user(app_id);
+    }
+    /// 按会话路由：代理窗口获得或失去本地键盘焦点时回调（用于精确同步单消费者出站剪贴板门控）。
+    fn on_proxy_window_focus_changed_for_session(
+        &self,
+        _session_id: u64,
+        _window_id: u32,
+        _focused: bool,
+    ) {
+    }
+    /// 按会话路由：活跃代理应用列表发生变化时通知 UI（默认委托至单会话方法）。
+    fn on_proxy_list_changed_for_session(&self, _session_id: u64, active_apps: Vec<String>) {
+        self.on_proxy_list_changed(active_apps);
+    }
 }
 
 /// 空操作动作接收器（供测试或无会话上下文使用）。
@@ -156,7 +254,7 @@ pub fn default_dock_proxies_cache_root() -> PathBuf {
         .join("DockProxies")
 }
 
-/// 返回第 `slot`（`0..8`）号固定槽位的静态 Bundle ID。
+/// 返回第 `slot`（`0..MAX_DOCK_PROXY_SLOTS`）号固定槽位的静态 Bundle ID。
 #[must_use]
 pub fn slot_bundle_id(slot: usize) -> String {
     format!("com.rabbitcontrol.dockproxy.slot{slot}")
@@ -543,37 +641,45 @@ pub(crate) fn activate_proxy_pid_once(_pid: i32) {}
 
 pub(crate) fn dispatch_child_control_to_sink(
     sink: &dyn DockProxyActionSink,
-    app_key: &str,
+    proxy_key: &str,
     msg: ProxyToParentControl,
 ) {
+    let (sid, raw_app_id) = decode_proxy_key(proxy_key);
     match msg {
         ProxyToParentControl::Input { window_id, event } => {
             if let Some(ev) = event.to_input_event() {
-                sink.send_window_input(window_id, ev);
+                sink.send_window_input_for_session(sid, window_id, ev);
             }
         }
         ProxyToParentControl::UnicodeText { window_id, text } => {
-            sink.send_window_unicode_text(window_id, text);
+            sink.send_window_unicode_text_for_session(sid, window_id, text);
         }
         ProxyToParentControl::ResizeWindow {
             window_id,
             width,
             height,
         } => {
-            sink.send_window_ctrl(DisplayControlMsg::WindowResizeReq {
-                window_id,
-                width,
-                height,
-                x: None,
-                y: None,
-            });
+            sink.send_window_ctrl_for_session(
+                sid,
+                DisplayControlMsg::WindowResizeReq {
+                    window_id,
+                    width,
+                    height,
+                    x: None,
+                    y: None,
+                },
+            );
         }
         ProxyToParentControl::FocusWindow { window_id } => {
-            sink.send_window_ctrl(DisplayControlMsg::WindowFocusReq { window_id });
+            sink.on_proxy_window_focus_changed_for_session(sid, window_id, true);
+            sink.send_window_ctrl_for_session(sid, DisplayControlMsg::WindowFocusReq { window_id });
+        }
+        ProxyToParentControl::BlurWindow { window_id } => {
+            sink.on_proxy_window_focus_changed_for_session(sid, window_id, false);
         }
         ProxyToParentControl::CloseRemoteWindow { window_id }
         | ProxyToParentControl::WindowClosedByUser { window_id } => {
-            sink.send_window_ctrl(DisplayControlMsg::WindowCloseReq { window_id });
+            sink.send_window_ctrl_for_session(sid, DisplayControlMsg::WindowCloseReq { window_id });
         }
         ProxyToParentControl::FileDrop {
             window_id,
@@ -582,47 +688,50 @@ pub(crate) fn dispatch_child_control_to_sink(
             file_paths,
         } => {
             for path in file_paths {
-                sink.start_window_file_drop(window_id, x, y, PathBuf::from(path));
+                sink.start_window_file_drop_for_session(sid, window_id, x, y, PathBuf::from(path));
             }
         }
         ProxyToParentControl::CancelIncomingDrop { blob_id } => {
-            sink.cancel_window_file_drop(blob_id);
+            sink.cancel_window_file_drop_for_session(sid, blob_id);
         }
-        ProxyToParentControl::ToggleAudioMute => sink.on_toggle_audio_mute(),
-        ProxyToParentControl::BeforePasteShortcut => sink.on_before_paste_shortcut(),
-        ProxyToParentControl::OpenMainPanel => sink.on_open_main_panel(),
+        ProxyToParentControl::ToggleAudioMute => sink.on_toggle_audio_mute_for_session(sid),
+        ProxyToParentControl::BeforePasteShortcut => sink.on_before_paste_shortcut_for_session(sid),
+        ProxyToParentControl::OpenMainPanel => sink.on_open_main_panel_for_session(sid),
         ProxyToParentControl::IdrDecoded {
             stream_id,
             frame_seq,
         } => {
-            sink.notify_window_idr_decoded(stream_id, frame_seq);
+            sink.notify_window_idr_decoded_for_session(sid, stream_id, frame_seq);
         }
         ProxyToParentControl::RequestIdr { stream_id, reason } => {
-            sink.send_window_ctrl(DisplayControlMsg::WindowRequestIdr { stream_id, reason });
+            sink.send_window_ctrl_for_session(
+                sid,
+                DisplayControlMsg::WindowRequestIdr { stream_id, reason },
+            );
         }
         ProxyToParentControl::DetachWindow { window_id } => {
-            sink.on_detach_window(window_id);
+            sink.on_detach_window_for_session(sid, window_id);
         }
         ProxyToParentControl::QuitRemoteApp => {
-            sink.on_quit_remote_app(app_key);
+            sink.on_quit_remote_app_for_session(sid, raw_app_id);
         }
         ProxyToParentControl::SetPrivacyMode { mode } => {
-            sink.on_set_privacy_mode(mode);
+            sink.on_set_privacy_mode_for_session(sid, mode);
         }
         ProxyToParentControl::OpenPrivacyStyleConfig => {
-            sink.on_open_privacy_style_config();
+            sink.on_open_privacy_style_config_for_session(sid);
         }
         ProxyToParentControl::ToggleHostMute => {
-            sink.on_toggle_host_mute();
+            sink.on_toggle_host_mute_for_session(sid);
         }
         ProxyToParentControl::ToggleLockOnExit => {
-            sink.on_toggle_lock_on_exit();
+            sink.on_toggle_lock_on_exit_for_session(sid);
         }
         ProxyToParentControl::LockRemoteScreenNow => {
-            sink.on_lock_remote_screen();
+            sink.on_lock_remote_screen_for_session(sid);
         }
         ProxyToParentControl::OpenDesktopUnlock => {
-            sink.on_open_desktop_unlock();
+            sink.on_open_desktop_unlock_for_session(sid);
         }
         ProxyToParentControl::Hello { .. }
         | ProxyToParentControl::ReopenRequested
@@ -646,38 +755,70 @@ pub(crate) fn reap_child_process(mut child: Child) {
 
 impl crate::manager::DockProxyCoordinator {
     /// 非破坏性切换代理写门禁（专供控制端 macOS 系统锁屏/休眠使用，P0-1）：
-    /// 立即原子更新 `client_locked`（拦截 UDS 写/交互帧与远端通知）并向活跃代理广播有效只读态以立即释键，
+    /// 立即原子更新 `client_locked`（拦截 UDS 写/交互帧与远端通知）并按会话广播各自的有效只读态以立即释键，
     /// 绝不杀死代理子进程、不在主线程执行 `child.wait()`/`remove_dir_all`，也不清空 `metadata_by_app`。
     pub fn set_write_gate_locked(&self, locked: bool) {
         self.client_locked.store(locked, Ordering::Release);
-        self.ipc_server()
-            .broadcast_control(&ParentToProxyControl::SetWatchOnly {
-                watch_only: locked || self.is_watch_only(),
-            });
+        let session_states = self.snapshot_session_watch_only_states();
+        if session_states.is_empty() {
+            self.ipc_server()
+                .broadcast_control(&ParentToProxyControl::SetWatchOnly {
+                    watch_only: locked || self.is_watch_only(),
+                });
+        } else {
+            for (sid, watch_only) in session_states {
+                self.ipc_server().broadcast_control_for_session(
+                    sid,
+                    &ParentToProxyControl::SetWatchOnly {
+                        watch_only: locked || watch_only,
+                    },
+                );
+            }
+        }
     }
 
-    /// 解除单个窗口的 UDS 本地路由与视频待发队列（`DetachWindow` 本地分离单窗时防帧堆积）。
+    /// 解除单个窗口的 UDS 本地路由与视频待发队列（单会话兼容入口）。
     pub fn unbind_local_window(&self, window_id: u32) {
-        self.ipc_server().unbind_window_route(window_id);
+        self.unbind_local_window_for_session(DEFAULT_SESSION_ID, window_id);
     }
 
-    /// 同步最新安全状态摘要至缓存并广播至全部活跃代理进程（防窥 / 被控静音 / 自动锁屏 / 链路加密 / 本人解锁能力）。
-    pub fn set_security_state(&self, security: ProxySecurityState) {
-        self.update_cached_security_state(security.clone());
+    /// 解除指定会话中单个窗口的 UDS 本地路由与视频待发队列（`DetachWindow` 本地分离单窗时防帧堆积）。
+    pub fn unbind_local_window_for_session(&self, session_id: u64, window_id: u32) {
         self.ipc_server()
-            .broadcast_control(&ParentToProxyControl::SetSecurityState { security });
+            .unbind_window_route_for_session(session_id, window_id);
     }
 
-    /// 将远端光标形状同步转发至活跃单应用代理进程（锁屏态或无活跃代理时静默跳过，UX-P0-6）。
+    /// 同步最新安全状态摘要至缓存并广播至默认会话代理进程（单会话兼容入口）。
+    pub fn set_security_state(&self, security: ProxySecurityState) {
+        self.set_security_state_for_session(DEFAULT_SESSION_ID, security);
+    }
+
+    /// 同步指定会话最新安全状态摘要至缓存并仅向该会话的活跃代理进程广播。
+    pub fn set_security_state_for_session(&self, session_id: u64, security: ProxySecurityState) {
+        self.update_cached_security_state_for_session(session_id, security.clone());
+        self.ipc_server().broadcast_control_for_session(
+            session_id,
+            &ParentToProxyControl::SetSecurityState { security },
+        );
+    }
+
+    /// 将远端光标形状同步转发至默认会话活跃单应用代理进程（单会话兼容入口）。
     pub fn forward_cursor_shape(&self, cursor_kind: &str) {
-        if self.is_client_locked() || !self.has_active_proxies() {
+        self.forward_cursor_shape_for_session(DEFAULT_SESSION_ID, cursor_kind);
+    }
+
+    /// 将远端光标形状同步转发至指定会话的活跃单应用代理进程（锁屏态或该会话无活跃代理时静默跳过，UX-P0-6）。
+    pub fn forward_cursor_shape_for_session(&self, session_id: u64, cursor_kind: &str) {
+        if self.is_client_locked() || !self.has_active_proxies_for_session(session_id) {
             return;
         }
         let trimmed = cursor_kind.trim();
         let wire = if trimmed.is_empty() { "arrow" } else { trimmed };
-        self.ipc_server()
-            .broadcast_control(&ParentToProxyControl::CursorUpdate {
+        self.ipc_server().broadcast_control_for_session(
+            session_id,
+            &ParentToProxyControl::CursorUpdate {
                 cursor_kind: wire.to_string(),
-            });
+            },
+        );
     }
 }

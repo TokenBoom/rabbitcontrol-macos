@@ -833,6 +833,11 @@
           deviceParam ||
           (isOnline || isConnecting || isReconnecting ? '远程设备' : '未连接设备');
       }
+      var titleDev = currentDeviceName || deviceParam || '';
+      document.title =
+        titleDev && (isOnline || isConnecting || isReconnecting)
+          ? '端口映射 · ' + titleDev + ' — RabbitControl'
+          : '端口映射 — RabbitControl';
       if (headerDotEl) {
         headerDotEl.classList.toggle('status-dot--online', isOnline);
         headerDotEl.classList.toggle('dot--offline', !isOnline);
@@ -862,11 +867,7 @@
 
       var nowReady = sessionOnline && !sessionWatchOnly;
       if (!wasReady && nowReady) {
-        Bridge.portmapList()
-          .then(applyRulesList)
-          .catch(function (err) {
-            toast(errMessage(err));
-          });
+        fetchPortmapList(true);
       } else if (!isOnline && !isConnecting && !isReconnecting && mappings.length) {
         mappings = [];
         render();
@@ -918,12 +919,64 @@
       }
     }
 
+    var portmapListInFlight = false;
+
+    function fetchPortmapList(showErrToast) {
+      if (portmapListInFlight || typeof Bridge.portmapList !== 'function') {
+        return;
+      }
+      portmapListInFlight = true;
+      Bridge.portmapList()
+        .then(function (rules) {
+          portmapListInFlight = false;
+          applyRulesList(rules);
+        })
+        .catch(function (err) {
+          portmapListInFlight = false;
+          if (showErrToast) {
+            toast(errMessage(err));
+          }
+        });
+    }
+
+    function handlePortmapConflict(ev) {
+      if (!ev || typeof ev !== 'object') return;
+      var portNum = Number(ev.localPort || ev.local_port || 0);
+      var ruleName = ev.name ? String(ev.name) : '';
+      var label = ruleName
+        ? '「' + ruleName + '」' + (portNum > 0 ? '（本地端口 ' + portNum + '）' : '')
+        : portNum > 0
+          ? '本地端口 ' + portNum
+          : '部分规则';
+      toast('端口映射' + label + '与其他会话端口冲突，已自动暂停');
+      if (sessionOnline && !sessionWatchOnly && !portmapListInFlight) {
+        var alreadyPaused =
+          portNum > 0 &&
+          mappings.some(function (m) {
+            return (
+              m &&
+              Number(m.localPort) === portNum &&
+              !m.enabled &&
+              (!ruleName || m.name === ruleName)
+            );
+          });
+        if (!alreadyPaused) {
+          fetchPortmapList(false);
+        }
+      }
+    }
+
     /* Tauri 真窗口默认先置为未连接，避免静态写死的 mock 设备名/在线态误导 */
     updateHeaderStatus('offline', '', false);
 
     /* 等待异步监听注册完成后再拉取初始活动会话与端口映射快照 */
     Promise.all([
       Promise.resolve(Bridge.onPortmapUpdate(applyRulesList)).catch(function () {}),
+      Promise.resolve(
+        typeof Bridge.onPortmapConflict === 'function'
+          ? Bridge.onPortmapConflict(handlePortmapConflict)
+          : null
+      ).catch(function () {}),
       Promise.resolve(
         typeof Bridge.onActiveSessionState === 'function'
           ? Bridge.onActiveSessionState(applyActiveSessionInfo)

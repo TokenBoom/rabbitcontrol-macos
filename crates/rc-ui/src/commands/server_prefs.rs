@@ -145,7 +145,7 @@ pub(crate) fn shutdown_signal_client(state: &AppState) {
 /// 登出时停机并回收信令客户端（不置 `shutting_down = true`，支持同进程重新登录恢复连接）。
 pub(super) fn stop_signal_client_for_logout(state: &AppState) -> ServerStatusSnapshot {
     state.input_gate_ok.store(false, Ordering::Release);
-    state.clear_active_input();
+    state.clear_all_active_inputs();
     stop_signal_client_for_mode_switch(state)
 }
 
@@ -412,9 +412,11 @@ pub async fn save_server_config(
         if state.gate_state() != AppGateState::Authenticated {
             cleanup_unauthenticated_runtime(&app, &state);
         }
-        let guard = state.lan.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lan) = guard.as_ref() {
-            lan.set_local_device_id(snap.device_id.clone());
+        {
+            let guard = state.lan.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lan) = guard.as_ref() {
+                lan.set_local_device_id(snap.device_id.clone());
+            }
         }
         let _ = app.emit("gate://status", &state.gate_status_snapshot());
     }
@@ -564,9 +566,11 @@ pub async fn refresh_device_id(
     .map_err(|e| format!("刷新设备 ID 任务异常：{e}"))??;
     {
         let state = app.state::<AppState>();
-        let guard = state.lan.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lan) = guard.as_ref() {
-            lan.set_local_device_id(snap.device_id.clone());
+        {
+            let guard = state.lan.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lan) = guard.as_ref() {
+                lan.set_local_device_id(snap.device_id.clone());
+            }
         }
         let _ = app.emit("gate://status", &state.gate_status_snapshot());
     }
@@ -646,17 +650,21 @@ pub async fn get_app_prefs(app: AppHandle) -> Result<AppPrefs, String> {
     .map_err(|e| format!("读取应用偏好任务异常：{e}"))
 }
 
-/// 若当前存在未断开的桌面远控会话，运行期立即同步静止画面无损文字锐化开关。
+/// 向全部未断开的桌面远控会话同步静止画面无损文字锐化开关（P1-1）。
 pub(crate) fn sync_live_still_refinement(state: &AppState, enabled: bool) -> bool {
-    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(active) = slot
-        .as_ref()
-        .filter(|a| !a.disconnecting && !a.meta.tools_only)
-    else {
-        return false;
-    };
-    active.handle.set_still_refinement_enabled(enabled);
-    true
+    let mut synced = false;
+    for entry in state.all_session_entries() {
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot
+            .active
+            .as_ref()
+            .filter(|a| !a.disconnecting && !a.meta.tools_only)
+        {
+            active.handle.set_still_refinement_enabled(enabled);
+            synced = true;
+        }
+    }
+    synced
 }
 
 /// IPC 命令：增量保存远控流画质、帧率、分辨率与 HUD 显隐偏好。
@@ -681,7 +689,7 @@ pub async fn save_stream_prefs(
     if let Some(enabled) = still_refine_patch {
         let st = app.state::<AppState>();
         let _ = sync_live_still_refinement(&st, enabled);
-        let _ = app.emit("session://still-refinement-pref", enabled);
+        crate::main_app::emit_router::emit_still_refinement_pref_to_sessions(&app, enabled);
     }
     if lock_on_exit_patch.is_some() {
         let st = app.state::<AppState>();
@@ -705,10 +713,23 @@ pub async fn get_device_snapshots(app: AppHandle) -> Result<Vec<DeviceSnapshotVi
     .map_err(|e| format!("读取设备快照列表任务异常：{e}"))?
 }
 
-/// IPC 命令：获取当前活动远控会话只读状态快照（供主窗显示控制状态）。
+/// IPC 命令：获取指定 `session_id`（或兼容缺省时的当前获焦/首个）活动远控会话只读状态快照。
 #[tauri::command]
-pub fn get_active_session_info(state: State<'_, AppState>) -> ActiveSessionInfo {
+pub fn get_active_session_info(
+    session_id: Option<u64>,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> ActiveSessionInfo {
+    if let Ok(sid) = crate::window::labels::resolve_command_session_id(&window, session_id) {
+        return state.session_info_for_sid(sid);
+    }
     state.active_session_info()
+}
+
+/// IPC 命令：列出当前全部并发活动/协商中/重连中远控会话的只读状态快照（按 `sessionId` 升序，供主窗 1-to-N 控制条与设备卡片展示）。
+#[tauri::command]
+pub fn list_active_sessions(state: State<'_, AppState>) -> Vec<ActiveSessionInfo> {
+    state.active_sessions_list()
 }
 
 /// IPC 命令：在后台工作线程探测信令端口与中继端口的 TCP 连通性，返回实测 RTT 文案。

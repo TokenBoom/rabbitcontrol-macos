@@ -26,7 +26,7 @@
       Bridge.onGateStatus(function (snap) {
         if (!snap || snap.gate !== "authenticated") {
           if (typeof ns.resetAppWindowPicker === "function") {
-            ns.resetAppWindowPicker(ctx);
+            ns.resetAppWindowPicker(ctx, { clearAllActiveApps: true });
           }
         }
         ns.applyGateStatus(ctx, snap);
@@ -36,7 +36,7 @@
     if (Overlay && typeof Overlay.applyClientLockStatus === "function") {
       var syncLockControlledBanner = function (st) {
         if (st && st.locked && typeof ns.resetAppWindowPicker === "function") {
-          ns.resetAppWindowPicker(ctx);
+          ns.resetAppWindowPicker(ctx, { clearAllActiveApps: true });
         }
         if (!window.RCLocalControlled) return;
         if (st && st.locked) window.RCLocalControlled.clear();
@@ -93,6 +93,11 @@
         ns.applyDeviceSnapshots(ctx, snaps);
       });
     }
+    if (typeof Bridge.onActiveSessionsList === "function") {
+      Bridge.onActiveSessionsList(function (list) {
+        ns.applyActiveSessionsList(ctx, list);
+      });
+    }
     if (typeof Bridge.onActiveSessionState === "function") {
       Bridge.onActiveSessionState(function (raw) {
         ns.applyActiveSessionState(ctx, raw);
@@ -110,21 +115,17 @@
       Bridge.onSessionUpdate(function (upd) {
         if (!upd || !upd.kind) return;
         var data = upd.data || {};
+        var updSid = Number(upd.sessionId || 0);
         if (upd.kind === "tool_permissions_updated") {
-          if (state.activeSession && state.activeSession.active) {
-            state.activeSession.toolPermissions = ns.normalizeToolPermissions(data);
-            ns.syncP1ToolPermissions(ctx);
+          if (typeof ns.applyToolPermissionsForSid === "function") {
+            ns.applyToolPermissionsForSid(ctx, updSid, data);
           }
           return;
         }
         if (upd.kind === "tool_permission_denied") {
           var deniedUi = data.ui_error || data.uiError || null;
-          if (data.channel === 1 && state.activeSession && state.activeSession.active) {
-            if (!state.activeSession.toolPermissions) {
-              state.activeSession.toolPermissions = ns.normalizeToolPermissions(null);
-            }
-            state.activeSession.toolPermissions.allowFileTransfer = false;
-            ns.syncP1ToolPermissions(ctx);
+          if (data.channel === 1 && typeof ns.markFileTransferDeniedForSid === "function") {
+            ns.markFileTransferDeniedForSid(ctx, updSid);
           }
           if (window.RCErrorDisplay && deniedUi) {
             window.RCErrorDisplay.showToast(deniedUi, {
@@ -140,19 +141,56 @@
           }
           return;
         }
+        var failureToastKeysForSid = function (sid, sess) {
+          var s =
+            sess ||
+            (sid > 0 && typeof ns.findActiveSessionById === "function"
+              ? ns.findActiveSessionById(ctx, sid)
+              : null);
+          var norm =
+            typeof ns.normalizeLaunchKey === "function"
+              ? ns.normalizeLaunchKey
+              : function (v) {
+                  return String(v || "").trim();
+                };
+          var keys = [];
+          if (s && s.target) {
+            var tk = norm(s.target);
+            if (tk) keys.push(tk);
+          }
+          if (s && s.deviceKey) {
+            var dk = norm(s.deviceKey);
+            if (dk && keys.indexOf(dk) === -1) keys.push(dk);
+          }
+          if (sid > 0) keys.push("sid:" + sid);
+          return keys.length > 0 ? keys : ["__global__"];
+        };
         if (upd.kind === "disconnected") {
           if (data.preempted) {
-            ns.markFailureToastShown(ctx);
+            failureToastKeysForSid(updSid, null).forEach(function (k) {
+              ns.markFailureToastShown(ctx, k);
+            });
             ns.toast(ctx, "当前连接已被其他设备接管");
           }
           return;
         }
         if (upd.kind !== "ended") return;
-        if (state.activeSession) {
-          state.activeSession.toolPermissions = ns.normalizeToolPermissions(null);
-          ns.syncP1ToolPermissions(ctx);
+        var endedSess =
+          updSid > 0 && typeof ns.findActiveSessionById === "function"
+            ? ns.findActiveSessionById(ctx, updSid)
+            : null;
+        var activeRu = ctx.runtime.activeMainRemoteUpdate;
+        if (
+          activeRu &&
+          (!updSid ||
+            activeRu.sessionId === updSid ||
+            (!activeRu.sessionId &&
+              endedSess &&
+              typeof ns.sessionMatchesDevice === "function" &&
+              ns.sessionMatchesDevice(endedSess, activeRu.device)))
+        ) {
+          return;
         }
-        if (ctx.runtime.activeMainRemoteUpdate) return;
         var endedUi = window.RCErrorDisplay
           ? window.RCErrorDisplay.extractUiError(data)
           : null;
@@ -162,21 +200,40 @@
         var rawReason = data.reason ? String(data.reason) : reason;
         var recoverable = Boolean(data.recoverable);
         var isDesktopSession = Boolean(
-          (state.activeSession && state.activeSession.mediaActive) ||
-            ctx.runtime.lastActiveWasDesktop
+          (endedSess && endedSess.mediaActive) ||
+            (updSid > 0
+              ? ctx.runtime.lastActiveWasDesktopBySid[updSid]
+              : ctx.runtime.lastActiveWasDesktop)
         );
+        var endedToastKeys = failureToastKeysForSid(updSid, endedSess);
+        if (updSid > 0) {
+          delete ctx.runtime.lastActiveWasDesktopBySid[updSid];
+          if (ctx.runtime.endedDesktopConsumedBySid) {
+            ctx.runtime.endedDesktopConsumedBySid[updSid] = Date.now();
+            window.setTimeout(function () {
+              if (ctx.runtime.endedDesktopConsumedBySid) {
+                delete ctx.runtime.endedDesktopConsumedBySid[updSid];
+              }
+            }, 5000);
+          }
+        }
         if (endedUi && endedUi.code === "signal.target_in_session") {
           return;
         }
+        var hasRecentToast = endedToastKeys.some(function (k) {
+          return ns.hasRecentFailureToast(ctx, k);
+        });
         if (
           !recoverable &&
           !isDesktopSession &&
-          !ns.hasRecentFailureToast(ctx) &&
+          !hasRecentToast &&
           reason &&
           rawReason !== "用户主动断开" &&
           rawReason !== "已主动断开远控会话"
         ) {
-          ns.markFailureToastShown(ctx);
+          endedToastKeys.forEach(function (k) {
+            ns.markFailureToastShown(ctx, k);
+          });
           if (window.RCErrorDisplay && endedUi) {
             window.RCErrorDisplay.showToast(endedUi, {
               toastFn: function (msg) {
@@ -187,6 +244,21 @@
             ns.toast(ctx, "连接失败：" + reason);
           }
         }
+      });
+    }
+    if (typeof Bridge.onPortmapConflict === "function") {
+      Bridge.onPortmapConflict(function (ev) {
+        if (!ev || typeof ev !== "object") return;
+        var dev = ev.deviceName ? String(ev.deviceName) : "";
+        var ruleName = ev.name ? String(ev.name) : "";
+        var portNum = Number(ev.localPort || ev.local_port || 0);
+        var devPrefix = dev ? "设备「" + dev + "」" : "";
+        var rulePart = ruleName
+          ? "端口映射「" + ruleName + "」" + (portNum > 0 ? "（本地端口 " + portNum + "）" : "")
+          : portNum > 0
+            ? "端口映射（本地端口 " + portNum + "）"
+            : "端口映射";
+        ns.toast(ctx, devPrefix + rulePart + "与其他会话端口冲突，已自动暂停");
       });
     }
     if (typeof Bridge.onDeviceStatusChanged === "function") {
@@ -207,7 +279,7 @@
     if (typeof Bridge.onAuthKicked === "function") {
       Bridge.onAuthKicked(function (payload) {
         if (typeof ns.resetAppWindowPicker === "function") {
-          ns.resetAppWindowPicker(ctx);
+          ns.resetAppWindowPicker(ctx, { clearAllActiveApps: true });
         }
         var kickedUi = (payload && (payload.uiError || payload.ui_error)) || null;
         var reason = (payload && payload.reason) || "请重新登录";
@@ -231,22 +303,32 @@
         if (!payload || !payload.target) return;
         var target = String(payload.target);
         var name = payload.name ? String(payload.name) : "";
-        var alreadyActive = ns.hasActiveSessionForDevice(ctx, {
+        var dockSess = ns.findActiveSessionForDevice(ctx, {
           addr: target,
           deviceId: target,
           name: name
         });
-        var skipBackendSync = Boolean(
-          alreadyActive && !(state.activeSession && state.activeSession.mediaActive)
+        var alreadyActive = Boolean(dockSess && dockSess.active);
+        var openPickerSid =
+          typeof ns.getAppWindowPickerSessionId === "function"
+            ? ns.getAppWindowPickerSessionId()
+            : null;
+        var pickerMatchesDock = Boolean(
+          typeof ns.isAppWindowPickerOpen === "function" &&
+            ns.isAppWindowPickerOpen() &&
+            openPickerSid &&
+            dockSess &&
+            Number(openPickerSid) === Number(dockSess.sessionId)
         );
+        var skipBackendSync = Boolean(alreadyActive && !dockSess.mediaActive && pickerMatchesDock);
         if (typeof ns.resetAppWindowPicker === "function") {
           ns.resetAppWindowPicker(ctx, {
             skipBackendSync: skipBackendSync
           });
         }
         if (alreadyActive) {
-          if (state.activeSession && state.activeSession.mediaActive) {
-            ns.focusSessionWindow(ctx);
+          if (dockSess.mediaActive) {
+            ns.focusSessionWindow(ctx, dockSess.sessionId || null);
           } else {
             var syncedClose = false;
             var syncClose = function () {
@@ -258,7 +340,7 @@
               if (ctx.runtime.activeModal) return;
               syncedClose = true;
               if (typeof Bridge.windowModeSetPickerOpen === "function") {
-                Bridge.windowModeSetPickerOpen(false).catch(function () {});
+                Bridge.windowModeSetPickerOpen(false, dockSess.sessionId || null).catch(function () {});
               }
             };
             Promise.resolve(
@@ -267,7 +349,7 @@
                 target,
                 false,
                 null,
-                name || (state.activeSession && state.activeSession.deviceName) || null,
+                name || dockSess.deviceName || null,
                 false,
                 false,
                 skipBackendSync ? { onFlowSettled: syncClose } : null

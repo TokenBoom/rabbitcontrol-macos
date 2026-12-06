@@ -244,6 +244,7 @@ fn real_macos_dock_proxy_receives_clicks_and_typing() {
                 rec_cb.lock().unwrap().push(msg);
             })),
             on_video_chain_broken: None,
+            on_session_video_chain_broken: None,
         },
     )
     .expect("bind DockProxyIpcServer");
@@ -451,4 +452,246 @@ fn real_macos_dock_proxy_receives_clicks_and_typing() {
         got_c_after_topbar_click,
         "点击顶栏按钮后未点视频区直接打字失败（顶栏按钮抢走了 firstResponder）！"
     );
+}
+
+#[test]
+#[ignore = "真机测试：双会话并发拉起同名应用（s1/s2 复合键）两个真实 --dock-proxy 进程，验证 Focus/Blur/输入隔离与单路关闭隔离"]
+fn real_macos_multi_session_two_dock_proxies_focus_blur_and_isolation() {
+    let rc_ui_bin = locate_rc_ui_bin();
+    assert!(
+        rc_ui_bin.exists(),
+        "请先构建 rc-ui: {}",
+        rc_ui_bin.display()
+    );
+
+    let sock_dir = std::env::temp_dir().join(format!("rc-proxy-multi-sess-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sock_dir);
+    let _sock_dir_guard = TempDirGuard(sock_dir.clone());
+    let sock_path = sock_dir.join("proxy.sock");
+    let token_a = generate_auth_token();
+    let token_b = generate_auth_token();
+    let fake_sha = "0".repeat(64);
+    let key_a = "s1:com.test.shared";
+    let key_b = "s2:com.test.shared";
+
+    let received: Arc<Mutex<Vec<(String, ProxyToParentControl)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let disconnected: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_cb = Arc::clone(&received);
+    let disc_cb = Arc::clone(&disconnected);
+
+    let server = DockProxyIpcServer::bind(
+        sock_path.clone(),
+        fake_sha.clone(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        IpcServerCallbacks {
+            on_child_connected: Some(Arc::new(|app_key, pid| {
+                eprintln!("[multi-proxy-test] Connected app_key={app_key} pid={pid}");
+            })),
+            on_child_disconnected: Some(Arc::new(move |app_key, gen| {
+                eprintln!("[multi-proxy-test] Disconnected app_key={app_key} gen={gen}");
+                disc_cb.lock().unwrap().push(app_key.to_string());
+            })),
+            on_control_message: Some(Arc::new(move |app_key, msg| {
+                eprintln!("[multi-proxy-test] CTRL[{app_key}] <= {msg:?}");
+                rec_cb.lock().unwrap().push((app_key.to_string(), msg));
+            })),
+            on_video_chain_broken: None,
+            on_session_video_chain_broken: None,
+        },
+    )
+    .expect("bind DockProxyIpcServer");
+
+    server.prepare_expected_child(key_a, 1, token_a.clone());
+    server.prepare_expected_child(key_b, 2, token_b.clone());
+
+    let spawn_proxy = |key: &str, name: &str, gen: &str, tok: &str| {
+        Command::new(&rc_ui_bin)
+            .args([
+                "--dock-proxy",
+                "--socket",
+                sock_path.to_str().unwrap(),
+                "--app-key",
+                key,
+                "--app-name",
+                name,
+                "--generation",
+                gen,
+                "--parent-pid",
+                &std::process::id().to_string(),
+                "--parent-sha256",
+                &fake_sha,
+            ])
+            .env(RC_DOCK_PROXY_AUTH_TOKEN_ENV, tok)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn --dock-proxy")
+    };
+
+    let child_a = spawn_proxy(key_a, "SharedApp-MacA", "1", &token_a);
+    let pid_a = child_a.id();
+    let _guard_a = ChildGuard(child_a);
+    server.confirm_expected_child_pid(key_a, 1, pid_a);
+
+    let child_b = spawn_proxy(key_b, "SharedApp-MacB", "2", &token_b);
+    let pid_b = child_b.id();
+    let _guard_b = ChildGuard(child_b);
+    server.confirm_expected_child_pid(key_b, 2, pid_b);
+
+    for (key, wid, title, ox) in [
+        (key_a, 9101_u32, "MacA Shared Window", 160.0_f32),
+        (key_b, 9202_u32, "MacB Shared Window", 720.0_f32),
+    ] {
+        server.send_control(
+            key,
+            &ParentToProxyControl::SyncInitialState {
+                watch_only: false,
+                audio_muted: true,
+                debug_hud: false,
+                security: Default::default(),
+            },
+        );
+        server.send_control(
+            key,
+            &ParentToProxyControl::WindowTopologyItem {
+                spec: ParentToProxyWindowSpec {
+                    window_id: wid,
+                    stream_id: 1,
+                    title: title.to_string(),
+                    kind: WindowKind::Main,
+                    parent_window_id: None,
+                    rel_x: 0,
+                    rel_y: 0,
+                    width: 460,
+                    height: 320,
+                    scale_factor: 200,
+                    resizable: true,
+                    is_overlay_preview: false,
+                    suggested_origin_x: ox,
+                    suggested_origin_y: 220.0,
+                    content_inset: None,
+                    minimized: false,
+                    z_order: 0,
+                },
+            },
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut both_shown = false;
+    while Instant::now() < deadline {
+        let msgs = received.lock().unwrap();
+        let shown_a = msgs.iter().any(|(k, m)| {
+            k == key_a
+                && matches!(
+                    m,
+                    ProxyToParentControl::FirstWindowShown { window_id: 9101 }
+                )
+        });
+        let shown_b = msgs.iter().any(|(k, m)| {
+            k == key_b
+                && matches!(
+                    m,
+                    ProxyToParentControl::FirstWindowShown { window_id: 9202 }
+                )
+        });
+        if shown_a && shown_b {
+            both_shown = true;
+            break;
+        }
+        drop(msgs);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        both_shown,
+        "双会话并发 --dock-proxy 未全部上报 FirstWindowShown"
+    );
+
+    // 1. 聚焦会话 1 的代理窗 -> 收到 s1 FocusWindow(9101)。
+    server.send_control(
+        key_a,
+        &ParentToProxyControl::FocusWindows {
+            window_id: Some(9101),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(450));
+
+    // 2. 切焦至会话 2 的代理窗 -> s1 必须发出 BlurWindow(9101)，s2 必须发出 FocusWindow(9202)！
+    server.send_control(
+        key_b,
+        &ParentToProxyControl::FocusWindows {
+            window_id: Some(9202),
+        },
+    );
+    std::thread::sleep(Duration::from_millis(500));
+
+    // 在 s2 获焦状态下输入 'b' (vk=11)，必须只路由到 s2:com.test.shared，绝不串线到 s1！
+    let count_before_type = received.lock().unwrap().len();
+    post_key(11, 0);
+    std::thread::sleep(Duration::from_millis(250));
+
+    {
+        let msgs = received.lock().unwrap();
+        let s1_focused = msgs.iter().any(|(k, m)| {
+            k == key_a && matches!(m, ProxyToParentControl::FocusWindow { window_id: 9101 })
+        });
+        let s1_blurred = msgs.iter().any(|(k, m)| {
+            k == key_a && matches!(m, ProxyToParentControl::BlurWindow { window_id: 9101 })
+        });
+        let s2_focused = msgs.iter().any(|(k, m)| {
+            k == key_b && matches!(m, ProxyToParentControl::FocusWindow { window_id: 9202 })
+        });
+        let post_type = &msgs[count_before_type..];
+        let s2_typed = post_type.iter().any(|(k, m)| {
+            k == key_b
+                && matches!(m, ProxyToParentControl::UnicodeText { window_id: 9202, text } if text.contains('b'))
+        });
+        let s1_leaked_type = post_type
+            .iter()
+            .any(|(k, m)| k == key_a && matches!(m, ProxyToParentControl::UnicodeText { .. }));
+        eprintln!(
+            "[multi-proxy-summary] s1_focused={s1_focused} s1_blurred={s1_blurred} s2_focused={s2_focused} s2_typed={s2_typed} s1_leaked={s1_leaked_type}"
+        );
+        assert!(s1_focused, "会话 1 代理窗未上报 FocusWindow(9101)");
+        assert!(
+            s1_blurred,
+            "切焦至会话 2 后会话 1 代理窗未上报 BlurWindow(9101)"
+        );
+        assert!(s2_focused, "会话 2 代理窗未上报 FocusWindow(9202)");
+        assert!(s2_typed, "会话 2 获焦时按键未路由至 s2");
+        assert!(!s1_leaked_type, "会话 2 获焦时按键发生串线泄漏至 s1");
+    }
+
+    // 3. 单独关闭会话 1 代理 -> 仅 s1 断开，s2 保持存活并可继续接收按键 'c' (vk=8)！
+    server.send_control(key_a, &ParentToProxyControl::Terminate);
+    let disc_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < disc_deadline {
+        if disconnected.lock().unwrap().iter().any(|k| k == key_a) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        disconnected.lock().unwrap().iter().any(|k| k == key_a),
+        "关闭 s1 代理后未收到 s1 断开回调"
+    );
+    assert!(
+        !disconnected.lock().unwrap().iter().any(|k| k == key_b),
+        "关闭 s1 代理误伤了 s2 代理"
+    );
+
+    let count_after_s1_close = received.lock().unwrap().len();
+    post_key(8, 0); // 'c'
+    std::thread::sleep(Duration::from_millis(250));
+    let s2_still_alive = received.lock().unwrap()[count_after_s1_close..]
+        .iter()
+        .any(|(k, m)| {
+            k == key_b
+                && matches!(m, ProxyToParentControl::UnicodeText { window_id: 9202, text } if text.contains('c'))
+        });
+    assert!(s2_still_alive, "s1 代理关闭后 s2 代理无法继续响应输入");
+
+    server.send_control(key_b, &ParentToProxyControl::Terminate);
 }

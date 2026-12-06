@@ -44,6 +44,61 @@
 
   var isTauri = Boolean(getInvoke());
 
+  function parseWindowSessionId() {
+    try {
+      var search = root.location && root.location.search ? String(root.location.search) : "";
+      if (!search) return 0;
+      var params = new URLSearchParams(search);
+      var raw = Number(params.get("sid"));
+      return Number.isInteger(raw) && raw > 0 ? raw : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  var WINDOW_SESSION_ID = parseWindowSessionId();
+
+  function resolveSessionId(explicitSid) {
+    if (explicitSid != null) {
+      var n = Number(explicitSid);
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+    return WINDOW_SESSION_ID > 0 ? WINDOW_SESSION_ID : null;
+  }
+
+  function withSessionId(args, explicitSid) {
+    var out = args ? Object.assign({}, args) : {};
+    var sid = resolveSessionId(explicitSid);
+    if (sid !== null) {
+      out.sessionId = sid;
+    }
+    return out;
+  }
+
+  function payloadMatchesWindowScope(payload) {
+    if (WINDOW_SESSION_ID <= 0) return true;
+    if (!payload || typeof payload !== "object") return true;
+    var rawSid =
+      payload.sessionId !== undefined
+        ? payload.sessionId
+        : payload.session_id !== undefined
+          ? payload.session_id
+          : null;
+    if (rawSid === null || rawSid === undefined) return true;
+    var n = Number(rawSid);
+    if (!Number.isInteger(n) || n <= 0) return true;
+    return n === WINDOW_SESSION_ID;
+  }
+
+  function listenScoped(eventName, cb, unwrapFn) {
+    return listen(eventName, function (ev) {
+      if (typeof cb !== "function") return;
+      var payload = ev && ev.payload !== undefined ? ev.payload : ev;
+      if (!payloadMatchesWindowScope(payload)) return;
+      cb(typeof unwrapFn === "function" ? unwrapFn(payload) : payload);
+    });
+  }
+
   function normalizeInvokeError(err) {
     if (err && typeof err === "object") {
       var uiErr = err.uiError || err.ui_error || (err.code && err.title ? err : null);
@@ -104,12 +159,15 @@
     isTauri: isTauri,
     invoke: invoke,
     listen: listen,
-
-    openToolWindow: function (kind) {
-      return invoke("open_tool_window", { kind: kind });
+    getWindowSessionId: function () {
+      return WINDOW_SESSION_ID;
     },
-    openSessionWindow: function (watchOnly) {
-      return invoke("open_session_window", { watchOnly: Boolean(watchOnly) });
+
+    openToolWindow: function (kind, sessionId) {
+      return invoke("open_tool_window", withSessionId({ kind: kind }, sessionId));
+    },
+    openSessionWindow: function (watchOnly, sessionId) {
+      return invoke("open_session_window", withSessionId({ watchOnly: Boolean(watchOnly) }, sessionId));
     },
     listDevices: function () {
       return invoke("list_devices");
@@ -120,29 +178,44 @@
     openSession: function (cfg) {
       return invoke("open_session", { cfg: cfg });
     },
-    sessionCommand: function (cmd) {
-      return invoke("session_command", { cmd: cmd });
+    listActiveSessions: function () {
+      return invoke("list_active_sessions");
     },
-    sessionSnapshot: function () {
-      return invoke("session_snapshot");
+    disconnectSession: function (sessionId, lockRemote) {
+      return invoke(
+        "disconnect_session",
+        withSessionId(
+          { lockRemote: typeof lockRemote === "boolean" ? lockRemote : null },
+          sessionId
+        )
+      );
+    },
+    sessionCommand: function (cmd, sessionId) {
+      return invoke("session_command", withSessionId({ cmd: cmd }, sessionId));
+    },
+    sessionSnapshot: function (sessionId) {
+      return invoke("session_snapshot", withSessionId({}, sessionId));
     },
     sendInputEvent: function (ev) {
       return invoke("send_input_event", { ev: ev });
     },
-    stageRect: function (rect) {
-      return invoke("stage_rect", { rect: rect });
+    stageRect: function (rect, sessionId) {
+      return invoke("stage_rect", withSessionId({ rect: rect }, sessionId));
     },
-    fitSessionWindow: function () {
-      return invoke("fit_session_window");
+    fitSessionWindow: function (sessionId) {
+      return invoke("fit_session_window", withSessionId({}, sessionId));
     },
-    isSessionFullscreen: function () {
-      return invoke("is_session_fullscreen");
+    isSessionFullscreen: function (sessionId) {
+      return invoke("is_session_fullscreen", withSessionId({}, sessionId));
     },
-    setSessionFullscreen: function (fullscreen) {
-      return invoke("set_session_fullscreen", { fullscreen: Boolean(fullscreen) });
+    setSessionFullscreen: function (fullscreen, sessionId) {
+      return invoke(
+        "set_session_fullscreen",
+        withSessionId({ fullscreen: Boolean(fullscreen) }, sessionId)
+      );
     },
-    toggleSessionFullscreen: function () {
-      return invoke("toggle_session_fullscreen");
+    toggleSessionFullscreen: function (sessionId) {
+      return invoke("toggle_session_fullscreen", withSessionId({}, sessionId));
     },
     validateMapForm: function (form) {
       return invoke("validate_map_form", { form: form });
@@ -223,37 +296,52 @@
     fileRenameLocal: function (path, newName) {
       return invoke("file_rename_local", { path: String(path), newName: String(newName) });
     },
-    fileListRemote: function (path) {
-      return invoke("file_list_remote", { path: path == null ? null : String(path) });
+    fileListRemote: function (path, sessionId) {
+      return invoke(
+        "file_list_remote",
+        withSessionId({ path: path == null ? null : String(path) }, sessionId)
+      );
     },
-    fileMkdirRemote: function (parent, name) {
-      return invoke("file_mkdir_remote", { parent: String(parent), name: String(name) });
+    fileMkdirRemote: function (parent, name, sessionId) {
+      return invoke(
+        "file_mkdir_remote",
+        withSessionId({ parent: String(parent), name: String(name) }, sessionId)
+      );
     },
-    fileDeleteRemote: function (path) {
-      return invoke("file_delete_remote", { path: String(path) });
+    fileDeleteRemote: function (path, sessionId) {
+      return invoke("file_delete_remote", withSessionId({ path: String(path) }, sessionId));
     },
-    fileRenameRemote: function (path, newName) {
-      return invoke("file_rename_remote", { path: String(path), newName: String(newName) });
+    fileRenameRemote: function (path, newName, sessionId) {
+      return invoke(
+        "file_rename_remote",
+        withSessionId({ path: String(path), newName: String(newName) }, sessionId)
+      );
     },
-    fileUpload: function (localPath, remoteDir) {
-      return invoke("file_upload", { localPath: String(localPath), remoteDir: String(remoteDir) });
+    fileUpload: function (localPath, remoteDir, sessionId) {
+      return invoke(
+        "file_upload",
+        withSessionId({ localPath: String(localPath), remoteDir: String(remoteDir) }, sessionId)
+      );
     },
-    fileDownload: function (remotePath, localDir) {
-      return invoke("file_download", { remotePath: String(remotePath), localDir: String(localDir) });
+    fileDownload: function (remotePath, localDir, sessionId) {
+      return invoke(
+        "file_download",
+        withSessionId({ remotePath: String(remotePath), localDir: String(localDir) }, sessionId)
+      );
     },
-    fileCancel: function (id) {
-      return invoke("file_cancel", { id: Number(id) });
+    fileCancel: function (id, sessionId) {
+      return invoke("file_cancel", withSessionId({ id: Number(id) }, sessionId));
     },
-    fileListTransfers: function () {
-      return invoke("file_list_transfers");
+    fileListTransfers: function (sessionId) {
+      return invoke("file_list_transfers", withSessionId({}, sessionId));
     },
-    fileClearFinished: function () {
-      return invoke("file_clear_finished");
+    fileClearFinished: function (sessionId) {
+      return invoke("file_clear_finished", withSessionId({}, sessionId));
     },
-    fileRemoveTransfer: function (id) {
-      return invoke("file_remove_transfer", { id: Number(id) });
+    fileRemoveTransfer: function (id, sessionId) {
+      return invoke("file_remove_transfer", withSessionId({ id: Number(id) }, sessionId));
     },
-    terminalOpen: function (cols, rows, name, attach) {
+    terminalOpen: function (cols, rows, name, attach, sessionId) {
       var args = { cols: Number(cols), rows: Number(rows) };
       if (typeof name === "string" && name.length > 0) {
         args.name = name;
@@ -261,53 +349,77 @@
       if (typeof attach === "boolean") {
         args.attach = attach;
       }
-      return invoke("terminal_open", args);
+      return invoke("terminal_open", withSessionId(args, sessionId));
     },
-    terminalList: function () {
-      return invoke("terminal_list");
+    terminalList: function (sessionId) {
+      return invoke("terminal_list", withSessionId({}, sessionId));
     },
-    terminalAttach: function (termId, cols, rows) {
-      return invoke("terminal_attach", {
-        termId: Number(termId),
-        cols: Number(cols),
-        rows: Number(rows)
-      });
+    terminalAttach: function (termId, cols, rows, sessionId) {
+      return invoke(
+        "terminal_attach",
+        withSessionId(
+          { termId: Number(termId), cols: Number(cols), rows: Number(rows) },
+          sessionId
+        )
+      );
     },
-    terminalDetach: function (termId) {
-      return invoke("terminal_detach", { termId: Number(termId) });
+    terminalDetach: function (termId, sessionId) {
+      return invoke("terminal_detach", withSessionId({ termId: Number(termId) }, sessionId));
     },
-    terminalRename: function (termId, name) {
-      return invoke("terminal_rename", { termId: Number(termId), name: String(name) });
+    terminalRename: function (termId, name, sessionId) {
+      return invoke(
+        "terminal_rename",
+        withSessionId({ termId: Number(termId), name: String(name) }, sessionId)
+      );
     },
-    terminalInput: function (termId, data) {
-      return invoke("terminal_input", { termId: Number(termId), data: String(data) });
+    terminalInput: function (termId, data, sessionId) {
+      return invoke(
+        "terminal_input",
+        withSessionId({ termId: Number(termId), data: String(data) }, sessionId)
+      );
     },
-    terminalInputBinary: function (termId, dataB64) {
-      return invoke("terminal_input", { termId: Number(termId), dataB64: String(dataB64) });
+    terminalInputBinary: function (termId, dataB64, sessionId) {
+      return invoke(
+        "terminal_input",
+        withSessionId({ termId: Number(termId), dataB64: String(dataB64) }, sessionId)
+      );
     },
-    terminalResize: function (termId, cols, rows) {
-      return invoke("terminal_resize", { termId: Number(termId), cols: Number(cols), rows: Number(rows) });
+    terminalResize: function (termId, cols, rows, sessionId) {
+      return invoke(
+        "terminal_resize",
+        withSessionId(
+          { termId: Number(termId), cols: Number(cols), rows: Number(rows) },
+          sessionId
+        )
+      );
     },
-    terminalClose: function (termId) {
-      return invoke("terminal_close", { termId: Number(termId) });
+    terminalClose: function (termId, sessionId) {
+      return invoke("terminal_close", withSessionId({ termId: Number(termId) }, sessionId));
     },
-    terminalGetLockState: function () {
-      return invoke("terminal_get_lock_state");
+    terminalGetLockState: function (sessionId) {
+      return invoke("terminal_get_lock_state", withSessionId({}, sessionId));
     },
-    terminalUnlock: function (password, username, remember) {
-      return invoke("terminal_unlock", {
-        password: String(password || ""),
-        username: username ? String(username) : null,
-        remember: Boolean(remember)
-      });
+    terminalUnlock: function (password, username, remember, sessionId) {
+      return invoke(
+        "terminal_unlock",
+        withSessionId(
+          {
+            password: String(password || ""),
+            username: username ? String(username) : null,
+            remember: Boolean(remember)
+          },
+          sessionId
+        )
+      );
     },
-    terminalTryAutoUnlock: function () {
-      return invoke("terminal_try_auto_unlock");
+    terminalTryAutoUnlock: function (sessionId) {
+      return invoke("terminal_try_auto_unlock", withSessionId({}, sessionId));
     },
-    terminalClearSavedPassword: function (deviceKey) {
-      return invoke("terminal_clear_saved_password", {
-        deviceKey: deviceKey ? String(deviceKey) : null
-      });
+    terminalClearSavedPassword: function (deviceKey, sessionId) {
+      return invoke(
+        "terminal_clear_saved_password",
+        withSessionId({ deviceKey: deviceKey ? String(deviceKey) : null }, sessionId)
+      );
     },
     terminalListLocalFonts: function () {
       return invoke("terminal_list_local_fonts");
@@ -318,42 +430,61 @@
         family: family ? String(family) : null
       });
     },
-    terminalListRemoteFonts: function () {
-      return invoke("terminal_list_remote_fonts");
+    terminalListRemoteFonts: function (sessionId) {
+      return invoke("terminal_list_remote_fonts", withSessionId({}, sessionId));
     },
-    terminalFetchRemoteFont: function (fontId) {
-      return invoke("terminal_fetch_remote_font", { fontId: String(fontId) });
+    terminalFetchRemoteFont: function (fontId, sessionId) {
+      return invoke(
+        "terminal_fetch_remote_font",
+        withSessionId({ fontId: String(fontId) }, sessionId)
+      );
     },
-    terminalGetRemoteFontBytes: function (fontId) {
-      return invoke("terminal_get_remote_font_bytes", { fontId: String(fontId) });
+    terminalGetRemoteFontBytes: function (fontId, sessionId) {
+      return invoke(
+        "terminal_get_remote_font_bytes",
+        withSessionId({ fontId: String(fontId) }, sessionId)
+      );
     },
     terminalSetFontPrefs: function (patch) {
       return invoke("terminal_set_font_prefs", { patch: patch || {} });
     },
-    portmapList: function () {
-      return invoke("portmap_list");
+    portmapList: function (sessionId) {
+      return invoke("portmap_list", withSessionId({}, sessionId));
     },
-    portmapAdd: function (name, localPort, targetAddr, targetPort) {
-      return invoke("portmap_add", {
-        name: String(name),
-        localPort: Number(localPort),
-        targetAddr: String(targetAddr),
-        targetPort: Number(targetPort)
-      });
+    portmapAdd: function (name, localPort, targetAddr, targetPort, sessionId) {
+      return invoke(
+        "portmap_add",
+        withSessionId(
+          {
+            name: String(name),
+            localPort: Number(localPort),
+            targetAddr: String(targetAddr),
+            targetPort: Number(targetPort)
+          },
+          sessionId
+        )
+      );
     },
-    portmapToggle: function (id, enabled) {
-      return invoke("portmap_toggle", { id: Number(id), enabled: Boolean(enabled) });
+    portmapToggle: function (id, enabled, sessionId) {
+      return invoke(
+        "portmap_toggle",
+        withSessionId({ id: Number(id), enabled: Boolean(enabled) }, sessionId)
+      );
     },
-    portmapDelete: function (id) {
-      return invoke("portmap_delete", { id: Number(id) });
+    portmapDelete: function (id, sessionId) {
+      return invoke("portmap_delete", withSessionId({ id: Number(id) }, sessionId));
     },
-    focusSessionWindow: function () {
-      return invoke("focus_session_window");
+    focusSessionWindow: function (sessionId) {
+      return invoke("focus_session_window", withSessionId({}, sessionId));
     },
-    closeSessionWindow: function (lockRemote) {
-      return invoke("close_session_window", {
-        lockRemote: typeof lockRemote === "boolean" ? lockRemote : null
-      });
+    closeSessionWindow: function (lockRemote, sessionId) {
+      return invoke(
+        "close_session_window",
+        withSessionId(
+          { lockRemote: typeof lockRemote === "boolean" ? lockRemote : null },
+          sessionId
+        )
+      );
     },
     getAppPrefs: function () {
       return invoke("get_app_prefs");
@@ -379,16 +510,17 @@
     saveUpdateMirrorUrl: function (mirrorUrl) {
       return invoke("save_update_mirror_url", { mirrorUrl: String(mirrorUrl || "") });
     },
-    getSessionHostVersion: function () {
-      return invoke("get_session_host_version");
+    getSessionHostVersion: function (sessionId) {
+      return invoke("get_session_host_version", withSessionId({}, sessionId));
     },
-    triggerRemoteUpdate: function (targetVersion) {
-      return invoke("trigger_remote_update", {
-        targetVersion: targetVersion ? String(targetVersion) : null
-      });
+    triggerRemoteUpdate: function (targetVersion, sessionId) {
+      return invoke("trigger_remote_update", withSessionId(
+        { targetVersion: targetVersion ? String(targetVersion) : null },
+        sessionId
+      ));
     },
-    cancelRemoteUpdate: function () {
-      return invoke("cancel_remote_update");
+    cancelRemoteUpdate: function (sessionId) {
+      return invoke("cancel_remote_update", withSessionId({}, sessionId));
     },
     onUpdaterProgress: function (cb) {
       return listen("updater://progress", function (ev) {
@@ -410,17 +542,23 @@
     getDeviceSnapshots: function () {
       return invoke("get_device_snapshots");
     },
-    getActiveSessionInfo: function () {
-      return invoke("get_active_session_info");
+    getActiveSessionInfo: function (sessionId) {
+      return invoke("get_active_session_info", withSessionId({}, sessionId));
     },
     refreshDeviceId: function () {
       return invoke("refresh_device_id");
     },
-    setSessionRelayMode: function (forceRelay) {
-      return invoke("set_session_relay_mode", { forceRelay: Boolean(forceRelay) });
+    setSessionRelayMode: function (forceRelay, sessionId) {
+      return invoke(
+        "set_session_relay_mode",
+        withSessionId({ forceRelay: Boolean(forceRelay) }, sessionId)
+      );
     },
-    setSessionConnectionMode: function (mode) {
-      return invoke("set_session_connection_mode", { mode: String(mode || "auto") });
+    setSessionConnectionMode: function (mode, sessionId) {
+      return invoke(
+        "set_session_connection_mode",
+        withSessionId({ mode: String(mode || "auto") }, sessionId)
+      );
     },
     setSessionCodecPref: function (pref) {
       return invoke("set_session_codec_pref", { pref: String(pref || "auto") });
@@ -446,16 +584,23 @@
     requestDeviceWol: function (targetDeviceId) {
       return invoke("request_device_wol", { targetDeviceId: String(targetDeviceId || "") });
     },
-    triggerReconnectNow: function (takeover) {
-      return invoke("trigger_reconnect_now", {
-        takeover: typeof takeover === "boolean" ? takeover : null
-      });
+    triggerReconnectNow: function (takeover, sessionId) {
+      return invoke(
+        "trigger_reconnect_now",
+        withSessionId({ takeover: typeof takeover === "boolean" ? takeover : null }, sessionId)
+      );
     },
-    setSessionWatchOnly: function (enabled) {
-      return invoke("set_session_watch_only", { enabled: Boolean(enabled) });
+    setSessionWatchOnly: function (enabled, sessionId) {
+      return invoke(
+        "set_session_watch_only",
+        withSessionId({ enabled: Boolean(enabled) }, sessionId)
+      );
     },
-    setSessionMtlsMode: function (enabled) {
-      return invoke("set_session_mtls_mode", { enabled: Boolean(enabled) });
+    setSessionMtlsMode: function (enabled, sessionId) {
+      return invoke(
+        "set_session_mtls_mode",
+        withSessionId({ enabled: Boolean(enabled) }, sessionId)
+      );
     },
     getGateStatus: function () {
       return invoke("get_gate_status");
@@ -550,45 +695,75 @@
     savePrivacyCustomImage: function (dataUrl) {
       return invoke("save_privacy_custom_image", { dataUrl: String(dataUrl || "") });
     },
-    setSessionPrivacyMode: function (mode, preset, customImageDataUrl, persist) {
-      return invoke("set_session_privacy_mode", {
-        mode: String(mode || "off"),
-        preset: preset ? String(preset) : null,
-        customImageDataUrl: customImageDataUrl ? String(customImageDataUrl) : null,
-        persist: typeof persist === "boolean" ? persist : true
-      });
+    setSessionPrivacyMode: function (mode, preset, customImageDataUrl, persist, sessionId) {
+      return invoke(
+        "set_session_privacy_mode",
+        withSessionId(
+          {
+            mode: String(mode || "off"),
+            preset: preset ? String(preset) : null,
+            customImageDataUrl: customImageDataUrl ? String(customImageDataUrl) : null,
+            persist: typeof persist === "boolean" ? persist : true
+          },
+          sessionId
+        )
+      );
     },
-    setSessionHostMute: function (muted, restoreOnExit, persist) {
-      return invoke("set_session_host_mute", {
-        muted: Boolean(muted),
-        restoreOnExit: typeof restoreOnExit === "boolean" ? restoreOnExit : null,
-        persist: typeof persist === "boolean" ? persist : true
-      });
+    setSessionHostMute: function (muted, restoreOnExit, persist, sessionId) {
+      return invoke(
+        "set_session_host_mute",
+        withSessionId(
+          {
+            muted: Boolean(muted),
+            restoreOnExit: typeof restoreOnExit === "boolean" ? restoreOnExit : null,
+            persist: typeof persist === "boolean" ? persist : true
+          },
+          sessionId
+        )
+      );
     },
-    setSessionPeripherals: function (opts) {
+    setSessionPeripherals: function (opts, sessionId) {
       var o = opts || {};
-      return invoke("set_session_peripherals", {
-        sendSystemShortcuts: typeof o.sendSystemShortcuts === "boolean" ? o.sendSystemShortcuts : null,
-        shortcutExceptions: Array.isArray(o.shortcutExceptions) ? o.shortcutExceptions : null,
-        mouseMode: typeof o.mouseMode === "string" ? o.mouseMode : null,
-        persist: typeof o.persist === "boolean" ? o.persist : true
-      });
+      return invoke(
+        "set_session_peripherals",
+        withSessionId(
+          {
+            sendSystemShortcuts: typeof o.sendSystemShortcuts === "boolean" ? o.sendSystemShortcuts : null,
+            shortcutExceptions: Array.isArray(o.shortcutExceptions) ? o.shortcutExceptions : null,
+            mouseMode: typeof o.mouseMode === "string" ? o.mouseMode : null,
+            persist: typeof o.persist === "boolean" ? o.persist : true
+          },
+          sessionId
+        )
+      );
     },
-    listSessionDisplays: function () {
-      return invoke("list_session_displays");
+    listSessionDisplays: function (sessionId) {
+      return invoke("list_session_displays", withSessionId({}, sessionId));
     },
-    switchSessionDisplay: function (displayId) {
-      return invoke("switch_session_display", { displayId: Number(displayId) });
+    switchSessionDisplay: function (displayId, sessionId) {
+      return invoke(
+        "switch_session_display",
+        withSessionId({ displayId: Number(displayId) }, sessionId)
+      );
     },
-    createSessionVirtualDisplay: function (width, height, hidpi) {
-      return invoke("create_session_virtual_display", {
-        width: width ? Number(width) : null,
-        height: height ? Number(height) : null,
-        hidpi: typeof hidpi === "boolean" ? hidpi : true
-      });
+    createSessionVirtualDisplay: function (width, height, hidpi, sessionId) {
+      return invoke(
+        "create_session_virtual_display",
+        withSessionId(
+          {
+            width: width ? Number(width) : null,
+            height: height ? Number(height) : null,
+            hidpi: typeof hidpi === "boolean" ? hidpi : true
+          },
+          sessionId
+        )
+      );
     },
-    removeSessionVirtualDisplay: function (displayId) {
-      return invoke("remove_session_virtual_display", { displayId: Number(displayId) });
+    removeSessionVirtualDisplay: function (displayId, sessionId) {
+      return invoke(
+        "remove_session_virtual_display",
+        withSessionId({ displayId: Number(displayId) }, sessionId)
+      );
     },
     lockClient: function (password) {
       return invoke("lock_client", { password: password == null ? null : String(password) });
@@ -609,10 +784,11 @@
         }
       });
     },
-    reconnectLastSession: function (takeover) {
-      return invoke("reconnect_last_session", {
-        takeover: typeof takeover === "boolean" ? takeover : null
-      });
+    reconnectLastSession: function (takeover, sessionId) {
+      return invoke(
+        "reconnect_last_session",
+        withSessionId({ takeover: typeof takeover === "boolean" ? takeover : null }, sessionId)
+      );
     },
     onTrayOpenPermissions: function (cb) {
       return listen("tray://open-permissions", function (ev) {
@@ -636,11 +812,7 @@
       });
     },
     onSessionUpdate: function (cb) {
-      return listen("session://update", function (ev) {
-        if (typeof cb === "function") {
-          cb(ev && ev.payload !== undefined ? ev.payload : ev);
-        }
-      });
+      return listenScoped("session://update", cb);
     },
     onHostUpdate: function (cb) {
       return listen("host://update", function (ev) {
@@ -699,39 +871,29 @@
       });
     },
     onFileEvent: function (cb) {
-      return listen("file://event", function (ev) {
-        if (typeof cb === "function") {
-          cb(ev && ev.payload !== undefined ? ev.payload : ev);
-        }
-      });
+      return listenScoped("file://event", cb);
     },
     onTerminalEvent: function (cb) {
-      return listen("terminal://event", function (ev) {
-        if (typeof cb === "function") {
-          cb(ev && ev.payload !== undefined ? ev.payload : ev);
-        }
-      });
+      return listenScoped("terminal://event", cb);
     },
     onPortmapUpdate: function (cb) {
-      return listen("portmap://update", function (ev) {
+      return listenScoped("portmap://update", cb);
+    },
+    onPortmapConflict: function (cb) {
+      return listenScoped("portmap://conflict", cb);
+    },
+    onActiveSessionsList: function (cb) {
+      return listen("session://active-list", function (ev) {
         if (typeof cb === "function") {
           cb(ev && ev.payload !== undefined ? ev.payload : ev);
         }
       });
     },
     onActiveSessionState: function (cb) {
-      return listen("session://active-state", function (ev) {
-        if (typeof cb === "function") {
-          cb(ev && ev.payload !== undefined ? ev.payload : ev);
-        }
-      });
+      return listenScoped("session://active-state", cb);
     },
     onSessionFullscreenChanged: function (cb) {
-      return listen("session://fullscreen-changed", function (ev) {
-        if (typeof cb === "function") {
-          cb(ev && ev.payload !== undefined ? ev.payload : ev);
-        }
-      });
+      return listenScoped("session://fullscreen-changed", cb);
     },
     onDeviceSnapshots: function (cb) {
       return listen("device://snapshots", function (ev) {
@@ -757,84 +919,148 @@
     restartAppForUpdate: function () {
       return invoke("restart_app_for_update");
     },
-    windowModeGetState: function () {
-      return invoke("window_mode_get_state");
+    windowModeGetState: function (sessionId) {
+      return invoke("window_mode_get_state", withSessionId({}, sessionId));
     },
-    windowModeListApps: function () {
-      return invoke("window_mode_list_apps");
+    windowModeListApps: function (sessionId) {
+      return invoke("window_mode_list_apps", withSessionId({}, sessionId));
     },
-    windowModeGetAppIcons: function (appIds) {
-      return invoke("window_mode_get_app_icons", {
-        appIds: Array.isArray(appIds) ? appIds.map(String) : []
-      });
+    windowModeGetAppIcons: function (appIds, sessionId) {
+      return invoke(
+        "window_mode_get_app_icons",
+        withSessionId({ appIds: Array.isArray(appIds) ? appIds.map(String) : [] }, sessionId)
+      );
     },
-    windowModeOpenApp: function (appId, displayScheme) {
-      return invoke("window_mode_open_app", {
-        appId: String(appId || ""),
-        displayScheme: displayScheme ? String(displayScheme) : null
-      });
+    windowModeOpenApp: function (appId, displayScheme, sessionId) {
+      return invoke(
+        "window_mode_open_app",
+        withSessionId(
+          {
+            appId: String(appId || ""),
+            displayScheme: displayScheme ? String(displayScheme) : null
+          },
+          sessionId
+        )
+      );
     },
-    windowModeCloseApp: function (appId, quitApp) {
-      return invoke("window_mode_close_app", {
-        appId: String(appId || ""),
-        quitApp: typeof quitApp === "boolean" ? quitApp : false
-      });
+    windowModeCloseApp: function (appId, quitApp, sessionId) {
+      return invoke(
+        "window_mode_close_app",
+        withSessionId(
+          {
+            appId: String(appId || ""),
+            quitApp: typeof quitApp === "boolean" ? quitApp : false
+          },
+          sessionId
+        )
+      );
     },
-    windowModeFocusApp: function (appId, windowId) {
-      return invoke("window_mode_focus_app", {
-        appId: String(appId || ""),
-        windowId: typeof windowId === "number" ? windowId : null
-      });
+    windowModeFocusApp: function (appId, windowId, sessionId) {
+      return invoke(
+        "window_mode_focus_app",
+        withSessionId(
+          {
+            appId: String(appId || ""),
+            windowId: typeof windowId === "number" ? windowId : null
+          },
+          sessionId
+        )
+      );
     },
-    windowModeSetAudio: function (enabled, muteHost, mode) {
-      return invoke("window_mode_set_audio", {
-        enabled: Boolean(enabled),
-        muteHost: Boolean(muteHost),
-        mode: mode ? String(mode) : null
-      });
+    windowModeSetAudio: function (enabled, muteHost, mode, sessionId) {
+      return invoke(
+        "window_mode_set_audio",
+        withSessionId(
+          {
+            enabled: Boolean(enabled),
+            muteHost: Boolean(muteHost),
+            mode: mode ? String(mode) : null
+          },
+          sessionId
+        )
+      );
     },
-    windowModeSetDisplayScheme: function (scheme, rescueToMain) {
-      return invoke("window_mode_set_display_scheme", {
-        scheme: String(scheme || "physical_screen"),
-        rescueToMain: Boolean(rescueToMain)
-      });
+    windowModeSetDisplayScheme: function (scheme, rescueToMain, sessionId) {
+      return invoke(
+        "window_mode_set_display_scheme",
+        withSessionId(
+          {
+            scheme: String(scheme || "physical_screen"),
+            rescueToMain: Boolean(rescueToMain)
+          },
+          sessionId
+        )
+      );
     },
-    windowModeRescueWindows: function () {
-      return invoke("window_mode_rescue_windows");
+    windowModeRescueWindows: function (sessionId) {
+      return invoke("window_mode_rescue_windows", withSessionId({}, sessionId));
     },
-    windowModeCloseAll: function () {
-      return invoke("window_mode_close_all");
+    windowModeCloseAll: function (sessionId) {
+      return invoke("window_mode_close_all", withSessionId({}, sessionId));
     },
-    windowModeSetPickerOpen: function (open) {
-      return invoke("window_mode_set_picker_open", { open: Boolean(open) });
+    windowModeSetPickerOpen: function (open, sessionId) {
+      return invoke(
+        "window_mode_set_picker_open",
+        withSessionId({ open: Boolean(open) }, sessionId)
+      );
     },
-    windowModeGetSecurityConfig: function () {
-      return invoke("window_mode_get_security_config");
+    windowModeGetSecurityConfig: function (sessionId) {
+      return invoke("window_mode_get_security_config", withSessionId({}, sessionId));
     },
-    windowModeUnlockDesktop: function (password, username, remember, enablePrivacyAfter, privacyModeAfter) {
-      return invoke("window_mode_unlock_desktop", {
-        password: String(password || ""),
-        username: username ? String(username) : null,
-        remember: Boolean(remember),
-        enablePrivacyAfter: Boolean(enablePrivacyAfter),
-        privacyModeAfter: privacyModeAfter ? String(privacyModeAfter) : null
-      });
+    windowModeUnlockDesktop: function (
+      password,
+      username,
+      remember,
+      enablePrivacyAfter,
+      privacyModeAfter,
+      sessionId
+    ) {
+      return invoke(
+        "window_mode_unlock_desktop",
+        withSessionId(
+          {
+            password: String(password || ""),
+            username: username ? String(username) : null,
+            remember: Boolean(remember),
+            enablePrivacyAfter: Boolean(enablePrivacyAfter),
+            privacyModeAfter: privacyModeAfter ? String(privacyModeAfter) : null
+          },
+          sessionId
+        )
+      );
     },
-    windowModeUnlockDesktopWithSavedPassword: function (username, enablePrivacyAfter, privacyModeAfter) {
-      return invoke("window_mode_unlock_desktop_with_saved_password", {
-        username: username ? String(username) : null,
-        enablePrivacyAfter: Boolean(enablePrivacyAfter),
-        privacyModeAfter: privacyModeAfter ? String(privacyModeAfter) : null
-      });
+    windowModeUnlockDesktopWithSavedPassword: function (
+      username,
+      enablePrivacyAfter,
+      privacyModeAfter,
+      sessionId
+    ) {
+      return invoke(
+        "window_mode_unlock_desktop_with_saved_password",
+        withSessionId(
+          {
+            username: username ? String(username) : null,
+            enablePrivacyAfter: Boolean(enablePrivacyAfter),
+            privacyModeAfter: privacyModeAfter ? String(privacyModeAfter) : null
+          },
+          sessionId
+        )
+      );
     },
-    windowModeSetLockOnExit: function (enabled) {
-      return invoke("window_mode_set_lock_on_exit", { enabled: Boolean(enabled) });
+    windowModeSetLockOnExit: function (enabled, sessionId) {
+      return invoke(
+        "window_mode_set_lock_on_exit",
+        withSessionId({ enabled: Boolean(enabled) }, sessionId)
+      );
     },
     onLockOnExitPref: function (cb) {
-      return listen("session://lock-on-exit-pref", function (ev) {
-        if (typeof cb === "function") {
-          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+      return listenScoped("session://lock-on-exit-pref", cb, function (payload) {
+        if (typeof payload === "boolean") return payload;
+        if (payload && typeof payload === "object") {
+          if (typeof payload.lockOnExit === "boolean") return payload.lockOnExit;
+          if (typeof payload.lock_on_exit === "boolean") return payload.lock_on_exit;
         }
+        return payload;
       });
     },
     onWindowModeDesktopUnlockResult: function (cb) {
@@ -860,6 +1086,13 @@
     },
     onWindowModeState: function (cb) {
       return listen("window-mode://state", function (ev) {
+        if (typeof cb === "function") {
+          cb(ev && ev.payload !== undefined ? ev.payload : ev);
+        }
+      });
+    },
+    onWindowModeActiveApps: function (cb) {
+      return listen("window-mode://active-apps", function (ev) {
         if (typeof cb === "function") {
           cb(ev && ev.payload !== undefined ? ev.payload : ev);
         }

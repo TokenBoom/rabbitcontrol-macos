@@ -42,6 +42,7 @@ pub use crate::ipc_security::{
     resolve_socket_path_in, sweep_default_temp_artifacts, sweep_stale_socket_files,
     sweep_stale_temp_artifacts, verify_peer_credentials, RC_DOCK_PROXY_AUTH_TOKEN_ENV,
 };
+use crate::manager_session::{decode_proxy_key, DEFAULT_SESSION_ID};
 
 /// 单条子进程每个窗口最多排队的压缩视频帧上限（与 `PENDING_VIDEO_FRAMES_PER_WINDOW` 对齐，避免冷启动截断 GOP；
 /// 满载时绝不阻塞或静默丢单帧 P 帧，而是整链清空并置位 `broken_windows` 触发立即补发 IDR）。
@@ -192,6 +193,9 @@ pub type ServerControlMsgCb = Arc<dyn Fn(&str, ProxyToParentControl) + Send + Sy
 /// 视频队列溢出导致某窗口参考链新断裂时的回调类型：`(window_id, stream_id)`。
 pub type VideoChainBrokenCb = Arc<dyn Fn(u32, u8) + Send + Sync>;
 
+/// 按会话路由的视频参考链断裂回调类型：`(session_id, window_id, stream_id)`。
+pub type SessionVideoChainBrokenCb = Arc<dyn Fn(u64, u32, u8) + Send + Sync>;
+
 /// 服务端收到子进程事件时的回调集合。
 #[derive(Default)]
 pub struct IpcServerCallbacks {
@@ -201,8 +205,10 @@ pub struct IpcServerCallbacks {
     pub on_child_disconnected: Option<ChildDisconnectedCb>,
     /// 子进程发来合法且通过安全门禁的控制消息后回调 `(app_key, msg)`。
     pub on_control_message: Option<ServerControlMsgCb>,
-    /// 某窗口视频写队列因满载断链需要立即补发 IDR 时回调 `(window_id, stream_id)`。
+    /// 某窗口视频写队列因满载断链需要立即补发 IDR 时回调 `(window_id, stream_id)`（单会话兼容）。
     pub on_video_chain_broken: Option<VideoChainBrokenCb>,
+    /// 多会话场景下某窗口视频写队列满载断链时回调 `(session_id, window_id, stream_id)`（优先于 `on_video_chain_broken`）。
+    pub on_session_video_chain_broken: Option<SessionVideoChainBrokenCb>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,14 +236,18 @@ struct ServerShared {
     auth_cvar: Condvar,
 }
 
+type StreamRouteTarget = (String, u32, (u16, u16));
+
 #[derive(Default)]
 struct ServerRoutingState {
     channels_by_app: HashMap<String, Arc<ChildChannel>>,
     pending_by_app: HashMap<String, PendingBuffer>,
-    /// `window_id -> app_key` 路由表。
-    route_by_window: HashMap<u32, String>,
-    /// `stream_id -> (app_key, window_id, (width, height))` 视频快路径路由表。
-    route_by_stream: HashMap<u8, (String, u32, (u16, u16))>,
+    /// `(session_id, window_id) -> proxy_key` 路由表，隔离多设备同名窗口 ID。
+    route_by_window: HashMap<(u64, u32), String>,
+    /// `(session_id, stream_id) -> (proxy_key, window_id, (width, height))` 视频快路径路由表。
+    route_by_stream: HashMap<(u64, u8), StreamRouteTarget>,
+    /// 按 `session_id` 隔离的观看只读原子门禁表（rx 热路径持 `Arc<AtomicBool>` 零锁检查，消除输入/视频锁竞争）。
+    watch_only_by_session: HashMap<u64, Arc<AtomicBool>>,
     /// `(app_key, generation) -> ExpectedChildAuth` 预登记子进程令牌与预期内核 PID。
     expected_children: HashMap<(String, u64), ExpectedChildAuth>,
 }
@@ -390,7 +400,30 @@ impl DockProxyIpcServer {
         self.shared.dropped_by_security_gate.load(Ordering::Acquire)
     }
 
-    /// 绑定窗口路由与视频流路由（供视频快路径零主线程转发使用）。
+    /// 设置指定会话的观看只读门禁（每会话独立 `Arc<AtomicBool>`，互不影响其他并发设备）。
+    pub fn set_session_watch_only(&self, session_id: u64, watch_only: bool) {
+        if session_id == DEFAULT_SESSION_ID {
+            self.shared.watch_only.store(watch_only, Ordering::Release);
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.watch_only_by_session
+            .entry(session_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(watch_only)))
+            .store(watch_only, Ordering::Release);
+    }
+
+    /// 清除指定会话的观看只读门禁记录（会话彻底拆除后调用；同时对已摘除的旧 `Arc<AtomicBool>` 置 `true` 实行 fail-closed）。
+    pub fn clear_session_watch_only(&self, session_id: u64) {
+        if session_id == DEFAULT_SESSION_ID {
+            self.shared.watch_only.store(false, Ordering::Release);
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = st.watch_only_by_session.remove(&session_id) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// 绑定窗口路由与视频流路由（默认单会话兼容入口）。
     pub fn bind_window_route(
         &self,
         window_id: u32,
@@ -398,19 +431,42 @@ impl DockProxyIpcServer {
         app_key: &str,
         dims: (u16, u16),
     ) {
+        self.bind_window_route_for_session(DEFAULT_SESSION_ID, window_id, stream_id, app_key, dims);
+    }
+
+    /// 绑定指定会话的窗口路由与视频流路由（同时清除该窗口旧流路由，防最小化或换流后残留路由串帧）。
+    pub fn bind_window_route_for_session(
+        &self,
+        session_id: u64,
+        window_id: u32,
+        stream_id: u8,
+        app_key: &str,
+        dims: (u16, u16),
+    ) {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.route_by_window.insert(window_id, app_key.to_string());
+        st.route_by_window
+            .insert((session_id, window_id), app_key.to_string());
+        st.route_by_stream.retain(|&(sid, s), (_, wid, _)| {
+            !(sid == session_id && *wid == window_id && s != stream_id)
+        });
         if stream_id > 0 {
-            st.route_by_stream
-                .insert(stream_id, (app_key.to_string(), window_id, dims));
+            st.route_by_stream.insert(
+                (session_id, stream_id),
+                (app_key.to_string(), window_id, dims),
+            );
         }
     }
 
-    /// 解除指定窗口及其流路由，并同步清理冷启动缓冲与活跃通道队列中的 `video_by_window` / `broken_windows`。
+    /// 解除默认单会话指定窗口及其流路由（单会话兼容入口）。
     pub fn unbind_window_route(&self, window_id: u32) {
+        self.unbind_window_route_for_session(DEFAULT_SESSION_ID, window_id);
+    }
+
+    /// 解除指定会话的窗口及其流路由，并同步清理冷启动缓冲与活跃通道队列中的 `video_by_window` / `broken_windows`。
+    pub fn unbind_window_route_for_session(&self, session_id: u64, window_id: u32) {
         let channel_to_clean = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let ch = if let Some(app_key) = st.route_by_window.remove(&window_id) {
+            let ch = if let Some(app_key) = st.route_by_window.remove(&(session_id, window_id)) {
                 if let Some(pending) = st.pending_by_app.get_mut(&app_key) {
                     pending.remove_window(window_id);
                 }
@@ -419,7 +475,7 @@ impl DockProxyIpcServer {
                 None
             };
             st.route_by_stream
-                .retain(|_, (_, wid, _)| *wid != window_id);
+                .retain(|&(sid, _), (_, wid, _)| !(sid == session_id && *wid == window_id));
             ch
         };
         if let Some(ch) = channel_to_clean {
@@ -573,11 +629,30 @@ impl DockProxyIpcServer {
         }
     }
 
-    /// 零主线程视频快路径：单次持锁同时完成路由查询与断链判定，仅确认入队时才编码帧载荷，
-    /// 彻底避免对无路由、断链态或溢出丢弃帧做全帧编码与拷贝。
+    /// 仅向属于指定 `session_id` 的已连接代理进程广播一条控制帧（严防跨设备串台）。
+    pub fn broadcast_control_for_session(&self, session_id: u64, msg: &ParentToProxyControl) {
+        let Ok(encoded) = encode_control_frame(msg) else {
+            return;
+        };
+        let channels: Vec<Arc<ChildChannel>> = {
+            let st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.channels_by_app
+                .iter()
+                .filter(|(k, _)| decode_proxy_key(k).0 == session_id)
+                .map(|(_, ch)| Arc::clone(ch))
+                .collect()
+        };
+        for ch in channels {
+            let _ = ch.send_control_bytes(encoded.clone());
+        }
+    }
+
+    /// 零主线程视频快路径：单次持锁同时完成 `(session_id, stream_id / window_id)` 路由查询与断链判定，
+    /// 仅确认入队时才编码帧载荷，彻底避免对无路由、断链态或溢出丢弃帧做全帧编码与拷贝。
     #[allow(clippy::too_many_arguments)]
     fn forward_video_parts_internal(
         &self,
+        session_id: u64,
         stream_lookup: Option<u8>,
         explicit_window_id: Option<u32>,
         codec: u8,
@@ -591,26 +666,34 @@ impl DockProxyIpcServer {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let (app_key, window_id, dims, resolved_stream_id) =
                 match (stream_lookup, explicit_window_id) {
-                    (Some(sid), None) => {
-                        let Some((key, wid, route_dims)) = st.route_by_stream.get(&sid).cloned()
+                    (Some(stream_id), None) => {
+                        let Some((key, wid, route_dims)) =
+                            st.route_by_stream.get(&(session_id, stream_id)).cloned()
                         else {
                             return VideoForwardOutcome::NoRoute;
                         };
-                        if !st.route_by_window.contains_key(&wid) {
+                        if !st.route_by_window.contains_key(&(session_id, wid)) {
                             return VideoForwardOutcome::NoRoute;
                         }
-                        (key, wid, explicit_dims.unwrap_or(route_dims), Some(sid))
+                        (
+                            key,
+                            wid,
+                            explicit_dims.unwrap_or(route_dims),
+                            Some(stream_id),
+                        )
                     }
                     (known_sid, Some(wid)) => {
-                        let Some(key) = st.route_by_window.get(&wid).cloned() else {
+                        let Some(key) = st.route_by_window.get(&(session_id, wid)).cloned() else {
                             return VideoForwardOutcome::NoRoute;
                         };
-                        let sid = known_sid.or_else(|| {
+                        let stream_id = known_sid.or_else(|| {
                             st.route_by_stream
                                 .iter()
-                                .find_map(|(&s, (_, w, _))| (*w == wid).then_some(s))
+                                .find_map(|(&(rsid, s), (_, w, _))| {
+                                    (rsid == session_id && *w == wid).then_some(s)
+                                })
                         });
-                        (key, wid, explicit_dims.unwrap_or((0, 0)), sid)
+                        (key, wid, explicit_dims.unwrap_or((0, 0)), stream_id)
                     }
                     (None, None) => return VideoForwardOutcome::NoRoute,
                 };
@@ -671,25 +754,35 @@ impl DockProxyIpcServer {
         };
 
         if outcome == VideoForwardOutcome::ChainBrokenNow {
-            if let (Some(cb), Some(sid)) = (
-                &self.shared.callbacks.on_video_chain_broken,
-                stream_id_opt.filter(|&s| s > 0),
-            ) {
-                cb(window_id, sid);
+            if let Some(stream_id) = stream_id_opt.filter(|&s| s > 0) {
+                if let Some(cb) = &self.shared.callbacks.on_session_video_chain_broken {
+                    cb(session_id, window_id, stream_id);
+                } else if let Some(cb) = &self.shared.callbacks.on_video_chain_broken {
+                    cb(window_id, stream_id);
+                }
             }
         }
         outcome
     }
 
-    /// 零主线程视频快路径：直接按 `pkt.window_id` 查找目标子进程并推入其独立写线程（或冷启动 `PendingBuffer`）。
-    ///
-    /// 返回 [`VideoForwardOutcome`] 区分无路由、成功投递、新触发断链与断链丢弃。
+    /// 零主线程视频快路径：直接按 `pkt.window_id` 查找默认单会话目标子进程并推入其独立写线程。
     pub fn forward_video_packet_detailed(
         &self,
         pkt: &EncodedVideoPacket,
         known_stream_id: Option<u8>,
     ) -> VideoForwardOutcome {
+        self.forward_video_packet_detailed_for_session(DEFAULT_SESSION_ID, pkt, known_stream_id)
+    }
+
+    /// 零主线程视频快路径：按 `(session_id, pkt.window_id)` 查找目标子进程并推入其独立写线程。
+    pub fn forward_video_packet_detailed_for_session(
+        &self,
+        session_id: u64,
+        pkt: &EncodedVideoPacket,
+        known_stream_id: Option<u8>,
+    ) -> VideoForwardOutcome {
         self.forward_video_parts_internal(
+            session_id,
             known_stream_id,
             Some(pkt.window_id),
             pkt.codec,
@@ -700,16 +793,24 @@ impl DockProxyIpcServer {
         )
     }
 
-    /// 零主线程视频快路径：直接按 `pkt.window_id` 查找目标子进程并推入其独立写线程（或冷启动 `PendingBuffer`）。
-    ///
-    /// 返回 `true` 表示已命中路由并成功投递或进入冷启动缓冲，`false` 表示尚无对应窗口路由或因断链丢弃。
+    /// 零主线程视频快路径：直接按 `pkt.window_id` 查找目标子进程并推入其独立写线程（单会话兼容入口）。
     pub fn forward_video_packet_fast(&self, pkt: &EncodedVideoPacket) -> bool {
         self.forward_video_packet_detailed(pkt, None) == VideoForwardOutcome::Forwarded
     }
 
-    /// 直接消费核心会话回调的 [`WindowEncodedFrame`]，单次持锁查路由并延迟编码转发至对应子进程。
+    /// 直接消费核心会话回调的 [`WindowEncodedFrame`]（单会话兼容入口）。
     pub fn forward_window_frame_fast(&self, frame: WindowEncodedFrame) -> bool {
+        self.forward_window_frame_fast_for_session(DEFAULT_SESSION_ID, frame)
+    }
+
+    /// 按 `session_id` 直接消费核心会话回调的 [`WindowEncodedFrame`]，单次持锁查路由并延迟编码转发至对应子进程。
+    pub fn forward_window_frame_fast_for_session(
+        &self,
+        session_id: u64,
+        frame: WindowEncodedFrame,
+    ) -> bool {
         self.forward_video_parts_internal(
+            session_id,
             Some(frame.stream_id),
             None,
             codec_to_wire(frame.codec),
@@ -730,6 +831,7 @@ impl DockProxyIpcServer {
             st.pending_by_app.clear();
             st.route_by_window.clear();
             st.route_by_stream.clear();
+            st.watch_only_by_session.clear();
             st.expected_children.clear();
             st.channels_by_app.drain().map(|(_, ch)| ch).collect()
         };
@@ -830,11 +932,7 @@ fn verify_expected_child_auth(
         }
         match expected.pid_state {
             ExpectedPidState::Spawned(expected_pid) => {
-                if expected_pid != peer_pid {
-                    return false;
-                }
-                st.expected_children.remove(&key);
-                return true;
+                return expected_pid == peer_pid;
             }
             ExpectedPidState::Spawning => {
                 let now = Instant::now();
@@ -852,7 +950,6 @@ fn verify_expected_child_auth(
                         if matches!(exp.pid_state, ExpectedPidState::Spawned(p) if p == peer_pid)
                             && constant_time_eq(auth_token.as_bytes(), exp.auth_token.as_bytes())
                         {
-                            st.expected_children.remove(&key);
                             return true;
                         }
                     }
@@ -874,7 +971,7 @@ fn handle_client_connection(mut read_stream: UnixStream, shared: Arc<ServerShare
         return;
     };
 
-    let mut bound_identity: Option<(String, u64)> = None;
+    let mut bound_identity: Option<(String, u64, u64, Arc<AtomicBool>)> = None;
 
     while !shared.stopped.load(Ordering::Acquire) {
         let Ok((kind, payload)) = read_next_frame(&mut read_stream, MAX_PARENT_READ_BYTES) else {
@@ -936,24 +1033,56 @@ fn handle_client_connection(mut read_stream: UnixStream, shared: Arc<ServerShare
                 }
             }
             let Ok(write_stream) = read_stream.try_clone() else {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expected_children
+                    .remove(&(app_key.clone(), generation));
                 break;
             };
             if configure_ipc_socket_fd(write_stream.as_raw_fd()).is_err() {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expected_children
+                    .remove(&(app_key.clone(), generation));
                 break;
             }
             // 使用内核校验的 `peer_pid`，彻底忽略子进程自报的 `Hello.pid`。
             let Ok(channel) = ChildChannel::spawn(&app_key, generation, peer_pid, write_stream)
             else {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expected_children
+                    .remove(&(app_key.clone(), generation));
                 break;
             };
-            let (accepted, prev_channel, broken_streams) = {
+            let (accepted, prev_channel, broken_streams, app_sid, session_watch_only_flag) = {
                 let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st
-                    .channels_by_app
-                    .get(&app_key)
-                    .is_some_and(|existing| generation < existing.generation)
+                // 在同一临界区内原子移交 `expected_children -> channels_by_app`，杜绝中间代次空窗被误清理。
+                let auth_still_valid = !shared.require_child_auth.load(Ordering::Acquire)
+                    || st
+                        .expected_children
+                        .remove(&(app_key.clone(), generation))
+                        .is_some();
+                let (app_sid, _) = decode_proxy_key(&app_key);
+                if !auth_still_valid
+                    || st
+                        .channels_by_app
+                        .get(&app_key)
+                        .is_some_and(|existing| generation < existing.generation)
                 {
-                    (false, None, Vec::new())
+                    (
+                        false,
+                        None,
+                        Vec::new(),
+                        app_sid,
+                        Arc::new(AtomicBool::new(true)),
+                    )
                 } else {
                     // 关键防交错：在将 `channel` 暴露进 `channels_by_app` 之前，先在持锁临界区内
                     // 把冷启动 `pending` 完整预灌进 `channel`，彻底杜绝实时视频帧插队到冷启动 IDR 之前！
@@ -962,18 +1091,26 @@ fn handle_client_connection(mut read_stream: UnixStream, shared: Arc<ServerShare
                     } else {
                         Vec::new()
                     };
-                    let broken_streams: Vec<(u32, u8)> = broken_wids
+                    let broken_streams: Vec<(u64, u32, u8)> = broken_wids
                         .into_iter()
                         .filter_map(|wid| {
-                            st.route_by_stream.iter().find_map(|(&sid, (_, w, _))| {
-                                (*w == wid && sid > 0).then_some((wid, sid))
-                            })
+                            st.route_by_stream
+                                .iter()
+                                .find_map(|(&(rsid, stream_id), (_, w, _))| {
+                                    (rsid == app_sid && *w == wid && stream_id > 0)
+                                        .then_some((app_sid, wid, stream_id))
+                                })
                         })
                         .collect();
+                    let watch_flag = Arc::clone(
+                        st.watch_only_by_session
+                            .entry(app_sid)
+                            .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+                    );
                     let prev = st
                         .channels_by_app
                         .insert(app_key.clone(), Arc::clone(&channel));
-                    (true, prev, broken_streams)
+                    (true, prev, broken_streams, app_sid, watch_flag)
                 }
             };
             if !accepted {
@@ -986,48 +1123,68 @@ fn handle_client_connection(mut read_stream: UnixStream, shared: Arc<ServerShare
             if let Some(prev) = prev_channel {
                 prev.close();
             }
-            if let Some(cb) = &shared.callbacks.on_video_chain_broken {
-                for (wid, sid) in broken_streams {
-                    cb(wid, sid);
+            if let Some(cb) = &shared.callbacks.on_session_video_chain_broken {
+                for (rsid, wid, stream_id) in broken_streams {
+                    cb(rsid, wid, stream_id);
+                }
+            } else if let Some(cb) = &shared.callbacks.on_video_chain_broken {
+                for (_, wid, stream_id) in broken_streams {
+                    cb(wid, stream_id);
                 }
             }
-            bound_identity = Some((app_key.clone(), generation));
+            bound_identity = Some((
+                app_key.clone(),
+                generation,
+                app_sid,
+                session_watch_only_flag,
+            ));
             if let Some(cb) = &shared.callbacks.on_child_connected {
                 cb(&app_key, peer_pid);
             }
             continue;
         }
 
-        // 红队 M-P0-3：写/交互类消息入口强制原子校验 `!client_locked && !watch_only`。
-        if msg.is_write_or_interaction()
-            && (shared.client_locked.load(Ordering::Acquire)
-                || shared.watch_only.load(Ordering::Acquire))
-        {
-            shared
-                .dropped_by_security_gate
-                .fetch_add(1, Ordering::AcqRel);
-            continue;
+        // 红队 M-P0-3：写/交互类消息入口纯原子无锁校验 `!client_locked && !session_watch_only`（零互斥竞争）。
+        if msg.is_write_or_interaction() {
+            let session_watch_only = match &bound_identity {
+                Some((_, _, app_sid, watch_flag)) => {
+                    watch_flag.load(Ordering::Acquire)
+                        || (*app_sid == DEFAULT_SESSION_ID
+                            && shared.watch_only.load(Ordering::Acquire))
+                }
+                None => shared.watch_only.load(Ordering::Acquire),
+            };
+            if shared.client_locked.load(Ordering::Acquire) || session_watch_only {
+                shared
+                    .dropped_by_security_gate
+                    .fetch_add(1, Ordering::AcqRel);
+                continue;
+            }
         }
 
-        if let Some((app_key, _)) = &bound_identity {
+        if let Some((app_key, _, _, _)) = &bound_identity {
             if let Some(cb) = &shared.callbacks.on_control_message {
                 cb(app_key, msg);
             }
         }
     }
 
-    if let Some((app_key, generation)) = bound_identity {
-        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let should_remove = st
-            .channels_by_app
-            .get(&app_key)
-            .is_some_and(|cur| cur.generation == generation);
-        if should_remove {
-            if let Some(ch) = st.channels_by_app.remove(&app_key) {
-                ch.close();
+    if let Some((app_key, generation, _, _)) = bound_identity {
+        let removed_ch = {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let should_remove = st
+                .channels_by_app
+                .get(&app_key)
+                .is_some_and(|cur| cur.generation == generation);
+            if should_remove {
+                st.channels_by_app.remove(&app_key)
+            } else {
+                None
             }
+        };
+        if let Some(ch) = removed_ch {
+            ch.close();
         }
-        drop(st);
         if let Some(cb) = &shared.callbacks.on_child_disconnected {
             cb(&app_key, generation);
         }

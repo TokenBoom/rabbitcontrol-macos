@@ -1,23 +1,26 @@
+pub(crate) mod emit_router;
 mod layer_attach;
 mod menu;
 mod poller;
 mod proxy_sync;
+mod session_poller;
 mod startup_guard;
 mod window_lifecycle;
 
+pub(crate) use emit_router::emit_active_sessions_snapshot;
 pub(crate) use layer_attach::attach_layer_on_main_thread;
 pub(crate) use menu::build_app_menu;
 pub(crate) use poller::start_background_poller;
 #[cfg(test)]
 pub(crate) use poller::{is_cacheable_session_snapshot, sync_network_diagnostics_cache};
+pub(crate) use proxy_sync::local_client_supports_hardware_av1_decode;
+#[cfg(test)]
+pub(crate) use proxy_sync::serialize_session_update_for_ui;
 #[cfg(test)]
 pub(crate) use proxy_sync::{
     inject_client_supports_av1_if_missing, map_control_state_event,
     reconcile_standalone_controllers_on_tick, resolve_ended_terminal_outcome, ProxyQuitWatchdog,
     CODE_SESSION_PREEMPTED, CODE_SIGNAL_TARGET_IN_SESSION,
-};
-pub(crate) use proxy_sync::{
-    local_client_supports_hardware_av1_decode, serialize_session_update_for_ui,
 };
 pub(crate) use startup_guard::handle_existing_gui_instance;
 #[cfg(test)]

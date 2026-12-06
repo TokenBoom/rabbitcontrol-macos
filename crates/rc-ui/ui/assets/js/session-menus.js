@@ -436,7 +436,7 @@
           var kind = btn.getAttribute('data-tool');
           var tp = state.toolPermissions;
           if (kind === 'app-windows') {
-            if (state.watchOnly) {
+            if (state.watchMode) {
               toast('观看模式为只读，请先切换为完整控制模式');
               return;
             }
@@ -448,7 +448,14 @@
                   : Promise.reject(new Error('no openToolWindow'));
               openViaCmd.catch(function () {
                 if (typeof Bridge.emitToMain === 'function') {
-                  Bridge.emitToMain('window-mode://open-picker-request', { source: 'session' })
+                  var currentSid =
+                    typeof Bridge.getWindowSessionId === 'function'
+                      ? Bridge.getWindowSessionId() || null
+                      : null;
+                  Bridge.emitToMain('window-mode://open-picker-request', {
+                    source: 'session',
+                    sessionId: currentSid
+                  })
                     .then(function () {
                       toast('已在主窗口打开应用窗口选择器');
                     })

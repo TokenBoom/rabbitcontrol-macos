@@ -18,12 +18,18 @@ use crate::manager::DockProxyCoordinator;
 /// 点击远端通知后抑制 `rc-ui` 主窗 `RunEvent::Reopen` 弹出的默认原子时间窗（毫秒）。
 pub const NOTIFICATION_REOPEN_SUPPRESS_MS: u64 = 2_500;
 
-/// 点击通知时的回调签名：`(app_id, window_id, fallback_app_name)`。
+/// 点击通知时的回调签名（单会话兼容）：`(app_id, window_id, fallback_app_name)`。
 pub type NotificationClickCallback = Arc<dyn Fn(String, Option<u32>, String) + Send + Sync>;
+
+/// 多会话场景下点击通知时的回调签名：`(session_id, app_id, window_id, fallback_app_name)`。
+pub type SessionNotificationClickCallback =
+    Arc<dyn Fn(u64, String, Option<u32>, String) + Send + Sync>;
 
 /// 发往系统通知中心的远端通知请求载荷。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteNotificationRequest {
+    /// 来源远控会话 ID（`0` 表示单会话兼容路径；多设备模式填真实 `sid` 供点击精准回焦）。
+    pub session_id: u64,
     /// 所属远端应用唯一标识（如 `"com.tencent.xinWeChat"`）。
     pub app_id: String,
     /// 可选关联远端窗口 ID。
@@ -40,20 +46,20 @@ pub struct RemoteNotificationRequest {
     pub icon_png: Option<Vec<u8>>,
 }
 
-type PendingClickPayload = (String, Option<u32>, String);
+type PendingClickPayload = (u64, String, Option<u32>, String);
 
 static REOPEN_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
-static CLICK_CALLBACK: OnceLock<Mutex<Option<NotificationClickCallback>>> = OnceLock::new();
-static UNOPENED_APP_CLICK_CALLBACK: OnceLock<Mutex<Option<NotificationClickCallback>>> =
+static CLICK_CALLBACK: OnceLock<Mutex<Option<SessionNotificationClickCallback>>> = OnceLock::new();
+static UNOPENED_APP_CLICK_CALLBACK: OnceLock<Mutex<Option<SessionNotificationClickCallback>>> =
     OnceLock::new();
 static PENDING_CLICK: OnceLock<Mutex<Option<PendingClickPayload>>> = OnceLock::new();
 
-fn click_callback_slot() -> &'static Mutex<Option<NotificationClickCallback>> {
+fn click_callback_slot() -> &'static Mutex<Option<SessionNotificationClickCallback>> {
     CLICK_CALLBACK.get_or_init(|| Mutex::new(None))
 }
 
-fn unopened_click_callback_slot() -> &'static Mutex<Option<NotificationClickCallback>> {
+fn unopened_click_callback_slot() -> &'static Mutex<Option<SessionNotificationClickCallback>> {
     UNOPENED_APP_CLICK_CALLBACK.get_or_init(|| Mutex::new(None))
 }
 
@@ -133,8 +139,15 @@ pub fn is_bundled_app() -> bool {
     }
 }
 
-/// 主进程启动期调用：绑定点击通知回调并在 `.app` 环境下注册 `UNUserNotificationCenterDelegate`。
+/// 主进程启动期调用（单会话兼容）：绑定点击通知回调并在 `.app` 环境下注册 `UNUserNotificationCenterDelegate`。
 pub fn configure_on_launch(on_click: NotificationClickCallback) {
+    configure_on_launch_for_sessions(Arc::new(move |_sid, app_id, window_id, name| {
+        on_click(app_id, window_id, name);
+    }));
+}
+
+/// 主进程启动期调用（多会话感知）：绑定带 `session_id` 的点击通知回调并注册系统通知代理。
+pub fn configure_on_launch_for_sessions(on_click: SessionNotificationClickCallback) {
     {
         let mut slot = click_callback_slot()
             .lock()
@@ -146,39 +159,59 @@ pub fn configure_on_launch(on_click: NotificationClickCallback) {
     appkit_notif::configure_center_delegate_if_bundled();
 }
 
-/// 注册/更新「点击尚未打开独立代理的应用通知」时的可选兜底回调（仅在 `!client_locked` 且
-/// `DockProxyCoordinator::activate_and_focus` 返回 `false` 时触发）。
+/// 注册/更新「点击尚未打开独立代理的应用通知」时的可选兜底回调（单会话兼容）。
 pub fn set_unopened_app_click_callback(cb: Option<NotificationClickCallback>) {
+    let wrapped: Option<SessionNotificationClickCallback> = cb.map(|inner| {
+        let f: SessionNotificationClickCallback =
+            Arc::new(move |_sid, app_id, window_id, name| inner(app_id, window_id, name));
+        f
+    });
+    set_unopened_app_click_callback_for_sessions(wrapped);
+}
+
+/// 注册/更新多会话场景下「点击尚未打开独立代理的应用通知」时的可选兜底回调。
+pub fn set_unopened_app_click_callback_for_sessions(cb: Option<SessionNotificationClickCallback>) {
     *unopened_click_callback_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = cb;
 }
 
-/// 便捷入口：启动期将通知点击回调绑定至 [`DockProxyCoordinator::activate_and_focus`]，
+/// 便捷入口：启动期将通知点击回调绑定至 [`DockProxyCoordinator::activate_and_focus_for_session`]，
 /// 自动守卫 `client_locked`，并在代理尚未打开时触发已注册的 `on_unopened_app_clicked` 兜底回调。
 pub fn configure_with_coordinator(coordinator: Arc<DockProxyCoordinator>) {
-    configure_on_launch(Arc::new(move |app_id, window_id, fallback_name| {
-        if coordinator.is_client_locked() {
-            return;
-        }
-        if !coordinator.activate_and_focus(&app_id, window_id) {
-            let fallback_cb = unopened_click_callback_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(cb) = fallback_cb {
-                cb(app_id, window_id, fallback_name);
+    configure_on_launch_for_sessions(Arc::new(
+        move |session_id, app_id, window_id, fallback_name| {
+            if coordinator.is_client_locked() {
+                return;
             }
-        }
-    }));
+            if !coordinator.activate_and_focus_for_session(session_id, &app_id, window_id) {
+                let fallback_cb = unopened_click_callback_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = fallback_cb {
+                    cb(session_id, app_id, window_id, fallback_name);
+                }
+            }
+        },
+    ));
 }
 
-/// 启动期同时绑定 [`DockProxyCoordinator`] 与未打开代理应用点击兜底回调。
+/// 启动期同时绑定 [`DockProxyCoordinator`] 与未打开代理应用点击兜底回调（单会话兼容）。
 pub fn configure_with_coordinator_and_fallback(
     coordinator: Arc<DockProxyCoordinator>,
     on_unopened_app_clicked: Option<NotificationClickCallback>,
 ) {
     set_unopened_app_click_callback(on_unopened_app_clicked);
+    configure_with_coordinator(coordinator);
+}
+
+/// 启动期同时绑定 [`DockProxyCoordinator`] 与多会话感知的未打开代理应用点击兜底回调。
+pub fn configure_with_coordinator_for_sessions(
+    coordinator: Arc<DockProxyCoordinator>,
+    on_unopened_app_clicked: Option<SessionNotificationClickCallback>,
+) {
+    set_unopened_app_click_callback_for_sessions(on_unopened_app_clicked);
     configure_with_coordinator(coordinator);
 }
 
@@ -193,8 +226,18 @@ pub fn present_remote_notification(req: RemoteNotificationRequest) {
     let _ = req;
 }
 
-/// 模拟或处理一次通知点击：同步置位防弹主窗原子时间窗并分发点击回调（供 XPC delegate 与测试共用）。
+/// 模拟或处理一次通知点击（单会话兼容入口，`session_id = 0`）。
 pub fn handle_notification_click_event(
+    app_id: String,
+    window_id: Option<u32>,
+    fallback_app_name: String,
+) {
+    handle_notification_click_event_for_session(0, app_id, window_id, fallback_app_name);
+}
+
+/// 模拟或处理一次带 `session_id` 的通知点击：同步置位防弹主窗原子时间窗并分发点击回调。
+pub fn handle_notification_click_event_for_session(
+    session_id: u64,
     app_id: String,
     window_id: Option<u32>,
     fallback_app_name: String,
@@ -208,11 +251,12 @@ pub fn handle_notification_click_event(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     if let Some(handler) = cb {
-        handler(app_id, window_id, fallback_app_name);
+        handler(session_id, app_id, window_id, fallback_app_name);
     } else {
         *pending_click_slot()
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((app_id, window_id, fallback_app_name));
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((session_id, app_id, window_id, fallback_app_name));
     }
 }
 
@@ -225,8 +269,8 @@ fn flush_pending_click_if_any() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let (Some((app_id, window_id, name)), Some(handler)) = (pending, cb) {
-        handler(app_id, window_id, name);
+    if let (Some((sid, app_id, window_id, name)), Some(handler)) = (pending, cb) {
+        handler(sid, app_id, window_id, name);
     }
 }
 
@@ -248,7 +292,7 @@ mod appkit_notif {
     };
 
     use super::{
-        handle_notification_click_event, is_bundled_app, mark_notification_clicked_now,
+        handle_notification_click_event_for_session, is_bundled_app, mark_notification_clicked_now,
         RemoteNotificationRequest,
     };
 
@@ -299,6 +343,9 @@ mod appkit_notif {
                 }
 
                 let user_info = response.notification().request().content().userInfo();
+                let session_id = extract_dict_string(&user_info, "session_id")
+                    .parse::<u64>()
+                    .unwrap_or(0);
                 let app_id = extract_dict_string(&user_info, "app_id");
                 let app_name = extract_dict_string(&user_info, "app_name");
                 let wid_str = extract_dict_string(&user_info, "window_id");
@@ -312,7 +359,8 @@ mod appkit_notif {
 
                 let block = RcBlock::new(move || {
                     if !app_id.is_empty() {
-                        handle_notification_click_event(
+                        handle_notification_click_event_for_session(
+                            session_id,
                             app_id.clone(),
                             window_id,
                             app_name.clone(),
@@ -398,15 +446,17 @@ mod appkit_notif {
             content.setBody(&NSString::from_str(body_text));
             content.setSound(Some(&UNNotificationSound::defaultSound()));
 
+            let k_session_id = NSString::from_str("session_id");
             let k_app_id = NSString::from_str("app_id");
             let k_app_name = NSString::from_str("app_name");
             let k_window_id = NSString::from_str("window_id");
+            let v_session_id = NSString::from_str(&req.session_id.to_string());
             let v_app_id = NSString::from_str(&req.app_id);
             let v_app_name = NSString::from_str(&req.app_name);
             let v_window_id =
                 NSString::from_str(&req.window_id.map(|w| w.to_string()).unwrap_or_default());
-            let keys: [&NSString; 3] = [&k_app_id, &k_app_name, &k_window_id];
-            let vals: [&NSString; 3] = [&v_app_id, &v_app_name, &v_window_id];
+            let keys: [&NSString; 4] = [&k_session_id, &k_app_id, &k_app_name, &k_window_id];
+            let vals: [&NSString; 4] = [&v_session_id, &v_app_id, &v_app_name, &v_window_id];
             let user_info = NSDictionary::from_slices(&keys, &vals);
             // SAFETY: `user_info` 键值均为纯 `NSString`，满足 `UNMutableNotificationContent::setUserInfo:` plist 约束。
             unsafe {

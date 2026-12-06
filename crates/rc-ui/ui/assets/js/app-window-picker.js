@@ -3,26 +3,15 @@
   "use strict";
 
   var ns = (globalThis.__rcApp = globalThis.__rcApp || {});
-  var BASE64_SAFE_RE = /^[A-Za-z0-9+/=]+$/;
   var OPENING_TIMEOUT_MS = 8000;
   var CAPABILITIES_TIMEOUT_MS = 3000;
 
-  var ERROR_MAPPINGS = [
-    [["window mode is not enabled", "window_mode_disabled", "window mode disabled", "window mode is not allowed"], "对端暂未启用单应用模式（可能处于锁屏/登录界面或旧版客户端）"],
-    [["watch-only", "watch_only", "read-only"], "当前处于观看只读模式，无法执行此操作，请先切换为完整控制"],
-    [["binary updated", "restart required", "binaryupdatedrestartrequired"], "客户端已在后台更新，需重启应用后才能打开新的单应用窗口"],
-    [["client locked"], "客户端已锁定，请先解锁后再操作"],
-    [["no active session", "session closed", "not connected"], "当前无活动远控会话，请点击重新连接"],
-    [["timed out", "timeout"], "请求超时，请检查网络连接后重试"],
-    [["screen recording", "accessibility", "permission denied"], "被控端缺少系统录屏或辅助功能权限，请先在被控端授权后重试"],
-    [["app not found", "bundle not found"], "未在被控端找到该应用，请刷新应用列表"]
-  ];
+  function multi() {
+    return ns._pickerMulti;
+  }
 
   function defaultCapabilities() {
-    return {
-      supports_window_mode: false, max_window_streams: 0, supports_unicode_text_input: false,
-      supports_app_audio: false, supports_window_notifications: false, supports_window_file_drop: false
-    };
+    return multi().defaultCapabilities();
   }
 
   var pickerState = {
@@ -66,88 +55,31 @@
   }
 
   function isSafePngBase64(raw) {
-    return typeof raw === "string" && raw.length > 0 && BASE64_SAFE_RE.test(raw);
-  }
-
-  function extractErrorString(raw) {
-    if (!raw) return "";
-    if (typeof raw === "string") return raw.trim();
-    if (typeof raw === "object") {
-      var ui = raw.uiError || raw.ui_error || raw;
-      if (typeof ui.message === "string" && ui.message.trim()) return ui.message.trim();
-      if (typeof ui.title === "string" && ui.title.trim()) return ui.title.trim();
-      if (typeof raw.message === "string" && raw.message.trim()) return raw.message.trim();
-    }
-    var s = String(raw || "").trim();
-    return s && s !== "[object Object]" ? s : "";
+    return multi().isSafePngBase64(raw);
   }
 
   function localizeWindowModeError(raw) {
-    var msg = extractErrorString(raw);
-    if (!msg) return "操作失败，请稍后重试";
-    var lower = msg.toLowerCase();
-    if (
-      lower.indexOf("virtual display") !== -1 &&
-      (lower.indexOf("fail") !== -1 || lower.indexOf("unavailable") !== -1 ||
-        lower.indexOf("unsupported") !== -1 || lower.indexOf("error") !== -1 ||
-        lower.indexOf("cannot") !== -1)
-    ) {
-      return "被控端暂不支持或未能创建隔离虚拟屏，已回退为物理屏直采";
-    }
-    for (var i = 0; i < ERROR_MAPPINGS.length; i += 1) {
-      var keys = ERROR_MAPPINGS[i][0];
-      for (var j = 0; j < keys.length; j += 1) {
-        if (lower.indexOf(keys[j]) !== -1) return ERROR_MAPPINGS[i][1];
-      }
-    }
-    return msg;
+    return multi().localizeWindowModeError(raw);
   }
 
   function normalizeDeviceKey(raw) {
-    var s = String(raw || "").trim();
-    if (!s) return "";
-    var digits = s.replace(/[\s-]+/g, "");
-    if (/^[1-9]\d{8}$/.test(digits)) return digits;
-    return s.toLowerCase();
+    return multi().normalizeDeviceKey(raw);
   }
 
   function sameDeviceKey(a, b) {
-    var na = normalizeDeviceKey(a);
-    var nb = normalizeDeviceKey(b);
-    return Boolean(na && nb && na === nb);
+    return multi().sameDeviceKey(a, b);
   }
 
   function computeDeviceKey(ctx, device) {
-    var active = ctx && ctx.state && ctx.state.activeSession;
-    if (active && active.active && active.deviceKey && (!device || ns.hasActiveSessionForDevice(ctx, device))) {
-      return normalizeDeviceKey(active.deviceKey);
-    }
-    if (device) {
-      var lanId = device.isLan && String(device.id || "").indexOf("lan:") === 0 ? device.id : "";
-      var norm = normalizeDeviceKey(device.deviceKey || lanId || device.deviceId || device.addr || device.id || "");
-      if (norm) return norm;
-    }
-    return active && active.active ? normalizeDeviceKey(active.deviceKey || active.target || "") : "";
+    return multi().computeDeviceKeyForPicker(ctx, pickerState, device);
   }
 
-  function synthesizeDeviceFromActiveSession(ctx) {
-    var active = ctx && ctx.state && ctx.state.activeSession;
-    if (!active || !active.active) return null;
-    var key = active.deviceKey || active.target || "";
-    var mine = key ? ns.findMyDeviceById(ctx, key) : null;
-    if (mine) return mine;
-    return {
-      id: key || "active-session",
-      deviceKey: active.deviceKey || "",
-      deviceId: ns.parseDeviceIdInput(key) || "",
-      addr: active.target || key || "",
-      name: active.deviceName || active.target || "远端设备",
-      online: true,
-      isMine: false,
-      isLan: !ns.parseDeviceIdInput(key) && Boolean(active.target),
-      isLocal: false,
-      allowRemoteControl: true
-    };
+  function findSessionForPicker(ctx, device) {
+    return multi().findSessionForPicker(ctx, pickerState, device || currentDeviceForPicker(ctx));
+  }
+
+  function resolveCurrentPickerSid(ctx, device) {
+    return multi().resolvePickerSessionId(ctx, pickerState, device || currentDeviceForPicker(ctx));
   }
 
   function currentDeviceForPicker(ctx) {
@@ -162,8 +94,7 @@
   }
 
   function hasReadyConnection(ctx, device) {
-    var active = ctx && ctx.state && ctx.state.activeSession;
-    return Boolean(active && active.active && active.connected && (!device || ns.hasActiveSessionForDevice(ctx, device)));
+    return multi().hasReadyConnectionForPicker(ctx, pickerState, device || currentDeviceForPicker(ctx));
   }
 
   function clearAwaitingAppsTimer() {
@@ -243,9 +174,7 @@
   }
 
   function isReadOnly(ctx) {
-    return Boolean(
-      pickerState.watchOnly || (ctx && ctx.state && ctx.state.activeSession && ctx.state.activeSession.watchOnly)
-    );
+    return multi().isReadOnlyForPicker(ctx, pickerState, currentDeviceForPicker(ctx));
   }
 
   function bumpPickerEpoch() {
@@ -281,36 +210,30 @@
     if (pickerState.open) renderIfAvailable(ctx);
   }
 
-  function syncPickerOpenToBackend(ctx, open) {
+  function syncPickerOpenToBackend(ctx, open, explicitSid) {
     if (
       ctx &&
       ctx.IS_TAURI &&
       ctx.Bridge &&
       typeof ctx.Bridge.windowModeSetPickerOpen === "function"
     ) {
-      ctx.Bridge.windowModeSetPickerOpen(Boolean(open)).catch(function () {});
+      var sid =
+        explicitSid !== undefined ? explicitSid : resolveCurrentPickerSid(ctx);
+      ctx.Bridge.windowModeSetPickerOpen(Boolean(open), sid || null).catch(function () {});
     }
   }
 
   function restorePreviousFocus() {
     var target = previousFocusEl;
     previousFocusEl = null;
-    if (
-      target &&
-      typeof target.focus === "function" &&
-      document.contains(target) &&
-      !target.disabled
-    ) {
-      try {
-        target.focus();
-      } catch (err) {
-        /* ignore */
-      }
+    if (target && typeof target.focus === "function" && document.contains(target) && !target.disabled) {
+      try { target.focus(); } catch (err) { /* ignore */ }
     }
   }
 
   function closePicker(ctx, opts) {
     var options = opts || {};
+    var closingSid = multi().parsePositiveSid(pickerState.sessionId);
     bumpPickerEpoch();
     pickerState.open = false;
     pickerState.connecting = false;
@@ -321,35 +244,24 @@
     pickerState.icons = {};
     renderIfAvailable(ctx);
     restorePreviousFocus();
-    if (!options.skipBackendSync) syncPickerOpenToBackend(ctx, false);
+    if (!options.skipBackendSync) syncPickerOpenToBackend(ctx, false, closingSid);
     syncExternalBadges(ctx);
   }
 
   function closeAppWindowPicker(ctx, opts) {
+    if (pickerState.open) {
+      closePicker(ctx, opts);
+    } else {
+      syncExternalBadges(ctx);
+    }
     pickerState.targetDeviceId = null;
     pickerState.targetDeviceKey = "";
     pickerState.targetDevice = null;
-    if (pickerState.open) {
-      closePicker(ctx, opts);
-      return;
-    }
-    syncExternalBadges(ctx);
+    pickerState.sessionId = null;
   }
 
   function clearSessionSnapshotFields() {
-    pickerState.capabilitiesReceived = false;
-    pickerState.capabilitiesTimedOut = false;
-    pickerState.capabilities = defaultCapabilities();
-    pickerState.apps = [];
-    pickerState.icons = {};
-    pickerState.activeApps = [];
-    pickerState.desiredApps = [];
-    pickerState.topology = [];
-    pickerState.badges = {};
-    pickerState.watchOnly = false;
-    pickerState.sessionId = null;
-    pickerState.activeDeviceKey = "";
-    pickerState.dismissed1xHintKey = "";
+    multi().resetSnapshotFields(pickerState);
     if (ns._pickerSecurity) ns._pickerSecurity.clearFields(pickerState);
   }
 
@@ -366,6 +278,7 @@
   function resetAppWindowPicker(ctx, opts) {
     var options = opts || {};
     var wasOpen = pickerState.open;
+    var closingSid = multi().parsePositiveSid(pickerState.sessionId);
     bumpPickerEpoch();
     pickerState.open = false;
     pickerState.loading = false;
@@ -376,135 +289,48 @@
     pickerState.targetDevice = null;
     pickerState.settingsOpen = false;
     clearSessionSnapshotFields();
+    if (options.clearAllActiveApps) {
+      multi().clearAllActiveApps();
+    }
     pickerState.lastError = "";
     clearBannerFields();
     renderIfAvailable(ctx);
     if (wasOpen) {
       restorePreviousFocus();
-      if (!options.skipBackendSync) syncPickerOpenToBackend(ctx, false);
+      if (!options.skipBackendSync) syncPickerOpenToBackend(ctx, false, closingSid);
     }
     syncExternalBadges(ctx);
   }
 
-  function pickBool(obj, snakeKey, camelKey) {
-    return Boolean(obj[snakeKey] !== undefined ? obj[snakeKey] : obj[camelKey]);
-  }
-
   function eventMeta(obj) {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { dk: "", sid: null };
-    return {
-      dk: obj.deviceKey !== undefined ? obj.deviceKey : obj.device_key || "",
-      sid: obj.sessionId !== undefined ? obj.sessionId : obj.session_id != null ? obj.session_id : null
-    };
+    return multi().eventMeta(obj);
   }
 
   function normalizeCaps(raw) {
-    var c = raw && typeof raw === "object" ? raw : {};
-    return {
-      supports_window_mode: pickBool(c, "supports_window_mode", "supportsWindowMode"),
-      max_window_streams: Number(c.max_window_streams !== undefined ? c.max_window_streams : c.maxWindowStreams || 0),
-      supports_unicode_text_input: pickBool(c, "supports_unicode_text_input", "supportsUnicodeTextInput"),
-      supports_app_audio: pickBool(c, "supports_app_audio", "supportsAppAudio"),
-      supports_window_notifications: pickBool(c, "supports_window_notifications", "supportsWindowNotifications"),
-      supports_window_file_drop: pickBool(c, "supports_window_file_drop", "supportsWindowFileDrop")
-    };
+    return multi().normalizeCaps(raw);
   }
 
   function matchesEventScope(ctx, evDeviceKey, evSessionId) {
-    var active = ctx && ctx.state && ctx.state.activeSession;
-    if (pickerState.open) {
-      var ready = hasReadyConnection(ctx, currentDeviceForPicker(ctx));
-      if (pickerState.connecting && !ready) return false;
-      if (evDeviceKey && pickerState.targetDeviceKey) {
-        var matchesTarget = sameDeviceKey(evDeviceKey, pickerState.targetDeviceKey);
-        var matchesActive = Boolean(
-          ready && active && active.deviceKey && sameDeviceKey(evDeviceKey, active.deviceKey)
-        );
-        if (!matchesTarget && !matchesActive) {
-          return false;
-        }
-      }
-      if (evSessionId != null && pickerState.sessionId != null && Number(evSessionId) < Number(pickerState.sessionId)) {
-        return false;
-      }
-      return true;
-    }
-    if (evDeviceKey && active && active.active) {
-      var activeKey = active.deviceKey || active.target || "";
-      if (activeKey && !sameDeviceKey(evDeviceKey, activeKey)) return false;
-    }
-    return true;
+    return multi().matchesEventScope(
+      ctx,
+      pickerState,
+      currentDeviceForPicker(ctx),
+      evDeviceKey,
+      evSessionId
+    );
   }
 
   function applySnapshot(snap) {
     var result = { openedPendingApp: false, openedAppIds: [] };
     if (!snap || typeof snap !== "object") return result;
 
-    var snapSid = snap.sessionId !== undefined ? snap.sessionId : snap.session_id;
-    if (snapSid != null && snapSid !== "") {
-      pickerState.sessionId = Number(snapSid);
-    }
-    var snapDevKey = snap.deviceKey !== undefined ? snap.deviceKey : snap.device_key;
-    if (typeof snapDevKey === "string" && snapDevKey.trim()) {
-      pickerState.activeDeviceKey = normalizeDeviceKey(snapDevKey);
-    }
-
-    if (typeof snap.capabilitiesReceived === "boolean") {
-      pickerState.capabilitiesReceived = snap.capabilitiesReceived;
-    } else if (typeof snap.capabilities_received === "boolean") {
-      pickerState.capabilitiesReceived = snap.capabilities_received;
-    }
-    if (pickerState.capabilitiesReceived) {
-      pickerState.capabilitiesTimedOut = false;
-    }
-    if (snap.capabilities) pickerState.capabilities = normalizeCaps(snap.capabilities);
-    if (Array.isArray(snap.apps)) {
-      pickerState.apps = snap.apps;
-      if (pickerState.apps.length > 0) {
-        pickerState.capabilitiesTimedOut = false;
+    multi().mergeSnapshotFields(pickerState, snap, function (id) {
+      if (openingApps[id]) {
+        result.openedPendingApp = true;
+        result.openedAppIds.push(id);
       }
-    }
-
-    // 增量 state 推送省略 icons；仅当包含非空 icons 映射且选择器处于打开态时才合并，绝不以 {} 覆写已有图标缓存。
-    if (pickerState.open && snap.icons && typeof snap.icons === "object") {
-      var iconKeys = Object.keys(snap.icons);
-      if (iconKeys.length > 0) {
-        iconKeys.forEach(function (k) {
-          if (isSafePngBase64(snap.icons[k])) {
-            pickerState.icons[k] = snap.icons[k];
-          }
-        });
-      }
-    }
-
-    if (Array.isArray(snap.activeApps)) {
-      pickerState.activeApps = snap.activeApps;
-      pickerState.activeApps.forEach(function (id) {
-        if (openingApps[id]) {
-          result.openedPendingApp = true;
-          result.openedAppIds.push(id);
-        }
-        clearAppOpening(id);
-      });
-    }
-    if (Array.isArray(snap.desiredApps)) pickerState.desiredApps = snap.desiredApps;
-    if (Array.isArray(snap.topology)) pickerState.topology = snap.topology;
-    if (typeof snap.audioEnabled === "boolean") pickerState.audioEnabled = snap.audioEnabled;
-    if (typeof snap.muteHost === "boolean") pickerState.muteHost = snap.muteHost;
-    if (typeof snap.audioMode === "string" && snap.audioMode) {
-      pickerState.audioMode = snap.audioMode;
-    }
-    if (typeof snap.displayScheme === "string" && snap.displayScheme) {
-      pickerState.displayScheme = snap.displayScheme;
-    }
-    if (snap.badges && typeof snap.badges === "object") {
-      var nextBadges = {};
-      Object.keys(snap.badges).forEach(function (k) {
-        nextBadges[k] = snap.badges[k];
-      });
-      pickerState.badges = nextBadges;
-    }
-    if (typeof snap.watchOnly === "boolean") pickerState.watchOnly = snap.watchOnly;
+      clearAppOpening(id);
+    });
     var secDelta = ns._pickerSecurity ? ns._pickerSecurity.applySnapshot(pickerState, snap) : null;
     result.justUnlocked = Boolean(secDelta && secDelta.justUnlocked);
     if (pickerState.open && secDelta && secDelta.justLocked && ns._pickerSecurity) {
@@ -554,16 +380,21 @@
     clearBannerError(ctx);
     renderIfAvailable(ctx);
 
-    ctx.Bridge.windowModeGetState()
+    var sid = resolveCurrentPickerSid(ctx);
+    ctx.Bridge.windowModeGetState(sid)
       .then(function (snap) {
         if (gen !== pickerGen || seq !== refreshSeq) return;
         applySnapshot(snap);
+        if (snap && Array.isArray(snap.activeApps)) {
+          var meta = eventMeta(snap);
+          multi().setActiveAppsForSid(meta.sid != null ? meta.sid : sid, snap.activeApps, meta.dk);
+        }
         syncExternalBadges(ctx);
         if (
           typeof ctx.Bridge.windowModeListApps === "function" &&
           !(pickerState.capabilitiesReceived && !pickerState.capabilities.supports_window_mode)
         ) {
-          return ctx.Bridge.windowModeListApps().catch(function () {});
+          return ctx.Bridge.windowModeListApps(resolveCurrentPickerSid(ctx) || sid).catch(function () {});
         }
       })
       .catch(function (err) {
@@ -633,7 +464,8 @@
     }
     var gen = bumpPickerEpoch();
     clearBannerFields();
-    syncPickerOpenToBackend(ctx, true);
+    pickerState.sessionId = null;
+    syncPickerOpenToBackend(ctx, true, null);
     beginHeadlessConnect(ctx, device, gen);
   }
 
@@ -648,6 +480,7 @@
 
   function handleEnterFullDesktop(ctx, targetDevice) {
     var device = targetDevice || currentDeviceForPicker(ctx);
+    var upgradingSid = multi().parsePositiveSid(pickerState.sessionId);
     // 先仅隐藏前端模态壳，绝不在 openSession({ headless: false }) 升级完成前调用 windowModeSetPickerOpen(false)。
     closePicker(ctx, { skipBackendSync: true });
     var settled = false;
@@ -659,7 +492,7 @@
       }
       if (ctx.runtime.activeModal) return;
       settled = true;
-      syncPickerOpenToBackend(ctx, false);
+      syncPickerOpenToBackend(ctx, false, upgradingSid);
     };
     Promise.resolve(
       ns.openSession(ctx, false, device, { headless: false, onFlowSettled: finalize })
@@ -690,7 +523,8 @@
       return;
     }
     var gen = pickerGen;
-    ctx.Bridge.windowModeSetAudio(enabled, muteHost, enabled ? "shared_apps_only" : "muted")
+    var sid = resolveCurrentPickerSid(ctx);
+    ctx.Bridge.windowModeSetAudio(enabled, muteHost, enabled ? "shared_apps_only" : "muted", sid)
       .then(function (snap) {
         if (gen !== pickerGen) return;
         applySnapshot(snap);
@@ -717,9 +551,10 @@
     }
     var prevScheme = pickerState.displayScheme;
     var gen = pickerGen;
+    var sid = resolveCurrentPickerSid(ctx);
     pickerState.displayScheme = scheme;
     renderIfAvailable(ctx);
-    ctx.Bridge.windowModeSetDisplayScheme(scheme, false)
+    ctx.Bridge.windowModeSetDisplayScheme(scheme, false, sid)
       .then(function (snap) {
         if (gen !== pickerGen) return;
         applySnapshot(snap);
@@ -749,7 +584,8 @@
       return;
     }
     var gen = pickerGen;
-    ctx.Bridge.windowModeRescueWindows()
+    var sid = resolveCurrentPickerSid(ctx);
+    ctx.Bridge.windowModeRescueWindows(sid)
       .then(function (snap) {
         if (gen !== pickerGen) return;
         applySnapshot(snap);
@@ -773,11 +609,13 @@
       return;
     }
     var gen = pickerGen;
+    var sid = resolveCurrentPickerSid(ctx);
     clearAllOpeningApps();
-    ctx.Bridge.windowModeCloseAll()
+    ctx.Bridge.windowModeCloseAll(sid)
       .then(function (snap) {
         if (gen !== pickerGen) return;
         applySnapshot(snap);
+        if (sid) multi().setActiveAppsForSid(sid, [], pickerState.activeDeviceKey);
         syncExternalBadges(ctx);
         closePicker(ctx);
       })
@@ -792,9 +630,10 @@
     if (isAppOpening(app.app_id)) return;
     if (typeof ctx.Bridge.windowModeOpenApp !== "function") return;
     var gen = pickerGen;
+    var sid = resolveCurrentPickerSid(ctx);
     clearBannerError(ctx);
     markAppOpening(ctx, app.app_id);
-    ctx.Bridge.windowModeOpenApp(app.app_id, pickerState.displayScheme)
+    ctx.Bridge.windowModeOpenApp(app.app_id, pickerState.displayScheme, sid)
       .then(function (snap) {
         if (gen !== pickerGen) return;
         var res = applySnapshot(snap);
@@ -821,8 +660,9 @@
       return;
     }
     var gen = pickerGen;
+    var sid = resolveCurrentPickerSid(ctx);
     focusingApps[appId] = true;
-    ctx.Bridge.windowModeFocusApp(appId, typeof windowId === "number" ? windowId : null)
+    ctx.Bridge.windowModeFocusApp(appId, typeof windowId === "number" ? windowId : null, sid)
       .then(function (focused) {
         delete focusingApps[appId];
         if (gen !== pickerGen) return;
@@ -843,7 +683,7 @@
 
   function handleOpenAppClick(ctx, app) {
     if (!app || !app.app_id || pickerState.connecting) return;
-    if (pickerState.watchOnly || (ctx.state.activeSession && ctx.state.activeSession.watchOnly)) {
+    if (isReadOnly(ctx)) {
       ns.toast(ctx, "观看模式为只读，请先切换为完整控制模式");
       return;
     }
@@ -883,11 +723,15 @@
     }
     if (typeof ctx.Bridge.windowModeCloseApp !== "function") return;
     var gen = pickerGen;
+    var sid = resolveCurrentPickerSid(ctx);
     clearAppOpening(app.app_id);
-    ctx.Bridge.windowModeCloseApp(app.app_id, false)
+    ctx.Bridge.windowModeCloseApp(app.app_id, false, sid)
       .then(function (snap) {
         if (gen !== pickerGen) return;
         applySnapshot(snap);
+        if (snap && Array.isArray(snap.activeApps) && sid) {
+          multi().setActiveAppsForSid(sid, snap.activeApps, pickerState.activeDeviceKey);
+        }
         syncExternalBadges(ctx);
         renderIfAvailable(ctx);
       })
@@ -899,12 +743,18 @@
 
   function openAppWindowPicker(ctx, targetDevice, opts) {
     var options = opts || {};
+    var requestedSid = multi().parsePositiveSid(options.sessionId);
+    var requestedSess =
+      requestedSid && typeof ns.findActiveSessionById === "function"
+        ? ns.findActiveSessionById(ctx, requestedSid)
+        : null;
     var device =
       targetDevice ||
-      (options.useActiveSession ? synthesizeDeviceFromActiveSession(ctx) : null) ||
-      currentDeviceForPicker(ctx);
+      (requestedSess ? multi().synthesizeDeviceFromSession(ctx, requestedSess) : null) ||
+      (options.useActiveSession ? multi().synthesizeDeviceFromSession(ctx, null) : null) ||
+      ns.findDevice(ctx, ctx.state.deviceId);
     if (!device && ctx.state.activeSession && ctx.state.activeSession.active) {
-      device = synthesizeDeviceFromActiveSession(ctx);
+      device = multi().synthesizeDeviceFromSession(ctx, ctx.state.activeSession);
     }
     if (device && !ns.guardRemoteControlTarget(ctx, device, "当前为本机设备，请选择其他在线设备")) {
       return;
@@ -944,7 +794,12 @@
       ns.toast(ctx, "设备「" + device.name + "」未开启允许远程控制，请先在设备端开启");
       return;
     }
-    if (!device.online && !ns.hasActiveSessionForDevice(ctx, device)) {
+    var existingSess =
+      requestedSess ||
+      (typeof ns.findActiveSessionForDevice === "function"
+        ? ns.findActiveSessionForDevice(ctx, device)
+        : null);
+    if (!device.online && !(existingSess && existingSess.active)) {
       ns.toast(ctx, "设备「" + device.name + "」当前离线");
       return;
     }
@@ -954,20 +809,52 @@
     }
     var wasOpen = Boolean(pickerState.open);
     var gen = bumpPickerEpoch();
-    var nextDeviceKey = computeDeviceKey(ctx, device);
-    var switchingDevice = Boolean(pickerState.targetDeviceKey && nextDeviceKey && !sameDeviceKey(pickerState.targetDeviceKey, nextDeviceKey));
-    if (switchingDevice) clearSessionSnapshotFields();
+    var nextSid = requestedSid || (existingSess && existingSess.sessionId > 0 ? existingSess.sessionId : null);
+    var nextDeviceKey = multi().computeDeviceKeyForPicker(
+      ctx,
+      { sessionId: nextSid },
+      device
+    );
+    var switchingSession = Boolean(
+      (pickerState.sessionId && nextSid && Number(pickerState.sessionId) !== Number(nextSid)) ||
+        (pickerState.sessionId && !nextSid) ||
+        (pickerState.targetDeviceKey && nextDeviceKey && !sameDeviceKey(pickerState.targetDeviceKey, nextDeviceKey))
+    );
+    if (switchingSession) {
+      clearSessionSnapshotFields();
+      pickerState.query = "";
+    }
 
+    var awaitingSessionSync = Boolean(
+      requestedSid && !existingSess && device && device.id === "session-" + requestedSid
+    );
+    var ready = Boolean(existingSess && existingSess.active && existingSess.connected);
+    var boundSid = ready ? nextSid : awaitingSessionSync ? requestedSid : null;
     pickerState.open = true;
+    pickerState.sessionId = boundSid;
     pickerState.targetDevice = device;
     pickerState.targetDeviceId = device.id || device.deviceId || null;
     pickerState.targetDeviceKey = nextDeviceKey;
     pickerState.settingsOpen = false;
-    if ((!wasOpen || switchingDevice) && ns._pickerSecurity) ns._pickerSecurity.resetOnClose();
+    if ((!wasOpen || switchingSession) && ns._pickerSecurity) ns._pickerSecurity.resetOnClose();
+    if (options.openStylePanel && ns._pickerSecurity) ns._pickerSecurity.state.pendingOpenStylePanel = true;
+    if (options.focusPassword && ns._pickerSecurity) ns._pickerSecurity.state.pendingFocusPassword = true;
     clearBannerFields();
-    syncPickerOpenToBackend(ctx, true);
+    syncPickerOpenToBackend(ctx, true, boundSid);
 
-    if (hasReadyConnection(ctx, device)) {
+    if (awaitingSessionSync) {
+      pickerState.connecting = true;
+      pickerState.loading = true;
+      renderIfAvailable(ctx);
+      multi().syncSessionForPlaceholder(
+        ctx,
+        requestedSid,
+        function () { return gen === pickerGen && pickerState.open; },
+        function () { resetAppWindowPicker(ctx); }
+      );
+      return;
+    }
+    if (ready) {
       pickerState.connecting = false;
       if (ns._pickerSecurity) ns._pickerSecurity.loadConfig(ctx);
       refreshStateAndApps(ctx);
@@ -976,9 +863,23 @@
     beginHeadlessConnect(ctx, device, gen);
   }
 
-  function onAppWindowSessionReady(ctx, expectedGen) {
+  function onAppWindowSessionReady(ctx, expectedGen, openedSid) {
     if (!pickerState.open || (expectedGen != null && expectedGen !== pickerGen)) return;
-    if (!hasReadyConnection(ctx, currentDeviceForPicker(ctx))) return;
+    var parsedSid = multi().parsePositiveSid(openedSid);
+    if (parsedSid) {
+      pickerState.sessionId = parsedSid;
+      syncPickerOpenToBackend(ctx, true, parsedSid);
+    }
+    if (!hasReadyConnection(ctx, currentDeviceForPicker(ctx))) {
+      if (parsedSid && ctx.IS_TAURI && ctx.Bridge && typeof ctx.Bridge.listActiveSessions === "function") {
+        ctx.Bridge.listActiveSessions()
+          .then(function (list) {
+            if (typeof ns.applyActiveSessionsList === "function") ns.applyActiveSessionsList(ctx, list);
+          })
+          .catch(function () {});
+      }
+      return;
+    }
     pickerState.connecting = false;
     if (ns._pickerSecurity) ns._pickerSecurity.loadConfig(ctx);
     refreshStateAndApps(ctx);
@@ -1000,11 +901,30 @@
     closePicker(ctx);
   }
 
-  function handleAppWindowSessionState(ctx, raw) {
-    var s = raw && typeof raw === "object" ? raw : {};
-    if (!s.active) {
-      if (pickerState.open && (pickerState.connecting || ctx.runtime.sessionLaunching)) {
+  function handleAppWindowSessionState(ctx) {
+    multi().pruneActiveSessions(ctx);
+    multi().hydrateActiveAppsForAllSessions(ctx, function () {
+      syncExternalBadges(ctx);
+    });
+    var allActive = Array.isArray(ctx && ctx.state && ctx.state.activeSessions)
+      ? ctx.state.activeSessions
+      : [];
+    if (!pickerState.open) {
+      if (allActive.length === 0) {
         clearSessionSnapshotFields();
+      }
+      syncExternalBadges(ctx);
+      return;
+    }
+    var device = currentDeviceForPicker(ctx);
+    var targetSess = findSessionForPicker(ctx, device);
+    if (!targetSess || !targetSess.active) {
+      var launchTarget =
+        pickerState.targetDeviceKey || (device && (device.deviceId || device.addr || device.id)) || "";
+      var launchingSelf = Boolean(
+        launchTarget && typeof ns.isTargetLaunching === "function" && ns.isTargetLaunching(ctx, launchTarget)
+      );
+      if (pickerState.connecting || launchingSelf) {
         renderIfAvailable(ctx);
         syncExternalBadges(ctx);
         return;
@@ -1012,10 +932,22 @@
       resetAppWindowPicker(ctx);
       return;
     }
+    if (targetSess.sessionId > 0) {
+      if (pickerState.targetDevice && pickerState.targetDevice.id === "session-" + targetSess.sessionId) {
+        var resolvedDev = multi().synthesizeDeviceFromSession(ctx, targetSess);
+        if (resolvedDev) {
+          pickerState.targetDevice = resolvedDev;
+          pickerState.targetDeviceId = resolvedDev.id || resolvedDev.deviceId || null;
+          pickerState.targetDeviceKey = computeDeviceKey(ctx, resolvedDev);
+        }
+      }
+      if (pickerState.sessionId !== targetSess.sessionId) {
+        pickerState.sessionId = targetSess.sessionId;
+        syncPickerOpenToBackend(ctx, true, targetSess.sessionId);
+      }
+    }
     syncExternalBadges(ctx);
-    if (!pickerState.open) return;
-    var device = currentDeviceForPicker(ctx);
-    if (s.active && s.connected && (!device || ns.hasActiveSessionForDevice(ctx, device))) {
+    if (targetSess.connected) {
       var unsupported =
         (pickerState.capabilitiesReceived && !pickerState.capabilities.supports_window_mode) ||
         pickerState.capabilitiesTimedOut;
@@ -1026,24 +958,23 @@
         }
         return;
       }
-      if (pickerState.connecting || (pickerState.apps.length === 0 && !pickerState.lastError)) {
+      var needsInitialLoad =
+        pickerState.apps.length === 0 &&
+        !pickerState.lastError &&
+        !pickerState.hostScreenLocked &&
+        !pickerState.hostLoginWindow &&
+        awaitingAppsTimer === null &&
+        !pickerState.capabilitiesReceived;
+      if (pickerState.connecting || needsInitialLoad) {
         pickerState.connecting = false;
+        if (ns._pickerSecurity) ns._pickerSecurity.loadConfig(ctx);
         refreshStateAndApps(ctx);
       }
     }
   }
 
   function getActiveAppWindowCountForDevice(ctx, device) {
-    var count = pickerState.activeApps.length;
-    if (count <= 0) return 0;
-    if (!device) return count;
-    if (!ctx.IS_TAURI) return count;
-    if (ns.hasActiveSessionForDevice(ctx, device)) return count;
-    var dk = computeDeviceKey(ctx, device);
-    if (pickerState.activeDeviceKey && dk && sameDeviceKey(pickerState.activeDeviceKey, dk)) {
-      return count;
-    }
-    return 0;
+    return multi().getActiveAppWindowCountForDevice(ctx, device, pickerState);
   }
 
   function wireAppWindowPicker(ctx) {
@@ -1055,10 +986,22 @@
     var Bridge = ctx.Bridge;
     if (!ctx.IS_TAURI || !Bridge) return;
 
+    multi().hydrateActiveAppsForAllSessions(ctx, function () {
+      syncExternalBadges(ctx);
+    });
+
     if (typeof Bridge.onWindowModeState === "function") {
       Bridge.onWindowModeState(function (snap) {
         if (!snap || typeof snap !== "object") return;
         var meta = eventMeta(snap);
+        if (Array.isArray(snap.activeApps)) {
+          if (meta.sid === 0 || meta.sid === null) {
+            if (meta.sid === 0) multi().clearAllActiveApps();
+          } else {
+            multi().setActiveAppsForSid(meta.sid, snap.activeApps, meta.dk);
+          }
+          syncExternalBadges(ctx);
+        }
         if (!matchesEventScope(ctx, meta.dk, meta.sid)) return;
         var res = applySnapshot(snap);
         syncExternalBadges(ctx);
@@ -1066,6 +1009,28 @@
         if (res.justUnlocked && pickerState.open && pickerState.apps.length === 0) {
           refreshStateAndApps(ctx);
         }
+        if (pickerState.open) renderIfAvailable(ctx);
+      });
+    }
+
+    if (typeof Bridge.onWindowModeActiveApps === "function") {
+      Bridge.onWindowModeActiveApps(function (payload) {
+        var apps = Array.isArray(payload)
+          ? payload
+          : payload && Array.isArray(payload.apps)
+            ? payload.apps
+            : null;
+        if (!apps) return;
+        var meta = eventMeta(payload);
+        if (meta.sid === 0) {
+          multi().clearAllActiveApps();
+        } else if (meta.sid != null) {
+          multi().setActiveAppsForSid(meta.sid, apps, meta.dk);
+        }
+        syncExternalBadges(ctx);
+        if (!matchesEventScope(ctx, meta.dk, meta.sid)) return;
+        var res = applySnapshot({ sessionId: meta.sid, deviceKey: meta.dk, activeApps: apps });
+        if (maybeAutoCloseAfterOpen(ctx, res)) return;
         if (pickerState.open) renderIfAvailable(ctx);
       });
     }
@@ -1121,8 +1086,9 @@
         var vdFallback = Boolean(err.virtualDisplayFallback || err.virtual_display_fallback);
         var localized = localizeWindowModeError(err.message);
         if (vdFallback) {
-          if (pickerState.sessionId == null && meta.sid != null) {
-            pickerState.sessionId = Number(meta.sid);
+          var errSid = multi().parsePositiveSid(meta.sid);
+          if (pickerState.sessionId == null && errSid) {
+            pickerState.sessionId = errSid;
           }
           pickerState.displayScheme = "physical_screen";
           pickerState.dismissed1xHintKey = currentHintKey(pickerState);
@@ -1147,8 +1113,13 @@
     }
 
     if (typeof Bridge.onWindowModeOpenPickerRequest === "function") {
-      Bridge.onWindowModeOpenPickerRequest(function () {
-        openAppWindowPicker(ctx, null, { useActiveSession: true, forceOpen: true });
+      Bridge.onWindowModeOpenPickerRequest(function (payload) {
+        var resolved = multi().resolveTargetFromEventPayload(ctx, payload);
+        openAppWindowPicker(ctx, resolved.device, {
+          useActiveSession: !resolved.device,
+          forceOpen: true,
+          sessionId: resolved.sessionId
+        });
       });
     }
   }
@@ -1157,6 +1128,7 @@
     state: pickerState, isSafePngBase64: isSafePngBase64, isAppOpen: isAppOpen, isAppOpening: isAppOpening,
     isReadOnly: isReadOnly, isRefreshInFlight: function () { return refreshInFlight; },
     findAppById: findAppById, currentDeviceForPicker: currentDeviceForPicker,
+    findSessionForPicker: findSessionForPicker,
     hasReadyConnection: hasReadyConnection, closePicker: closePicker, clearBannerError: clearBannerError,
     handleRefreshClick: handleRefreshClick, handleRetryConnect: handleRetryConnect,
     handleEnterFullDesktop: handleEnterFullDesktop, handleRestartApp: handleRestartApp,
@@ -1168,6 +1140,7 @@
   };
 
   ns.getAppWindowPickerGen = function () { return pickerGen; };
+  ns.getAppWindowPickerSessionId = function () { return multi().parsePositiveSid(pickerState.sessionId); };
   ns.isAppWindowPickerOpen = function (expectedGen) { return Boolean(pickerState.open && (expectedGen == null || pickerGen === expectedGen)); };
   ns.getActiveAppWindowCountForDevice = getActiveAppWindowCountForDevice;
   ns.openAppWindowPicker = openAppWindowPicker;

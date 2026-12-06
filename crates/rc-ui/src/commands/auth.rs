@@ -27,7 +27,7 @@ use super::server_prefs::{
 use super::service_lifecycle::{
     notify_background_services_reload, notify_background_services_reload_sync,
 };
-use super::session::{default_true, disconnect_active_session};
+use super::session::{default_true, disconnect_all_sessions};
 use super::session_routing::{local_device_id_snapshot, refresh_host_security_runtime};
 
 /// 探测并保存服务器配置请求负载。
@@ -896,7 +896,7 @@ pub(super) fn clear_controlled_panel_ui(app: &AppHandle) {
 /// 登出、踢线或切换/停用服务器后统一清理独立模式被控端与会话 UI（含清空并关闭「本机被控中」悬浮窗）。
 pub(super) fn cleanup_unauthenticated_runtime(app: &AppHandle, state: &AppState) {
     stop_auth_maintainer_async(state);
-    disconnect_active_session(app);
+    disconnect_all_sessions(app);
     window::close_session_and_tool_windows(app);
     let (host_snap, cancelled_gen) = stop_host_service_with_cancelled(state, false);
     state
@@ -920,12 +920,9 @@ fn perform_logout_cleanup(app: &AppHandle, notify_remote: bool) -> GateStatusSna
     let state = app.state::<AppState>();
     state.dock_proxies.set_client_locked(true);
     state.dock_proxies.shutdown_all();
-    state.window_mode.clear_session_runtime();
+    state.window_mode.clear_session_runtime(0);
+    state.window_mode.clear_picker_if_sid(0);
     let device_id = local_device_id_snapshot(&state);
-    *state
-        .last_session_params
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
     let (old_cfg, prev_sess) = state.auth.take_logout_context_and_wipe();
 
     cleanup_unauthenticated_runtime(app, &state);

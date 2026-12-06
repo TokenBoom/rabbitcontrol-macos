@@ -123,9 +123,13 @@ impl UiCommandError {
     }
 }
 
-pub(super) fn active_session_file_transfer_allowed(state: &AppState) -> bool {
-    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    slot.as_ref()
+pub(super) fn session_file_transfer_allowed(state: &AppState, sid: u64) -> bool {
+    let Some(entry) = state.get_session_entry(sid) else {
+        return true;
+    };
+    let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    slot.active
+        .as_ref()
         .filter(|a| !a.disconnecting)
         .map(|a| a.meta.tool_permissions.allow_file_transfer)
         .unwrap_or(true)

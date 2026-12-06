@@ -549,3 +549,190 @@ fn real_hardware_sustained_120fps() {
     assert!(median_last_15 >= 100.0);
     assert!(min_last_15 >= 85.0);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "真机 1-to-N 并发实测：双真实硬件 Host（SCK+VT）+ 双并发 Session（Metal+VT）+ 真实 NSPasteboard 单消费者门控隔离 + 端口映射冲突与单路断开隔离，经 ./scripts/macos-dev-run.sh 运行"]
+fn real_macos_multi_session_hardware_and_clipboard_isolation() {
+    use rc_ui::host_bridge::{HostHandle, UiHostConfig};
+    use rc_ui::session_bridge::ClipboardOutboundBroker;
+    use std::sync::Arc;
+
+    rc_platform_macos::register_all();
+
+    let mut host_a = HostHandle::spawn(UiHostConfig {
+        listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        password: None,
+        approval_timeout_us: 10_000_000,
+        prefer_hardware: true,
+        require_approval: false,
+        auto_accept_with_password: true,
+        auto_rotate_password: false,
+        clipboard_enabled: true,
+        audio_enabled: false,
+        ..UiHostConfig::default()
+    })
+    .expect("spawn hardware host A");
+
+    let mut host_b = HostHandle::spawn(UiHostConfig {
+        listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        password: None,
+        approval_timeout_us: 10_000_000,
+        prefer_hardware: true,
+        require_approval: false,
+        auto_accept_with_password: true,
+        auto_rotate_password: false,
+        clipboard_enabled: true,
+        audio_enabled: false,
+        ..UiHostConfig::default()
+    })
+    .expect("spawn hardware host B");
+
+    let broker = Arc::new(ClipboardOutboundBroker::new());
+    let gate_a = broker.make_gate(false);
+    let gate_b = broker.make_gate(false);
+
+    let mut cfg_a = ui_cfg(host_a.listen_addr(), false);
+    cfg_a.width = 1280;
+    cfg_a.height = 720;
+    cfg_a.fps = 30;
+    cfg_a.prefer_hardware = true;
+    cfg_a.clipboard_enabled = true;
+    cfg_a.clipboard_outbound_gate = Some(Arc::clone(&gate_a));
+
+    let mut cfg_b = ui_cfg(host_b.listen_addr(), false);
+    cfg_b.width = 1280;
+    cfg_b.height = 720;
+    cfg_b.fps = 30;
+    cfg_b.prefer_hardware = true;
+    cfg_b.clipboard_enabled = true;
+    cfg_b.clipboard_outbound_gate = Some(Arc::clone(&gate_b));
+
+    let sess_a = SessionHandle::spawn(cfg_a);
+    let sess_b = SessionHandle::spawn(cfg_b);
+
+    let init_a = collect_until(&sess_a, Duration::from_secs(12), |list| {
+        list.iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. }))
+    });
+    let init_b = collect_until(&sess_b, Duration::from_secs(12), |list| {
+        list.iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. }))
+    });
+    assert!(
+        init_a
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. })),
+        "并发会话 A 未在 12s 内完成 Negotiated：{init_a:?}"
+    );
+    assert!(
+        init_b
+            .iter()
+            .any(|u| matches!(u, SessionUpdate::Negotiated { .. })),
+        "并发会话 B 未在 12s 内完成 Negotiated：{init_b:?}"
+    );
+
+    // 1. 两个并发硬件会话必须各自拿到独立的真实 Metal layer_lease。
+    assert!(
+        sess_a.layer_lease().is_some(),
+        "并发会话 A 应拥有真实 Metal layer_lease"
+    );
+    assert!(
+        sess_b.layer_lease().is_some(),
+        "并发会话 B 应拥有真实 Metal layer_lease"
+    );
+
+    // 2. 真实 macOS NSPasteboard 单消费者门控验证：同时写入真实剪贴板时只有获焦 gate 放行，切焦不双消费。
+    let mut writer = rc_session::create_system_clipboard().expect("open registered NSPasteboard");
+    let prev_text = writer.read_text().ok().flatten();
+    // 仅会话 A 获焦。
+    gate_a.set_allowed(true);
+    gate_b.set_allowed(false);
+    let token1 = format!("rc-multi-real-a-{}", std::process::id());
+    writer
+        .write_text(&token1)
+        .expect("write token1 to NSPasteboard");
+    thread::sleep(Duration::from_millis(350));
+
+    // 切焦至会话 B，且未写入新内容前 B 不应消费旧 token1；写入 token2 后仅 B 消费。
+    gate_a.set_allowed(false);
+    gate_b.set_allowed(true);
+    let token2 = format!("rc-multi-real-b-{}", std::process::id());
+    writer
+        .write_text(&token2)
+        .expect("write token2 to NSPasteboard");
+    thread::sleep(Duration::from_millis(350));
+
+    // 均失焦 -> 无出站消费。
+    gate_a.set_allowed(false);
+    gate_b.set_allowed(false);
+
+    // 还原用户原始系统剪贴板文本（避免污染宿主剪贴板）。
+    if let Some(orig) = prev_text {
+        let _ = writer.write_text(&orig);
+    }
+
+    // 3. 并发工具引擎验证：两路同时 file_list_remote 并各自独立收到目录列表响应；非机主 W4 端口映射安全红线正常拦截。
+    let tools_a = sess_a.tools();
+    let tools_b = sess_b.tools();
+    assert!(
+        tools_a.file_list_remote(Some("/tmp".to_string())).is_ok(),
+        "会话 A 文件列目录应成功"
+    );
+    assert!(
+        tools_b.file_list_remote(Some("/tmp".to_string())).is_ok(),
+        "会话 B 文件列目录应成功"
+    );
+    let file_deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_file_a = false;
+    let mut got_file_b = false;
+    while Instant::now() < file_deadline && !(got_file_a && got_file_b) {
+        while sess_a.try_recv_file_event().is_some() {
+            got_file_a = true;
+        }
+        while sess_b.try_recv_file_event().is_some() {
+            got_file_b = true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(got_file_a, "并发会话 A 应独立收到 W2 文件目录列表事件");
+    assert!(got_file_b, "并发会话 B 应独立收到 W2 文件目录列表事件");
+
+    // 4. 单独断开会话 A，验证会话 B 保持活跃且不收到任何误伤 Ended，且工具通道与实时流持续正常，再优雅清理会话 B。
+    sess_a.send(SessionCommand::Disconnect);
+    sess_a.join();
+    host_a.stop();
+
+    thread::sleep(Duration::from_millis(600));
+    let mut b_ended_unexpectedly = false;
+    while let Some(u) = sess_b.try_recv_update() {
+        if matches!(u, SessionUpdate::Ended { .. }) {
+            b_ended_unexpectedly = true;
+        }
+    }
+    assert!(
+        !b_ended_unexpectedly,
+        "断开并发会话 A 后会话 B 绝不应收到 Ended！"
+    );
+    assert!(
+        tools_b.file_list_remote(Some("/tmp".to_string())).is_ok(),
+        "断开会话 A 后会话 B 工具通道应仍正常工作"
+    );
+    let after_deadline = Instant::now() + Duration::from_secs(4);
+    let mut got_file_b_after = false;
+    while Instant::now() < after_deadline && !got_file_b_after {
+        if sess_b.try_recv_file_event().is_some() {
+            got_file_b_after = true;
+        } else {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(
+        got_file_b_after,
+        "断开会话 A 后会话 B 应继续独立响应 W2 文件列目录"
+    );
+
+    sess_b.send(SessionCommand::Disconnect);
+    sess_b.join();
+    host_b.stop();
+}

@@ -9,13 +9,17 @@ use rc_session::auth::{OwnerTicketSigner, OwnerTicketVerifier};
 use rc_ui::app_prefs::ConnectionMode;
 use rc_ui::cert_manager::{OwnerGrantPayload, RcOwnerTicketVerifier};
 use rc_ui::host_bridge::SessionMtlsBundle;
-use rc_ui::model::{self, ConnectTarget};
+#[cfg(test)]
+use rc_ui::model;
+use rc_ui::model::ConnectTarget;
 use rc_ui::server_config::{self, ServerConnectionState};
 use rc_ui::service_ipc::{ServiceRequest, ServiceResponse};
 use rc_ui::signal_client::SignalClientOptions;
 use tauri::{AppHandle, Manager};
 
-use crate::state::{ActiveSession, ActiveSessionMeta, AppState};
+#[cfg(test)]
+use crate::state::{ActiveSession, ActiveSessionMeta};
+use crate::state::{AppState, SessionEntry};
 
 use super::auth::{format_auth_error, with_valid_token_in_app};
 use super::host::{sync_lan_advertising_locked, sync_prefs_from_disk_if_proxy};
@@ -28,12 +32,9 @@ pub(super) fn resolve_session_target_meta(
     requested_name: Option<&str>,
 ) -> (String, String, Option<String>) {
     let trimmed = raw_target.trim();
-    let show_lan = state
-        .prefs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .show_lan_devices;
-    let peer = if show_lan {
+    // P1-2：内部三键等价去重与 LAN->DeviceId 反查始终查询 `state.lan` 静默发现缓存，
+    // 不受「侧栏是否展示局域网设备」开关（`show_lan_devices`）影响，避免 IP 与 9 位设备码重复建连。
+    let peer = {
         let guard = state.lan.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().and_then(|lan| {
             let peers = lan.peers();
@@ -47,8 +48,6 @@ pub(super) fn resolve_session_target_meta(
                     .find(|p| p.device_id.as_deref() == Some(id.as_str())),
             }
         })
-    } else {
-        None
     };
     let relay_target_id = match parsed {
         ConnectTarget::DeviceId(id) => Some(id.clone()),
@@ -81,20 +80,25 @@ const SIGNAL_CONNECTING_WAIT_CAP: Duration = Duration::from_secs(4);
 
 pub(super) async fn resolve_endpoint_and_grant(
     state: &AppState,
+    entry: Option<&Arc<SessionEntry>>,
     target: ConnectTarget,
     force_relay: bool,
     takeover: bool,
     expected_epoch: Option<u64>,
 ) -> Result<(SocketAddr, Option<rc_ui::signal_client::ConnectGrant>), String> {
+    let is_cancelled = || -> bool {
+        match (entry, expected_epoch) {
+            (Some(e), Some(ep)) => e.open_epoch.load(Ordering::Acquire) != ep,
+            _ => false,
+        }
+    };
     match target {
         ConnectTarget::Direct(addr) => Ok((addr, None)),
         ConnectTarget::DeviceId(target_id) => {
             if state.is_service_proxy() {
                 let wait_deadline = Instant::now() + SIGNAL_CONNECTING_WAIT_CAP;
                 loop {
-                    if expected_epoch
-                        .is_some_and(|ep| state.session_open_epoch.load(Ordering::Acquire) != ep)
-                    {
+                    if is_cancelled() {
                         return Err("连接请求已取消".to_string());
                     }
                     let srv_state = tauri::async_runtime::spawn_blocking(|| {
@@ -119,9 +123,7 @@ pub(super) async fn resolve_endpoint_and_grant(
                     })
                     .await;
                 }
-                if expected_epoch
-                    .is_some_and(|ep| state.session_open_epoch.load(Ordering::Acquire) != ep)
-                {
+                if is_cancelled() {
                     return Err("连接请求已取消".to_string());
                 }
                 let timeout_ms = SIGNAL_REQUEST_CONNECT_TIMEOUT.as_millis() as u64;
@@ -156,9 +158,7 @@ pub(super) async fn resolve_endpoint_and_grant(
                 while client.status().state == ServerConnectionState::Connecting
                     && Instant::now() < wait_deadline
                 {
-                    if expected_epoch
-                        .is_some_and(|ep| state.session_open_epoch.load(Ordering::Acquire) != ep)
-                    {
+                    if is_cancelled() {
                         return Err("连接请求已取消".to_string());
                     }
                     let _ = tauri::async_runtime::spawn_blocking(|| {
@@ -167,9 +167,7 @@ pub(super) async fn resolve_endpoint_and_grant(
                     .await;
                 }
             }
-            if expected_epoch
-                .is_some_and(|ep| state.session_open_epoch.load(Ordering::Acquire) != ep)
-            {
+            if is_cancelled() {
                 return Err("连接请求已取消".to_string());
             }
             if client.status().state != ServerConnectionState::Connected {
@@ -511,6 +509,7 @@ pub(super) fn effective_target_for_mode(
     }
 }
 
+#[cfg(test)]
 pub(super) fn is_same_session_target(
     active_meta: &ActiveSessionMeta,
     raw_target: &str,
@@ -559,6 +558,7 @@ pub(super) fn is_same_session_target(
     false
 }
 
+#[cfg(test)]
 pub(super) fn can_reuse_headless_session<H>(
     active: &ActiveSession<H>,
     raw_target: &str,

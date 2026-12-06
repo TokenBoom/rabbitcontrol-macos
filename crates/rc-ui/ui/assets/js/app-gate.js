@@ -170,7 +170,13 @@
             })
             .catch(function () {});
         }
-        if (typeof ctx.Bridge.getActiveSessionInfo === "function") {
+        if (typeof ctx.Bridge.listActiveSessions === "function") {
+          ctx.Bridge.listActiveSessions()
+            .then(function (list) {
+              ns.applyActiveSessionsList(ctx, list);
+            })
+            .catch(function () {});
+        } else if (typeof ctx.Bridge.getActiveSessionInfo === "function") {
           ctx.Bridge.getActiveSessionInfo()
             .then(function (info) {
               ns.applyActiveSessionState(ctx, info);
@@ -188,11 +194,16 @@
 
     ctx.runtime.gateAuthedInitialized = false;
     if (window.RCLocalControlled) window.RCLocalControlled.clear();
-    if (typeof ns.resetAppWindowPicker === "function") ns.resetAppWindowPicker(ctx);
+    if (typeof ns.resetAppWindowPicker === "function") {
+      ns.resetAppWindowPicker(ctx, { clearAllActiveApps: true });
+    }
     ns.closeModal(ctx);
     ns.closeDeviceContextMenu(ctx);
     if (ctx.Overlay && typeof ctx.Overlay.closeAll === "function") ctx.Overlay.closeAll();
     ctx.state.myDevices = [];
+    if (typeof ns.applyActiveSessionsList === "function") {
+      ns.applyActiveSessionsList(ctx, []);
+    }
     ns.paintSidebarRows(ctx);
     if (dom.permBanner) dom.permBanner.hidden = true;
     if (dom.gateOverlay) dom.gateOverlay.hidden = false;

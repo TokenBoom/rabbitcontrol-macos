@@ -1,38 +1,38 @@
-//! 控制端 `--dock-proxy` 生命周期编排器（固定槽位 `slot0..7` + 动态 `.app` wrapper + 版本防撕裂）。
+//! 控制端 `--dock-proxy` 多会话生命周期编排器（固定槽位 `slot0..15` + 动态 `.app` wrapper + 版本防撕裂）。
 //!
 //! 关键防线（红队 M-P0-1 / M-P0-2 / M-P0-3，参考 OpenUU `DockProxyManager.swift`）：
 //! - 启动时清扫 `~/Library/Caches/RabbitControl/DockProxies/` 遗留目录；
-//! - 严格使用有界固定槽位 Bundle ID `com.rabbitcontrol.dockproxy.slot0..7`；
+//! - 严格使用有界固定槽位 Bundle ID `com.rabbitcontrol.dockproxy.slot0..15`；
 //! - 写死 `Command::new(symlink)` 直接 `posix_spawn`，绝不走 `open`/LaunchServices；
-//! - 拉起新代理前校验磁盘 `current_exe_sha256()` 仍等于启动期缓存 SHA，防自更新跨版本撕裂。
+//! - 拉起新代理前校验磁盘 `current_exe_sha256()` 仍等于启动期缓存 SHA，防自更新跨版本撕裂；
+//! - 按 `(session_id, app_id)` 复合键彻底隔离多设备并发单应用代理、视频流路由与安全门禁。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::thread;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use rc_client_core::display_ctrl::{DisplayControlMsg, WindowTopologyItem, WindowTopologyState};
-use rc_client_core::session_bridge::WindowDropUpdateEvent;
 use rc_session::{WindowEncodedFrame, WindowFrameSink};
 
-use crate::icon_compositor::{composite_dock_icon_base64, composite_dock_icon_png};
+use crate::icon_compositor::composite_dock_icon_png;
 use crate::ipc::{
     generate_auth_token, resolve_socket_path, sweep_default_temp_artifacts, DockProxyIpcServer,
     IpcServerCallbacks, ParentToProxyControl, ParentToProxyWindowSpec, ProxySecurityState,
-    ProxyToParentControl, RC_DOCK_PROXY_AUTH_TOKEN_ENV,
+    ProxyToParentControl,
 };
-use crate::ipc_security::remove_regular_file_only;
+use crate::manager_session::{
+    handle_child_disconnected, ActiveProxyEntry, AppMetadata, CoordinatorInner,
+};
 use crate::manager_wrapper::{
     activate_proxy_pid_once, current_exe_stat_fingerprint, dispatch_child_control_to_sink,
-    ensure_private_cache_root, format_proxy_bundle_display_name, reap_child_process,
-    ExeStatFingerprint,
+    ensure_private_cache_root, format_proxy_bundle_display_name, ExeStatFingerprint,
 };
 use crate::proxy_window::WindowLevelKind;
 
+pub use crate::manager_session::{decode_proxy_key, encode_proxy_key, DEFAULT_SESSION_ID};
 pub use crate::manager_wrapper::{
     build_proxy_app_wrapper, compute_file_sha256, current_exe_sha256,
     default_dock_proxies_cache_root, file_stat_fingerprint, sanitize_app_title, slot_bundle_id,
@@ -41,75 +41,26 @@ pub use crate::manager_wrapper::{
     PROXY_EXEC_NAME,
 };
 
-/// `metadata_by_app` 缓存上限，防止长会话或频繁切换远端应用导致无界内存增长。
+/// 单会话内 `metadata_by_app` 缓存上限，防止长会话或频繁切换远端应用导致无界内存增长。
 pub const MAX_APP_METADATA_ENTRIES: usize = 128;
 
 /// 代理子进程启动后未完成 `Hello` 握手的超时上限（超时则判定挂起并回收槽位与路由）。
 pub const PRE_HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
-struct AppMetadata {
-    display_name: String,
-    icon_png: Option<Vec<u8>>,
-}
-
-struct ActiveProxyEntry {
-    app_key: String,
-    slot: usize,
-    generation: u64,
-    spawned_at: Instant,
-    wrapper: BuiltProxyWrapper,
-    child: Option<Child>,
-    child_pid: Option<u32>,
-    window_ids: HashSet<u32>,
-    allow_first_window_activate: bool,
-}
-
-struct CoordinatorInner {
-    proxies: HashMap<String, ActiveProxyEntry>,
-    used_slots: [bool; MAX_DOCK_PROXY_SLOTS],
-    window_to_app: HashMap<u32, String>,
-    metadata_by_app: HashMap<String, AppMetadata>,
-    metadata_order: VecDeque<String>,
-    pending_user_open_apps: HashMap<String, Instant>,
-    remote_device_name: Option<String>,
-    audio_muted: bool,
-    debug_hud: bool,
-    security_state: ProxySecurityState,
-    last_revision: u64,
-}
-
-impl Default for CoordinatorInner {
-    fn default() -> Self {
-        Self {
-            proxies: HashMap::new(),
-            used_slots: [false; MAX_DOCK_PROXY_SLOTS],
-            window_to_app: HashMap::new(),
-            metadata_by_app: HashMap::new(),
-            metadata_order: VecDeque::new(),
-            pending_user_open_apps: HashMap::new(),
-            remote_device_name: None,
-            audio_muted: false,
-            debug_hud: false,
-            security_state: ProxySecurityState::default(),
-            last_revision: 0,
-        }
-    }
-}
-
-/// 控制端多应用 Dock 代理总协调器（线程安全，供 `rc-ui` 主状态与 7 处生命周期钩子共享持有）。
+/// 控制端多设备多应用 Dock 代理总协调器（线程安全，供 `rc-ui` 主状态与多路并发会话共享持有）。
 pub struct DockProxyCoordinator {
-    config: DockProxyConfig,
-    startup_exe_sha256: String,
-    startup_exe_stat: Option<ExeStatFingerprint>,
+    pub(crate) config: DockProxyConfig,
+    pub(crate) startup_exe_sha256: String,
+    pub(crate) startup_exe_stat: Option<ExeStatFingerprint>,
     pub(crate) client_locked: Arc<AtomicBool>,
-    watch_only: Arc<AtomicBool>,
-    next_generation: AtomicU64,
-    session_epoch: AtomicU64,
-    activation_epoch: Arc<AtomicU64>,
-    ipc: Arc<DockProxyIpcServer>,
-    sink: Arc<dyn DockProxyActionSink>,
-    topology_lock: Mutex<()>,
-    inner: Arc<Mutex<CoordinatorInner>>,
+    pub(crate) watch_only: Arc<AtomicBool>,
+    pub(crate) next_generation: AtomicU64,
+    pub(crate) next_session_epoch: AtomicU64,
+    pub(crate) shutdown_epoch: AtomicU64,
+    pub(crate) activation_epoch: Arc<AtomicU64>,
+    pub(crate) ipc: Arc<DockProxyIpcServer>,
+    pub(crate) sink: Arc<dyn DockProxyActionSink>,
+    pub(crate) inner: Arc<Mutex<CoordinatorInner>>,
 }
 
 impl DockProxyCoordinator {
@@ -146,6 +97,7 @@ impl DockProxyCoordinator {
         let inner = Arc::new(Mutex::new(CoordinatorInner::default()));
         let ipc_weak_holder: Arc<OnceLock<Weak<DockProxyIpcServer>>> = Arc::new(OnceLock::new());
 
+        let inner_for_conn = Arc::clone(&inner);
         let sink_for_ctrl = Arc::clone(&sink);
         let inner_for_ctrl = Arc::clone(&inner);
         let ipc_for_ctrl = Arc::clone(&ipc_weak_holder);
@@ -154,7 +106,13 @@ impl DockProxyCoordinator {
         let ipc_for_disc = Arc::clone(&ipc_weak_holder);
         let sink_for_broken = Arc::clone(&sink);
         let callbacks = IpcServerCallbacks {
-            on_child_connected: None,
+            on_child_connected: Some(Arc::new(move |app_key, pid| {
+                let mut inner = inner_for_conn.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = inner.proxies.get_mut(app_key) {
+                    entry.ever_connected = true;
+                    entry.child_pid = Some(pid);
+                }
+            })),
             on_child_disconnected: Some(Arc::new(move |app_key, generation| {
                 handle_child_disconnected(
                     &inner_for_disc,
@@ -189,12 +147,16 @@ impl DockProxyCoordinator {
                 }
                 dispatch_child_control_to_sink(&*sink_for_ctrl, app_key, msg);
             })),
-            on_video_chain_broken: Some(Arc::new(move |_window_id, stream_id| {
+            on_video_chain_broken: None,
+            on_session_video_chain_broken: Some(Arc::new(move |sid, _window_id, stream_id| {
                 if stream_id != 0 {
-                    sink_for_broken.send_window_ctrl(DisplayControlMsg::WindowRequestIdr {
-                        stream_id,
-                        reason: 0,
-                    });
+                    sink_for_broken.send_window_ctrl_for_session(
+                        sid,
+                        DisplayControlMsg::WindowRequestIdr {
+                            stream_id,
+                            reason: 0,
+                        },
+                    );
                 }
             })),
         };
@@ -221,16 +183,16 @@ impl DockProxyCoordinator {
             client_locked,
             watch_only,
             next_generation: AtomicU64::new(1),
-            session_epoch: AtomicU64::new(0),
+            next_session_epoch: AtomicU64::new(1),
+            shutdown_epoch: AtomicU64::new(0),
             activation_epoch: Arc::new(AtomicU64::new(0)),
             ipc,
             sink,
-            topology_lock: Mutex::new(()),
             inner,
         })
     }
 
-    fn sample_exe_sha(config: &DockProxyConfig) -> std::io::Result<String> {
+    pub(crate) fn sample_exe_sha(config: &DockProxyConfig) -> std::io::Result<String> {
         if let Some(provider) = &config.exe_sha_provider {
             provider()
         } else {
@@ -238,11 +200,20 @@ impl DockProxyCoordinator {
         }
     }
 
-    /// 构造可直接挂到 `SessionHandle::set_window_frame_sink` 的零主线程视频快路径回调。
+    /// 构造默认单会话视频快路径回调（单会话兼容入口）。
     #[must_use]
     pub fn make_window_frame_sink(coordinator: Arc<Self>) -> WindowFrameSink {
+        Self::make_window_frame_sink_for_session(coordinator, DEFAULT_SESSION_ID)
+    }
+
+    /// 构造绑定指定 `session_id` 的零主线程视频快路径回调（供 `SessionHandle::set_window_frame_sink`）。
+    #[must_use]
+    pub fn make_window_frame_sink_for_session(
+        coordinator: Arc<Self>,
+        session_id: u64,
+    ) -> WindowFrameSink {
         Arc::new(move |frame: WindowEncodedFrame| {
-            let _ = coordinator.forward_video_frame_fast(frame);
+            let _ = coordinator.forward_video_frame_fast_for_session(session_id, frame);
         })
     }
 
@@ -264,45 +235,109 @@ impl DockProxyCoordinator {
         &self.ipc
     }
 
-    /// 当前是否存在至少一个活跃的单应用 Dock 代理（供 `rc-ui` 7 处状态机钩子判定）。
+    /// 当前是否存在至少一个活跃的单应用 Dock 代理（任意会话）。
     #[must_use]
     pub fn has_active_proxies(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         !inner.proxies.is_empty()
     }
 
-    /// 返回当前全部活跃代理对应的 `app_id` 列表（按字典序稳定排序）。
+    /// 指定会话是否存在至少一个活跃的单应用 Dock 代理。
     #[must_use]
-    pub fn active_app_ids(&self) -> Vec<String> {
+    pub fn has_active_proxies_for_session(&self, session_id: u64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ids: Vec<String> = inner.proxies.keys().cloned().collect();
-        ids.sort();
-        ids
+        inner.proxies.values().any(|e| e.session_id == session_id)
     }
 
-    /// 查询某应用当前分配到的槽位编号与 `.app` wrapper 路径（供诊断与集成测试断言）。
+    /// 返回默认单会话当前全部活跃代理对应的 `app_id` 列表（按字典序稳定排序）。
+    #[must_use]
+    pub fn active_app_ids(&self) -> Vec<String> {
+        self.active_app_ids_for_session(DEFAULT_SESSION_ID)
+    }
+
+    /// 返回指定会话当前全部活跃代理对应的原始 `app_id` 列表（按字典序稳定排序）。
+    #[must_use]
+    pub fn active_app_ids_for_session(&self, session_id: u64) -> Vec<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active_raw_app_ids_for_session(session_id)
+    }
+
+    /// 查询默认单会话某应用当前分配到的槽位编号与 `.app` wrapper 路径。
     #[must_use]
     pub fn proxy_wrapper_info(&self, app_key: &str) -> Option<(usize, BuiltProxyWrapper)> {
+        self.proxy_wrapper_info_for_session(DEFAULT_SESSION_ID, app_key)
+    }
+
+    /// 查询指定会话某应用当前分配到的槽位编号与 `.app` wrapper 路径。
+    #[must_use]
+    pub fn proxy_wrapper_info_for_session(
+        &self,
+        session_id: u64,
+        app_id: &str,
+    ) -> Option<(usize, BuiltProxyWrapper)> {
+        let key = encode_proxy_key(session_id, app_id);
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .proxies
-            .get(app_key)
+            .get(&key)
+            .filter(|e| e.session_id == session_id)
             .map(|e| (e.slot, e.wrapper.clone()))
     }
 
-    /// 切换观看只读模式：原子更新 IPC 安全门禁并立即广播给全部活跃代理进程释键。
+    /// 切换默认单会话观看只读模式（单会话兼容入口）。
     pub fn set_watch_only(&self, watch_only: bool) {
-        self.watch_only.store(watch_only, Ordering::Release);
-        self.ipc
-            .broadcast_control(&ParentToProxyControl::SetWatchOnly {
-                watch_only: watch_only || self.is_client_locked(),
-            });
+        self.set_watch_only_for_session(DEFAULT_SESSION_ID, watch_only);
     }
 
-    /// 当前是否处于观看只读模式。
+    /// 切换指定会话的观看只读模式：在 `inner` 锁内原子同步更新协调器与 IPC 门禁，再向该会话活跃代理广播释键。
+    pub fn set_watch_only_for_session(&self, session_id: u64, watch_only: bool) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .session_mut_with_epoch(session_id, &self.next_session_epoch, &self.ipc)
+                .watch_only = watch_only;
+            self.ipc.set_session_watch_only(session_id, watch_only);
+        }
+        self.ipc.broadcast_control_for_session(
+            session_id,
+            &ParentToProxyControl::SetWatchOnly {
+                watch_only: watch_only || self.is_client_locked(),
+            },
+        );
+    }
+
+    /// 默认单会话当前是否处于观看只读模式。
     #[must_use]
     pub fn is_watch_only(&self) -> bool {
-        self.watch_only.load(Ordering::Acquire)
+        self.is_watch_only_for_session(DEFAULT_SESSION_ID)
+    }
+
+    /// 指定会话当前是否处于观看只读模式。
+    #[must_use]
+    pub fn is_watch_only_for_session(&self, session_id: u64) -> bool {
+        if session_id == DEFAULT_SESSION_ID {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            return inner
+                .session(session_id)
+                .map_or_else(|| self.watch_only.load(Ordering::Acquire), |s| s.watch_only);
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.session(session_id).is_some_and(|s| s.watch_only)
+    }
+
+    pub(crate) fn snapshot_session_watch_only_states(&self) -> Vec<(u64, bool)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sids: HashSet<u64> = inner.sessions.keys().copied().collect();
+        for entry in inner.proxies.values() {
+            sids.insert(entry.session_id);
+        }
+        sids.into_iter()
+            .map(|sid| {
+                let w = inner.session(sid).is_some_and(|s| s.watch_only)
+                    || (sid == DEFAULT_SESSION_ID && self.watch_only.load(Ordering::Acquire));
+                (sid, w)
+            })
+            .collect()
     }
 
     /// 切换客户端锁屏门禁；置为 `true` 时立即原子封禁全部代理交互并秒杀全部活跃代理进程。
@@ -319,14 +354,23 @@ impl DockProxyCoordinator {
         self.client_locked.load(Ordering::Acquire)
     }
 
-    /// 同步所有代理悬浮栏静音图标状态。
+    /// 同步默认单会话代理悬浮栏静音图标状态。
     pub fn set_audio_muted(&self, muted: bool) {
+        self.set_audio_muted_for_session(DEFAULT_SESSION_ID, muted);
+    }
+
+    /// 同步指定会话的代理悬浮栏静音图标状态。
+    pub fn set_audio_muted_for_session(&self, session_id: u64, muted: bool) {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.audio_muted = muted;
+            inner
+                .session_mut_with_epoch(session_id, &self.next_session_epoch, &self.ipc)
+                .audio_muted = muted;
         }
-        self.ipc
-            .broadcast_control(&ParentToProxyControl::SetAudioMuted { muted });
+        self.ipc.broadcast_control_for_session(
+            session_id,
+            &ParentToProxyControl::SetAudioMuted { muted },
+        );
     }
 
     /// 同步所有代理调试 HUD 显隐状态。
@@ -339,82 +383,143 @@ impl DockProxyCoordinator {
             .broadcast_control(&ParentToProxyControl::SetDebugHud { enabled });
     }
 
-    /// 广播底层会话重连横幅状态至全部活跃代理进程。
+    /// 广播默认单会话重连横幅状态至其活跃代理进程。
     pub fn set_reconnecting(&self, active: bool, attempt: u32, max_attempts: u32) {
-        self.ipc
-            .broadcast_control(&ParentToProxyControl::SetReconnecting {
+        self.set_reconnecting_for_session(DEFAULT_SESSION_ID, active, attempt, max_attempts);
+    }
+
+    /// 广播指定会话重连横幅状态至该会话的活跃代理进程。
+    pub fn set_reconnecting_for_session(
+        &self,
+        session_id: u64,
+        active: bool,
+        attempt: u32,
+        max_attempts: u32,
+    ) {
+        self.ipc.broadcast_control_for_session(
+            session_id,
+            &ParentToProxyControl::SetReconnecting {
                 active,
                 attempt,
                 max_attempts,
-            });
+            },
+        );
     }
 
-    pub(crate) fn update_cached_security_state(&self, security: ProxySecurityState) {
+    pub(crate) fn update_cached_security_state_for_session(
+        &self,
+        session_id: u64,
+        security: ProxySecurityState,
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.security_state = security;
+        inner
+            .session_mut_with_epoch(session_id, &self.next_session_epoch, &self.ipc)
+            .security_state = security;
     }
 
-    /// 广播被控端主机锁屏提示横幅状态至全部活跃代理进程。
+    /// 广播默认单会话被控端主机锁屏提示横幅状态。
     pub fn set_host_screen_locked(&self, locked: bool) {
-        self.ipc
-            .broadcast_control(&ParentToProxyControl::SetHostScreenLocked { locked });
+        self.set_host_screen_locked_for_session(DEFAULT_SESSION_ID, locked);
     }
 
-    /// 标记某个应用为用户主动发起打开（仅允许该应用首次出现于拓扑时执行一次 `activate_and_focus`，
-    /// 避免后台新拓扑窗口无条件反复抢夺前台焦点）。
+    /// 广播指定会话被控端主机锁屏提示横幅状态。
+    pub fn set_host_screen_locked_for_session(&self, session_id: u64, locked: bool) {
+        self.ipc.broadcast_control_for_session(
+            session_id,
+            &ParentToProxyControl::SetHostScreenLocked { locked },
+        );
+    }
+
+    /// 标记默认单会话某个应用为用户主动发起打开。
     pub fn mark_user_initiated_open(&self, app_id: &str) {
+        self.mark_user_initiated_open_for_session(DEFAULT_SESSION_ID, app_id);
+    }
+
+    /// 标记指定会话的某个应用为用户主动发起打开（仅允许该应用首次出现于拓扑时执行一次 `activate_and_focus`）。
+    pub fn mark_user_initiated_open_for_session(&self, session_id: u64, app_id: &str) {
         let trimmed = app_id.trim();
         if trimmed.is_empty() {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .pending_user_open_apps
+        let sess = inner.session_mut_with_epoch(session_id, &self.next_session_epoch, &self.ipc);
+        sess.pending_user_open_apps
             .retain(|_, ts| ts.elapsed() < Duration::from_secs(15));
-        inner
-            .pending_user_open_apps
+        sess.pending_user_open_apps
             .insert(trimmed.to_string(), Instant::now());
     }
 
-    /// 设置当前远端设备展示名（非空时代理应用名在 Dock / `Cmd+Tab` 渲染为 `"<AppName> · <DeviceName>"`）。
+    /// 设置默认单会话远端设备展示名。
     pub fn set_remote_device_name(&self, device_name: Option<String>) {
+        self.set_remote_device_name_for_session(DEFAULT_SESSION_ID, device_name);
+    }
+
+    /// 设置指定会话的远端设备展示名（非空时代理应用名渲染为 `"<AppName> · <DeviceName>"`）。
+    pub fn set_remote_device_name_for_session(&self, session_id: u64, device_name: Option<String>) {
         let normalized = device_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.remote_device_name = normalized;
+        inner
+            .session_mut_with_epoch(session_id, &self.next_session_epoch, &self.ipc)
+            .remote_device_name = normalized;
     }
 
-    /// 返回当前已设置的远端设备展示名。
+    /// 返回默认单会话已设置的远端设备展示名。
     #[must_use]
     pub fn remote_device_name(&self) -> Option<String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.remote_device_name.clone()
+        self.remote_device_name_for_session(DEFAULT_SESSION_ID)
     }
 
-    /// 预先登记远端应用的本地化展示名称与静态 PNG 图标（有界缓存上限 128 条）。
+    /// 返回指定会话已设置的远端设备展示名。
+    #[must_use]
+    pub fn remote_device_name_for_session(&self, session_id: u64) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .session(session_id)
+            .and_then(|s| s.remote_device_name.clone())
+    }
+
+    /// 预先登记默认单会话远端应用的本地化展示名称与静态 PNG 图标。
     pub fn register_app_metadata(&self, app_id: &str, display_name: &str, icon_png: Option<&[u8]>) {
+        self.register_app_metadata_for_session(DEFAULT_SESSION_ID, app_id, display_name, icon_png);
+    }
+
+    /// 预先登记指定会话远端应用的本地化展示名称与静态 PNG 图标（单会话有界缓存上限 128 条）。
+    pub fn register_app_metadata_for_session(
+        &self,
+        session_id: u64,
+        app_id: &str,
+        display_name: &str,
+        icon_png: Option<&[u8]>,
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.metadata_by_app.contains_key(app_id)
-            && inner.metadata_by_app.len() >= MAX_APP_METADATA_ENTRIES
+        let active_raw_keys: HashSet<String> = inner
+            .proxies
+            .values()
+            .filter(|e| e.session_id == session_id)
+            .map(|e| e.raw_app_id.clone())
+            .collect();
+        let sess = inner.session_mut_with_epoch(session_id, &self.next_session_epoch, &self.ipc);
+        if !sess.metadata_by_app.contains_key(app_id)
+            && sess.metadata_by_app.len() >= MAX_APP_METADATA_ENTRIES
         {
-            // 优先淘汰最旧的非活跃应用元数据，确保当前活跃代理的元数据不被挤出。
-            let evict_idx = inner
+            let evict_idx = sess
                 .metadata_order
                 .iter()
-                .position(|k| !inner.proxies.contains_key(k))
+                .position(|k| !active_raw_keys.contains(k))
                 .or(Some(0));
             if let Some(idx) = evict_idx {
-                if let Some(evicted) = inner.metadata_order.remove(idx) {
-                    inner.metadata_by_app.remove(&evicted);
+                if let Some(evicted) = sess.metadata_order.remove(idx) {
+                    sess.metadata_by_app.remove(&evicted);
                 }
             }
         }
-        let is_new = !inner.metadata_by_app.contains_key(app_id);
+        let is_new = !sess.metadata_by_app.contains_key(app_id);
         if is_new {
-            inner.metadata_order.push_back(app_id.to_string());
+            sess.metadata_order.push_back(app_id.to_string());
         }
-        let entry = inner
+        let entry = sess
             .metadata_by_app
             .entry(app_id.to_string())
             .or_insert_with(|| AppMetadata {
@@ -429,25 +534,40 @@ impl DockProxyCoordinator {
         }
     }
 
-    /// 返回当前已缓存的远端应用元数据条目数（供测试校验上限与清理）。
+    /// 返回默认单会话已缓存的远端应用元数据条目数。
     #[must_use]
     pub fn metadata_cache_len(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.metadata_by_app.len()
+        self.metadata_cache_len_for_session(DEFAULT_SESSION_ID)
     }
 
-    /// 巡检并回收所有「尚未完成 `Hello` 握手且进程已退出（`try_wait`）或超过默认 8s 挂起」的代理槽位。
+    /// 返回指定会话已缓存的远端应用元数据条目数。
+    #[must_use]
+    pub fn metadata_cache_len_for_session(&self, session_id: u64) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .session(session_id)
+            .map_or(0, |s| s.metadata_by_app.len())
+    }
+
+    /// 巡检并回收所有预握手僵死/退出代理槽位。
     pub fn reap_dead_or_hung_proxies(&self) -> usize {
         self.reap_dead_or_hung_proxies_with_timeout(PRE_HELLO_HANDSHAKE_TIMEOUT)
     }
 
     /// 可配置预握手超时阈值的僵尸/挂起代理巡检回收（供单测确定性验证）。
     pub fn reap_dead_or_hung_proxies_with_timeout(&self, pre_hello_timeout: Duration) -> usize {
+        self.reap_dead_or_hung_proxies_affected(pre_hello_timeout).0
+    }
+
+    fn reap_dead_or_hung_proxies_affected(
+        &self,
+        pre_hello_timeout: Duration,
+    ) -> (usize, HashSet<u64>) {
         let evicted: Vec<ActiveProxyEntry> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut dead_keys = Vec::new();
             for (key, entry) in &mut inner.proxies {
-                if self.ipc.child_pid(key).is_some() {
+                if entry.ever_connected || self.ipc.child_pid(key).is_some() {
                     continue;
                 }
                 let exited_before_hello = entry
@@ -463,8 +583,9 @@ impl DockProxyCoordinator {
             for key in dead_keys {
                 if let Some(entry) = inner.proxies.remove(&key) {
                     for wid in &entry.window_ids {
-                        inner.window_to_app.remove(wid);
-                        self.ipc.unbind_window_route(*wid);
+                        inner.window_to_app.remove(&(entry.session_id, *wid));
+                        self.ipc
+                            .unbind_window_route_for_session(entry.session_id, *wid);
                     }
                     self.ipc
                         .revoke_expected_child(&entry.app_key, entry.generation);
@@ -475,64 +596,137 @@ impl DockProxyCoordinator {
             out
         };
         let count = evicted.len();
+        let mut affected_sids = HashSet::new();
         for entry in evicted {
+            affected_sids.insert(entry.session_id);
             let slot = entry.slot;
             self.teardown_proxy_entry(entry);
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.used_slots[slot] = false;
         }
-        count
+        (count, affected_sids)
     }
 
-    /// 零主线程视频快路径入口：直接按流路由转发给对应子进程独立写线程。
+    /// 零主线程视频快路径入口（单会话兼容入口）。
     pub fn forward_video_frame_fast(&self, frame: WindowEncodedFrame) -> bool {
-        self.ipc.forward_window_frame_fast(frame)
+        self.forward_video_frame_fast_for_session(DEFAULT_SESSION_ID, frame)
     }
 
-    /// 处理核心会话推送的全量拓扑快照：串行化执行、巡检预握手僵死代理、按固定槽位拉起/复用代理、
-    /// 同步窗口增删改并拆除空代理；单应用非致命错误（`SlotsExhausted` / `Io`）绝不阻断 Step 2 既有代理更新。
+    /// 按 `session_id` 的零主线程视频快路径入口：直接按 `(session_id, stream_id)` 路由转发给对应子进程写线程。
+    pub fn forward_video_frame_fast_for_session(
+        &self,
+        session_id: u64,
+        frame: WindowEncodedFrame,
+    ) -> bool {
+        self.ipc
+            .forward_window_frame_fast_for_session(session_id, frame)
+    }
+
+    /// 处理默认单会话全量拓扑快照（单会话兼容入口）。
     pub fn handle_topology_update(
         &self,
         revision: u64,
         windows: &[WindowTopologyItem],
     ) -> Result<(), DockProxyError> {
-        // 严格串行化拓扑更新，杜绝并发双开同 `app_key`、双占槽位与槽位目录竞争删除。
-        let _topo_guard = self.topology_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.client_locked.load(Ordering::Acquire) {
-            return Err(DockProxyError::ClientLocked);
+        self.handle_topology_update_for_session(DEFAULT_SESSION_ID, revision, windows)
+    }
+
+    /// 处理指定会话推送的全量拓扑快照：按每会话独立锁串行化（绝不阻塞其他设备）、
+    /// 彻底隔离不同 `session_id` 的代理与窗口路由，且严格在释放拓扑锁后再回调 `sink`（杜绝 ABBA 死锁）。
+    pub fn handle_topology_update_for_session(
+        &self,
+        session_id: u64,
+        revision: u64,
+        windows: &[WindowTopologyItem],
+    ) -> Result<(), DockProxyError> {
+        let _ = revision;
+        let session_topo_lock = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.session_topo_lock(session_id)
+        };
+        let topo_guard = session_topo_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (result, notify_sids, apps_to_activate) =
+            self.handle_topology_update_locked(session_id, windows);
+        drop(topo_guard);
+
+        for sid in notify_sids {
+            self.sink
+                .on_proxy_list_changed_for_session(sid, self.active_app_ids_for_session(sid));
         }
-        let topo_session_epoch = self.session_epoch.load(Ordering::Acquire);
+        for raw_app_id in apps_to_activate {
+            let _ = self.activate_and_focus_for_session(session_id, &raw_app_id, None);
+        }
+        result
+    }
 
-        // 先回收预握手阶段已退出或超时挂起（>8s）的僵尸/僵死代理，释放槽位与路由。
-        let mut list_changed = self.reap_dead_or_hung_proxies() > 0;
+    fn handle_topology_update_locked(
+        &self,
+        session_id: u64,
+        windows: &[WindowTopologyItem],
+    ) -> (Result<(), DockProxyError>, Vec<u64>, Vec<String>) {
+        let mut notify_sids: Vec<u64> = Vec::new();
+        let push_notify = |list: &mut Vec<u64>, sid: u64| {
+            if !list.contains(&sid) {
+                list.push(sid);
+            }
+        };
 
-        // 按 app_id 分组当前可见/活跃窗口。
-        let mut grouped: HashMap<String, Vec<&WindowTopologyItem>> = HashMap::new();
-        for item in windows {
-            if matches!(
-                item.state,
-                WindowTopologyState::Normal | WindowTopologyState::Minimized
-            ) {
-                grouped.entry(item.app_id.clone()).or_default().push(item);
+        if self.client_locked.load(Ordering::Acquire) {
+            return (Err(DockProxyError::ClientLocked), notify_sids, Vec::new());
+        }
+        let topo_shutdown_epoch = self.shutdown_epoch.load(Ordering::Acquire);
+        let topo_session_epoch = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .session_mut_with_epoch(session_id, &self.next_session_epoch, &self.ipc)
+                .session_epoch
+        };
+
+        let (_, reaped_sids) = self.reap_dead_or_hung_proxies_affected(PRE_HELLO_HANDSHAKE_TIMEOUT);
+        let mut list_changed = false;
+        for sid in reaped_sids {
+            if sid == session_id {
+                list_changed = true;
+            } else {
+                push_notify(&mut notify_sids, sid);
             }
         }
 
-        // 0. 先摘除已无任何窗口的旧应用；保持其 `used_slots[slot] = true` 直至 `kill+wait+remove_dir_all`
-        // 彻底完成后再归还槽位，避免并发复用槽位时误删新 wrapper。
+        // 按原始 app_id 分组当前会话的可见/活跃窗口（过滤空 app_id 及默认单会话下伪造 `sN:` 前缀防跨会话键碰撞）。
+        let mut grouped: HashMap<String, Vec<&WindowTopologyItem>> = HashMap::new();
+        for item in windows {
+            if !matches!(
+                item.state,
+                WindowTopologyState::Normal | WindowTopologyState::Minimized
+            ) {
+                continue;
+            }
+            if item.app_id.trim().is_empty() {
+                continue;
+            }
+            if session_id == DEFAULT_SESSION_ID
+                && decode_proxy_key(&item.app_id).0 != DEFAULT_SESSION_ID
+            {
+                continue;
+            }
+            grouped.entry(item.app_id.clone()).or_default().push(item);
+        }
+
+        // 0. 仅摘除当前 `session_id` 下已无任何窗口的旧应用，绝不触碰其他会话的代理。
         let disappeared_entries: Vec<ActiveProxyEntry> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let gone_keys: Vec<String> = inner
                 .proxies
-                .keys()
-                .filter(|k| !grouped.contains_key(*k))
-                .cloned()
+                .iter()
+                .filter(|(_, e)| e.session_id == session_id && !grouped.contains_key(&e.raw_app_id))
+                .map(|(k, _)| k.clone())
                 .collect();
             let mut out = Vec::with_capacity(gone_keys.len());
             for key in gone_keys {
                 if let Some(entry) = inner.proxies.remove(&key) {
                     for wid in &entry.window_ids {
-                        inner.window_to_app.remove(wid);
-                        self.ipc.unbind_window_route(*wid);
+                        inner.window_to_app.remove(&(session_id, *wid));
+                        self.ipc.unbind_window_route_for_session(session_id, *wid);
                     }
                     self.ipc
                         .revoke_expected_child(&entry.app_key, entry.generation);
@@ -549,47 +743,62 @@ impl DockProxyCoordinator {
             inner.used_slots[slot] = false;
         }
 
-        if self.session_epoch.load(Ordering::Acquire) != topo_session_epoch {
-            return Ok(());
+        if self.is_topo_epoch_stale(session_id, topo_shutdown_epoch, topo_session_epoch) {
+            if list_changed {
+                push_notify(&mut notify_sids, session_id);
+            }
+            return (Ok(()), notify_sids, Vec::new());
         }
 
-        // 检查磁盘可执行文件是否已被自更新替换（仅在需要拉起新代理时校验，持锁外完成 I/O）。
-        let new_apps: Vec<String> = {
+        // 仅检查当前会话尚未创建代理的新应用。
+        let new_raw_apps: Vec<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             grouped
                 .keys()
-                .filter(|k| !inner.proxies.contains_key(*k))
+                .filter(|raw| {
+                    !inner
+                        .proxies
+                        .contains_key(&encode_proxy_key(session_id, raw))
+                })
                 .cloned()
                 .collect()
         };
-        if !new_apps.is_empty() {
+        if !new_raw_apps.is_empty() {
             if let Err(err) = self.verify_exe_not_updated() {
                 if list_changed {
-                    self.sink.on_proxy_list_changed(self.active_app_ids());
+                    push_notify(&mut notify_sids, session_id);
                 }
-                return Err(err);
+                return (Err(err), notify_sids, Vec::new());
             }
         }
 
-        // 1. 为新出现的应用逐个预留槽位，并在 `inner` 锁外完成 PNG 合成、wrapper 写盘与 `posix_spawn`，
-        //    重加锁前/后校验 `client_locked`、`session_epoch` 与 `!contains_key`。
-        //    Proxy P1-8：非致命单应用错误（`SlotsExhausted` / `Io`）记录后继续处理其余应用与 Step 2。
+        // 1. 为新出现的应用逐个预留槽位并在锁外完成 PNG 合成、wrapper 写盘与 `posix_spawn`。
         let mut apps_to_activate: Vec<String> = Vec::new();
         let mut first_non_fatal_err: Option<DockProxyError> = None;
-        for app_key in &new_apps {
+        for raw_app_id in &new_raw_apps {
+            let proxy_key = encode_proxy_key(session_id, raw_app_id);
             let (slot, display_name, remote_icon, remote_device_name) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if self.client_locked.load(Ordering::Acquire) {
                     drop(inner);
                     if list_changed {
-                        self.sink.on_proxy_list_changed(self.active_app_ids());
+                        push_notify(&mut notify_sids, session_id);
                     }
-                    return Err(DockProxyError::ClientLocked);
+                    return (Err(DockProxyError::ClientLocked), notify_sids, Vec::new());
                 }
-                if self.session_epoch.load(Ordering::Acquire) != topo_session_epoch {
-                    return Ok(());
+                if self.shutdown_epoch.load(Ordering::Acquire) != topo_shutdown_epoch
+                    || inner
+                        .session(session_id)
+                        .map_or(u64::MAX, |s| s.session_epoch)
+                        != topo_session_epoch
+                {
+                    drop(inner);
+                    if list_changed {
+                        push_notify(&mut notify_sids, session_id);
+                    }
+                    return (Ok(()), notify_sids, Vec::new());
                 }
-                if inner.proxies.contains_key(app_key) {
+                if inner.proxies.contains_key(&proxy_key) {
                     continue;
                 }
                 let Some(slot) = inner.used_slots.iter().position(|&used| !used) else {
@@ -597,20 +806,23 @@ impl DockProxyCoordinator {
                     continue;
                 };
                 inner.used_slots[slot] = true;
-                let (display_name, remote_icon) = inner
-                    .metadata_by_app
-                    .get(app_key)
-                    .map(|m| (m.display_name.clone(), m.icon_png.clone()))
-                    .unwrap_or_else(|| {
-                        let fallback = grouped
-                            .get(app_key)
-                            .and_then(|v| v.first())
-                            .map(|w| w.title.clone())
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or_else(|| app_key.clone());
-                        (fallback, None)
-                    });
-                let device_name = inner.remote_device_name.clone();
+                let (display_name, remote_icon, device_name) = {
+                    let sess = inner.session(session_id);
+                    let meta = sess
+                        .and_then(|s| s.metadata_by_app.get(raw_app_id))
+                        .map(|m| (m.display_name.clone(), m.icon_png.clone()))
+                        .unwrap_or_else(|| {
+                            let fallback = grouped
+                                .get(raw_app_id)
+                                .and_then(|v| v.first())
+                                .map(|w| w.title.clone())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| raw_app_id.clone());
+                            (fallback, None)
+                        });
+                    let dev = sess.and_then(|s| s.remote_device_name.clone());
+                    (meta.0, meta.1, dev)
+                };
                 (slot, display_name, remote_icon, device_name)
             };
 
@@ -641,23 +853,24 @@ impl DockProxyCoordinator {
                 let (child, child_pid) = if self.config.spawn_processes {
                     let auth_token = generate_auth_token();
                     self.ipc
-                        .prepare_expected_child(app_key, generation, auth_token.clone());
+                        .prepare_expected_child(&proxy_key, generation, auth_token.clone());
                     let spawned = match self.spawn_proxy_process(
                         &wrapper,
-                        app_key,
+                        &proxy_key,
                         &bundle_title,
                         generation,
                         &auth_token,
                     ) {
                         Ok(c) => c,
                         Err(e) => {
-                            self.ipc.revoke_expected_child(app_key, generation);
+                            self.ipc.revoke_expected_child(&proxy_key, generation);
                             let _ = std::fs::remove_dir_all(&wrapper.slot_dir);
                             return Err(e);
                         }
                     };
                     let pid = spawned.id();
-                    self.ipc.confirm_expected_child_pid(app_key, generation, pid);
+                    self.ipc
+                        .confirm_expected_child_pid(&proxy_key, generation, pid);
                     (Some(spawned), Some(pid))
                 } else {
                     (None, None)
@@ -677,9 +890,9 @@ impl DockProxyCoordinator {
                             | DockProxyError::BinaryUpdatedRestartRequired { .. }
                     ) {
                         if list_changed {
-                            self.sink.on_proxy_list_changed(self.active_app_ids());
+                            push_notify(&mut notify_sids, session_id);
                         }
-                        return Err(err);
+                        return (Err(err), notify_sids, Vec::new());
                     }
                     first_non_fatal_err.get_or_insert(err);
                     continue;
@@ -687,10 +900,13 @@ impl DockProxyCoordinator {
             };
 
             let mut entry = ActiveProxyEntry {
-                app_key: app_key.clone(),
+                session_id,
+                raw_app_id: raw_app_id.clone(),
+                app_key: proxy_key.clone(),
                 slot,
                 generation,
                 spawned_at: Instant::now(),
+                ever_connected: false,
                 wrapper,
                 child,
                 child_pid,
@@ -700,29 +916,44 @@ impl DockProxyCoordinator {
 
             let (aborted_entry, epoch_changed, is_user_open) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let epoch_changed =
-                    self.session_epoch.load(Ordering::Acquire) != topo_session_epoch;
+                let epoch_changed = self.shutdown_epoch.load(Ordering::Acquire)
+                    != topo_shutdown_epoch
+                    || inner
+                        .session(session_id)
+                        .map_or(u64::MAX, |s| s.session_epoch)
+                        != topo_session_epoch;
                 if self.client_locked.load(Ordering::Acquire)
                     || epoch_changed
-                    || inner.proxies.contains_key(app_key)
+                    || inner.proxies.contains_key(&proxy_key)
                 {
                     (Some(entry), epoch_changed, false)
                 } else {
-                    let is_user_open = inner
-                        .pending_user_open_apps
-                        .remove(app_key)
-                        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(15));
+                    let debug_hud = inner.debug_hud;
+                    let (is_user_open, watch_only, audio_muted, security) = {
+                        let sess = inner.session_mut_with_epoch(
+                            session_id,
+                            &self.next_session_epoch,
+                            &self.ipc,
+                        );
+                        let user_open = sess
+                            .pending_user_open_apps
+                            .remove(raw_app_id)
+                            .is_some_and(|ts| ts.elapsed() < Duration::from_secs(15));
+                        let w = sess.watch_only
+                            || (session_id == DEFAULT_SESSION_ID
+                                && self.watch_only.load(Ordering::Acquire));
+                        (user_open, w, sess.audio_muted, sess.security_state.clone())
+                    };
                     entry.allow_first_window_activate = is_user_open;
-                    inner.proxies.insert(app_key.clone(), entry);
+                    inner.proxies.insert(proxy_key.clone(), entry);
                     list_changed = true;
-                    // 向冷启动 PendingBuffer 压入初始状态。
                     self.ipc.send_control(
-                        app_key,
+                        &proxy_key,
                         &ParentToProxyControl::SyncInitialState {
-                            watch_only: self.watch_only.load(Ordering::Acquire),
-                            audio_muted: inner.audio_muted,
-                            debug_hud: inner.debug_hud,
-                            security: inner.security_state.clone(),
+                            watch_only,
+                            audio_muted,
+                            debug_hud,
+                            security,
                         },
                     );
                     (None, false, is_user_open)
@@ -736,44 +967,59 @@ impl DockProxyCoordinator {
                 drop(inner);
                 if self.client_locked.load(Ordering::Acquire) {
                     if list_changed {
-                        self.sink.on_proxy_list_changed(self.active_app_ids());
+                        push_notify(&mut notify_sids, session_id);
                     }
-                    return Err(DockProxyError::ClientLocked);
+                    return (Err(DockProxyError::ClientLocked), notify_sids, Vec::new());
                 }
                 if epoch_changed {
-                    return Ok(());
+                    if list_changed {
+                        push_notify(&mut notify_sids, session_id);
+                    }
+                    return (Ok(()), notify_sids, Vec::new());
                 }
-            } else if is_user_open && !apps_to_activate.iter().any(|k| k == app_key) {
-                apps_to_activate.push(app_key.clone());
+            } else if is_user_open && !apps_to_activate.iter().any(|k| k == raw_app_id) {
+                apps_to_activate.push(raw_app_id.clone());
             }
         }
 
-        let mut active_ids_snapshot = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if self.session_epoch.load(Ordering::Acquire) != topo_session_epoch {
-                return Ok(());
+            if self.shutdown_epoch.load(Ordering::Acquire) != topo_shutdown_epoch
+                || inner
+                    .session(session_id)
+                    .map_or(u64::MAX, |s| s.session_epoch)
+                    != topo_session_epoch
+            {
+                drop(inner);
+                if list_changed {
+                    push_notify(&mut notify_sids, session_id);
+                }
+                return (Ok(()), notify_sids, Vec::new());
             }
-            inner.last_revision = revision;
 
-            // 2. 更新每个活跃应用的窗口列表与视频路由，关闭消失的窗口。
-            let existing_keys: Vec<String> = inner.proxies.keys().cloned().collect();
-            for app_key in existing_keys {
-                let desired_items = grouped.get(&app_key).cloned().unwrap_or_default();
+            // 2. 仅更新当前 `session_id` 下各活跃应用的窗口列表与视频路由。
+            let existing_entries: Vec<(String, String)> = inner
+                .proxies
+                .iter()
+                .filter(|(_, e)| e.session_id == session_id)
+                .map(|(k, e)| (k.clone(), e.raw_app_id.clone()))
+                .collect();
+            for (proxy_key, raw_app_id) in existing_entries {
+                let desired_items = grouped.get(&raw_app_id).cloned().unwrap_or_default();
                 let desired_ids: HashSet<u32> = desired_items.iter().map(|w| w.window_id).collect();
 
                 let prev_wids: HashSet<u32> = inner
                     .proxies
-                    .get(&app_key)
+                    .get(&proxy_key)
                     .map(|entry| entry.window_ids.clone())
                     .unwrap_or_default();
                 let removed_wids: Vec<u32> = prev_wids.difference(&desired_ids).copied().collect();
 
                 for wid in removed_wids {
-                    inner.window_to_app.remove(&wid);
-                    self.ipc.unbind_window_route(wid);
+                    inner.window_to_app.remove(&(session_id, wid));
+                    self.ipc.unbind_window_route_for_session(session_id, wid);
                     self.ipc.send_control(
-                        &app_key,
+                        &proxy_key,
                         &ParentToProxyControl::CloseWindow { window_id: wid },
                     );
                 }
@@ -788,11 +1034,14 @@ impl DockProxyCoordinator {
                     let scale = item.scale_factor_f32();
                     let phys_w = ((item.rel_w as f32) * scale).round().clamp(1.0, 65535.0) as u16;
                     let phys_h = ((item.rel_h as f32) * scale).round().clamp(1.0, 65535.0) as u16;
-                    inner.window_to_app.insert(item.window_id, app_key.clone());
-                    self.ipc.bind_window_route(
+                    inner
+                        .window_to_app
+                        .insert((session_id, item.window_id), proxy_key.clone());
+                    self.ipc.bind_window_route_for_session(
+                        session_id,
                         item.window_id,
                         item.stream_id,
-                        &app_key,
+                        &proxy_key,
                         (phys_w, phys_h),
                     );
                     let spec = ParentToProxyWindowSpec {
@@ -814,321 +1063,42 @@ impl DockProxyCoordinator {
                         minimized: item.state == WindowTopologyState::Minimized,
                         z_order: item.z_order,
                     };
-                    self.ipc
-                        .send_control(&app_key, &ParentToProxyControl::WindowTopologyItem { spec });
+                    self.ipc.send_control(
+                        &proxy_key,
+                        &ParentToProxyControl::WindowTopologyItem { spec },
+                    );
                 }
 
-                if let Some(entry) = inner.proxies.get_mut(&app_key) {
+                if let Some(entry) = inner.proxies.get_mut(&proxy_key) {
                     entry.window_ids = desired_ids;
                 }
-            }
-
-            if list_changed {
-                active_ids_snapshot = inner.proxies.keys().cloned().collect();
-                active_ids_snapshot.sort();
             }
         }
 
         if list_changed {
-            self.sink.on_proxy_list_changed(active_ids_snapshot);
+            push_notify(&mut notify_sids, session_id);
         }
-        // 在锁外触发新拉起代理或新增正常窗口的协同激活置前（macOS 14+ yieldActivation + 4 档重试）。
-        for app_key in apps_to_activate {
-            let _ = self.activate_and_focus(&app_key, None);
-        }
-        if let Some(err) = first_non_fatal_err {
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    /// 推送远端应用未读红点角标更新到对应代理进程。
-    pub fn handle_badge_update(&self, app_id: &str, badge_label: Option<&str>) {
-        let has_proxy = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.proxies.contains_key(app_id)
+        let outcome = match first_non_fatal_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         };
-        if has_proxy {
-            self.ipc.send_control(
-                app_id,
-                &ParentToProxyControl::UpdateBadge {
-                    badge_label: badge_label
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                },
-            );
-        }
+        (outcome, notify_sids, apps_to_activate)
     }
 
-    /// 收到远端动态 Dock 图标（Helper/小程序）时合成品牌角标并实时下发代理进程更新 Dock 图标。
-    pub fn handle_live_icon(&self, app_id: &str, png_base64: &str) {
-        let Ok(composited) =
-            composite_dock_icon_base64(Some(png_base64), self.config.brand_icon_png.as_deref())
-        else {
-            return;
-        };
-        let encoded_b64 = base64::engine::general_purpose::STANDARD.encode(&composited);
-        let has_proxy = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.proxies.contains_key(app_id)
-        };
-        if has_proxy {
-            self.ipc.send_control(
-                app_id,
-                &ParentToProxyControl::UpdateIcon {
-                    png_base64: encoded_b64,
-                },
-            );
-        }
-    }
-
-    /// 路由核心层上报的双向文件拖放状态事件至对应代理进程（驱动 0ms 拖出与非激活进度 HUD）。
-    pub fn handle_drop_event(&self, event: &WindowDropUpdateEvent) {
-        match event {
-            WindowDropUpdateEvent::InboundStarted {
-                blob_id,
-                window_id,
-                filename,
-                total_bytes,
-                ..
-            } => {
-                if let Some(app_key) = self.app_key_for_window(*window_id) {
-                    self.ipc.send_control(
-                        &app_key,
-                        &ParentToProxyControl::DragOutStarted {
-                            blob_id: *blob_id,
-                            window_id: *window_id,
-                            filename: filename.clone(),
-                            total_bytes: *total_bytes,
-                        },
-                    );
-                }
-            }
-            WindowDropUpdateEvent::Progress {
-                blob_id,
-                transferred_bytes,
-                total_bytes,
-                ..
-            } => {
-                self.ipc
-                    .broadcast_control(&ParentToProxyControl::DragOutProgress {
-                        blob_id: *blob_id,
-                        received_bytes: *transferred_bytes,
-                        total_bytes: *total_bytes,
-                    });
-            }
-            WindowDropUpdateEvent::InboundCompleted {
-                blob_id,
-                window_id,
-                filename,
-                total_bytes,
-                temp_path,
-                ..
-            } => {
-                let delivered = if let Some(app_key) = self.app_key_for_window(*window_id) {
-                    self.ipc.send_control_checked(
-                        &app_key,
-                        &ParentToProxyControl::DragOutCompleted {
-                            blob_id: *blob_id,
-                            filename: filename.clone(),
-                            file_path: temp_path.clone(),
-                            total_bytes: *total_bytes,
-                        },
-                    )
-                } else {
-                    false
-                };
-                if !delivered {
-                    remove_regular_file_only(Path::new(temp_path));
-                }
-            }
-            WindowDropUpdateEvent::TransferFailed { blob_id, error } => {
-                self.ipc
-                    .broadcast_control(&ParentToProxyControl::DragOutFailed {
-                        blob_id: *blob_id,
-                        error: error.clone(),
-                    });
-            }
-            WindowDropUpdateEvent::TransferCancelled { blob_id, reason } => {
-                self.ipc
-                    .broadcast_control(&ParentToProxyControl::DragOutFailed {
-                        blob_id: *blob_id,
-                        error: reason.clone(),
-                    });
-            }
-            WindowDropUpdateEvent::OutboundCompleted { .. }
-            | WindowDropUpdateEvent::TransferRejected { .. } => {}
-        }
-    }
-
-    /// 激活并置前指定应用的代理窗口（macOS 14+ `yieldActivation` + `60/140/260/480ms` 四档重试）。
-    pub fn activate_and_focus(&self, app_key: &str, window_id: Option<u32>) -> bool {
-        let target_pid = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = inner.proxies.get(app_key) else {
-                return false;
-            };
-            self.ipc.child_pid(app_key).or(entry.child_pid)
-        };
-
-        let my_epoch = self.activation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-
-        self.ipc
-            .send_control(app_key, &ParentToProxyControl::FocusWindows { window_id });
-
-        let Some(pid) = target_pid else {
-            return true;
-        };
-        let pid_i32 = pid as i32;
-        activate_proxy_pid_once(pid_i32);
-
-        let ipc_clone = Arc::clone(&self.ipc);
-        let inner_clone = Arc::clone(&self.inner);
-        let epoch_clone = Arc::clone(&self.activation_epoch);
-        let key_owned = app_key.to_string();
-        let _ = thread::Builder::new()
-            .name("rc-dock-activate".to_string())
-            .spawn(move || {
-                let mut elapsed = 0u64;
-                for &delay_ms in &ACTIVATE_RETRY_DELAYS_MS {
-                    let delta = delay_ms.saturating_sub(elapsed);
-                    elapsed = delay_ms;
-                    thread::sleep(Duration::from_millis(delta));
-                    if epoch_clone.load(Ordering::Acquire) != my_epoch {
-                        break;
-                    }
-                    let still_tracked = {
-                        let inner = inner_clone.lock().unwrap_or_else(|e| e.into_inner());
-                        inner.proxies.contains_key(&key_owned)
-                    };
-                    if !still_tracked {
-                        break;
-                    }
-                    // 严格校验存活同 PID 才激活与发送，杜绝向已拆除应用泄漏 `pending_by_app`。
-                    if ipc_clone.child_pid(&key_owned) != Some(pid) {
-                        continue;
-                    }
-                    if epoch_clone.load(Ordering::Acquire) != my_epoch {
-                        break;
-                    }
-                    activate_proxy_pid_once(pid_i32);
-                    let _ = ipc_clone.send_control_if_connected_pid(
-                        &key_owned,
-                        pid,
-                        &ParentToProxyControl::FocusWindows { window_id },
-                    );
-                }
-            });
-        true
-    }
-
-    /// 会话结束时静默清理全部活跃代理与路由（供 `rc-ui` 会话结束/替换钩子调用，绝不触发 `on_proxy_list_changed`）。
-    pub fn on_session_ended(&self) {
-        let _ = self.shutdown_all_silent();
-    }
-
-    /// 立即终止全部活跃代理进程、关闭通道并清扫所有槽位临时 `.app` 目录，但不回调 `on_proxy_list_changed`。
-    ///
-    /// 返回 `true` 表示此前存在至少一个活跃代理并已完成清理（用于 `on_session_ended_terminal` /
-    /// `on_session_replaced_for_new_connect` 等程序化收尾路径，避免误触发空闲会话自动断连）。
-    pub fn shutdown_all_silent(&self) -> bool {
-        self.session_epoch.fetch_add(1, Ordering::AcqRel);
-        self.activation_epoch.fetch_add(1, Ordering::AcqRel);
-        let entries: Vec<ActiveProxyEntry> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.window_to_app.clear();
-            inner.metadata_by_app.clear();
-            inner.metadata_order.clear();
-            inner.pending_user_open_apps.clear();
-            inner.proxies.drain().map(|(_, e)| e).collect()
-        };
-        let had_any = !entries.is_empty();
-        for entry in entries {
-            let slot = entry.slot;
-            self.teardown_proxy_entry(entry);
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.used_slots[slot] = false;
-        }
-        had_any
-    }
-
-    /// 立即终止全部活跃代理进程、关闭通道并清扫所有槽位临时 `.app` 目录。
-    pub fn shutdown_all(&self) {
-        if self.shutdown_all_silent() {
-            self.sink.on_proxy_list_changed(Vec::new());
-        }
-    }
-
-    fn app_key_for_window(&self, window_id: u32) -> Option<String> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.window_to_app.get(&window_id).cloned()
-    }
-
-    fn verify_exe_not_updated(&self) -> Result<(), DockProxyError> {
-        // PERF-P1-4：生产路径优先比对 `(dev, ino, mtime, len)` 元信息指纹，仅当磁盘元信息变更时才全量重算 SHA-256。
-        if self.config.exe_sha_provider.is_none() {
-            if let Some(expected_stat) = self.startup_exe_stat {
-                if current_exe_stat_fingerprint().ok() == Some(expected_stat) {
-                    return Ok(());
-                }
-            }
-        }
-        let disk_sha = Self::sample_exe_sha(&self.config)
-            .map_err(|e| DockProxyError::Io(format!("recheck current exe sha256: {e}")))?;
-        if disk_sha != self.startup_exe_sha256 {
-            return Err(DockProxyError::BinaryUpdatedRestartRequired {
-                expected: self.startup_exe_sha256.clone(),
-                actual: disk_sha,
-            });
-        }
-        Ok(())
-    }
-
-    fn spawn_proxy_process(
+    fn is_topo_epoch_stale(
         &self,
-        wrapper: &BuiltProxyWrapper,
-        app_key: &str,
-        display_name: &str,
-        generation: u64,
-        auth_token: &str,
-    ) -> Result<Child, DockProxyError> {
-        // 红队 M-P0-1：严禁走 `open` / LaunchServices；强制 `Command::new(symlink)` 直接 `posix_spawn`！
-        // SEC-P0-1：256-bit 随机令牌仅经环境变量 `RC_DOCK_PROXY_AUTH_TOKEN` 传递，绝不暴露于 `argv`。
-        let mut cmd = Command::new(&wrapper.exec_symlink);
-        cmd.arg("--dock-proxy")
-            .arg("--socket")
-            .arg(self.ipc.socket_path())
-            .arg("--app-key")
-            .arg(app_key)
-            .arg("--app-name")
-            .arg(display_name)
-            .arg("--generation")
-            .arg(generation.to_string())
-            .arg("--parent-pid")
-            .arg(std::process::id().to_string())
-            .arg("--parent-sha256")
-            .arg(&self.startup_exe_sha256)
-            .arg("--wrapper-dir")
-            .arg(&wrapper.slot_dir)
-            .arg("--icon-path")
-            .arg(&wrapper.icon_png_path)
-            .env(RC_DOCK_PROXY_AUTH_TOKEN_ENV, auth_token)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.spawn()
-            .map_err(|e| DockProxyError::Io(format!("spawn dock proxy: {e}")))
-    }
-
-    fn teardown_proxy_entry(&self, mut entry: ActiveProxyEntry) {
-        self.ipc
-            .terminate_and_remove_app_channel_for_generation(&entry.app_key, entry.generation);
-        if let Some(mut child) = entry.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        session_id: u64,
+        topo_shutdown_epoch: u64,
+        topo_session_epoch: u64,
+    ) -> bool {
+        if self.shutdown_epoch.load(Ordering::Acquire) != topo_shutdown_epoch {
+            return true;
         }
-        let _ = std::fs::remove_dir_all(&entry.wrapper.slot_dir);
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .session(session_id)
+            .map_or(u64::MAX, |s| s.session_epoch)
+            != topo_session_epoch
     }
 }
 
@@ -1136,63 +1106,5 @@ impl Drop for DockProxyCoordinator {
     fn drop(&mut self) {
         self.shutdown_all();
         self.ipc.stop();
-    }
-}
-
-/// 子进程异常退出或 `Cmd+Q` 断开 UDS 后按代次精确摘除代理、原子解绑路由、回收僵尸、清理槽位目录并通知 UI。
-///
-/// STAB-P0-10（防快速重拉竞态）：
-/// - 在同一 `inner` 临界区内同步完成 `proxies.remove` + `unbind_window_route` + `clear_app_routes_if_absent`；
-/// - 在 `reap_child_process` 之后重新加锁释放槽位，重新确认 `!inner.proxies.contains_key(app_key)`
-///   并新鲜计算 `active_ids`，避免快速重拉时发出陈旧的 `on_proxy_closed_by_user` / `on_proxy_list_changed`。
-fn handle_child_disconnected(
-    inner_arc: &Arc<Mutex<CoordinatorInner>>,
-    ipc_weak: &Arc<OnceLock<Weak<DockProxyIpcServer>>>,
-    sink: &dyn DockProxyActionSink,
-    app_key: &str,
-    generation: u64,
-) {
-    let mut entry = {
-        let mut inner = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let matches = inner
-            .proxies
-            .get(app_key)
-            .is_some_and(|e| e.generation == generation);
-        if !matches {
-            return;
-        }
-        let Some(entry) = inner.proxies.remove(app_key) else {
-            return;
-        };
-        for wid in &entry.window_ids {
-            inner.window_to_app.remove(wid);
-        }
-        if let Some(ipc) = ipc_weak.get().and_then(Weak::upgrade) {
-            for wid in &entry.window_ids {
-                ipc.unbind_window_route(*wid);
-            }
-            ipc.revoke_expected_child(&entry.app_key, entry.generation);
-            ipc.clear_app_routes_if_absent(&entry.app_key);
-        }
-        entry
-    };
-
-    let slot = entry.slot;
-    if let Some(child) = entry.child.take() {
-        reap_child_process(child);
-    }
-    let _ = std::fs::remove_dir_all(&entry.wrapper.slot_dir);
-
-    let (still_absent, active_ids) = {
-        let mut inner = inner_arc.lock().unwrap_or_else(|e| e.into_inner());
-        inner.used_slots[slot] = false;
-        let still_absent = !inner.proxies.contains_key(&entry.app_key);
-        let mut ids: Vec<String> = inner.proxies.keys().cloned().collect();
-        ids.sort();
-        (still_absent, ids)
-    };
-    if still_absent {
-        sink.on_proxy_closed_by_user(&entry.app_key);
-        sink.on_proxy_list_changed(active_ids);
     }
 }

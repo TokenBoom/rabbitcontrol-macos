@@ -35,9 +35,10 @@ pub(crate) type BackendFactory =
     Box<dyn FnMut() -> Result<Box<dyn ClipboardBackend>> + Send + 'static>;
 
 pub(crate) struct WorkerState {
-    pub(crate) change_count: u64,
-    pub(crate) latest_text: Option<String>,
+    pub(crate) local_change_count: u64,
+    pub(crate) local_latest_text: Option<String>,
     pub(crate) write_gen: u64,
+    pub(crate) last_writer_handle_id: u64,
     pub(crate) pending_write: Option<(u64, String)>,
     pub(crate) active_handles: usize,
     pub(crate) baseline_gen: u64,
@@ -48,9 +49,10 @@ pub(crate) struct WorkerState {
 impl WorkerState {
     fn new() -> Self {
         Self {
-            change_count: 0,
-            latest_text: None,
+            local_change_count: 0,
+            local_latest_text: None,
             write_gen: 0,
+            last_writer_handle_id: 0,
             pending_write: None,
             active_handles: 0,
             baseline_gen: 0,
@@ -63,7 +65,9 @@ impl WorkerState {
 pub(crate) struct PasteboardWorker {
     pub(crate) state: Mutex<WorkerState>,
     pub(crate) cv: Condvar,
-    change_count_atomic: AtomicU64,
+    local_change_count_atomic: AtomicU64,
+    write_gen_atomic: AtomicU64,
+    next_handle_id: AtomicU64,
     stoppable: bool,
 }
 
@@ -74,7 +78,9 @@ impl PasteboardWorker {
         let worker = Arc::new(Self {
             state: Mutex::new(WorkerState::new()),
             cv: Condvar::new(),
-            change_count_atomic: AtomicU64::new(0),
+            local_change_count_atomic: AtomicU64::new(0),
+            write_gen_atomic: AtomicU64::new(0),
+            next_handle_id: AtomicU64::new(1),
             stoppable,
         });
         let w = Arc::clone(&worker);
@@ -89,16 +95,26 @@ impl PasteboardWorker {
     }
 
     pub(crate) fn acquire_handle(self: &Arc<Self>) -> AsyncPasteboardBackend {
-        {
+        let mut handle_id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
+        if handle_id == 0 {
+            handle_id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
+        }
+        let initial_write_gen = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.active_handles = st.active_handles.saturating_add(1);
             if st.active_handles == 1 {
                 st.baseline_gen = st.baseline_gen.wrapping_add(1);
             }
-        }
+            st.write_gen
+        };
         self.cv.notify_one();
         AsyncPasteboardBackend {
             worker: Arc::clone(self),
+            handle_id,
+            own_write_count: 0,
+            pending_own_echo: false,
+            own_last_written: None,
+            seen_write_gen: initial_write_gen,
         }
     }
 }
@@ -257,11 +273,11 @@ fn run_worker_loop(worker: Arc<PasteboardWorker>, mut factory: BackendFactory) {
                         && st.write_gen == observed_write_gen
                         && st.pending_write.is_none()
                     {
-                        st.latest_text = text_opt;
-                        st.change_count = st.change_count.wrapping_add(1);
+                        st.local_latest_text = text_opt;
+                        st.local_change_count = st.local_change_count.wrapping_add(1);
                         worker
-                            .change_count_atomic
-                            .store(st.change_count, Ordering::Release);
+                            .local_change_count_atomic
+                            .store(st.local_change_count, Ordering::Release);
                     }
                 }
             }
@@ -279,8 +295,18 @@ fn run_worker_loop(worker: Arc<PasteboardWorker>, mut factory: BackendFactory) {
 }
 
 /// 非阻塞异步 macOS 系统剪贴板后端句柄（委托进程级单后台工作线程执行 Pasteboard XPC）。
+///
+/// 多会话隔离设计：
+/// - `worker.local_change_count_atomic` 仅在本机外部复制触发 Step 2 时递增（经 `local_copy_generation()` 暴露），
+///   任意句柄的 `write_text()` 绝不递增共享计数，杜绝远端 A 写入被远端 B 或本机被控端误读外发；
+/// - 每个句柄维护独立的 `own_write_count` 与 `own_last_written`，完整保留单句柄 CB5 回声抑制契约。
 pub struct AsyncPasteboardBackend {
     worker: Arc<PasteboardWorker>,
+    handle_id: u64,
+    own_write_count: u64,
+    pending_own_echo: bool,
+    own_last_written: Option<(u64, String)>,
+    seen_write_gen: u64,
 }
 
 impl AsyncPasteboardBackend {
@@ -305,7 +331,7 @@ impl Drop for AsyncPasteboardBackend {
         if st.active_handles == 0 {
             // 清除已结束会话末拍残余远端写入与内存明文快照，避免新会话激活时误覆盖本机剪贴板或滞留旧隐私。
             st.pending_write = None;
-            st.latest_text = None;
+            st.local_latest_text = None;
             if self.worker.stoppable {
                 st.stop = true;
                 self.worker.cv.notify_all();
@@ -329,28 +355,85 @@ impl Drop for AsyncPasteboardBackend {
 
 impl ClipboardBackend for AsyncPasteboardBackend {
     fn change_count(&mut self) -> Result<u64> {
-        Ok(self.worker.change_count_atomic.load(Ordering::Acquire))
+        if self.pending_own_echo {
+            self.pending_own_echo = false;
+            if self.worker.write_gen_atomic.load(Ordering::Acquire) == self.seen_write_gen {
+                self.own_write_count = self.own_write_count.wrapping_add(1);
+            } else {
+                // 本句柄自写尚未被泵消费就已被他路句柄写入覆盖：放弃自增，防止触发虚假 `read_text()`（P0-1）。
+                self.own_last_written = None;
+            }
+        }
+        Ok(self
+            .worker
+            .local_change_count_atomic
+            .load(Ordering::Acquire)
+            .wrapping_add(self.own_write_count))
+    }
+
+    fn local_copy_generation(&self) -> Option<u64> {
+        Some(
+            self.worker
+                .local_change_count_atomic
+                .load(Ordering::Acquire),
+        )
     }
 
     fn read_text(&mut self) -> Result<Option<String>> {
         let st = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(st.latest_text.clone())
+        if let Some((written_at_local, ref text)) = self.own_last_written {
+            if written_at_local == st.local_change_count
+                && st.last_writer_handle_id == self.handle_id
+            {
+                return Ok(Some(text.clone()));
+            }
+            self.own_last_written = None;
+        }
+        Ok(st.local_latest_text.clone())
     }
 
     fn write_text(&mut self, text: &str) -> Result<()> {
-        {
+        let owned = text.to_string();
+        let (cur_local_count, new_write_gen) = {
             let mut st = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
             st.write_gen = st.write_gen.wrapping_add(1);
             let write_gen = st.write_gen;
-            st.change_count = st.change_count.wrapping_add(1);
+            st.last_writer_handle_id = self.handle_id;
+            // 系统剪贴板已被远端写入覆盖：立即作废旧的本机复制明文快照，杜绝隐私滞留或失焦会话获焦复活（P1-1）。
+            st.local_latest_text = None;
+            st.pending_write = Some((write_gen, owned.clone()));
             self.worker
-                .change_count_atomic
-                .store(st.change_count, Ordering::Release);
-            let owned = text.to_string();
-            st.latest_text = Some(owned.clone());
-            st.pending_write = Some((write_gen, owned));
-        }
+                .write_gen_atomic
+                .store(write_gen, Ordering::Release);
+            (st.local_change_count, write_gen)
+        };
+        self.pending_own_echo = true;
+        self.own_last_written = Some((cur_local_count, owned));
+        self.seen_write_gen = new_write_gen;
         self.worker.cv.notify_one();
         Ok(())
+    }
+
+    fn on_epoch_reset(&mut self) {
+        self.pending_own_echo = false;
+        self.own_last_written = None;
+        self.seen_write_gen = self.worker.write_gen_atomic.load(Ordering::Acquire);
+    }
+
+    fn take_external_invalidation(&mut self) -> bool {
+        let cur_write_gen = self.worker.write_gen_atomic.load(Ordering::Acquire);
+        if cur_write_gen == self.seen_write_gen {
+            return false;
+        }
+        let invalidated = {
+            let st = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.seen_write_gen = st.write_gen;
+            st.last_writer_handle_id != self.handle_id
+        };
+        if invalidated {
+            self.pending_own_echo = false;
+            self.own_last_written = None;
+        }
+        invalidated
     }
 }

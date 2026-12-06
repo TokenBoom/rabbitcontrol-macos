@@ -5,7 +5,7 @@
 //!   `NSFilePromiseProvider` / `UNUserNotificationCenter` / `rc-decode-vt` / `MetalRenderer` FFI，
 //!   确保 `crates/rc-ui` 保持 `#![deny(unsafe_code)]` 零破戒；
 //! - 绝不引入任何受限 Apple Entitlements；
-//! - 遵循红队审计终版 M-P0-1 / M-P0-2 / M-P0-3：固定有界槽位 `slot0..7`、`Command::new(symlink)` 直接
+//! - 遵循红队审计终版 M-P0-1 / M-P0-2 / M-P0-3：固定有界槽位 `slot0..15`、`Command::new(symlink)` 直接
 //!   `posix_spawn`、`current_exe_sha256` 防自更新版本撕裂、`FD_CLOEXEC` + `kqueue(NOTE_EXIT)` 双防孤儿、
 //!   `DockProxyIpcServer` 入口原子校验 `!client_locked && !watch_only` 以及通知点击防弹主窗时间窗。
 //!
@@ -23,6 +23,7 @@ mod ipc_client;
 mod ipc_proto;
 mod ipc_queue;
 mod ipc_security;
+mod manager_session;
 mod manager_wrapper;
 
 #[cfg(target_os = "macos")]
@@ -85,26 +86,30 @@ pub use ipc::{
     verify_peer_credentials, ChannelQueue, ClientTxQueue, DockProxyIpcClient, DockProxyIpcServer,
     EncodedVideoPacket, IpcClientCallbacks, IpcServerCallbacks, ParentToProxyControl,
     ParentToProxyWindowSpec, PendingBuffer, ProxyInputPayload, ProxySecurityState,
-    ProxyToParentControl, VideoChainBrokenCb, VideoEnqueueOutcome, VideoForwardOutcome,
-    CHILD_CONTROL_QUEUE_CAP, CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN, IPC_PROTOCOL_VERSION,
-    MAX_CHILD_READ_BYTES, MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP,
+    ProxyToParentControl, SessionVideoChainBrokenCb, VideoChainBrokenCb, VideoEnqueueOutcome,
+    VideoForwardOutcome, CHILD_CONTROL_QUEUE_CAP, CONTROL_FRAME_KIND, IPC_FRAME_HEADER_LEN,
+    IPC_PROTOCOL_VERSION, MAX_CHILD_READ_BYTES, MAX_PARENT_READ_BYTES, PENDING_CONTROL_CAP,
     PENDING_VIDEO_FRAMES_PER_WINDOW, PRE_HELLO_READ_TIMEOUT, RC_DOCK_PROXY_AUTH_TOKEN_ENV,
     SOCKET_BUF_BYTES, VIDEO_FLAG_KEYFRAME, VIDEO_FRAME_KIND, VIDEO_HEADER_LEN,
 };
 pub use manager::{
-    build_proxy_app_wrapper, compute_file_sha256, current_exe_sha256,
-    default_dock_proxies_cache_root, file_stat_fingerprint, sanitize_app_title, slot_bundle_id,
-    sweep_stale_cache_dir, BuiltProxyWrapper, DockProxyActionSink, DockProxyConfig,
+    build_proxy_app_wrapper, compute_file_sha256, current_exe_sha256, decode_proxy_key,
+    default_dock_proxies_cache_root, encode_proxy_key, file_stat_fingerprint, sanitize_app_title,
+    slot_bundle_id, sweep_stale_cache_dir, BuiltProxyWrapper, DockProxyActionSink, DockProxyConfig,
     DockProxyCoordinator, DockProxyError, ExeShaProvider, NoopActionSink, ACTIVATE_RETRY_DELAYS_MS,
-    MAX_APP_METADATA_ENTRIES, MAX_DOCK_PROXY_SLOTS, PRE_HELLO_HANDSHAKE_TIMEOUT, PROXY_EXEC_NAME,
+    DEFAULT_SESSION_ID, MAX_APP_METADATA_ENTRIES, MAX_DOCK_PROXY_SLOTS,
+    PRE_HELLO_HANDSHAKE_TIMEOUT, PROXY_EXEC_NAME,
 };
 pub use notifications::{
-    clear_notification_reopen_suppression, configure_on_launch, configure_with_coordinator,
-    configure_with_coordinator_and_fallback, handle_notification_click_event, is_bundled_app,
-    is_notification_reopen_suppressed, is_notification_reopen_suppressed_at,
-    mark_notification_clicked_at, mark_notification_clicked_now, notifications_enabled,
-    present_remote_notification, set_notifications_enabled, set_unopened_app_click_callback,
-    NotificationClickCallback, RemoteNotificationRequest, NOTIFICATION_REOPEN_SUPPRESS_MS,
+    clear_notification_reopen_suppression, configure_on_launch, configure_on_launch_for_sessions,
+    configure_with_coordinator, configure_with_coordinator_and_fallback,
+    configure_with_coordinator_for_sessions, handle_notification_click_event,
+    handle_notification_click_event_for_session, is_bundled_app, is_notification_reopen_suppressed,
+    is_notification_reopen_suppressed_at, mark_notification_clicked_at,
+    mark_notification_clicked_now, notifications_enabled, present_remote_notification,
+    set_notifications_enabled, set_unopened_app_click_callback,
+    set_unopened_app_click_callback_for_sessions, NotificationClickCallback,
+    RemoteNotificationRequest, SessionNotificationClickCallback, NOTIFICATION_REOPEN_SUPPRESS_MS,
 };
 pub use os_lock_observer::{
     classify_os_lock_notification, resolve_os_lock_notification, OsLockCallback,

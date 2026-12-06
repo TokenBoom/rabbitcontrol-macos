@@ -11,6 +11,7 @@ use rc_ui::service_manager::{self, ServiceStatusReport};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::AppState;
+use crate::window::labels::resolve_command_session_id;
 
 use super::host::sync_prefs_from_disk_if_proxy;
 use super::service_lifecycle::notify_background_services_reload;
@@ -711,48 +712,61 @@ pub fn cancel_self_update(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// IPC 命令：读取当前活动会话中对端被控端上报的版本与更新能力元数据。
+/// IPC 命令：读取指定 `sid` 活动会话中对端被控端上报的版本与更新能力元数据。
 #[tauri::command]
 pub fn get_session_host_version(
+    session_id: Option<u64>,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Option<rc_ui::updater::RemoteHostVersion> {
-    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let active = slot.as_ref()?;
+    let sid = resolve_command_session_id(&window, session_id).ok()?;
+    let entry = state.get_session_entry(sid)?;
+    let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let active = slot.active.as_ref()?;
     if active.disconnecting {
         return None;
     }
-    let hv = state.host_version.lock().unwrap_or_else(|e| e.into_inner());
-    hv.as_ref()
-        .filter(|(sid, _)| *sid == active.id)
+    slot.host_version
+        .as_ref()
+        .filter(|(gen_id, _)| *gen_id == active.handle_gen)
         .map(|(_, info)| info.clone())
 }
 
-/// IPC 命令：向当前活动会话的对端被控端发起经用户明确确认的远程更新。
-///
-/// 安全红线（A3）：仅当被控端经 `OwnerTicket` Ed25519 PoP 确认 `is_owner_session == true`
-/// 时才允许放行；非本人自控的临时协助会话一律 fail-closed 拒绝。
+/// IPC 命令：向指定 `sid` 活动会话的对端被控端发起经用户明确确认的远程更新（校验 `(sid, handle_gen)` 防 ABA，P0-5）。
 #[tauri::command]
 pub async fn trigger_remote_update(
     target_version: Option<String>,
+    session_id: Option<u64>,
     app: AppHandle,
+    window: tauri::WebviewWindow,
 ) -> Result<rc_ui::updater::RemoteHostVersion, String> {
+    let sid = resolve_command_session_id(&window, session_id)?;
     let app_for_blocking = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_blocking.state::<AppState>();
         state.require_unlocked()?;
 
-        let (sid, host_ver) = {
-            let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) else {
+        let (handle_gen, host_ver) = {
+            let Some(entry) = state.get_session_entry(sid) else {
                 return Err("当前没有活动的远控会话".to_string());
             };
-            let hv_guard = state.host_version.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, hv)) = hv_guard.as_ref().filter(|(s, _)| *s == active.id) else {
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) else {
+                return Err("当前没有活动的远控会话".to_string());
+            };
+            if active.watch_only {
+                return Err("观看模式下不可触发或取消远程更新".to_string());
+            }
+            let Some((_, hv)) = slot
+                .host_version
+                .as_ref()
+                .filter(|(g, _)| *g == active.handle_gen)
+            else {
                 return Err(
                     "尚未收到被控端版本信息（被控端可能为旧版本，不支持远程自动更新）".to_string(),
                 );
             };
-            (active.id, hv.clone())
+            (active.handle_gen, hv.clone())
         };
 
         if !host_ver.is_owner_session {
@@ -813,10 +827,20 @@ pub async fn trigger_remote_update(
             relay_fallback_allowed: true,
         };
 
-        let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = slot.as_ref().filter(|a| !a.disconnecting && a.id == sid) else {
+        let Some(entry) = state.get_session_entry(sid) else {
             return Err("远控会话已断开或已切换，请重试".to_string());
         };
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = slot
+            .active
+            .as_ref()
+            .filter(|a| !a.disconnecting && a.id == sid && a.handle_gen == handle_gen)
+        else {
+            return Err("远控会话已断开或已切换，请重试".to_string());
+        };
+        if active.watch_only {
+            return Err("观看模式下不可触发或取消远程更新".to_string());
+        }
         active.handle.trigger_remote_update(req);
         Ok(host_ver)
     })
@@ -824,14 +848,25 @@ pub async fn trigger_remote_update(
     .map_err(|e| format!("触发远程更新任务异常：{e}"))?
 }
 
-/// IPC 命令：取消当前活动会话中正在进行的远程被控端更新。
+/// IPC 命令：取消指定 `sid` 活动会话中正在进行的远程被控端更新。
 #[tauri::command]
-pub fn cancel_remote_update(state: State<'_, AppState>) -> Result<(), String> {
+pub fn cancel_remote_update(
+    session_id: Option<u64>,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     state.require_unlocked()?;
-    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(active) = slot.as_ref().filter(|a| !a.disconnecting) else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let Some(entry) = state.get_session_entry(sid) else {
         return Ok(());
     };
+    let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) else {
+        return Ok(());
+    };
+    if active.watch_only {
+        return Err("观看模式下不可触发或取消远程更新".to_string());
+    }
     active.handle.cancel_remote_update();
     Ok(())
 }

@@ -484,6 +484,7 @@ const windowObj = {
         }
         return Promise.resolve();
       }
+      if (cmd === "disconnect_session") return Promise.resolve();
       if (cmd === "session_command") return Promise.resolve();
       if (cmd === "open_tool_window") return Promise.resolve();
       return Promise.resolve(null);
@@ -795,11 +796,23 @@ for (const s of appScripts) {
   activeSessionHandlers[0]({
     payload: {
       active: true,
+      sessionId: 1,
       target: "604928235",
       deviceKey: "device:604928235",
       deviceName: "Studio-Mac",
       connected: true,
       mediaActive: true,
+      sessions: [
+        {
+          active: true,
+          sessionId: 1,
+          target: "604928235",
+          deviceKey: "device:604928235",
+          deviceName: "Studio-Mac",
+          connected: true,
+          mediaActive: true,
+        },
+      ],
     },
   });
   const invokedCountBeforeBoth = invoked.length;
@@ -816,10 +829,12 @@ for (const s of appScripts) {
       x.args.sessionId === null
   );
   const bothLocalDisc = callsAfterBoth.find(
-    (x) => x.cmd === "session_command" && x.args && x.args.cmd && x.args.cmd.type === "disconnect"
+    (x) =>
+      (x.cmd === "disconnect_session" && x.args && x.args.sessionId === 1) ||
+      (x.cmd === "session_command" && x.args && x.args.cmd && x.args.cmd.type === "disconnect")
   );
   assert(bothRemoteDisc, "同时存在本机活跃会话与控制端列表时必须触发 force_disconnect_remote_device");
-  assert(bothLocalDisc, "同时存在本机活跃会话与控制端列表时必须同步触发 session_command({ type: 'disconnect' })");
+  assert(bothLocalDisc, "同时存在本机活跃会话与控制端列表时必须同步触发本地会话断开（disconnect_session / session_command）");
   assert.strictEqual(
     toastCalls.length,
     toastsBeforeBoth + 1,

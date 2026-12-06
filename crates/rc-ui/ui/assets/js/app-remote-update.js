@@ -173,14 +173,20 @@
       disconnectHeadless &&
       updCtx.openedHeadless &&
       updCtx.openResolved &&
-      updCtx.launchSeq === ctx.runtime.sessionLaunchSeq &&
-      ctx.state.activeSession &&
-      ctx.state.activeSession.active &&
-      ns.hasActiveSessionForDevice(ctx, updCtx.device) &&
-      ctx.IS_TAURI &&
-      typeof ctx.Bridge.sessionCommand === "function"
+      updCtx.sessionId > 0 &&
+      ctx.IS_TAURI
     ) {
-      ctx.Bridge.sessionCommand({ kind: "disconnect" }).catch(function () {});
+      var liveSess =
+        typeof ns.findActiveSessionById === "function"
+          ? ns.findActiveSessionById(ctx, updCtx.sessionId)
+          : null;
+      if (!liveSess || !liveSess.mediaActive) {
+        if (typeof ctx.Bridge.disconnectSession === "function") {
+          ctx.Bridge.disconnectSession(updCtx.sessionId, false).catch(function () {});
+        } else if (typeof ctx.Bridge.sessionCommand === "function") {
+          ctx.Bridge.sessionCommand({ type: "disconnect" }, updCtx.sessionId).catch(function () {});
+        }
+      }
     }
   }
 
@@ -207,14 +213,6 @@
     }
     if (!device.online) {
       ns.toast(ctx, "设备「" + device.name + "」当前离线，无法远程更新");
-      return;
-    }
-    if (
-      ctx.state.activeSession &&
-      ctx.state.activeSession.active &&
-      !ns.hasActiveSessionForDevice(ctx, device)
-    ) {
-      ns.toast(ctx, "当前正在远程控制其他设备，请先断开当前会话后再在后台升级「" + device.name + "」");
       return;
     }
 
@@ -335,8 +333,11 @@
         active.stage !== "succeeded" &&
         active.stage !== "installing"
       ) {
-        if (typeof ctx.Bridge.cancelRemoteUpdate === "function") {
-          ctx.Bridge.cancelRemoteUpdate().catch(function () {});
+        if (
+          active.sessionId > 0 &&
+          typeof ctx.Bridge.cancelRemoteUpdate === "function"
+        ) {
+          ctx.Bridge.cancelRemoteUpdate(active.sessionId).catch(function () {});
         }
         cleanupMainRemoteUpdate(ctx, true);
       } else {
@@ -370,14 +371,6 @@
         showErr("设备「" + latestDevice.name + "」已关闭允许远程控制，请先在设备端开启");
         return;
       }
-      if (
-        ctx.state.activeSession &&
-        ctx.state.activeSession.active &&
-        !ns.hasActiveSessionForDevice(ctx, device)
-      ) {
-        showErr("当前正在远程控制其他设备，请先断开当前会话后再升级此设备");
-        return;
-      }
       cleanupMainRemoteUpdate(ctx, false);
       errEl.hidden = true;
       progWrap.hidden = false;
@@ -389,11 +382,12 @@
       cancelBtn.textContent = "取消升级";
 
       var targetVer = String(resolvedRelease.version);
-      var alreadyConnected = ns.hasActiveSessionForDevice(ctx, device);
+      var existingSess = ns.findActiveSessionForDevice(ctx, device);
+      var alreadyConnected = Boolean(existingSess && existingSess.active);
       var updCtx = {
         deviceId: device.id,
         device: device,
-        launchSeq: 0,
+        sessionId: alreadyConnected && existingSess.sessionId > 0 ? existingSess.sessionId : 0,
         targetVersion: targetVer,
         openedHeadless: !alreadyConnected,
         openResolved: alreadyConnected,
@@ -469,9 +463,8 @@
         if (updCtx.pollInFlight) return;
         updCtx.pollInFlight = true;
         var hvPromise =
-          typeof ctx.Bridge.getSessionHostVersion === "function" &&
-          ns.hasActiveSessionForDevice(ctx, device)
-            ? ctx.Bridge.getSessionHostVersion().catch(function () {
+          typeof ctx.Bridge.getSessionHostVersion === "function" && updCtx.sessionId > 0
+            ? ctx.Bridge.getSessionHostVersion(updCtx.sessionId).catch(function () {
                 return null;
               })
             : Promise.resolve(null);
@@ -568,7 +561,7 @@
           return;
         }
         stageEl.textContent = "已校验机主权限，正在下发升级指令…";
-        ctx.Bridge.triggerRemoteUpdate(targetVer).catch(function (err) {
+        ctx.Bridge.triggerRemoteUpdate(targetVer, updCtx.sessionId || null).catch(function (err) {
           if (ctx.runtime.activeMainRemoteUpdate !== updCtx || updCtx.cancelled) return;
           cleanupMainRemoteUpdate(ctx, true);
           showErr(err);
@@ -585,7 +578,13 @@
         ) {
           return;
         }
-        if (!updCtx.openResolved && upd.kind === "ended") return;
+        if (!updCtx.openResolved || updCtx.sessionId <= 0) {
+          return;
+        }
+        var evSid = Number(upd.sessionId || 0);
+        if (evSid > 0 && evSid !== updCtx.sessionId) {
+          return;
+        }
         var data = upd.data || upd;
         if (upd.kind === "host_version") {
           if (updCtx.stage === "restarting" || updCtx.stage === "restarting_timeout") {
@@ -600,9 +599,10 @@
         if (upd.kind === "negotiated") {
           if (
             (updCtx.stage === "restarting" || updCtx.stage === "restarting_timeout") &&
+            updCtx.sessionId > 0 &&
             typeof ctx.Bridge.getSessionHostVersion === "function"
           ) {
-            ctx.Bridge.getSessionHostVersion()
+            ctx.Bridge.getSessionHostVersion(updCtx.sessionId)
               .then(function (hv) {
                 if (hv && hv.version && isVersionAtLeast(ctx, hv.version, updCtx.targetVersion)) {
                   updCtx.complete(hv.version);
@@ -671,14 +671,12 @@
           }, 15000);
 
           if (alreadyConnected) {
-            ctx.Bridge.getSessionHostVersion()
+            ctx.Bridge.getSessionHostVersion(updCtx.sessionId || null)
               .then(function (hv) {
                 if (hv) tryTriggerWithHostVersion(hv);
               })
               .catch(function () {});
           } else {
-            var myLaunchSeq = ++ctx.runtime.sessionLaunchSeq;
-            updCtx.launchSeq = myLaunchSeq;
             ctx.Bridge.openSession({
               target: device.deviceId,
               watchOnly: false,
@@ -688,21 +686,35 @@
               deviceName: device.name,
               headless: true
             })
-              .then(function () {
+              .then(function (openRes) {
                 updCtx.openResolved = true;
+                var openedSid =
+                  openRes && Number.isInteger(Number(openRes.sessionId)) && Number(openRes.sessionId) > 0
+                    ? Number(openRes.sessionId)
+                    : 0;
+                if (openedSid > 0) {
+                  updCtx.sessionId = openedSid;
+                  if (openRes && openRes.reused) {
+                    updCtx.openedHeadless = false;
+                  }
+                }
                 if (modalClosed || updCtx.cancelled || ctx.runtime.activeMainRemoteUpdate !== updCtx) {
-                  if (
-                    ctx.runtime.sessionLaunchSeq === myLaunchSeq &&
-                    (!ctx.state.activeSession ||
-                      !ctx.state.activeSession.active ||
-                      ns.hasActiveSessionForDevice(ctx, device)) &&
-                    typeof ctx.Bridge.sessionCommand === "function"
-                  ) {
-                    ctx.Bridge.sessionCommand({ kind: "disconnect" }).catch(function () {});
+                  if (updCtx.openedHeadless && updCtx.sessionId > 0) {
+                    var cancelledLiveSess =
+                      typeof ns.findActiveSessionById === "function"
+                        ? ns.findActiveSessionById(ctx, updCtx.sessionId)
+                        : null;
+                    if (!cancelledLiveSess || !cancelledLiveSess.mediaActive) {
+                      if (typeof ctx.Bridge.disconnectSession === "function") {
+                        ctx.Bridge.disconnectSession(updCtx.sessionId, false).catch(function () {});
+                      } else if (typeof ctx.Bridge.sessionCommand === "function") {
+                        ctx.Bridge.sessionCommand({ type: "disconnect" }, updCtx.sessionId).catch(function () {});
+                      }
+                    }
                   }
                   return null;
                 }
-                return ctx.Bridge.getSessionHostVersion();
+                return ctx.Bridge.getSessionHostVersion(updCtx.sessionId || null);
               })
               .then(function (hv) {
                 if (hv) tryTriggerWithHostVersion(hv);

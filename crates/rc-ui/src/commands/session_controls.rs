@@ -1,13 +1,15 @@
 //! 防窥隐私幕布、被控端静音、外设快捷键与虚拟显示器 IPC 命令。
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rc_ui::app_prefs::{self, AppPrefs};
 use rc_ui::config_paths;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::state::AppState;
+use crate::window::labels::{open_session_windows, resolve_command_session_id};
 
 use super::server_prefs::sanitize_app_prefs_for_ui;
 
@@ -116,24 +118,31 @@ pub async fn save_privacy_custom_image(data_url: String, app: AppHandle) -> Resu
     .map_err(|e| format!("保存隐私屏保图片任务异常：{e}"))?
 }
 
-/// 校验当前不存在处于活动态的观看模式会话；观看模式下禁止修改任何被控端设置。
-pub(crate) fn ensure_active_session_not_watch_only(
+/// 校验指定 `sid` 会话当前未处于观看只读模式；观看模式下禁止修改被控端设置。
+pub(crate) fn ensure_session_not_watch_only(
     state: &AppState,
+    sid: u64,
     action_label: &str,
 ) -> Result<(), String> {
-    let slot = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    if slot
-        .as_ref()
-        .is_some_and(|active| !active.disconnecting && active.watch_only)
-    {
-        return Err(format!("观看模式下不可修改被控端{action_label}"));
+    if sid == 0 {
+        return Ok(());
+    }
+    if let Some(entry) = state.get_session_entry(sid) {
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.disconnecting && active.watch_only)
+        {
+            return Err(format!("观看模式下不可修改被控端{action_label}"));
+        }
     }
     Ok(())
 }
 
-/// IPC 命令：设置当前远控会话的防窥模式并持久化偏好（在阻塞线程池执行单次原子文件锁写盘）。
-#[tauri::command]
-pub async fn set_session_privacy_mode(
+/// 内部按 `sid` 执行防窥模式设置与持久化（供 `set_session_privacy_mode` 与 `window_mode/security.rs` 代理安全菜单复用，P1-1）。
+pub(crate) async fn set_session_privacy_mode_for_sid(
+    target_sid: u64,
     mode: String,
     preset: Option<String>,
     custom_image_data_url: Option<String>,
@@ -144,12 +153,12 @@ pub async fn set_session_privacy_mode(
         let state = app.state::<AppState>();
         state.require_unlocked()?;
         state.require_authenticated()?;
-        ensure_active_session_not_watch_only(&state, "防窥隐私设置")?;
+        ensure_session_not_watch_only(&state, target_sid, "防窥隐私设置")?;
     }
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_bg.state::<AppState>();
-        ensure_active_session_not_watch_only(&state, "防窥隐私设置")?;
+        ensure_session_not_watch_only(&state, target_sid, "防窥隐私设置")?;
         let norm_mode = match mode.trim() {
             "privacy" => "privacy",
             "black" => "black",
@@ -229,38 +238,84 @@ pub async fn set_session_privacy_mode(
             *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
         }
 
-        {
-            let mut cache = state
-                .window_mode
-                .cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.privacy_mode = norm_mode.to_string();
-            cache.privacy_preset = resolved_preset.clone();
-        }
-        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_ref() {
-            if !active.disconnecting && !active.watch_only {
-                active.handle.send_display_ctrl(
-                    rc_client_core::display_ctrl::DisplayControlMsg::SetPrivacyMode {
-                        mode: norm_mode.to_string(),
-                        preset: resolved_preset,
-                        custom_image_base64: custom_b64,
-                    },
+        if target_sid != 0 {
+            // P2-1：按 Level 3 (entry.state) -> Level 4 (window_mode.caches) 锁序核验会话仍存活且非只读，
+            // 再同步下发与写入缓存，杜绝断连/只读竞态下产生幽灵缓存或错误同步代理。
+            let mut applied_to_session = false;
+            if let Some(entry) = state.get_session_entry(target_sid) {
+                let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = guard.active.as_ref() {
+                    if !active.disconnecting && !active.watch_only {
+                        active.handle.send_display_ctrl(
+                            rc_client_core::display_ctrl::DisplayControlMsg::SetPrivacyMode {
+                                mode: norm_mode.to_string(),
+                                preset: resolved_preset.clone(),
+                                custom_image_base64: custom_b64,
+                            },
+                        );
+                        let mut caches = state
+                            .window_mode
+                            .caches
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let cache = caches.entry_mut(target_sid);
+                        cache.privacy_mode = norm_mode.to_string();
+                        cache.privacy_preset = resolved_preset;
+                        applied_to_session = true;
+                    }
+                }
+            }
+            if applied_to_session {
+                crate::window_mode::security::sync_security_state_for_session(
+                    &app_bg, &state, target_sid,
                 );
             }
         }
-        drop(guard);
-        crate::window_mode::security::sync_security_state_everywhere(&app_bg, &state);
         Ok(())
     })
     .await
     .map_err(|e| format!("设置防窥隐私模式任务异常：{e}"))?
 }
 
-/// IPC 命令：设置被控端本机静音运行及远控结束后是否恢复声音设置（在阻塞线程池执行）。
+/// 解析允许主窗/设置窗全局调用（无会话 `0`）但严禁会话窗越权或伪造 `sessionId` 的目标会话 ID。
+fn resolve_optional_command_session_id(
+    window: &WebviewWindow,
+    session_id: Option<u64>,
+) -> Result<u64, String> {
+    let is_session_bound = crate::window::labels::WindowLabel::parse(window.label())
+        .is_some_and(crate::window::labels::WindowLabel::is_session_or_tool);
+    if !is_session_bound && session_id.unwrap_or(0) == 0 {
+        return Ok(0);
+    }
+    resolve_command_session_id(window, session_id)
+}
+
+/// IPC 命令：设置目标远控会话的防窥模式并持久化偏好（在阻塞线程池执行单次原子文件锁写盘）。
 #[tauri::command]
-pub async fn set_session_host_mute(
+pub async fn set_session_privacy_mode(
+    mode: String,
+    preset: Option<String>,
+    custom_image_data_url: Option<String>,
+    persist: Option<bool>,
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    let target_sid = resolve_optional_command_session_id(&window, session_id)?;
+    set_session_privacy_mode_for_sid(
+        target_sid,
+        mode,
+        preset,
+        custom_image_data_url,
+        persist,
+        app,
+    )
+    .await
+}
+
+/// 内部按 `sid` 执行被控端本机静音设置与持久化（供 `set_session_host_mute` 与 `window_mode/security.rs` 复用，P1-1）。
+pub(crate) async fn set_session_host_mute_for_sid(
+    target_sid: u64,
     muted: bool,
     restore_on_exit: Option<bool>,
     persist: Option<bool>,
@@ -270,12 +325,12 @@ pub async fn set_session_host_mute(
         let state = app.state::<AppState>();
         state.require_unlocked()?;
         state.require_authenticated()?;
-        ensure_active_session_not_watch_only(&state, "声音与静音设置")?;
+        ensure_session_not_watch_only(&state, target_sid, "声音与静音设置")?;
     }
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_bg.state::<AppState>();
-        ensure_active_session_not_watch_only(&state, "声音与静音设置")?;
+        ensure_session_not_watch_only(&state, target_sid, "声音与静音设置")?;
         let eff_restore = restore_on_exit.unwrap_or_else(|| {
             state
                 .prefs
@@ -310,32 +365,56 @@ pub async fn set_session_host_mute(
             *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
         }
 
-        {
-            let mut cache = state
-                .window_mode
-                .cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.host_system_muted = muted;
-            cache.host_restore_audio_on_exit = eff_restore;
-        }
-        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = guard.as_ref() {
-            if !active.disconnecting && !active.watch_only {
-                active.handle.send_display_ctrl(
-                    rc_client_core::display_ctrl::DisplayControlMsg::SetHostMute {
-                        muted,
-                        restore_on_exit: eff_restore,
-                    },
-                );
+        let mut applied_to_session = false;
+        if target_sid != 0 {
+            if let Some(entry) = state.get_session_entry(target_sid) {
+                let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = guard.active.as_ref() {
+                    if !active.disconnecting && !active.watch_only {
+                        active.handle.send_display_ctrl(
+                            rc_client_core::display_ctrl::DisplayControlMsg::SetHostMute {
+                                muted,
+                                restore_on_exit: eff_restore,
+                            },
+                        );
+                        let mut caches = state
+                            .window_mode
+                            .caches
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let cache = caches.entry_mut(target_sid);
+                        cache.host_system_muted = muted;
+                        cache.host_restore_audio_on_exit = eff_restore;
+                        applied_to_session = true;
+                    }
+                }
             }
         }
-        drop(guard);
-        crate::window_mode::security::sync_security_state_everywhere(&app_bg, &state);
+        if persist.unwrap_or(true) {
+            crate::window_mode::security::sync_security_state_everywhere(&app_bg, &state);
+        } else if applied_to_session {
+            crate::window_mode::security::sync_security_state_for_session(
+                &app_bg, &state, target_sid,
+            );
+        }
         Ok(())
     })
     .await
     .map_err(|e| format!("设置被控端静音任务异常：{e}"))?
+}
+
+/// IPC 命令：设置被控端本机静音运行及远控结束后是否恢复声音设置（在阻塞线程池执行）。
+#[tauri::command]
+pub async fn set_session_host_mute(
+    muted: bool,
+    restore_on_exit: Option<bool>,
+    persist: Option<bool>,
+    session_id: Option<u64>,
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    let target_sid = resolve_optional_command_session_id(&window, session_id)?;
+    set_session_host_mute_for_sid(target_sid, muted, restore_on_exit, persist, app).await
 }
 
 /// 卸载并释放当前运行的 macOS 系统快捷键拦截器（关闭 S1 / 断线 / 锁定 / 停机时调用，不留常驻全局钩子）。
@@ -377,35 +456,37 @@ pub(crate) fn sync_shortcut_tap_with_params(
     enabled: bool,
     exceptions: &[String],
 ) -> Result<(), String> {
-    let is_session_ready = || {
-        let has_controllable_session = {
-            let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+    let is_controllable_sid = |sid: u64| -> bool {
+        state.get_session_entry(sid).is_some_and(|entry| {
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            slot.active
                 .as_ref()
                 .is_some_and(|active| !active.disconnecting && !active.watch_only)
-        };
-        has_controllable_session && app.get_webview_window("session").is_some()
+        })
     };
-    if !enabled || !is_session_ready() {
+    let check_ready_and_focused = || -> (bool, bool) {
+        let mut any_ready = false;
+        let mut any_focused = false;
+        for (sid, win) in open_session_windows(app) {
+            if is_controllable_sid(sid) {
+                any_ready = true;
+                if win.is_focused().unwrap_or(false) {
+                    any_focused = true;
+                }
+            }
+        }
+        (any_ready, any_focused)
+    };
+    let (ready, session_focused) = check_ready_and_focused();
+    if !enabled || !ready {
         stop_shortcut_tap_runtime(state);
         return Ok(());
     }
-    let my_epoch = state
-        .shortcut_tap_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-        + 1;
-    let session_focused = app
-        .get_webview_window("session")
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false);
+    let my_epoch = state.shortcut_tap_epoch.fetch_add(1, Ordering::AcqRel) + 1;
 
     {
         let slot = state.shortcut_tap.lock().unwrap_or_else(|e| e.into_inner());
-        if state
-            .shortcut_tap_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
-            != my_epoch
-        {
+        if state.shortcut_tap_epoch.load(Ordering::Acquire) != my_epoch {
             return Ok(());
         }
         if let Some(tap) = slot.as_ref() {
@@ -418,36 +499,32 @@ pub(crate) fn sync_shortcut_tap_with_params(
 
     let app_cb = app.clone();
     let on_event = Arc::new(move |ev: rc_input_macos::InterceptedShortcutEvent| {
-        // 仅短持独立 `active_input` 轻锁并立即放锁，绝不在系统全局 Active CGEventTap 回调内
-        // 触碰粗锁 `AppState::session`，防止锁争用触发 `kCGEventTapDisabledByTimeout`。
+        // 仅读取无锁 `focused_session_id` + 共享读锁 `input_targets.read()`，
+        // 绝不触碰 `sessions` / `entry.state` 粗锁，杜绝 `kCGEventTapDisabledByTimeout`。
         let st = app_cb.state::<AppState>();
+        if st.is_client_locked() {
+            return;
+        }
+        let sid = st.focused_session_id.load(Ordering::Acquire);
+        if sid == 0 {
+            return;
+        }
         let target = {
-            let guard = st.active_input.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
+            let guard = st.input_targets.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&sid).cloned()
         };
         let Some(target) = target else {
             return;
         };
-        // `SystemShortcutTap` 已通过 `FlagsChanged` 精确配对修饰键按下/抬起，此处直接按原序发送每个扫描码。
         target.send_native_key(ev.scancode, ev.pressed, ev.modifiers);
     });
 
     let tap = rc_input_macos::SystemShortcutTap::spawn(true, exceptions, on_event)?;
-    let still_ready = is_session_ready();
-    let focused_now = if still_ready {
-        app.get_webview_window("session")
-            .and_then(|w| w.is_focused().ok())
-            .unwrap_or(session_focused)
-    } else {
-        false
-    };
+    let (still_ready, focused_now) = check_ready_and_focused();
 
     let redundant = {
         let mut slot = state.shortcut_tap.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch_current = state
-            .shortcut_tap_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
-            == my_epoch;
+        let epoch_current = state.shortcut_tap_epoch.load(Ordering::Acquire) == my_epoch;
         if !epoch_current || !still_ready {
             tap.set_enabled(false);
             Some(tap)
@@ -520,13 +597,16 @@ pub async fn set_session_peripherals(
     shortcut_exceptions: Option<Vec<String>>,
     mouse_mode: Option<String>,
     persist: Option<bool>,
+    session_id: Option<u64>,
     app: AppHandle,
+    window: WebviewWindow,
 ) -> Result<AppPrefs, String> {
+    let target_sid = resolve_optional_command_session_id(&window, session_id)?;
     {
         let state = app.state::<AppState>();
         state.require_unlocked()?;
         state.require_authenticated()?;
-        ensure_active_session_not_watch_only(&state, "外设与快捷键设置")?;
+        ensure_session_not_watch_only(&state, target_sid, "外设与快捷键设置")?;
     }
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -535,7 +615,7 @@ pub async fn set_session_peripherals(
             .peripherals_mutation_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        ensure_active_session_not_watch_only(&state, "外设与快捷键设置")?;
+        ensure_session_not_watch_only(&state, target_sid, "外设与快捷键设置")?;
         let do_persist = persist.unwrap_or(true);
         let (prev_fields, next_prefs) = if do_persist {
             let prefs_path = app_prefs::default_prefs_path();
@@ -633,14 +713,21 @@ pub async fn set_session_peripherals(
                 "local" => "local",
                 _ => "smart",
             };
-            let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = guard.as_ref() {
-                if !active.disconnecting && !active.watch_only {
-                    active.handle.send_display_ctrl(
-                        rc_client_core::display_ctrl::DisplayControlMsg::SetMouseMode {
-                            mode: norm.to_string(),
-                        },
-                    );
+            let targets = if target_sid != 0 {
+                state.get_session_entry(target_sid).into_iter().collect()
+            } else {
+                state.all_session_entries()
+            };
+            for entry in targets {
+                let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(active) = guard.active.as_ref() {
+                    if !active.disconnecting && !active.watch_only {
+                        active.handle.send_display_ctrl(
+                            rc_client_core::display_ctrl::DisplayControlMsg::SetMouseMode {
+                                mode: norm.to_string(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -651,13 +738,21 @@ pub async fn set_session_peripherals(
     .map_err(|e| format!("保存外设与快捷键偏好任务异常：{e}"))?
 }
 
-/// IPC 命令：请求被控端刷新全部可用物理与虚拟显示器列表。
+/// IPC 命令：请求目标被控端刷新全部可用物理与虚拟显示器列表。
 #[tauri::command]
-pub fn list_session_displays(state: State<'_, AppState>) -> Result<(), String> {
+pub fn list_session_displays(
+    session_id: Option<u64>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
-    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(active) = guard.as_ref() else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let Some(entry) = state.get_session_entry(sid) else {
+        return Err("当前无活动远控会话".to_string());
+    };
+    let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = guard.active.as_ref() else {
         return Err("当前无活动远控会话".to_string());
     };
     if active.disconnecting {
@@ -669,13 +764,22 @@ pub fn list_session_displays(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// IPC 命令：切换当前远控采集与控制的目标显示器。
+/// IPC 命令：切换指定 `sid` 会话当前采集与控制的目标显示器。
 #[tauri::command]
-pub fn switch_session_display(display_id: u32, state: State<'_, AppState>) -> Result<(), String> {
+pub fn switch_session_display(
+    display_id: u32,
+    session_id: Option<u64>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
-    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(active) = guard.as_ref() else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let Some(entry) = state.get_session_entry(sid) else {
+        return Err("当前无活动远控会话".to_string());
+    };
+    let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = guard.active.as_ref() else {
         return Err("当前无活动远控会话".to_string());
     };
     if active.disconnecting {
@@ -687,18 +791,24 @@ pub fn switch_session_display(display_id: u32, state: State<'_, AppState>) -> Re
     Ok(())
 }
 
-/// IPC 命令：在被控端创建一个新的虚拟显示器并切至该屏。
+/// IPC 命令：在目标被控端创建一个新的虚拟显示器并切至该屏。
 #[tauri::command]
 pub fn create_session_virtual_display(
     width: Option<u32>,
     height: Option<u32>,
     hidpi: Option<bool>,
+    session_id: Option<u64>,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
-    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(active) = guard.as_ref() else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let Some(entry) = state.get_session_entry(sid) else {
+        return Err("当前无活动远控会话".to_string());
+    };
+    let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = guard.active.as_ref() else {
         return Err("当前无活动远控会话".to_string());
     };
     if active.disconnecting {
@@ -717,16 +827,22 @@ pub fn create_session_virtual_display(
     Ok(())
 }
 
-/// IPC 命令：销毁被控端指定的虚拟显示器。
+/// IPC 命令：销毁目标被控端指定的虚拟显示器。
 #[tauri::command]
 pub fn remove_session_virtual_display(
     display_id: u32,
+    session_id: Option<u64>,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
-    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(active) = guard.as_ref() else {
+    let sid = resolve_command_session_id(&window, session_id)?;
+    let Some(entry) = state.get_session_entry(sid) else {
+        return Err("当前无活动远控会话".to_string());
+    };
+    let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(active) = guard.active.as_ref() else {
         return Err("当前无活动远控会话".to_string());
     };
     if active.disconnecting {

@@ -88,16 +88,20 @@
 
   /* 打开工具窗口：Tauri 内走 Rust 侧 WebviewWindowBuilder（§8.3，原生窗口、可聚焦复用），
    * 浏览器预览时回落到 window.open（便于逐屏比对设计稿）。 */
-  function openWindow(ctx, kind) {
+  function openWindow(ctx, kind, sessionId) {
     if (ctx.IS_TAURI && ctx.Bridge && typeof ctx.Bridge.openToolWindow === "function") {
-      ctx.Bridge.openToolWindow(kind).catch(function (err) {
+      ctx.Bridge.openToolWindow(kind, sessionId).catch(function (err) {
         toast(ctx, "打开窗口失败：" + err);
       });
       return;
     }
     var internals = window.__TAURI_INTERNALS__;
     if (internals && typeof internals.invoke === "function") {
-      internals.invoke("open_tool_window", { kind: kind }).catch(function (err) {
+      var args = { kind: kind };
+      if (Number.isInteger(Number(sessionId)) && Number(sessionId) > 0) {
+        args.sessionId = Number(sessionId);
+      }
+      internals.invoke("open_tool_window", args).catch(function (err) {
         toast(ctx, "打开窗口失败：" + err);
       });
       return;
@@ -529,32 +533,21 @@
   }
 
   function hasActiveSessionForDevice(ctx, device) {
-    var active = ctx.state.activeSession;
-    if (!device || !active || !active.active) return false;
-    var target = active.target;
-    var deviceKey = active.deviceKey;
-    var deviceName = active.deviceName;
-    if (target && device.addr && device.addr === target) return true;
-    if (deviceKey && device.addr && device.addr === deviceKey) return true;
-    var devId = device.deviceId || device.id;
-    if (devId) {
-      if (target && devId === target) return true;
-      if (deviceKey && devId === deviceKey) return true;
-      var strippedDev = stripDeviceIdSep(devId);
-      if (strippedDev) {
-        if (target && strippedDev === stripDeviceIdSep(target)) return true;
-        if (deviceKey && strippedDev === stripDeviceIdSep(deviceKey)) return true;
-      }
+    if (!device) return false;
+    if (typeof ns.findActiveSessionForDevice === "function") {
+      return Boolean(ns.findActiveSessionForDevice(ctx, device));
     }
-    if (deviceName && device.name && device.name === deviceName) return true;
-    return false;
+    var active = ctx.state.activeSession;
+    return Boolean(active && active.active && ns.sessionMatchesDevice && ns.sessionMatchesDevice(active, device));
   }
 
   function isDesktopControlled(ctx, device) {
-    return (
-      hasActiveSessionForDevice(ctx, device) &&
-      Boolean(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
-    );
+    if (!device) return false;
+    var sess =
+      typeof ns.findActiveSessionForDevice === "function"
+        ? ns.findActiveSessionForDevice(ctx, device)
+        : ctx.state.activeSession;
+    return Boolean(sess && sess.active && sess.mediaActive);
   }
 
   function normalizeToolPermissions(raw) {
@@ -588,12 +581,13 @@
   }
 
   function isActiveToolForbiddenForDevice(ctx, tool, device) {
-    var active = ctx.state.activeSession;
+    var active =
+      typeof ns.findActiveSessionForDevice === "function"
+        ? ns.findActiveSessionForDevice(ctx, device)
+        : ctx.state.activeSession;
     if (!active || !active.active) return false;
     var perms = active.toolPermissions;
     if (!perms) return false;
-    var matchesDevice = !device || hasActiveSessionForDevice(ctx, device);
-    if (!matchesDevice) return false;
     if (tool === "transfer") return perms.allowFileTransfer === false;
     if (tool === "terminal") return perms.allowTerminal === false;
     if (tool === "portmap") return perms.allowPortMap === false;
@@ -619,12 +613,31 @@
     return false;
   }
 
-  function markFailureToastShown(ctx) {
-    ctx.runtime.lastFailureToastAt = Date.now();
+  function normalizeFailureToastKey(key) {
+    var k = key == null ? "" : String(key).trim();
+    return k || "__global__";
   }
 
-  function hasRecentFailureToast(ctx) {
-    return ctx.runtime.lastFailureToastAt > 0 && Date.now() - ctx.runtime.lastFailureToastAt < 1500;
+  function markFailureToastShown(ctx, key) {
+    var now = Date.now();
+    var map = ctx.runtime.lastFailureToastByKey || (ctx.runtime.lastFailureToastByKey = {});
+    Object.keys(map).forEach(function (existing) {
+      if (now - map[existing] > 5000) delete map[existing];
+    });
+    map[normalizeFailureToastKey(key)] = now;
+    if (!key) ctx.runtime.lastFailureToastAt = now;
+  }
+
+  function clearFailureToast(ctx, key) {
+    var map = ctx.runtime.lastFailureToastByKey;
+    if (map) delete map[normalizeFailureToastKey(key)];
+  }
+
+  function hasRecentFailureToast(ctx, key) {
+    var now = Date.now();
+    var map = ctx.runtime.lastFailureToastByKey || {};
+    var ts = map[normalizeFailureToastKey(key)] || 0;
+    return ts > 0 && now - ts < 1500;
   }
 
   /* ── 上下文工厂（由 app.js boot() 创建并注入各领域模块）────────── */
@@ -661,7 +674,9 @@
         permBannerDismissed: false,
         lanPeers: [],
         deviceSnapshots: {},
+        activeSessions: [],
         activeSession: {
+          sessionId: 0,
           active: false,
           target: "",
           deviceKey: "",
@@ -708,6 +723,7 @@
         p2RefreshId: $("#p2RefreshId"),
         p2DeviceSub: $("#p2DeviceSub"),
         p2SessionBar: $("#p2SessionBar"),
+        p2SessionList: $("#p2SessionList"),
         p2SessionText: $("#p2SessionText"),
         p2FocusSession: $("#p2FocusSession"),
         p2DisconnectSession: $("#p2DisconnectSession"),
@@ -789,7 +805,10 @@
         p1ControllersExpanded: false,
         wolInflightIds: {},
         lastActiveWasDesktop: false,
+        lastActiveWasDesktopBySid: {},
+        endedDesktopConsumedBySid: {},
         lastFailureToastAt: 0,
+        lastFailureToastByKey: {},
         p2History: null,
         refreshingDeviceId: false,
         activeModal: null,
@@ -797,6 +816,7 @@
         lastServerRev: -1,
         sessionLaunching: false,
         sessionLaunchSeq: 0,
+        launchingTargets: {},
         permModalOpen: false,
         startupPermCheckedThisLaunch: false,
         lastMyDevicesRefreshAt: 0,
@@ -856,6 +876,7 @@
   ns.isActiveFileTransferForbiddenForDevice = isActiveFileTransferForbiddenForDevice;
   ns.guardRemoteControlTarget = guardRemoteControlTarget;
   ns.markFailureToastShown = markFailureToastShown;
+  ns.clearFailureToast = clearFailureToast;
   ns.hasRecentFailureToast = hasRecentFailureToast;
   ns.createAppContext = createAppContext;
 })();

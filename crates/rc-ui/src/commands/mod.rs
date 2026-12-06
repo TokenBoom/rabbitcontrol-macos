@@ -20,8 +20,10 @@ pub(crate) mod server_prefs;
 pub(crate) mod service_lifecycle;
 pub(crate) mod session;
 pub(crate) mod session_controls;
+pub(crate) mod session_dispatch;
 pub(crate) mod session_modes;
 pub(crate) mod session_routing;
+pub(crate) mod session_teardown;
 pub(crate) mod tools_file;
 pub(crate) mod tools_portmap;
 pub(crate) mod tools_terminal;
@@ -37,25 +39,23 @@ pub(crate) use host::{
 };
 pub(crate) use network_reconnect::{spawn_auto_reconnect_task, AUTO_RECONNECT_MAX_ATTEMPTS};
 pub(crate) use service_lifecycle::{
-    call_agent_ipc, has_any_auxiliary_window, has_any_session_or_tool_window,
-    has_other_auxiliary_windows, has_other_session_or_tool_windows, install_standalone_status_bar,
-    mark_tray_perm_check_pending, notify_background_services_reload,
+    call_agent_ipc, has_any_auxiliary_window, has_other_auxiliary_windows,
+    install_standalone_status_bar, mark_tray_perm_check_pending, notify_background_services_reload,
     quit_frontend_for_background_quit_all, rebind_gui_ipc,
     register_cross_process_udp_port_hold_hook, show_and_focus_main_window, stop_gui_ipc,
     trigger_background_service_wake_if_needed,
 };
 pub(crate) use session::{
-    cancel_auto_reconnect, detach_active_terminals, disconnect_active_session,
-    disconnect_active_session_with_lock, preallocate_metal_layer_for_session,
-    still_refinement_command_for_desktop_open, teardown_session,
+    cancel_entry_auto_reconnect, detach_terminals_for_session, disconnect_all_sessions_blocking,
+    disconnect_session_if_unchanged, disconnect_session_with_lock,
+    preallocate_metal_layer_for_session, still_refinement_command_for_desktop_open,
+    teardown_session,
 };
-pub(crate) use session_controls::{
-    notify_session_window_focus, stop_shortcut_tap_runtime, sync_shortcut_tap_runtime,
-};
+pub(crate) use session_controls::{notify_session_window_focus, sync_shortcut_tap_runtime};
 pub(crate) use session_routing::{
     apply_local_device_status_policy, build_relay_reject_mtls, refresh_host_security_runtime,
 };
-pub(crate) use tools_portmap::restore_saved_portmaps_for_active_session;
+pub(crate) use tools_portmap::restore_saved_portmaps_for_session;
 pub(crate) use updater::resolve_app_version_info;
 
 #[cfg(test)]

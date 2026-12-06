@@ -1,6 +1,9 @@
+use super::labels::{
+    parse_session_window_sid_fast, resolve_command_session_id_from_label, WindowLabel,
+};
 use super::{
-    compute_fit_session_window_size, compute_optimal_main_window_size, ToolWindow,
-    SESSION_TOOLBAR_HEIGHT,
+    compute_cascaded_window_origin, compute_fit_session_window_size,
+    compute_optimal_main_window_size, ToolWindow, SESSION_TOOLBAR_HEIGHT,
 };
 
 fn assert_stage_aspect_matches(win_w: f64, win_h: f64, video_w: u32, video_h: u32) {
@@ -38,47 +41,45 @@ fn parse_rejects_unknown_kind() {
 
 #[test]
 fn terminal_window_title_and_geometry_match_manager_spec() {
-    assert_eq!(ToolWindow::Terminal.title(), "终端远控");
-    assert_eq!(
-        ToolWindow::Terminal.geometry(),
-        (960.0, 640.0, 680.0, 460.0, true)
-    );
+    let wl = WindowLabel::Terminal(1);
+    assert_eq!(wl.format_title(""), "终端远控");
+    assert_eq!(wl.format_title("Studio Mac"), "终端远控 · Studio Mac");
+    assert_eq!(wl.geometry(), (960.0, 640.0, 680.0, 460.0, true));
 }
 
 #[test]
 fn session_window_title_and_format_match_spec() {
-    assert_eq!(ToolWindow::Session.title(), "远程桌面");
-    assert_eq!(
-        super::format_session_window_title("Studio Mac"),
-        "Studio Mac — 显示屏1"
-    );
-    assert_eq!(
-        super::format_session_window_title("  MacBook Pro  "),
-        "MacBook Pro — 显示屏1"
-    );
-    assert_eq!(super::format_session_window_title("   "), "远程桌面");
+    let wl = WindowLabel::Session(1);
+    assert_eq!(wl.format_title(""), "远程桌面");
+    assert_eq!(wl.format_title("Studio Mac"), "Studio Mac — 显示屏1");
+    assert_eq!(wl.format_title("  MacBook Pro  "), "MacBook Pro — 显示屏1");
+    assert_eq!(wl.format_title("   "), "远程桌面");
 }
 
 #[test]
 fn window_labels_and_urls_are_unique() {
     let all = [
-        ToolWindow::Settings,
-        ToolWindow::Transfer,
-        ToolWindow::Terminal,
-        ToolWindow::PortMap,
-        ToolWindow::Session,
+        WindowLabel::Settings,
+        WindowLabel::Transfer(7),
+        WindowLabel::Terminal(7),
+        WindowLabel::PortMap(7),
+        WindowLabel::Session(7),
     ];
     for i in 0..all.len() {
         for j in (i + 1)..all.len() {
-            assert_ne!(all[i].label(), all[j].label(), "label 重复");
-            assert_ne!(all[i].url(), all[j].url(), "url 重复");
+            assert_ne!(
+                all[i].to_label_string(),
+                all[j].to_label_string(),
+                "label 重复"
+            );
+            assert_ne!(all[i].url(false), all[j].url(false), "url 重复");
         }
     }
 }
 
 #[test]
 fn settings_window_is_fixed_size() {
-    let (w, h, min_w, min_h, resizable) = ToolWindow::Settings.geometry();
+    let (w, h, min_w, min_h, resizable) = WindowLabel::Settings.geometry();
     assert!(!resizable, "设置窗口不可调整大小");
     assert_eq!(
         (w, h),
@@ -90,43 +91,43 @@ fn settings_window_is_fixed_size() {
 
 #[test]
 fn resizable_windows_have_min_not_exceeding_default() {
-    for kind in [
-        ToolWindow::Transfer,
-        ToolWindow::Terminal,
-        ToolWindow::PortMap,
-        ToolWindow::Session,
+    for wl in [
+        WindowLabel::Transfer(1),
+        WindowLabel::Terminal(1),
+        WindowLabel::PortMap(1),
+        WindowLabel::Session(1),
     ] {
-        let (w, h, min_w, min_h, resizable) = kind.geometry();
-        assert!(resizable, "{kind:?} 应可调整大小");
-        assert!(
-            min_w <= w && min_h <= h,
-            "{kind:?} 最小尺寸不得超过默认尺寸"
-        );
+        let (w, h, min_w, min_h, resizable) = wl.geometry();
+        assert!(resizable, "{wl:?} 应可调整大小");
+        assert!(min_w <= w && min_h <= h, "{wl:?} 最小尺寸不得超过默认尺寸");
     }
 }
 
 #[test]
 fn session_window_url_reflects_watch_only_flag() {
-    assert_eq!(super::session_window_url(false), "session.html");
-    assert_eq!(super::session_window_url(true), "session.html?watch=1");
+    assert_eq!(WindowLabel::Session(42).url(false), "session.html?sid=42");
+    assert_eq!(
+        WindowLabel::Session(42).url(true),
+        "session.html?sid=42&watch=1"
+    );
 }
 
 #[test]
 fn session_window_enables_transparency_for_metal_underlay() {
-    assert!(ToolWindow::Session.is_transparent());
-    for kind in [
-        ToolWindow::Settings,
-        ToolWindow::Transfer,
-        ToolWindow::Terminal,
-        ToolWindow::PortMap,
+    assert!(WindowLabel::Session(1).is_transparent());
+    for wl in [
+        WindowLabel::Settings,
+        WindowLabel::Transfer(1),
+        WindowLabel::Terminal(1),
+        WindowLabel::PortMap(1),
     ] {
-        assert!(!kind.is_transparent(), "{kind:?} 不应开启透明窗口");
+        assert!(!wl.is_transparent(), "{wl:?} 不应开启透明窗口");
     }
 }
 
 #[test]
 fn session_window_geometry_matches_adaptive_defaults() {
-    let (w, h, min_w, min_h, resizable) = ToolWindow::Session.geometry();
+    let (w, h, min_w, min_h, resizable) = WindowLabel::Session(1).geometry();
     assert_eq!(
         (w, h, min_w, min_h, resizable),
         (1160.0, 760.0, 640.0, 440.0, true)
@@ -322,15 +323,56 @@ fn fit_session_handles_invalid_inputs_safely() {
 
 #[test]
 fn child_window_sets_distinguish_settings_from_remote_tools() {
-    assert!(!super::SESSION_AND_TOOL_WINDOW_KINDS.contains(&ToolWindow::Settings));
-    for kind in [
-        ToolWindow::Session,
-        ToolWindow::Transfer,
-        ToolWindow::Terminal,
-        ToolWindow::PortMap,
+    assert!(!WindowLabel::Settings.is_session_or_tool());
+    assert!(WindowLabel::Settings.is_auxiliary());
+    for wl in [
+        WindowLabel::Session(1),
+        WindowLabel::Transfer(2),
+        WindowLabel::Terminal(3),
+        WindowLabel::PortMap(4),
     ] {
-        assert!(super::SESSION_AND_TOOL_WINDOW_KINDS.contains(&kind));
-        assert!(super::ALL_CHILD_WINDOW_KINDS.contains(&kind));
+        assert!(wl.is_session_or_tool());
+        assert!(wl.is_auxiliary());
+        let s = wl.to_label_string();
+        assert_eq!(WindowLabel::parse(&s), Some(wl));
     }
-    assert!(super::ALL_CHILD_WINDOW_KINDS.contains(&ToolWindow::Settings));
+    assert!(!WindowLabel::Main.is_auxiliary());
+    assert_eq!(WindowLabel::parse("session-0"), None);
+    assert_eq!(WindowLabel::parse("session-abc"), None);
+    assert_eq!(WindowLabel::parse("controlled"), None);
+    assert_eq!(parse_session_window_sid_fast("session-9"), Some(9));
+    assert_eq!(parse_session_window_sid_fast("terminal-9"), None);
+}
+
+#[test]
+fn resolve_command_session_id_enforces_window_authority_and_cascade_clamping() {
+    assert_eq!(
+        resolve_command_session_id_from_label("session-5", None),
+        Ok(5)
+    );
+    assert_eq!(
+        resolve_command_session_id_from_label("terminal-5", Some(5)),
+        Ok(5)
+    );
+    // 跨窗越权访问其他会话必须 fail-closed 拒绝。
+    assert!(resolve_command_session_id_from_label("session-5", Some(6)).is_err());
+    assert!(resolve_command_session_id_from_label("transfer-5", Some(9)).is_err());
+    // 主窗必须显式传非零 sid。
+    assert_eq!(
+        resolve_command_session_id_from_label("main", Some(3)),
+        Ok(3)
+    );
+    assert!(resolve_command_session_id_from_label("main", None).is_err());
+    assert!(resolve_command_session_id_from_label("main", Some(0)).is_err());
+
+    // P2-1：多路 S1 窗口级联偏移并钳制在显示器边界内。
+    let (x0, y0) =
+        compute_cascaded_window_origin(100.0, 100.0, 800.0, 600.0, 0.0, 0.0, 1440.0, 900.0, 0);
+    let (x1, y1) =
+        compute_cascaded_window_origin(100.0, 100.0, 800.0, 600.0, 0.0, 0.0, 1440.0, 900.0, 1);
+    assert_eq!((x0, y0), (100.0, 100.0));
+    assert_eq!((x1, y1), (128.0, 128.0));
+    let (xc, yc) =
+        compute_cascaded_window_origin(700.0, 400.0, 800.0, 600.0, 0.0, 0.0, 1440.0, 900.0, 3);
+    assert!(xc + 800.0 <= 1440.0 && yc + 600.0 <= 900.0);
 }

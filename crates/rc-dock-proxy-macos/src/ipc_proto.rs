@@ -586,6 +586,11 @@ pub enum ProxyToParentControl {
         /// 目标远端窗口 ID。
         window_id: u32,
     },
+    /// 本地代理窗口失去焦点（非写操作，用于即时释放该会话的出站剪贴板焦点门控）。
+    BlurWindow {
+        /// 失焦的远端窗口 ID。
+        window_id: u32,
+    },
     /// 请求在被控端安全关闭指定远端窗口（拦截 `Cmd+W` 走此路径；受门禁控制）。
     CloseRemoteWindow {
         /// 目标远端窗口 ID。

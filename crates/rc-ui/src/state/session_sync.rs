@@ -184,6 +184,8 @@ pub struct ActiveSessionMeta {
     pub phase: String,
     /// 是否为纯工具无头会话（未开启视频采集/解码管线）。
     pub tools_only: bool,
+    /// 本次无头会话是否由单应用窗口选择器发起（用于区分应用选择器无头会话与 W2/W3/W4 或后台远程更新无头会话）。
+    pub picker_owned: bool,
     /// 本次会话是否开启端到端 mTLS 加密握手。
     pub encrypt_connection: bool,
     /// 当前会话实际 negotiated 是否激活了 mTLS/E2EE。
@@ -198,10 +200,12 @@ pub struct ActiveSessionMeta {
     pub tool_permissions: ToolPermissionsSnapshot,
 }
 
-/// 面向主窗前端展示的当前活动会话只读状态快照（`get_active_session_info` / `session://active-state`）。
+/// 面向主窗前端展示的当前活动会话只读状态快照（`list_active_sessions` / `get_active_session_info` / `session://active-list`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveSessionInfo {
+    /// 稳定会话槽位 ID（`0` 表示无绑定会话；绑定窗口 `session-{sessionId}` / `terminal-{sessionId}` 等）。
+    pub session_id: u64,
     /// 当前是否存在未断开的活动会话。
     pub active: bool,
     /// 原始连接目标。
@@ -244,9 +248,22 @@ impl ActiveSessionInfo {
         Self::default()
     }
 
-    /// 由保存的会话元数据构造自动重连中快照。
-    pub fn reconnecting_from_meta(watch_only: bool, meta: &ActiveSessionMeta) -> Self {
+    /// 返回绑定指定 `session_id` 的非活动态快照。
+    pub fn inactive_for_sid(session_id: u64) -> Self {
         Self {
+            session_id,
+            ..Self::default()
+        }
+    }
+
+    /// 由保存的会话元数据构造自动重连中快照。
+    pub fn reconnecting_from_meta(
+        session_id: u64,
+        watch_only: bool,
+        meta: &ActiveSessionMeta,
+    ) -> Self {
+        Self {
+            session_id,
             active: true,
             target: (!meta.target.is_empty()).then(|| meta.target.clone()),
             device_key: (!meta.device_key.is_empty()).then(|| meta.device_key.clone()),
@@ -268,8 +285,13 @@ impl ActiveSessionInfo {
     }
 
     /// 由保存的会话元数据构造信令/安全协商中快照。
-    pub fn connecting_from_meta(watch_only: bool, meta: &ActiveSessionMeta) -> Self {
+    pub fn connecting_from_meta(
+        session_id: u64,
+        watch_only: bool,
+        meta: &ActiveSessionMeta,
+    ) -> Self {
         Self {
+            session_id,
             active: true,
             target: (!meta.target.is_empty()).then(|| meta.target.clone()),
             device_key: (!meta.device_key.is_empty()).then(|| meta.device_key.clone()),
@@ -292,8 +314,10 @@ impl ActiveSessionInfo {
 }
 
 pub struct ActiveSession<H = Arc<SessionHandle>> {
-    /// 进程内单调递增会话代际号，防止旧会话的主线程闭包误操作新会话。
+    /// 进程内稳定会话槽位 ID（贯穿自动重连与热升级，绑定 `session-{id}` 窗口）。
     pub id: u64,
+    /// 本次 `SessionHandle::spawn` 的唯一单调代际号（每次重连/新建递增，与 `id` 组成 `(sid, handle_gen)` 彻底防 ABA，P0-5）。
+    pub handle_gen: u64,
     /// 后台会话线程句柄（Drop 时自动发 `Disconnect` 并 join）。
     pub handle: H,
     /// 是否观看模式（只读，不注入输入）。
@@ -349,15 +373,24 @@ pub struct ActiveSession<H = Arc<SessionHandle>> {
     pub last_cursor_shape_state: Option<SessionUpdate>,
     /// 按 `shape_id` 有界缓存最近 64 个光标 RGBA8 Base64 数据（供重复 `shape_id` 时重放 S1 快照）。
     pub last_cursor_shape_rgba: Vec<(u64, String)>,
+    /// 最近一次被控端单应用窗口模式能力快照（供多会话下非当前 owner 切换接管单应用模式时复用）。
+    pub last_window_mode_caps: Option<rc_ui::display_ctrl::WindowModeCapabilities>,
     /// 会话控制端元数据。
     pub meta: ActiveSessionMeta,
 }
 
 impl<H> ActiveSession<H> {
-    /// 构造新建活动会话（初始未挂载、未断开）。
+    /// 构造新建活动会话（初始未挂载、未断开；`handle_gen` 默认等于 `id` 兼容历史测试构造）。
+    #[allow(dead_code)]
     pub fn new(id: u64, handle: H, watch_only: bool) -> Self {
+        Self::with_handle_gen(id, id, handle, watch_only)
+    }
+
+    /// 构造带显式 `(id, handle_gen)` 的新建活动会话。
+    pub fn with_handle_gen(id: u64, handle_gen: u64, handle: H, watch_only: bool) -> Self {
         Self {
             id,
+            handle_gen,
             handle,
             watch_only,
             disconnecting: false,
@@ -385,6 +418,7 @@ impl<H> ActiveSession<H> {
             last_displays_state: None,
             last_cursor_shape_state: None,
             last_cursor_shape_rgba: Vec::new(),
+            last_window_mode_caps: None,
             meta: ActiveSessionMeta::default(),
         }
     }
@@ -469,9 +503,10 @@ impl<H> ActiveSession<H> {
     /// 导出前端展示所需的会话状态快照。
     pub fn info(&self) -> ActiveSessionInfo {
         if self.disconnecting {
-            return ActiveSessionInfo::inactive();
+            return ActiveSessionInfo::inactive_for_sid(self.id);
         }
         ActiveSessionInfo {
+            session_id: self.id,
             active: true,
             target: (!self.meta.target.is_empty()).then(|| self.meta.target.clone()),
             device_key: (!self.meta.device_key.is_empty()).then(|| self.meta.device_key.clone()),
@@ -518,18 +553,18 @@ impl<H> ActiveSession<H> {
         cap_drawable_size_to_video(phys_w, phys_h, self.video_size)
     }
 
-    /// 在收到 `Negotiated` 且持有硬件 `LayerLease` 时进入 `Attaching` 态，返回主线程挂载参数。
+    /// 在收到 `Negotiated` 且持有硬件 `LayerLease` 时进入 `Attaching` 态，返回主线程挂载参数 `(sid, handle_gen, lease, frame)`。
     pub fn begin_attach(
         &mut self,
         lease: LayerLease,
         fallback_frame: Frame,
-    ) -> Option<(u64, LayerLease, Frame)> {
+    ) -> Option<(u64, u64, LayerLease, Frame)> {
         if self.disconnecting || !self.layer_state.is_none() {
             return None;
         }
         self.layer_state = LayerAttachment::Attaching(lease.clone());
         let frame = self.effective_layer_frame(fallback_frame);
-        Some((self.id, lease, frame))
+        Some((self.id, self.handle_gen, lease, frame))
     }
 
     /// 关闭 S1 窗口但保留底层无头工具会话时，将图层状态复位为 `None` 并返回待主线程摘除的 `LayerLease`。
@@ -544,7 +579,7 @@ impl<H> ActiveSession<H> {
 
 /// 主线程执行 `attach_layer` 前复核：仅当 `sid` 仍为当前未断开会话且处于 `Attaching(lease)`
 /// 时返回本次挂载应使用的最新等比物理 `Frame`；否则返回 `None` 跳过挂载。
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub fn should_attach_on_main_thread<H>(
     slot: &Mutex<Option<ActiveSession<H>>>,
     sid: u64,
@@ -566,6 +601,7 @@ pub fn should_attach_on_main_thread<H>(
 /// - `attach_ok == true` 且会话仍有效：转入 `LayerAttachment::Attached(lease)`；
 /// - `attach_ok == true` 但会话在挂载期间已被断开/替换：返回 [`CompleteAttachOutcome::MustDetachNow`]，
 ///   由主线程在持有 `lease` 期间立刻 `detach_layer`。
+#[cfg(test)]
 pub fn complete_attach_on_main_thread<H>(
     slot: &Mutex<Option<ActiveSession<H>>>,
     sid: u64,
@@ -763,11 +799,13 @@ impl HeldInputTracker {
     }
 }
 
-/// 独立于 `AppState::session` 的高频键鼠输入快路径目标句柄（供 `send_input_event` 与单应用代理输入无锁/低锁直达队列）。
+/// 独立于 `SessionEntry::state` 的高频键鼠输入快路径目标句柄（供 `send_input_event` 与单应用代理输入无锁/低锁直达队列）。
 #[derive(Clone)]
 pub struct ActiveInputTarget {
-    /// 对应活动会话代际号 `ActiveSession::id`。
+    /// 对应活动会话槽位 ID `ActiveSession::id`。
     pub sid: u64,
+    /// 对应本次 `SessionHandle::spawn` 代际号 `ActiveSession::handle_gen`（防重连 ABA）。
+    pub handle_gen: u64,
     /// 轻量可克隆会话输入句柄（内部直接推入 `BoundedInputQueue` 并按需唤醒发送传输）。
     pub input: SessionInputHandle,
     /// 指向活动 `SessionHandle` 的弱引用（用于单应用窗口键鼠/IME 快路径直投，绕开 `AppState::session` 粗锁，PERF-P2-3）。
@@ -868,6 +906,7 @@ impl ActiveSession<Arc<SessionHandle>> {
     pub fn input_target(&self) -> ActiveInputTarget {
         ActiveInputTarget {
             sid: self.id,
+            handle_gen: self.handle_gen,
             input: self.handle.input_handle(),
             window_session: Arc::downgrade(&self.handle),
             video_size_packed: Arc::clone(&self.video_size_packed),
@@ -877,29 +916,8 @@ impl ActiveSession<Arc<SessionHandle>> {
     }
 }
 
-/// 处理 `stage_rect`：更新 `last_stage_frame`、按视频宽高比算出等比居中视口，并把按远端视频分辨率钳制后的 `(cap_w, cap_h)` 传给 `SessionCommand::StageRect`，
-/// 在已确认挂载时返回 `(sid, LayerLease, effective_frame)` 供主线程安全同步 `CALayer` frame。
-pub fn prepare_stage_rect_capped<H>(
-    slot: &Mutex<Option<ActiveSession<H>>>,
-    frame: Frame,
-    send_stage_rect: impl FnOnce(&H, u32, u32),
-) -> Option<(u64, LayerLease, Frame)> {
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let active = guard.as_mut()?;
-    if active.disconnecting {
-        return None;
-    }
-    active.last_stage_frame = Some(frame);
-    let effective = active.effective_layer_frame(frame);
-    let (cap_w, cap_h) = active.capped_stage_rect_size(effective);
-    send_stage_rect(&active.handle, cap_w, cap_h);
-    active
-        .layer_state
-        .attached_lease()
-        .map(|lease| (active.id, lease, effective))
-}
-
 /// 主线程执行 `sync_layer_frame` 前复核：仅当 `sid` 仍为当前未断开会话且 `lease` 仍已挂载时返回 `true`。
+#[cfg(test)]
 pub fn should_sync_layer_on_main_thread<H>(
     slot: &Mutex<Option<ActiveSession<H>>>,
     sid: u64,
@@ -938,6 +956,7 @@ pub fn begin_disconnect<H>(
 
 /// 主线程 `detach_layer` 完成后按代际号 `sid` 发送 `Disconnect`：
 /// 若并发 `open_session` 已将槽位替换为新会话（`active.id != sid`），返回 `false` 且绝不误断新会话。
+#[cfg(test)]
 pub fn finish_disconnect_on_main_thread<H>(
     slot: &Mutex<Option<ActiveSession<H>>>,
     sid: u64,
@@ -954,11 +973,13 @@ pub fn finish_disconnect_on_main_thread<H>(
 }
 
 /// 在已持有 `session` 锁的前提下清空最近一次会话状态快照（U-H2 / U-H3）。
+#[cfg(test)]
 pub fn clear_session_snapshot_locked(snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>) {
     *snapshot_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// 在已持有 `session` 锁的前提下记录当前活动会话的最新状态快照（U-H2 / U-H3）。
+#[cfg(test)]
 pub fn record_session_update_locked(
     snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
     sid: u64,
@@ -968,6 +989,7 @@ pub fn record_session_update_locked(
 }
 
 /// 若当前无活动会话，原子清空残留的会话快照（供 `open_session_window` 打开新窗口前调用，U-H2）。
+#[cfg(test)]
 pub fn clear_session_snapshot_if_idle<H>(
     session_slot: &Mutex<Option<ActiveSession<H>>>,
     snapshot_slot: &Mutex<Option<(u64, SessionUpdate)>>,
@@ -1101,25 +1123,5 @@ pub fn should_emit_session_updates<H>(
     match guard.as_ref() {
         Some(active) => active.id == sid,
         None => saw_ended,
-    }
-}
-
-/// 在单次 `session` 锁内校验 `sid` 仍归属当前会话并返回待发射的最新 `ActiveSessionInfo`。
-///
-/// 避免轮询循环先释放 `session` 锁、后发射预快照导致的 `watch_only` 竞态覆盖。
-pub fn resolve_session_update_emit<H>(
-    session_slot: &Mutex<Option<ActiveSession<H>>>,
-    sid: u64,
-    saw_ended: bool,
-    emit_active_state: bool,
-) -> (bool, Option<ActiveSessionInfo>) {
-    let guard = session_slot.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
-        Some(active) if active.id == sid => (true, emit_active_state.then(|| active.info())),
-        Some(_) => (false, None),
-        None => (
-            saw_ended,
-            (saw_ended && emit_active_state).then(ActiveSessionInfo::inactive),
-        ),
     }
 }

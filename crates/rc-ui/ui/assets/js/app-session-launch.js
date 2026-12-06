@@ -89,7 +89,7 @@
       return;
     }
     if (!extra.headless && device && ns.isDesktopControlled(ctx, device)) {
-      ns.focusSessionWindow(ctx);
+      ns.focusSessionWindow(ctx, device);
       return;
     }
     if (ctx.IS_TAURI && shouldPromptTakeoverForDevice(ctx, device, extra)) {
@@ -118,16 +118,12 @@
       return;
     }
     if (ctx.IS_TAURI) {
-      if (
-        !extra.headless &&
-        device &&
-        ns.hasActiveSessionForDevice(ctx, device) &&
-        !(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
-      ) {
+      var existingDevSess = device ? ns.findActiveSessionForDevice(ctx, device) : null;
+      if (!extra.headless && device && existingDevSess && !existingDevSess.mediaActive) {
         var hotTarget =
           (device.isMine && device.deviceId) ||
           (device.isLan && device.addr) ||
-          (ctx.state.activeSession && ctx.state.activeSession.target) ||
+          existingDevSess.target ||
           device.deviceId ||
           device.addr ||
           "";
@@ -137,7 +133,7 @@
             hotTarget,
             Boolean(watchOnly),
             null,
-            device.name || (ctx.state.activeSession && ctx.state.activeSession.deviceName) || null,
+            device.name || existingDevSess.deviceName || null,
             false,
             Boolean(extra.takeover),
             extra.onFlowSettled ? { onFlowSettled: extra.onFlowSettled } : null
@@ -177,7 +173,7 @@
         });
       }
       if (!extra.headless && !watchOnly && device && ns.hasActiveSessionForDevice(ctx, device)) {
-        ns.focusSessionWindow(ctx);
+        ns.focusSessionWindow(ctx, device);
         return;
       }
       ns.toast(ctx, "请先选择在线设备或在「远程协助」输入 9 位设备码连接");
@@ -198,14 +194,14 @@
     if (tool === "watch") return openSession(ctx, true, targetDevice);
     if (tool === "app-windows") {
       if (typeof ns.openAppWindowPicker === "function") {
-        return ns.openAppWindowPicker(ctx, targetDevice);
+        return ns.openAppWindowPicker(ctx, device);
       }
       return;
     }
     if (tool === "transfer" || tool === "terminal" || tool === "portmap") {
       if (!ctx.IS_TAURI) return ns.openWindow(ctx, tool);
-      var active = ctx.state.activeSession;
-      if (active && active.active && (!device || ns.hasActiveSessionForDevice(ctx, device))) {
+      var active = ns.findActiveSessionForDevice(ctx, device);
+      if (active && active.active) {
         if (active.watchOnly) {
           ns.toast(ctx, "观看模式为只读，请切换完整控制模式后再使用工具");
           return;
@@ -222,7 +218,7 @@
           ns.toast(ctx, "端口映射仅限本人账号使用");
           return;
         }
-        return ns.openWindow(ctx, tool);
+        return ns.openWindow(ctx, tool, active.sessionId || null);
       }
       if (!device) {
         ns.toast(ctx, "请先选择在线设备或在「远程协助」连接后再打开工具");
@@ -273,50 +269,60 @@
     ) {
       return Promise.resolve();
     }
-    ctx.runtime.sessionLaunchSeq += 1;
-    var myLaunchSeq = ctx.runtime.sessionLaunchSeq;
+    var launchToken = ns.beginTargetLaunch(ctx, addr);
     var cfg = {
       target: addr,
       watchOnly: Boolean(watchOnly),
       password: password && password.length > 0 ? password : null,
       deviceName: deviceName || null,
       headless: Boolean(headless),
-      takeover: Boolean(takeover)
+      takeover: Boolean(takeover),
+      forWindowPicker: Boolean(extraMeta && extraMeta.openToolKind === "app-windows")
     };
     var isDeviceCode = Boolean(ns.parseDeviceIdInput(addr));
+    var matchedSess = ns.findActiveSessionForDevice(ctx, {
+      deviceId: addr,
+      addr: addr,
+      name: deviceName
+    });
     var isHotUpgrade = Boolean(
-      !headless &&
-        ctx.state.activeSession &&
-        ctx.state.activeSession.active &&
-        ctx.state.activeSession.connected &&
-        !ctx.state.activeSession.mediaActive &&
-        ns.hasActiveSessionForDevice(ctx, { deviceId: addr, addr: addr, name: deviceName })
+      !headless && matchedSess && matchedSess.active && matchedSess.connected && !matchedSess.mediaActive
     );
     ctx.runtime.lastActiveWasDesktop = !cfg.headless;
-    ctx.runtime.lastFailureToastAt = 0;
-    ctx.runtime.sessionLaunching = true;
+    if (typeof ns.clearFailureToast === "function") {
+      ns.clearFailureToast(ctx, launchToken.key);
+    }
     ns.updateConnectState(ctx);
     if (isDeviceCode && !headless && !isHotUpgrade) {
       ns.toast(ctx, "正在连接目标设备…");
     }
     return ctx.Bridge.openSession(cfg)
-      .then(function () {
-        if (myLaunchSeq === ctx.runtime.sessionLaunchSeq && extraMeta && extraMeta.openToolKind) {
+      .then(function (openRes) {
+        var openedSid =
+          openRes && Number.isInteger(Number(openRes.sessionId)) && Number(openRes.sessionId) > 0
+            ? Number(openRes.sessionId)
+            : null;
+        if (openedSid) {
+          ctx.runtime.lastActiveWasDesktopBySid[openedSid] = !cfg.headless;
+        }
+        if (
+          ns.isCurrentTargetLaunch(ctx, launchToken.key, launchToken.seq) &&
+          extraMeta &&
+          extraMeta.openToolKind
+        ) {
           if (extraMeta.openToolKind === "app-windows") {
             if (typeof ns.onAppWindowSessionReady === "function") {
-              ns.onAppWindowSessionReady(ctx, extraMeta.pickerGen);
+              ns.onAppWindowSessionReady(ctx, extraMeta.pickerGen, openedSid);
             }
           } else {
-            ns.openWindow(ctx, extraMeta.openToolKind);
+            ns.openWindow(ctx, extraMeta.openToolKind, openedSid);
           }
         }
+        return openRes;
       })
       .catch(function (err) {
-        if (ctx.state.activeSession && ctx.state.activeSession.active) {
-          ctx.runtime.lastActiveWasDesktop = Boolean(ctx.state.activeSession.mediaActive);
-        }
         if (!cfg.takeover && isTargetInSessionError(err)) {
-          ns.markFailureToastShown(ctx);
+          ns.markFailureToastShown(ctx, launchToken.key);
           openTakeoverConfirmModal(ctx, {
             onConfirm: function () {
               Promise.resolve(
@@ -349,22 +355,23 @@
           return;
         }
         if (
-          myLaunchSeq === ctx.runtime.sessionLaunchSeq &&
+          ns.isCurrentTargetLaunch(ctx, launchToken.key, launchToken.seq) &&
           extraMeta &&
           extraMeta.openToolKind === "app-windows" &&
           typeof ns.onAppWindowSessionFailed === "function"
         ) {
           ns.onAppWindowSessionFailed(ctx, err, extraMeta.pickerGen);
         }
-        if (!ns.hasRecentFailureToast(ctx)) {
-          ns.markFailureToastShown(ctx);
+        if (!ns.hasRecentFailureToast(ctx, launchToken.key)) {
+          ns.markFailureToastShown(ctx, launchToken.key);
           ns.toast(ctx, "发起连接失败：" + err);
         }
       })
-      .then(function () {
-        ctx.runtime.sessionLaunching = false;
+      .then(function (openRes) {
+        ns.endTargetLaunch(ctx, launchToken.key, launchToken.seq);
         ns.updateConnectState(ctx);
         invokeFlowSettled(extraMeta && extraMeta.onFlowSettled);
+        return openRes;
       });
   }
 
@@ -481,11 +488,8 @@
         id: deviceId,
         name: options.displayName || ""
       };
-      if (
-        !options.headless &&
-        ns.hasActiveSessionForDevice(ctx, targetProbe) &&
-        !(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
-      ) {
+      var existingDidSess = ns.findActiveSessionForDevice(ctx, targetProbe);
+      if (!options.headless && existingDidSess && !existingDidSess.mediaActive) {
         if (ownDev && !ownDev.allowRemoteControl) {
           ns.toast(ctx, "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启");
           return;
@@ -495,10 +499,7 @@
           deviceId,
           Boolean(options.watchOnly),
           null,
-          options.displayName ||
-            (ownDev && ownDev.name) ||
-            (ctx.state.activeSession && ctx.state.activeSession.deviceName) ||
-            null,
+          options.displayName || (ownDev && ownDev.name) || existingDidSess.deviceName || null,
           false,
           false,
           options.onFlowSettled ? { onFlowSettled: options.onFlowSettled } : null
@@ -574,23 +575,18 @@
         ) {
           return;
         }
-        if (
-          !options.headless &&
-          ns.hasActiveSessionForDevice(ctx, {
-            addr: addr,
-            deviceId: addr,
-            name: options.displayName || ""
-          }) &&
-          !(ctx.state.activeSession && ctx.state.activeSession.mediaActive)
-        ) {
+        var existingDirectSess = ns.findActiveSessionForDevice(ctx, {
+          addr: addr,
+          deviceId: addr,
+          name: options.displayName || ""
+        });
+        if (!options.headless && existingDirectSess && !existingDirectSess.mediaActive) {
           return launchSessionWithTarget(
             ctx,
             addr,
             Boolean(options.watchOnly),
             null,
-            options.displayName ||
-              (ctx.state.activeSession && ctx.state.activeSession.deviceName) ||
-              null,
+            options.displayName || existingDirectSess.deviceName || null,
             false,
             false,
             options.onFlowSettled ? { onFlowSettled: options.onFlowSettled } : null

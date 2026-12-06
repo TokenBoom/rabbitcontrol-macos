@@ -197,10 +197,9 @@
     var c = core();
     var st = c.state;
     var device = c.currentDeviceForPicker(ctx);
-    var devLabel =
-      (device && device.name) ||
-      (ctx.state.activeSession && ctx.state.activeSession.deviceName) ||
-      "";
+    var pickerSess =
+      typeof c.findSessionForPicker === "function" ? c.findSessionForPicker(ctx, device) : null;
+    var devLabel = (device && device.name) || (pickerSess && pickerSess.deviceName) || "";
     if (devLabel) {
       refs.devPill.hidden = false;
       if (refs.devPill.textContent !== devLabel) refs.devPill.textContent = devLabel;
@@ -244,7 +243,7 @@
     refs.btnRefresh.disabled = Boolean(st.connecting || st.loading || c.isRefreshInFlight());
     var hasAnyOpen = st.activeApps.length > 0 || st.desiredApps.length > 0;
     refs.btnCloseAll.hidden = !hasAnyOpen;
-    refs.btnCloseAll.disabled = Boolean(st.connecting || st.watchOnly);
+    refs.btnCloseAll.disabled = Boolean(st.connecting || c.isReadOnly(ctx));
     if (ns._pickerSecurity) {
       ns._pickerSecurity.patchHeaderControl(ctx, refs);
     }
@@ -425,9 +424,7 @@
     refs.wasHostLocked = hostLocked;
 
     var isVirtual = st.displayScheme === "virtual_display";
-    var readOnly = Boolean(
-      st.watchOnly || (ctx.state.activeSession && ctx.state.activeSession.watchOnly)
-    );
+    var readOnly = Boolean(c.isReadOnly(ctx));
     var busyOrReadOnly = Boolean(st.connecting || readOnly);
 
     if (document.activeElement !== refs.searchInput && refs.searchInput.value !== st.query) {
@@ -567,8 +564,9 @@
     return entries;
   }
 
-  function patchActiveWindowsBar(activeSlot) {
-    var st = core().state;
+  function patchActiveWindowsBar(ctx, activeSlot) {
+    var c = core();
+    var st = c.state;
     var entries = collectActiveWindowEntries();
     if (entries.length === 0 || st.connecting || st.lastError) {
       if (renderedActiveSig !== "") {
@@ -579,11 +577,14 @@
       return;
     }
 
-    var sig = entries
-      .map(function (e) {
-        return e.key + "|" + e.title + "|" + e.appName;
-      })
-      .join("||");
+    var readOnly = Boolean(c.isReadOnly(ctx));
+    var sig =
+      (readOnly ? "1:" : "0:") +
+      entries
+        .map(function (e) {
+          return e.key + "|" + e.title + "|" + e.appName;
+        })
+        .join("||");
     if (sig === renderedActiveSig && activeSlot.firstChild) {
       activeSlot.hidden = false;
       return;
@@ -622,7 +623,7 @@
       closeBtn.setAttribute("data-app-id", item.appId);
       closeBtn.setAttribute("aria-label", "关闭 " + item.appName);
       closeBtn.title = "关闭 " + item.appName;
-      closeBtn.disabled = Boolean(st.watchOnly);
+      closeBtn.disabled = readOnly;
       wrap.appendChild(closeBtn);
       list.appendChild(wrap);
     }
@@ -678,18 +679,19 @@
     }
   }
 
-  function buildTileCloseBtn(app) {
-    var st = core().state;
+  function buildTileCloseBtn(ctx, app) {
+    var c = core();
+    var st = c.state;
     var closeBtn = ns.el("button", "app-picker__tile-close", "×");
     closeBtn.type = "button";
     closeBtn.setAttribute("data-app-id", app.app_id);
     closeBtn.setAttribute("aria-label", "关闭 " + (app.name || app.app_id));
     closeBtn.title = "关闭 " + (app.name || app.app_id);
-    closeBtn.disabled = Boolean(st.connecting || st.watchOnly);
+    closeBtn.disabled = Boolean(st.connecting || c.isReadOnly(ctx));
     return closeBtn;
   }
 
-  function buildAppTileWrap(app) {
+  function buildAppTileWrap(ctx, app) {
     var c = core();
     var st = c.state;
     var open = c.isAppOpen(app.app_id);
@@ -715,12 +717,12 @@
     wrap.appendChild(tile);
 
     if (open) {
-      wrap.appendChild(buildTileCloseBtn(app));
+      wrap.appendChild(buildTileCloseBtn(ctx, app));
     }
     return wrap;
   }
 
-  function patchTileWrapInPlace(wrap, app) {
+  function patchTileWrapInPlace(ctx, wrap, app) {
     var c = core();
     var st = c.state;
     var open = c.isAppOpen(app.app_id);
@@ -761,9 +763,9 @@
 
     var existingClose = wrap.querySelector(".app-picker__tile-close");
     if (open && !existingClose) {
-      wrap.appendChild(buildTileCloseBtn(app));
+      wrap.appendChild(buildTileCloseBtn(ctx, app));
     } else if (open && existingClose) {
-      existingClose.disabled = Boolean(st.connecting || st.watchOnly);
+      existingClose.disabled = Boolean(st.connecting || c.isReadOnly(ctx));
     } else if (!open && existingClose) {
       wrap.removeChild(existingClose);
     }
@@ -853,7 +855,7 @@
       if (wraps[i].getAttribute("data-app-id") !== filtered[i].app_id) return false;
     }
     for (var j = 0; j < filtered.length; j += 1) {
-      patchTileWrapInPlace(wraps[j], filtered[j]);
+      patchTileWrapInPlace(ctx, wraps[j], filtered[j]);
     }
     return true;
   }
@@ -934,7 +936,7 @@
 
     var grid = ns.el("div", "app-picker__grid");
     for (var i = 0; i < filtered.length; i += 1) {
-      grid.appendChild(buildAppTileWrap(filtered[i]));
+      grid.appendChild(buildAppTileWrap(ctx, filtered[i]));
     }
     renderedGridQuery = st.query;
     mainSlot.appendChild(grid);
@@ -1033,7 +1035,7 @@
       return;
     }
     patchHiDpiHintSlot(ctx, refs.hidpiHintSlot);
-    patchActiveWindowsBar(refs.activeSlot);
+    patchActiveWindowsBar(ctx, refs.activeSlot);
     var device = core().currentDeviceForPicker(ctx);
     if (
       isHostLockedState(ctx, device) &&
@@ -1109,7 +1111,7 @@
       patchControlsInPlace(ctx, refs);
       renderBannerErrorSlot(ctx);
       patchHiDpiHintSlot(ctx, refs.hidpiHintSlot);
-      patchActiveWindowsBar(refs.activeSlot);
+      patchActiveWindowsBar(ctx, refs.activeSlot);
       fillMainSlot(ctx, refs.mainSlot);
 
       window.requestAnimationFrame(function () {
@@ -1129,7 +1131,7 @@
     patchControlsInPlace(ctx, refs);
     renderBannerErrorSlot(ctx);
     patchHiDpiHintSlot(ctx, refs.hidpiHintSlot);
-    patchActiveWindowsBar(refs.activeSlot);
+    patchActiveWindowsBar(ctx, refs.activeSlot);
     var device = core().currentDeviceForPicker(ctx);
     if (
       isHostLockedState(ctx, device) &&

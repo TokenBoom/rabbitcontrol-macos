@@ -433,7 +433,11 @@
 
   function renderP2SessionBar(ctx) {
     var dom = ctx.dom;
-    var activeSession = ctx.state.activeSession;
+    if (typeof ns.renderP2MultiSessionStrip === "function" && ns.renderP2MultiSessionStrip(ctx)) {
+      return;
+    }
+    var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
+    var activeSession = list[0] || ctx.state.activeSession;
     if (!dom.p2SessionBar) return;
     var active = Boolean(activeSession && activeSession.active);
     dom.p2SessionBar.hidden = !active;
@@ -452,7 +456,12 @@
     if (dom.p2OpenAppWindows) {
       var activeAppCnt =
         typeof ns.getActiveAppWindowCountForDevice === "function"
-          ? ns.getActiveAppWindowCountForDevice(ctx, null)
+          ? ns.getActiveAppWindowCountForDevice(ctx, {
+              deviceKey: activeSession.deviceKey || "",
+              addr: activeSession.target || "",
+              deviceId: activeSession.target || "",
+              name: activeSession.deviceName || activeSession.target || ""
+            })
           : 0;
       dom.p2OpenAppWindows.hidden = !canTools;
       dom.p2OpenAppWindows.disabled = !canTools;
@@ -527,8 +536,12 @@
 
   function updateConnectState(ctx) {
     if (!ctx.dom.p2Connect || !ctx.dom.p2PeerInput) return;
-    ctx.dom.p2Connect.disabled =
-      ctx.runtime.sessionLaunching || ctx.dom.p2PeerInput.value.trim().length === 0;
+    var val = ctx.dom.p2PeerInput.value.trim();
+    var targetBusy =
+      val.length > 0 && typeof ns.isTargetLaunching === "function"
+        ? ns.isTargetLaunching(ctx, val)
+        : false;
+    ctx.dom.p2Connect.disabled = val.length === 0 || targetBusy;
   }
 
   function wireP2(ctx) {
@@ -539,36 +552,54 @@
 
     if (dom.p2FocusSession) {
       dom.p2FocusSession.addEventListener("click", function () {
-        ns.focusSessionWindow(ctx);
+        var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
+        var primary = list[0] || ctx.state.activeSession;
+        ns.focusSessionWindow(ctx, primary && primary.sessionId ? primary.sessionId : null);
       });
     }
 
     if (dom.p2DisconnectSession) {
       dom.p2DisconnectSession.addEventListener("click", function () {
-        ns.disconnectActiveSession(ctx);
+        var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
+        var primary = list[0] || ctx.state.activeSession;
+        ns.disconnectActiveSession(ctx, {
+          sessionId: primary && primary.sessionId ? primary.sessionId : null
+        });
       });
     }
 
     if (dom.p2OpenAppWindows) {
       dom.p2OpenAppWindows.addEventListener("click", function () {
         if (typeof ns.openAppWindowPicker === "function") {
-          ns.openAppWindowPicker(ctx, null, { useActiveSession: true, forceOpen: true });
+          var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
+          var primary = list[0] || ctx.state.activeSession;
+          ns.openAppWindowPicker(ctx, null, {
+            sessionId: primary && primary.sessionId ? primary.sessionId : null,
+            useActiveSession: true,
+            forceOpen: true
+          });
         }
       });
     }
     if (dom.p2OpenTransfer) {
       dom.p2OpenTransfer.addEventListener("click", function () {
-        ns.openWindow(ctx, "transfer");
+        var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
+        var primary = list[0] || ctx.state.activeSession;
+        ns.openWindow(ctx, "transfer", primary && primary.sessionId ? primary.sessionId : null);
       });
     }
     if (dom.p2OpenTerminal) {
       dom.p2OpenTerminal.addEventListener("click", function () {
-        ns.openWindow(ctx, "terminal");
+        var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
+        var primary = list[0] || ctx.state.activeSession;
+        ns.openWindow(ctx, "terminal", primary && primary.sessionId ? primary.sessionId : null);
       });
     }
     if (dom.p2OpenPortmap) {
       dom.p2OpenPortmap.addEventListener("click", function () {
-        ns.openWindow(ctx, "portmap");
+        var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
+        var primary = list[0] || ctx.state.activeSession;
+        ns.openWindow(ctx, "portmap", primary && primary.sessionId ? primary.sessionId : null);
       });
     }
 
