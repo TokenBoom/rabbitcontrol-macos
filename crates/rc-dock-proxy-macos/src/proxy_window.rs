@@ -579,6 +579,45 @@ pub fn apply_popover_content_inset(
     (rel_x, rel_y, size)
 }
 
+/// 无父窗或父窗尚未建好时的孤儿弹窗/菜单 `content_inset` 变更重定位（严格遵循 AppKit 左下角 +Y 向上坐标系）。
+///
+/// 与 [`apply_popover_content_inset`] 对齐：任何 `width == 0 || height == 0` 的零值/畸形 inset 均规范化为 `(0.0, 0.0)`
+/// 原点偏移，防止清除或畸形裁剪框误漂移窗口位置。
+#[must_use]
+pub fn compute_standalone_popover_inset_frame(
+    cur_frame: Rect2D,
+    old_inset: Option<WindowContentInset>,
+    new_inset: Option<WindowContentInset>,
+    eff_size: (f64, f64),
+    visible_screen: Option<Rect2D>,
+) -> Rect2D {
+    let norm_origin = |ins: Option<WindowContentInset>| -> (f64, f64) {
+        match ins {
+            Some(i) if i.width > 0 && i.height > 0 => (f64::from(i.x), f64::from(i.y)),
+            _ => (0.0, 0.0),
+        }
+    };
+    let (old_ox, old_oy) = norm_origin(old_inset);
+    let (new_ox, new_oy) = norm_origin(new_inset);
+    let target_w = eff_size.0.max(POPOVER_MIN_SIZE_PT);
+    let target_h = eff_size.1.max(POPOVER_MIN_SIZE_PT);
+    let old_top_y = cur_frame.y + cur_frame.height;
+    let raw_x = cur_frame.x + (new_ox - old_ox);
+    let new_top_y = old_top_y - (new_oy - old_oy);
+    let raw_y = new_top_y - target_h;
+    let Some(vf) = visible_screen else {
+        return Rect2D::new(raw_x, raw_y, target_w, target_h);
+    };
+    let margin = POPOVER_SCREEN_MARGIN_PT;
+    let w = target_w.min((vf.width - margin * 2.0).max(POPOVER_MIN_SIZE_PT));
+    let h = target_h.min((vf.height - margin * 2.0).max(POPOVER_MIN_SIZE_PT));
+    let min_x = vf.x + margin;
+    let max_x = (vf.max_x() - w - margin).max(min_x);
+    let min_y = vf.y + margin;
+    let max_y = (vf.max_y() - h - margin).max(min_y);
+    Rect2D::new(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y), w, h)
+}
+
 /// 将相对父窗视频区左上角的 CG 逻辑偏移 `(rel_x, rel_y)` 换算为 AppKit 左下角坐标系矩形，
 /// 使用 `20×20pt` 弹窗最小下限并在 `visible_screen` 内保留 `6pt` 安全边距进行钳位。
 #[must_use]

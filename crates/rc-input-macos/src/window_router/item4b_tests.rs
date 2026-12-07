@@ -426,21 +426,27 @@ fn ux_p1_1_virtual_display_delivers_hover_mouse_moved_even_in_silent_mode() {
     let mut router = MacosWindowInputRouter::from_ops(Box::new(ops.clone()), None);
     assert!(router.silent_mode());
 
-    // 物理屏静默模式无弹窗时不投递 MouseMoved。
+    // 物理屏静默模式无遮挡时投递 MouseMoved 且挂起 3.0s 悬停兜底归还（不抢焦、被异进程遮挡时静默拦截）。
     router
         .inject_window_input(30, InputEvent::MouseMove { x: 10000, y: 10000 })
         .unwrap();
-    assert!(!ops.log().iter().any(|e| matches!(e, EventLog::Mouse(_))));
+    assert!(ops.log().iter().any(|e| matches!(
+        e,
+        EventLog::Mouse(m) if m.kind == WindowMouseEventKind::Moved
+    )));
+    assert!(router.pending_cursor_restore().is_some());
 
     // 启用隔离虚拟屏后，即使静默模式也必须投递 MouseMoved 保证 :hover/tooltip/关闭按钮可用。
     router.set_virtual_display_bounds_override(Some(WindowRect::new(2000.0, 0.0, 1920.0, 1080.0)));
     router
         .inject_window_input(30, InputEvent::MouseMove { x: 32768, y: 32768 })
         .unwrap();
-    assert!(ops.log().iter().any(|e| matches!(
-        e,
-        EventLog::Mouse(m) if m.kind == WindowMouseEventKind::Moved
-    )));
+    let moved_count = ops
+        .log()
+        .iter()
+        .filter(|e| matches!(e, EventLog::Mouse(m) if m.kind == WindowMouseEventKind::Moved))
+        .count();
+    assert!(moved_count >= 2);
     assert!(router.pending_cursor_restore().is_some());
 }
 

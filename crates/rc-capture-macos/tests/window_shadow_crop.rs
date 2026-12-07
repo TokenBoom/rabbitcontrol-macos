@@ -47,12 +47,12 @@ fn window_capture_kind_and_qos_isolation_match_red_team_mp1_2() {
     assert_eq!(custom_popover.queue_depth(), POPOVER_WINDOW_QUEUE_DEPTH);
     assert_eq!(custom_popover.queue_depth(), 3);
 
-    // layer >= 100（如 NSMenu layer=101）：直接 shouldBeOpaque=true + '420v' 零拷贝 + queueDepth=3
+    // layer >= 100（如 NSMenu layer=101）：首帧同样走 32BGRA + shouldBeOpaque=false 透明阴影裁剪后热切 '420v' 零拷贝 + queueDepth=3
     let native_menu = classify_window_capture_kind(true, 101);
     assert_eq!(native_menu, WindowCaptureKind::NativeMenu);
     assert!(native_menu.is_floating_popover());
-    assert!(!native_menu.uses_bgra_alpha_probe());
-    assert!(native_menu.initial_should_be_opaque());
+    assert!(native_menu.uses_bgra_alpha_probe());
+    assert!(!native_menu.initial_should_be_opaque());
     assert_eq!(native_menu.queue_depth(), 3);
 
     // 非焦点窗与所有弹窗均降档 UserInitiated，仅焦点普通窗允许 UserInteractive
@@ -490,4 +490,61 @@ fn scale_change_threshold_and_idle_geometry_backoff_and_unminimize_one_shot() {
     shot.arm_one_shot(Duration::from_secs(20), Duration::from_millis(140));
     shot.mark_frame_delivered();
     assert!(!shot.poll_due(Duration::from_millis(20_500)));
+}
+
+#[test]
+fn native_menu_deep_asymmetric_shadow_margin_and_corner_pixel_exact_crop() {
+    // 模拟 macOS 15/26/27 原生 NSMenu（2x Retina，逻辑 360x280 -> 物理 720x560）：
+    // 四周含 >40% 深留白 + 下偏更深阴影（alpha=80 < 96），菜单本体仅占 (x=290..430, y=130..310)，
+    // 即 left=290 (40.3%), right=290 (40.3%), top=130, bottom=250 (44.6%) -> 140x180 像素（逻辑 70x90 pt）。
+    let w = 720usize;
+    let h = 560usize;
+    let stride = w * 4;
+    let mut buf = make_bgra_canvas(w, h, stride, [0, 0, 0, 0]);
+    // 模拟菜单外围深投影（alpha=80 仍低于新阈值 96，必须被完整裁掉）
+    for y in 110..340 {
+        for x in 270..450 {
+            let off = y * stride + x * 4;
+            buf[off..off + 4].copy_from_slice(&[0, 0, 0, 80]);
+        }
+    }
+    // 菜单真实内容本体（140x180 像素，含 3px 非对齐角部边界像素验证 Pass 2 精确收敛）
+    for y in 131..309 {
+        for x in 291..429 {
+            let off = y * stride + x * 4;
+            buf[off..off + 4].copy_from_slice(&[245, 245, 245, 235]);
+        }
+    }
+    // 在粗扫网格外 3px 角部边缘放不透明像素：(289, 129) 与 (430, 310) -> 精确包围盒 289..=430 (142), 129..=310 (182)
+    buf[129 * stride + 289 * 4 + 3] = 240;
+    buf[310 * stride + 430 * 4 + 3] = 240;
+
+    match analyze_bgra_shadow_margin(&buf, w, h, stride, 360.0, 280.0, 2.0) {
+        AlphaTrimDecision::Crop {
+            pixel_crop,
+            content_inset,
+        } => {
+            assert_eq!(
+                pixel_crop,
+                PixelCropRect {
+                    x: 289,
+                    y: 129,
+                    width: 142,
+                    height: 182,
+                }
+            );
+            assert!((content_inset.x - 144.5).abs() < 1e-3);
+            assert!((content_inset.y - 64.5).abs() < 1e-3);
+            assert!((content_inset.width - 71.0).abs() < 1e-3);
+            assert!((content_inset.height - 91.0).abs() < 1e-3);
+        }
+        other => panic!("期望完整裁掉 >40% 深阴影与非对称底部阴影，实际 {other:?}"),
+    }
+
+    // 极淡半透明浮层（全帧 alpha=50 < 96）不得误判裁剪，应安全回退 SwitchToOpaque。
+    let faint = make_bgra_canvas(200, 160, 200 * 4, [200, 200, 200, 50]);
+    assert_eq!(
+        analyze_bgra_shadow_margin(&faint, 200, 160, 200 * 4, 100.0, 80.0, 2.0),
+        AlphaTrimDecision::SwitchToOpaque
+    );
 }

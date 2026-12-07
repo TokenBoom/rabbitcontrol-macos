@@ -117,6 +117,9 @@ impl ProxyInteractiveView {
             marked_text: RefCell::new(String::new()),
             last_click_window_pt: Cell::new(None),
             last_hover_sent: Cell::new(None),
+            pending_hover_norm: Cell::new(None),
+            hover_flush_gen: Cell::new(0),
+            scheduled_flush_gen: Cell::new(None),
             tracker: RefCell::new(PressedInputTracker::new()),
             pinch_zoom: RefCell::new(PinchZoomAccumulator::new()),
             is_local_left_down: Cell::new(false),
@@ -287,6 +290,7 @@ impl ProxyInteractiveView {
     }
 
     pub(crate) fn release_all_pressed_inputs(&self) {
+        self.cancel_pending_hover_flush();
         let wid = self.ivars().window_id.get();
         let releases = self.ivars().tracker.borrow_mut().release_all();
         self.ivars().pinch_zoom.borrow_mut().reset();
@@ -344,7 +348,22 @@ impl ProxyInteractiveView {
         macos_raw_flags_to_rc_bits(event.modifierFlags().0)
     }
 
+    pub(crate) fn cancel_pending_hover_flush(&self) {
+        self.ivars().pending_hover_norm.set(None);
+        self.ivars()
+            .hover_flush_gen
+            .set(self.ivars().hover_flush_gen.get().wrapping_add(1));
+        self.ivars().scheduled_flush_gen.set(None);
+    }
+
+    pub(crate) fn event_to_normalized_point(&self, event: &NSEvent) -> (u16, u16) {
+        let local = self.convertPoint_fromView(event.locationInWindow(), None);
+        let b = self.bounds();
+        normalize_view_point_to_u16(local.x, local.y, b.size.width, b.size.height)
+    }
+
     pub(crate) fn send_mouse_move(&self, event: &NSEvent) {
+        self.cancel_pending_hover_flush();
         if self.ivars().watch_only.get() {
             return;
         }
@@ -352,9 +371,7 @@ impl ProxyInteractiveView {
         if wid == 0 {
             return;
         }
-        let local = self.convertPoint_fromView(event.locationInWindow(), None);
-        let b = self.bounds();
-        let (nx, ny) = normalize_view_point_to_u16(local.x, local.y, b.size.width, b.size.height);
+        let (nx, ny) = self.event_to_normalized_point(event);
         self.ivars().ipc.send_control(&ProxyToParentControl::Input {
             window_id: wid,
             event: ProxyInputPayload::MouseMove { x: nx, y: ny },

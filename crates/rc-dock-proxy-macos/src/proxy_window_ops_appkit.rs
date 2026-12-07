@@ -30,8 +30,9 @@ use crate::ipc::{ParentToProxyControl, ParentToProxyWindowSpec, ProxyToParentCon
 use crate::proxy_window::{
     apply_popover_content_inset, clamp_normal_window_frame_top_left_anchored,
     compute_initial_normal_window_frame, compute_popover_frame_with_inset,
-    request_proxy_app_terminate, should_skip_redundant_normal_set_frame, Rect2D, ResizeGuardState,
-    WindowLevelKind, ASPECT_SNAP_FALLBACK_DELAY_MS, ASPECT_SNAP_TOLERANCE_PT, POPOVER_MIN_SIZE_PT,
+    compute_standalone_popover_inset_frame, request_proxy_app_terminate,
+    should_skip_redundant_normal_set_frame, Rect2D, ResizeGuardState, WindowLevelKind,
+    ASPECT_SNAP_FALLBACK_DELAY_MS, ASPECT_SNAP_TOLERANCE_PT, POPOVER_MIN_SIZE_PT,
     REMOTE_TOP_BAR_HEIGHT_PT,
 };
 use crate::proxy_window_appkit::{
@@ -98,6 +99,7 @@ pub(crate) fn sync_child_popovers_for_parent(manager: &SharedManager, parent_wid
     };
     for (win, rect) in updates {
         win.setFrame_display(rect, true);
+        win.invalidateShadow();
     }
 }
 
@@ -256,6 +258,8 @@ pub(crate) fn upsert_window_on_main(
 ) {
     let level_kind = WindowLevelKind::from_spec(spec.kind, spec.is_overlay_preview);
     let is_normal = level_kind == WindowLevelKind::Normal;
+    let is_native_menu =
+        spec.kind == rc_client_core::display_ctrl::WindowKind::Menu && !spec.is_overlay_preview;
     let top_bar_h = level_kind.top_bar_height();
     let (min_w, min_h) = level_kind.min_video_size();
 
@@ -267,12 +271,15 @@ pub(crate) fn upsert_window_on_main(
                 w.container.clone(),
                 w.view.clone(),
                 w.level_kind,
+                w.is_native_menu,
                 w.resizable,
             )
         })
     };
 
-    if let Some((win, container, view, prev_kind, prev_resizable)) = existing_handles {
+    if let Some((win, container, view, prev_kind, prev_is_native_menu, prev_resizable)) =
+        existing_handles
+    {
         let cur_frame = win.frame();
         let cur_video_sz = view.bounds().size;
         let screen_rect = visible_screen_rect_for(Some(&win), mtm);
@@ -293,15 +300,21 @@ pub(crate) fn upsert_window_on_main(
             )
         };
 
-        let (resize_rect, animate_resize, prev_remote_minimized) = {
+        let (resize_rect, animate_resize, prev_remote_minimized, invalidate_shadow) = {
             let mut mgr = manager.borrow_mut();
+            let has_live_parent = spec
+                .parent_window_id
+                .is_some_and(|pid| mgr.windows.contains_key(&pid));
             let Some(existing) = mgr.windows.get_mut(&spec.window_id) else {
                 return;
             };
             let prev_remote_minimized = existing.last_remote_minimized;
+            let prev_applied_inset = existing.last_applied_inset;
             existing.last_remote_minimized = spec.minimized;
             existing.stream_id.store(spec.stream_id, Ordering::Release);
             existing.level_kind = level_kind;
+            existing.is_native_menu = is_native_menu;
+            existing.last_applied_inset = spec.content_inset;
             existing.resizable = spec.resizable;
             existing.z_order = spec.z_order;
             existing
@@ -316,7 +329,7 @@ pub(crate) fn upsert_window_on_main(
                 content_inset: spec.content_inset,
             });
 
-            let (resize_rect, animate_resize) = if is_normal {
+            let (resize_rect, animate_resize, inv_shadow) = if is_normal {
                 let cur_rect = Rect2D::new(
                     cur_frame.origin.x,
                     cur_frame.origin.y,
@@ -334,9 +347,10 @@ pub(crate) fn upsert_window_on_main(
                                 CGSize::new(snapped.width, snapped.height),
                             )),
                             true,
+                            false,
                         )
                     } else {
-                        (None, false)
+                        (None, false, false)
                     }
                 } else if !existing
                     .resize_guard
@@ -354,7 +368,7 @@ pub(crate) fn upsert_window_on_main(
                         top_bar_h,
                     );
                     if should_skip_redundant_normal_set_frame(cur_rect, clamped, screen_rect) {
-                        (None, false)
+                        (None, false, false)
                     } else {
                         (
                             Some(CGRect::new(
@@ -362,22 +376,63 @@ pub(crate) fn upsert_window_on_main(
                                 CGSize::new(clamped.width, clamped.height),
                             )),
                             false,
+                            false,
                         )
                     }
                 } else {
-                    (None, false)
+                    (None, false, false)
+                }
+            } else if !has_live_parent
+                && (prev_applied_inset != spec.content_inset
+                    || (cur_frame.size.width - eff_w).abs() > ASPECT_SNAP_TOLERANCE_PT
+                    || (cur_frame.size.height - eff_h).abs() > ASPECT_SNAP_TOLERANCE_PT)
+            {
+                let cur_rect = Rect2D::new(
+                    cur_frame.origin.x,
+                    cur_frame.origin.y,
+                    cur_frame.size.width,
+                    cur_frame.size.height,
+                );
+                let next = compute_standalone_popover_inset_frame(
+                    cur_rect,
+                    prev_applied_inset,
+                    spec.content_inset,
+                    (eff_w, eff_h),
+                    screen_rect,
+                );
+                let frame_changed = (next.x - cur_rect.x).abs() > 0.5
+                    || (next.y - cur_rect.y).abs() > 0.5
+                    || (next.width - cur_rect.width).abs() > 0.5
+                    || (next.height - cur_rect.height).abs() > 0.5;
+                if frame_changed {
+                    (
+                        Some(CGRect::new(
+                            CGPoint::new(next.x, next.y),
+                            CGSize::new(next.width, next.height),
+                        )),
+                        false,
+                        true,
+                    )
+                } else {
+                    (None, false, prev_applied_inset != spec.content_inset)
                 }
             } else {
-                (None, false)
+                (None, false, false)
             };
-            (resize_rect, animate_resize, prev_remote_minimized)
+            (
+                resize_rect,
+                animate_resize,
+                prev_remote_minimized,
+                inv_shadow,
+            )
         };
 
         container.set_title(&spec.title);
         view.update_title(&spec.title);
         view.ivars().remote_logical_size.set((eff_w, eff_h));
-        if prev_kind != level_kind {
-            container.set_is_normal(is_normal);
+        let chrome_changed = prev_kind != level_kind || prev_is_native_menu != is_native_menu;
+        if chrome_changed {
+            container.set_window_chrome(is_normal, is_native_menu);
             view.set_is_floating_popover(!is_normal);
         }
         win.setTitle(&NSString::from_str(&spec.title));
@@ -402,6 +457,9 @@ pub(crate) fn upsert_window_on_main(
         win.setHidesOnDeactivate(level_kind.hides_on_deactivate());
         if let Some(rect) = resize_rect {
             win.setFrame_display_animate(rect, true, animate_resize);
+        }
+        if invalidate_shadow || chrome_changed {
+            win.invalidateShadow();
         }
         if is_normal {
             if !prev_remote_minimized && spec.minimized && !is_currently_min {
@@ -563,6 +621,7 @@ pub(crate) fn upsert_window_on_main(
         top_bar,
         view.clone(),
         is_normal,
+        is_native_menu,
     );
     window.setContentView(Some(&container));
     if is_normal {
@@ -688,6 +747,8 @@ pub(crate) fn upsert_window_on_main(
                     view,
                     _delegate: delegate,
                     level_kind,
+                    is_native_menu,
+                    last_applied_inset: spec.content_inset,
                     resizable: spec.resizable,
                     z_order: spec.z_order,
                     popover,

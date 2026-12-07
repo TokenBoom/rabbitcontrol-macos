@@ -27,8 +27,9 @@ pub const NATIVE_MENU_WINDOW_LAYER: i32 = 100;
 /// 幽灵壳 16×12 网格可见性判定 Alpha 阈值（全部采样 `< 16` 视为全透明幽灵壳丢弃）。
 pub const ALPHA_VISIBLE_THRESHOLD: u8 = 16;
 
-/// 自定义弹窗透明阴影外框向内扫描的 Alpha 阈值（首个 `>= 64` 视为真实内容边界）。
-pub const ALPHA_SHADOW_TRIM_THRESHOLD: u8 = 64;
+/// 浮动弹窗与原生菜单透明阴影外框扫描的 Alpha 阈值（`>= 96` ≈ 37.5% 不透明度视为真实内容边界，
+/// 稳定过滤新版 macOS 原生 `NSMenu` 最深 ~32% 的底部投影，同时保留 160–245 半透明毛玻璃材质）。
+pub const ALPHA_SHADOW_TRIM_THRESHOLD: u8 = 96;
 
 /// 无阴影外框（`< 4px`）时判定中心半透明毛玻璃材质的 Alpha 阈值（`< 245` 触发热切 `shouldBeOpaque = true`）。
 pub const ALPHA_VIBRANCY_CENTER_THRESHOLD: u8 = 245;
@@ -73,7 +74,8 @@ pub enum WindowCaptureKind {
     Normal,
     /// 自定义浮动弹窗（`0 < layer < 100`）：首帧 `32BGRA` + `shouldBeOpaque = false`，启用幽灵壳过滤与透明阴影裁剪，`queueDepth = 3`。
     CustomPopover,
-    /// 原生 `NSMenu` / 系统菜单弹窗（`layer >= 100`）或未带自定义层级的普通弹窗：直接 `'420v'` + `shouldBeOpaque = true`，`queueDepth = 3`。
+    /// 原生 `NSMenu` / 系统菜单弹窗（`layer >= 100`）或未带自定义层级的普通弹窗：首帧同样走 `32BGRA` + `shouldBeOpaque = false`
+    /// 执行幽灵壳过滤与透明阴影裁剪（macOS 15+ 菜单含大块透明阴影留白），首帧后立即热切 GPU `'420v'` + `shouldBeOpaque = true`，`queueDepth = 3`。
     NativeMenu,
 }
 
@@ -84,10 +86,10 @@ impl WindowCaptureKind {
         !matches!(self, Self::Normal)
     }
 
-    /// 是否需要首帧 `32BGRA` + `shouldBeOpaque = false` 执行幽灵壳过滤与透明阴影裁剪。
+    /// 是否需要首帧 `32BGRA` + `shouldBeOpaque = false` 执行幽灵壳过滤与透明阴影裁剪（覆盖自定义弹窗与原生菜单，常规窗不受影响）。
     #[must_use]
     pub const fn uses_bgra_alpha_probe(self) -> bool {
-        matches!(self, Self::CustomPopover)
+        self.is_floating_popover()
     }
 
     /// 初始 `SCStreamConfiguration::shouldBeOpaque` 取值。
@@ -123,10 +125,9 @@ pub const fn resolve_effective_window_layer(sc_layer: i32, cfg_window_layer: i32
 
 /// 根据调用方弹窗标志与窗口层级对单窗采集模式分类。
 ///
-/// - `0 < window_layer < 100`：[`WindowCaptureKind::CustomPopover`]（走 `32BGRA` 透明阴影裁剪与幽灵壳过滤）；
-/// - `window_layer >= 100`：[`WindowCaptureKind::NativeMenu`]（原生 `NSMenu` 走 `'420v'` + `shouldBeOpaque = true`）；
-/// - 其余当 `is_floating_popover == true` 时归为 [`WindowCaptureKind::NativeMenu`]（保持 `queueDepth = 3` 与弹窗最小尺寸保护）；
-/// - 否则为 [`WindowCaptureKind::Normal`]。
+/// - `0 < window_layer < 100`：[`WindowCaptureKind::CustomPopover`]（走首帧 `32BGRA` 透明阴影裁剪与幽灵壳过滤）；
+/// - `window_layer >= 100` 或 `is_floating_popover == true`：[`WindowCaptureKind::NativeMenu`]（同走首帧 `32BGRA` 阴影裁剪后热切 `'420v'` + `shouldBeOpaque = true`，保持 `queueDepth = 3` 与弹窗最小尺寸保护）；
+/// - 否则为 [`WindowCaptureKind::Normal`]（直接 `'420v'` + `shouldBeOpaque = true`）。
 #[must_use]
 pub const fn classify_window_capture_kind(
     is_floating_popover: bool,
@@ -574,13 +575,14 @@ pub enum AlphaTrimDecision {
     },
 }
 
-/// 沿中线四边向内扫描 `32BGRA` 像素的 Alpha 通道，判定自定义弹窗透明阴影裁剪或毛玻璃热切不透明策略。
+/// 两遍精确非透明包围盒扫描 `32BGRA` 像素 Alpha 通道，判定浮动弹窗/原生菜单透明阴影裁剪或毛玻璃热切不透明策略。
 ///
-/// 规则对齐 OpenUU `detectAndTrimTransparentShadowMargin`：
+/// 算法规则（解除原 `1/3` 扫描上限，兼容 macOS 15+ 原生右键菜单 >40% 深留白与下偏非对称投影）：
 /// 1. 仅对 `width > 40 && height > 28` 的有效 `32BGRA` 帧生效；
-/// 2. 沿 `mid_y = height / 2` 与 `mid_x = width / 2` 从四边最多向内扫描 `1/3` 寻找首个 `alpha >= 64` 像素；
-/// 3. 若四边边距最大值 `< 4px`：中心点 `alpha < 245` 返回 [`AlphaTrimDecision::SwitchToOpaque`]，否则返回 [`AlphaTrimDecision::NoTrim`]；
-/// 4. 否则将裁剪宽高向下对齐偶数，满足 `crop_w >= 40 && crop_h >= 24` 时按真实 `buffer / logical` 比例计算逻辑 `content_inset`。
+/// 2. Pass 1 按 `stride = 4`（并覆盖中心线与末行/末列）粗扫整帧寻找 `alpha >= ALPHA_SHADOW_TRIM_THRESHOLD` 像素；
+/// 3. Pass 2 向外扩张 `stride - 1 = 3` 像素（含角部 Y 边缘）做 1px 精确四边收敛；
+/// 4. 若无像素达阈值或四边边距最大值 `< 4px`：中心点 `alpha < 245` 返回 [`AlphaTrimDecision::SwitchToOpaque`]，否则返回 [`AlphaTrimDecision::NoTrim`]；
+/// 5. 否则将裁剪宽高向下对齐偶数，满足 `crop_w >= 40 && crop_h >= 24` 时按真实 `buffer / logical` 比例计算逻辑点 `content_inset`。
 #[must_use]
 pub fn analyze_bgra_shadow_margin(
     bgra: &[u8],
@@ -591,7 +593,9 @@ pub fn analyze_bgra_shadow_margin(
     logical_height: f32,
     fallback_scale: f32,
 ) -> AlphaTrimDecision {
-    if width <= 40 || height <= 28 {
+    const COARSE_STRIDE: usize = 4;
+
+    if width <= SHADOW_TRIM_MIN_CROP_W || height <= SHADOW_TRIM_MIN_CROP_H + 4 {
         return AlphaTrimDecision::NoTrim;
     }
     let Some(min_bpr) = width.checked_mul(4) else {
@@ -610,29 +614,108 @@ pub fn analyze_bgra_shadow_margin(
     let alpha_at = |x: usize, y: usize| -> u8 { bgra[y * bytes_per_row + x * 4 + 3] };
     let mid_x = width / 2;
     let mid_y = height / 2;
-    let max_scan_x = width / 3;
-    let max_scan_y = height / 3;
 
-    let mut left_px = 0usize;
-    while left_px < max_scan_x && alpha_at(left_px, mid_y) < ALPHA_SHADOW_TRIM_THRESHOLD {
-        left_px += 1;
+    let mut min_x = width;
+    let mut max_x = 0usize;
+    let mut min_y = height;
+    let mut max_y = 0usize;
+    let mut found = false;
+
+    let mut record = |x: usize, y: usize| {
+        if alpha_at(x, y) >= ALPHA_SHADOW_TRIM_THRESHOLD {
+            if x < min_x {
+                min_x = x;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+            found = true;
+        }
+    };
+
+    // Pass 1：按 4px 步长粗扫整帧（同时强制覆盖末行/末列与中心十字线）。
+    let mut y = 0usize;
+    loop {
+        let mut x = 0usize;
+        loop {
+            record(x, y);
+            if x == width - 1 {
+                break;
+            }
+            x = (x + COARSE_STRIDE).min(width - 1);
+        }
+        if y == height - 1 {
+            break;
+        }
+        y = (y + COARSE_STRIDE).min(height - 1);
     }
-    let mut right_px = 0usize;
-    while right_px < max_scan_x
-        && alpha_at(width - 1 - right_px, mid_y) < ALPHA_SHADOW_TRIM_THRESHOLD
-    {
-        right_px += 1;
+    for x in 0..width {
+        record(x, mid_y);
     }
-    let mut top_px = 0usize;
-    while top_px < max_scan_y && alpha_at(mid_x, top_px) < ALPHA_SHADOW_TRIM_THRESHOLD {
-        top_px += 1;
+    for yy in 0..height {
+        record(mid_x, yy);
     }
-    let mut bottom_px = 0usize;
-    while bottom_px < max_scan_y
-        && alpha_at(mid_x, height - 1 - bottom_px) < ALPHA_SHADOW_TRIM_THRESHOLD
-    {
-        bottom_px += 1;
+
+    if !found {
+        if alpha_at(mid_x, mid_y) < ALPHA_VIBRANCY_CENTER_THRESHOLD {
+            return AlphaTrimDecision::SwitchToOpaque;
+        }
+        return AlphaTrimDecision::NoTrim;
     }
+
+    // Pass 2：向外扩张 3px（含角部边缘）执行 1px 精确四边收敛。
+    let fringe = COARSE_STRIDE - 1;
+    let y_lo = min_y.saturating_sub(fringe);
+    let y_hi = (max_y + fringe).min(height - 1);
+
+    let left_lo = min_x.saturating_sub(fringe);
+    'refine_left: for x in left_lo..min_x {
+        for yy in y_lo..=y_hi {
+            if alpha_at(x, yy) >= ALPHA_SHADOW_TRIM_THRESHOLD {
+                min_x = x;
+                break 'refine_left;
+            }
+        }
+    }
+    let right_hi = (max_x + fringe).min(width - 1);
+    'refine_right: for x in ((max_x + 1)..=right_hi).rev() {
+        for yy in y_lo..=y_hi {
+            if alpha_at(x, yy) >= ALPHA_SHADOW_TRIM_THRESHOLD {
+                max_x = x;
+                break 'refine_right;
+            }
+        }
+    }
+
+    let top_lo = min_y.saturating_sub(fringe);
+    'refine_top: for yy in top_lo..min_y {
+        for x in min_x..=max_x {
+            if alpha_at(x, yy) >= ALPHA_SHADOW_TRIM_THRESHOLD {
+                min_y = yy;
+                break 'refine_top;
+            }
+        }
+    }
+    let bottom_hi = (max_y + fringe).min(height - 1);
+    'refine_bottom: for yy in ((max_y + 1)..=bottom_hi).rev() {
+        for x in min_x..=max_x {
+            if alpha_at(x, yy) >= ALPHA_SHADOW_TRIM_THRESHOLD {
+                max_y = yy;
+                break 'refine_bottom;
+            }
+        }
+    }
+
+    let left_px = min_x;
+    let right_px = width - 1 - max_x;
+    let top_px = min_y;
+    let bottom_px = height - 1 - max_y;
 
     let max_margin = left_px.max(right_px).max(top_px).max(bottom_px);
     if max_margin < SHADOW_TRIM_MIN_MARGIN_PX {
@@ -642,9 +725,13 @@ pub fn analyze_bgra_shadow_margin(
         return AlphaTrimDecision::NoTrim;
     }
 
-    let crop_w = width.saturating_sub(left_px.saturating_add(right_px)) & !1;
-    let crop_h = height.saturating_sub(top_px.saturating_add(bottom_px)) & !1;
-    if crop_w < SHADOW_TRIM_MIN_CROP_W || crop_h < SHADOW_TRIM_MIN_CROP_H {
+    let crop_w = (max_x - min_x + 1) & !1;
+    let crop_h = (max_y - min_y + 1) & !1;
+    if crop_w < SHADOW_TRIM_MIN_CROP_W
+        || crop_h < SHADOW_TRIM_MIN_CROP_H
+        || left_px + crop_w > width
+        || top_px + crop_h > height
+    {
         return AlphaTrimDecision::NoTrim;
     }
 

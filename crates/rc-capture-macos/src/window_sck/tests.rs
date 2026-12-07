@@ -285,6 +285,7 @@ fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() 
         bgra_crop_pool: None,
         pending_cropped_first_frame: None,
         alpha_trim_done: false,
+        reported_content_inset: false,
         is_focused: false,
         applied_thread_qos: None,
         minimized: false,

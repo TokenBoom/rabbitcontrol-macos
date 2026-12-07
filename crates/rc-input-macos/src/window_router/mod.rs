@@ -15,6 +15,7 @@
 mod cg_bridge;
 pub mod drag_pasteboard;
 mod geometry;
+mod hover;
 mod threaded;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,9 +32,11 @@ use cg_bridge::{
     KeyPostTarget, TargetFocusStatus, WindowMouseEventKind, WindowMousePost, WindowScrollPost,
     WindowSystemOps,
 };
+#[cfg(test)]
+use geometry::is_physical_mouse_takeover;
 use geometry::{
-    CursorRestoreWorker, PendingCursorRestore, WindowClickTracker, WINDOW_RAISE_SETTLE_STEP,
-    WINDOW_RAISE_VERIFY_ATTEMPTS,
+    CursorRestoreWorker, HoverOcclusionSnapshot, PendingCursorRestore, WindowClickTracker,
+    WINDOW_RAISE_SETTLE_STEP, WINDOW_RAISE_VERIFY_ATTEMPTS,
 };
 
 pub use drag_pasteboard::{
@@ -44,9 +47,11 @@ pub use geometry::{
     is_plain_cmd_v, is_plain_cmd_w, is_system_global_shortcut, is_topmost_hit_candidate,
     is_transient_floating_popover, key_requires_hid_tap, map_window_normalized_point,
     modifiers_to_cg_flags, WindowContentInset, WindowRect, WindowTargetInfo,
+    HOVER_CURSOR_RESTORE_DELAY, HOVER_OCCLUSION_CACHE_TTL, LEAVE_CURSOR_RESTORE_DELAY,
     MAX_POPOVER_RESTORE_RETRIES, MIN_MOUSE_DOWN_TO_UP, MOUSE_UP_CURSOR_RESTORE_DELAY,
-    PASTE_CLIPBOARD_GRACE, POPOVER_CACHE_TTL, POPOVER_RESTORE_RETRY_DELAY,
-    RESOLVE_WINDOW_CACHE_TTL, SCROLL_CURSOR_RESTORE_DELAY, VIRTUAL_DISPLAY_CLAMP_INSET,
+    PASTE_CLIPBOARD_GRACE, PHYSICAL_MOUSE_SETTLE_WINDOW, PHYSICAL_MOUSE_TAKEOVER_TOLERANCE_PT,
+    POPOVER_CACHE_TTL, POPOVER_RESTORE_RETRY_DELAY, RESOLVE_WINDOW_CACHE_TTL,
+    SCROLL_CURSOR_RESTORE_DELAY, VIRTUAL_DISPLAY_CLAMP_INSET,
 };
 pub use threaded::MacosWindowInputRouter;
 
@@ -91,6 +96,11 @@ pub(crate) struct RouterCore {
     /// 仅在无 `restore_worker`（离线单测）时使用；生产模式下唯一收口于 [`CursorRestoreWorker`]。
     saved_host_cursor: Option<(f64, f64)>,
     last_known_host_cursor: Option<(f64, f64)>,
+    /// 仅在无 `restore_worker`（离线单测）时用于本地物理鼠接管判定。
+    inline_last_injected_cursor_pos: Option<(f64, f64)>,
+    inline_last_injected_at: Option<Instant>,
+    /// 最近一次投递悬停/点击/滚轮的目标 `(window_id, pid)`，用于防乱序 `Sync` 离窗与关窗收紧归还。
+    last_hover_window: Option<(u32, i32)>,
     /// 仅在无 `restore_worker`（离线单测）时使用；生产模式下唯一收口于 [`CursorRestoreWorker`]。
     pub(crate) pending_restore: Option<PendingCursorRestore>,
     pub(crate) restore_worker: Option<CursorRestoreWorker>,
@@ -105,6 +115,7 @@ pub(crate) struct RouterCore {
     deferred_followups: VecDeque<QueuedFollowup>,
     resolve_cache: HashMap<u32, (Instant, Option<WindowTargetInfo>)>,
     popover_cache: HashMap<i32, (Instant, bool)>,
+    hover_occlusion_snapshot: Option<HoverOcclusionSnapshot>,
     pub(crate) drag_monitor: Option<MacosDragOutMonitor>,
 }
 
@@ -127,6 +138,9 @@ impl RouterCore {
             last_delta_pos: None,
             saved_host_cursor: None,
             last_known_host_cursor: None,
+            inline_last_injected_cursor_pos: None,
+            inline_last_injected_at: None,
+            last_hover_window: None,
             pending_restore: None,
             restore_worker: None,
             held_mouse_buttons: HashMap::new(),
@@ -138,6 +152,7 @@ impl RouterCore {
             deferred_followups: VecDeque::new(),
             resolve_cache: HashMap::new(),
             popover_cache: HashMap::new(),
+            hover_occlusion_snapshot: None,
             drag_monitor,
         }
     }
@@ -156,6 +171,7 @@ impl RouterCore {
         self.last_window_norm_pos.remove(&window_id);
         self.resolve_cache.remove(&window_id);
         self.suppressed_mouse_downs.remove(&window_id);
+        self.hover_occlusion_snapshot = None;
         self.deferred_followups
             .retain(|item| item.window_id() != window_id);
         if self
@@ -168,16 +184,29 @@ impl RouterCore {
             }
             let _ = self.drain_deferred_followups_if_ready();
         }
+        if let Some((hover_wid, hover_pid)) = self.last_hover_window {
+            if hover_wid == window_id {
+                self.last_hover_window = None;
+                self.last_delta_pos = None;
+                if !self.is_any_mouse_button_down() && self.deferred_mouse_up.is_none() {
+                    self.schedule_host_cursor_restore(LEAVE_CURSOR_RESTORE_DELAY, hover_pid);
+                }
+            }
+        }
     }
 
     pub(crate) fn set_virtual_display_id(&mut self, display_id: Option<u32>) {
         self.virtual_display_id = display_id;
         self.resolve_cache.clear();
+        self.hover_occlusion_snapshot = None;
+        self.sync_restore_worker_vd_bounds();
     }
 
     pub(crate) fn set_virtual_display_bounds_override(&mut self, bounds: Option<WindowRect>) {
         self.virtual_display_bounds_override = bounds;
         self.resolve_cache.clear();
+        self.hover_occlusion_snapshot = None;
+        self.sync_restore_worker_vd_bounds();
     }
 
     pub(crate) fn set_watched_windows(&mut self, window_ids: &[u32]) {
@@ -282,13 +311,19 @@ impl RouterCore {
         window_id: u32,
         event: InputEvent,
     ) -> Result<(), String> {
-        // 点击时绕过 resolve_window / popover 缓存以捕获最新窗口几何与菜单变化。
+        // 指针离窗信号（`InputEvent::Sync`）先于 `resolve_window_cached` 拦截，零 CGWindow IPC 且兼容已关闭弹窗。
+        if matches!(event, InputEvent::Sync) {
+            self.handle_pointer_leave(window_id);
+            return Ok(());
+        }
+        // 点击时绕过 resolve_window / popover / occlusion 缓存以捕获最新窗口几何与菜单变化。
         let is_click = matches!(event, InputEvent::MouseButton { .. });
         let Some(target) = self.resolve_window_cached(window_id, is_click) else {
             return Ok(());
         };
         if is_click {
             self.popover_cache.remove(&target.pid);
+            self.hover_occlusion_snapshot = None;
         }
         let inset = self
             .content_insets
@@ -296,6 +331,9 @@ impl RouterCore {
             .copied()
             .unwrap_or_default();
         let vbounds = self.active_virtual_display_bounds();
+        if let Some(worker) = &self.restore_worker {
+            worker.set_virtual_display_bounds(vbounds);
+        }
 
         match event {
             InputEvent::MouseMove { x, y } => {
@@ -367,9 +405,13 @@ impl RouterCore {
     }
 
     pub(crate) fn release_all_held_inputs(&mut self, window_id: Option<u32>) {
+        let mut released_cursor_pid: Option<i32> = None;
         // 切窗或会话结束时立即落盘挂起的延后 mouseUp，避免按键滞留或后续事件永久滞留在队列中。
         if let Some(up) = self.deferred_mouse_up.take() {
             if window_id.is_none() || window_id == Some(up.target.window_id) {
+                if window_id == Some(up.target.window_id) {
+                    released_cursor_pid = Some(up.target.pid);
+                }
                 let _ = self.finish_mouse_up(up.target, up.button, up.px, up.py);
             } else {
                 self.deferred_mouse_up = Some(up);
@@ -381,12 +423,21 @@ impl RouterCore {
                 self.resolve_cache.clear();
                 self.popover_cache.clear();
                 self.suppressed_mouse_downs.clear();
+                self.hover_occlusion_snapshot = None;
+                self.last_hover_window = None;
             }
             Some(wid) => {
                 self.deferred_followups
                     .retain(|item| item.window_id() != wid);
                 self.resolve_cache.remove(&wid);
                 self.suppressed_mouse_downs.remove(&wid);
+                self.hover_occlusion_snapshot = None;
+                if let Some((w, pid)) = self.last_hover_window {
+                    if w == wid {
+                        self.last_hover_window = None;
+                        released_cursor_pid = Some(pid);
+                    }
+                }
             }
         }
 
@@ -402,25 +453,39 @@ impl RouterCore {
         let vbounds = self.active_virtual_display_bounds();
         for wid in target_windows {
             if let Some(buttons) = self.held_mouse_buttons.remove(&wid) {
-                let (px, py) = if let Some(target) = self.ops.resolve_window(wid) {
+                let resolved = self.ops.resolve_window(wid);
+                if window_id == Some(wid) && !buttons.is_empty() && released_cursor_pid.is_none() {
+                    released_cursor_pid = Some(resolved.map(|t| t.pid).unwrap_or(0));
+                }
+                let (px, py) = if let Some(target) = resolved {
                     let inset = self.content_insets.get(&wid).copied().unwrap_or_default();
                     self.resolve_anchor_point(target, inset, vbounds)
                 } else {
                     self.ops.main_display_bounds().center()
                 };
+                let mut posted_up = false;
                 for btn in buttons {
                     let click_state = self.clicks.on_up(btn);
-                    let _ = self.ops.post_mouse(WindowMousePost {
-                        kind: WindowMouseEventKind::Up,
-                        button: btn,
-                        x: px,
-                        y: py,
-                        click_state,
-                        event_number: Some(self.clicks.event_number(btn)),
-                        delta_x: 0,
-                        delta_y: 0,
-                        modifiers: self.modifiers.cg_flags(),
-                    });
+                    if self
+                        .ops
+                        .post_mouse(WindowMousePost {
+                            kind: WindowMouseEventKind::Up,
+                            button: btn,
+                            x: px,
+                            y: py,
+                            click_state,
+                            event_number: Some(self.clicks.event_number(btn)),
+                            delta_x: 0,
+                            delta_y: 0,
+                            modifiers: self.modifiers.cg_flags(),
+                        })
+                        .is_ok()
+                    {
+                        posted_up = true;
+                    }
+                }
+                if posted_up {
+                    self.record_injected_cursor_pos((px, py));
                 }
             }
             if let Some(keys) = self.held_keys.remove(&wid) {
@@ -461,6 +526,16 @@ impl RouterCore {
             }
             if let Some(mon) = &mut self.drag_monitor {
                 mon.end_drag();
+            }
+        }
+        if window_id.is_none() {
+            self.restore_host_cursor_now_if_saved();
+        } else if let Some(target_pid) = released_cursor_pid {
+            // 生产关窗路径先调 `release_all_held_inputs(Some(wid))` 再调 `remove_window_state(wid)`：
+            // 若此处清理了悬停或按压态且当前无剩余按键/延后松键，必须立刻按 120ms 离窗节奏排程归还，
+            // 杜绝 3000ms 悬浮延迟滞留或按压中关窗导致光标永久滞留虚拟屏。
+            if !self.is_any_mouse_button_down() && self.deferred_mouse_up.is_none() {
+                self.schedule_host_cursor_restore(LEAVE_CURSOR_RESTORE_DELAY, target_pid);
             }
         }
 
@@ -511,8 +586,21 @@ impl RouterCore {
             return false;
         }
         self.pending_restore = None;
-        self.saved_host_cursor = None;
-        self.ops.warp_cursor(task.target_pos.0, task.target_pos.1);
+        let saved = self.saved_host_cursor.take();
+        let last_inj = self.inline_last_injected_cursor_pos.take();
+        let last_at = self.inline_last_injected_at.take();
+        let vd_bounds = self.active_virtual_display_bounds();
+        let taken_over = is_physical_mouse_takeover(
+            self.ops.current_cursor_position(),
+            last_inj,
+            last_at.map(|t| now.saturating_duration_since(t)),
+            vd_bounds,
+        );
+        if taken_over {
+            return false;
+        }
+        let target_pos = saved.unwrap_or(task.target_pos);
+        self.ops.warp_cursor(target_pos.0, target_pos.1);
         true
     }
 
@@ -578,12 +666,21 @@ impl RouterCore {
         if let Some(worker) = &self.restore_worker {
             // 有后台 CursorRestoreWorker 时由其唯一持有 `saved_host_cursor` 与 `pending`，
             // 归还完成后由 worker 原子清空，杜绝本地残留首次点击坐标。
-            worker.cancel_and_capture_saved_cursor(pos_to_save);
+            worker.cancel_and_capture_saved_cursor(pos_to_save, sampled.is_some());
             self.pending_restore = None;
             self.saved_host_cursor = None;
         } else {
             self.pending_restore = None;
-            if self.saved_host_cursor.is_none() {
+            let now = self.ops.now();
+            let physical_takeover = sampled.is_some()
+                && geometry::is_physical_mouse_takeover(
+                    sampled,
+                    self.inline_last_injected_cursor_pos,
+                    self.inline_last_injected_at
+                        .map(|t| now.saturating_duration_since(t)),
+                    self.active_virtual_display_bounds(),
+                );
+            if self.saved_host_cursor.is_none() || physical_takeover {
                 self.saved_host_cursor = Some(pos_to_save);
             }
         }
@@ -613,100 +710,6 @@ impl RouterCore {
             target_pid,
             retries: 0,
         });
-    }
-
-    fn handle_mouse_move_or_drag(
-        &mut self,
-        target: WindowTargetInfo,
-        px: f64,
-        py: f64,
-        vbounds: Option<WindowRect>,
-    ) -> Result<(), String> {
-        if let Some(drag_btn) = self.clicks.drag_button() {
-            self.cancel_pending_cursor_restore();
-            let qx = px.round() as i64;
-            let qy = py.round() as i64;
-            let (dx, dy) = match self.last_delta_pos {
-                Some((prev_x, prev_y)) => (qx.saturating_sub(prev_x), qy.saturating_sub(prev_y)),
-                None => (0, 0),
-            };
-            self.last_delta_pos = Some((qx, qy));
-
-            // 拖拽期间严禁每 tick 调 CGWarpMouseCursorPosition；仅当物理光标意外漂出虚拟屏时纠偏。
-            if let Some(vb) = vbounds {
-                if vb.contains(px, py) {
-                    if let Some((cur_x, cur_y)) = self.ops.current_cursor_position() {
-                        if !vb.contains(cur_x, cur_y) {
-                            self.ops.warp_cursor(px, py);
-                        }
-                    }
-                }
-            }
-
-            self.ops
-                .post_mouse(WindowMousePost {
-                    kind: WindowMouseEventKind::Dragged,
-                    button: drag_btn,
-                    x: px,
-                    y: py,
-                    click_state: self.clicks.drag_click_state(drag_btn),
-                    event_number: Some(self.clicks.event_number(drag_btn)),
-                    delta_x: dx,
-                    delta_y: dy,
-                    modifiers: self.modifiers.cg_flags(),
-                })
-                .map_err(|e| format!("window mouse drag failed: {e}"))?;
-
-            if drag_btn == MouseButton::Left {
-                if let Some(mon) = &mut self.drag_monitor {
-                    let rel_x = (px - target.raw_frame.x).round() as i32;
-                    let rel_y = (py - target.raw_frame.y).round() as i32;
-                    let _ = mon.check_during_drag(target.window_id, rel_x, rel_y);
-                }
-            }
-            return Ok(());
-        }
-
-        // 隔离虚拟屏模式下即使处于静默模式也投递 MouseMoved，确保 :hover / 工具提示 / 标签关闭按钮可用（UX-P1-1）。
-        let on_virtual_display = vbounds.is_some();
-        let has_popover = target.layer > 0 || self.has_open_floating_popover_cached(target.pid);
-        if self.silent_mode && !has_popover && !on_virtual_display {
-            return Ok(());
-        }
-        if has_popover {
-            self.capture_host_cursor_before_warp();
-            self.ops.warp_cursor(px, py);
-        } else if self.silent_mode && on_virtual_display {
-            self.capture_host_cursor_before_warp();
-        }
-        let qx = px.round() as i64;
-        let qy = py.round() as i64;
-        let (dx, dy) = match self.last_delta_pos {
-            Some((prev_x, prev_y)) => (qx.saturating_sub(prev_x), qy.saturating_sub(prev_y)),
-            None => (0, 0),
-        };
-        self.last_delta_pos = Some((qx, qy));
-
-        self.ops
-            .post_mouse(WindowMousePost {
-                kind: WindowMouseEventKind::Moved,
-                button: MouseButton::Left,
-                x: px,
-                y: py,
-                click_state: 1,
-                event_number: None,
-                delta_x: dx,
-                delta_y: dy,
-                modifiers: self.modifiers.cg_flags(),
-            })
-            .map_err(|e| format!("window mouse move failed: {e}"))?;
-
-        if has_popover {
-            self.schedule_host_cursor_restore(POPOVER_RESTORE_RETRY_DELAY, target.pid);
-        } else if self.silent_mode && on_virtual_display {
-            self.schedule_host_cursor_restore(MOUSE_UP_CURSOR_RESTORE_DELAY, target.pid);
-        }
-        Ok(())
     }
 
     fn handle_mouse_button(
@@ -769,7 +772,13 @@ impl RouterCore {
                 .or_default()
                 .insert(button);
 
-            self.ops.warp_cursor(px, py);
+            let already_at_point = self
+                .ops
+                .current_cursor_position()
+                .is_some_and(|(cx, cy)| (cx - px).hypot(cy - py) <= 1.0);
+            if !already_at_point {
+                self.ops.warp_cursor(px, py);
+            }
             let qx = px.round() as i64;
             let qy = py.round() as i64;
             self.last_delta_pos = Some((qx, qy));
@@ -797,6 +806,8 @@ impl RouterCore {
                     modifiers: self.modifiers.cg_flags(),
                 })
                 .map_err(|e| format!("window mouse down failed: {e}"))?;
+            self.record_injected_cursor_pos((px, py));
+            self.last_hover_window = Some((target.window_id, target.pid));
 
             self.last_mouse_down_at = Some(self.ops.now());
             Ok(())
@@ -864,12 +875,19 @@ impl RouterCore {
                 modifiers: self.modifiers.cg_flags(),
             })
             .map_err(|e| format!("window mouse up failed: {e}"))?;
+        self.record_injected_cursor_pos((px, py));
+        self.last_hover_window = Some((target.window_id, target.pid));
 
         self.last_delta_pos = None;
         if let Some(mon) = &mut self.drag_monitor {
             mon.end_drag();
         }
-        self.schedule_host_cursor_restore(MOUSE_UP_CURSOR_RESTORE_DELAY, target.pid);
+        let restore_delay = if self.active_virtual_display_bounds().is_some() {
+            HOVER_CURSOR_RESTORE_DELAY
+        } else {
+            MOUSE_UP_CURSOR_RESTORE_DELAY
+        };
+        self.schedule_host_cursor_restore(restore_delay, target.pid);
         Ok(())
     }
 
@@ -894,7 +912,14 @@ impl RouterCore {
                 modifiers: self.modifiers.cg_flags(),
             })
             .map_err(|e| format!("window scroll failed: {e}"))?;
-        self.schedule_host_cursor_restore(SCROLL_CURSOR_RESTORE_DELAY, target.pid);
+        self.record_injected_cursor_pos((px, py));
+        self.last_hover_window = Some((target.window_id, target.pid));
+        let restore_delay = if self.active_virtual_display_bounds().is_some() {
+            HOVER_CURSOR_RESTORE_DELAY
+        } else {
+            SCROLL_CURSOR_RESTORE_DELAY
+        };
+        self.schedule_host_cursor_restore(restore_delay, target.pid);
         Ok(())
     }
 
@@ -1021,6 +1046,8 @@ impl RouterCore {
     }
 }
 
+#[cfg(test)]
+mod hover_tests;
 #[cfg(test)]
 mod item4b_tests;
 #[cfg(test)]

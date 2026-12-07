@@ -79,6 +79,15 @@ impl ClientTxQueue {
                 true
             }
             other => {
+                // 若收到指针离窗信号 `Sync`，先丢弃该窗尚未写出的旧 `MouseMove` 并清理顺序队列，避免离窗后旧坐标乱序补发。
+                if let ProxyToParentControl::Input {
+                    window_id,
+                    event: ProxyInputPayload::Sync,
+                } = other
+                {
+                    self.pending_mouse_move.remove(window_id);
+                    self.mouse_move_order.retain(|&wid| wid != *window_id);
+                }
                 // 若点击/滚轮/按键/拖放/聚焦前该窗口有尚未写出的最新鼠标坐标或像素滚轮，
                 // 在保证为本条高优先控制帧预留至少 1 个空槽的前提下先冲刷进高优先层以保证落点与因果顺序精确。
                 let flush_move_wid = match other {

@@ -205,6 +205,11 @@ pub(crate) use crate::window_router::geometry::{
 pub(crate) trait WindowSystemOps: Send {
     fn resolve_window(&self, window_id: u32) -> Option<WindowTargetInfo>;
     fn topmost_window_at_point(&self, x: f64, y: f64, target_pid: i32) -> Option<WindowTargetInfo>;
+    /// 返回按 Z 序排列的候选在屏窗口列表（上限 `MAX_OCCLUSION_SNAPSHOT_WINDOWS`）；
+    /// 默认返回 `None`，供离线测试桩无缝回退至 [`Self::topmost_window_at_point`]。
+    fn snapshot_onscreen_windows(&self, _target_pid: i32) -> Option<Vec<WindowTargetInfo>> {
+        None
+    }
     fn target_app_has_open_floating_popover(&self, pid: i32) -> bool;
     fn virtual_display_bounds(&self, display_id: u32) -> Option<WindowRect>;
     fn main_display_bounds(&self) -> WindowRect;
@@ -312,6 +317,65 @@ pub(crate) fn query_target_app_has_open_floating_popover(pid: i32) -> bool {
     false
 }
 
+/// 按 Z 序采集在屏候选窗口（支持可选坐标命中过滤与最大条数上限）。
+fn collect_onscreen_candidates(
+    target_pid: i32,
+    point: Option<(f64, f64)>,
+    limit: usize,
+) -> Option<Vec<WindowTargetInfo>> {
+    let list = copy_window_info_list(
+        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        0,
+    )?;
+    let (key_layer, key_alpha, key_num, key_pid) = (
+        cf_key_layer(),
+        cf_key_alpha(),
+        cf_key_number(),
+        cf_key_owner_pid(),
+    );
+    let mut out = Vec::with_capacity((list.len() as usize).min(limit));
+    for idx in 0..list.len() {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(dict) = dict_at(&list, idx) else {
+            continue;
+        };
+        let layer = read_dict_i32(&dict, key_layer).unwrap_or(0);
+        let pid = read_dict_i32(&dict, key_pid).unwrap_or(0);
+        let alpha = read_dict_f64(&dict, key_alpha).unwrap_or(1.0);
+        let Some(bounds) = read_dict_bounds(&dict) else {
+            continue;
+        };
+        if !super::geometry::is_topmost_hit_candidate(layer, pid, target_pid, alpha, bounds) {
+            continue;
+        }
+        if let Some((x, y)) = point {
+            if !bounds.contains(x, y) {
+                continue;
+            }
+        }
+        let wid = read_dict_u32(&dict, key_num).unwrap_or(0);
+        if wid != 0 {
+            out.push(WindowTargetInfo {
+                window_id: wid,
+                pid,
+                raw_frame: bounds,
+                layer,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// 查询当前系统物理指针的全局桌面坐标（供 `CgWindowSystemOps` 与 `CursorRestoreWorker` 共用）。
+pub(crate) fn query_current_cursor_position() -> Option<(f64, f64)> {
+    let src = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+    let ev = CGEvent::new(src).ok()?;
+    let p = ev.location();
+    (p.x.is_finite() && p.y.is_finite()).then_some((p.x, p.y))
+}
+
 /// 将宿主机物理光标静默归位至 `(x, y)` 并重新关联硬件鼠标。
 pub(crate) fn warp_cursor_and_associate(x: f64, y: f64) {
     // SAFETY: 纯数值坐标传入 CoreGraphics 光标定位与关联接口，无指针借用。
@@ -370,41 +434,17 @@ impl WindowSystemOps for CgWindowSystemOps {
     }
 
     fn topmost_window_at_point(&self, x: f64, y: f64, target_pid: i32) -> Option<WindowTargetInfo> {
-        let list = copy_window_info_list(
-            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-            0,
-        )?;
-        let key_layer = cf_key_layer();
-        let key_alpha = cf_key_alpha();
-        let key_num = cf_key_number();
-        let key_pid = cf_key_owner_pid();
-        for idx in 0..list.len() {
-            let Some(dict) = dict_at(&list, idx) else {
-                continue;
-            };
-            let layer = read_dict_i32(&dict, key_layer).unwrap_or(0);
-            let pid = read_dict_i32(&dict, key_pid).unwrap_or(0);
-            let alpha = read_dict_f64(&dict, key_alpha).unwrap_or(1.0);
-            let Some(bounds) = read_dict_bounds(&dict) else {
-                continue;
-            };
-            if !super::geometry::is_topmost_hit_candidate(layer, pid, target_pid, alpha, bounds) {
-                continue;
-            }
-            if !bounds.contains(x, y) {
-                continue;
-            }
-            let wid = read_dict_u32(&dict, key_num).unwrap_or(0);
-            if wid != 0 {
-                return Some(WindowTargetInfo {
-                    window_id: wid,
-                    pid,
-                    raw_frame: bounds,
-                    layer,
-                });
-            }
-        }
-        None
+        collect_onscreen_candidates(target_pid, Some((x, y)), 1)?
+            .into_iter()
+            .next()
+    }
+
+    fn snapshot_onscreen_windows(&self, target_pid: i32) -> Option<Vec<WindowTargetInfo>> {
+        collect_onscreen_candidates(
+            target_pid,
+            None,
+            super::geometry::MAX_OCCLUSION_SNAPSHOT_WINDOWS,
+        )
     }
 
     fn target_app_has_open_floating_popover(&self, pid: i32) -> bool {
@@ -434,10 +474,7 @@ impl WindowSystemOps for CgWindowSystemOps {
     }
 
     fn current_cursor_position(&self) -> Option<(f64, f64)> {
-        let src = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
-        let ev = CGEvent::new(src).ok()?;
-        let p = ev.location();
-        (p.x.is_finite() && p.y.is_finite()).then_some((p.x, p.y))
+        query_current_cursor_position()
     }
 
     fn warp_cursor(&mut self, x: f64, y: f64) {

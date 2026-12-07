@@ -71,6 +71,8 @@ pub(crate) struct ManagedWindow {
     pub(crate) view: Retained<ProxyInteractiveView>,
     pub(crate) _delegate: Retained<RcProxyWindowDelegate>,
     pub(crate) level_kind: WindowLevelKind,
+    pub(crate) is_native_menu: bool,
+    pub(crate) last_applied_inset: Option<WindowContentInset>,
     pub(crate) resizable: bool,
     pub(crate) z_order: i32,
     pub(crate) popover: Option<PopoverPlacement>,

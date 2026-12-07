@@ -803,6 +803,7 @@ pub(crate) struct ProxyContainerIvars {
     top_bar: Retained<RemoteTopBarView>,
     video_view: Retained<ProxyInteractiveView>,
     is_normal: Cell<bool>,
+    is_native_menu: Cell<bool>,
     is_active: Cell<bool>,
 }
 
@@ -835,11 +836,13 @@ impl ProxyContainerView {
         top_bar: Retained<RemoteTopBarView>,
         video_view: Retained<ProxyInteractiveView>,
         is_normal: bool,
+        is_native_menu: bool,
     ) -> Retained<Self> {
         let ivars = ProxyContainerIvars {
             top_bar: top_bar.clone(),
             video_view: video_view.clone(),
             is_normal: Cell::new(is_normal),
+            is_native_menu: Cell::new(is_native_menu),
             is_active: Cell::new(is_normal),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
@@ -848,14 +851,15 @@ impl ProxyContainerView {
         view.setWantsLayer(true);
         view.addSubview(&video_view);
         view.addSubview(&top_bar);
-        view.set_is_normal(is_normal);
+        view.set_window_chrome(is_normal, is_native_menu);
         view.apply_subview_frames(frame.size);
         view
     }
 
-    /// 切换 `Normal` 与弹窗/覆盖预览模式（动态更新圆角、`1pt` 边框与顶栏显隐）。
-    pub(crate) fn set_is_normal(&self, is_normal: bool) {
+    /// 切换 `Normal` / 原生 `Menu`（8pt 圆角裁剪）与普通弹窗/覆盖预览模式（动态更新圆角、边框与顶栏显隐）。
+    pub(crate) fn set_window_chrome(&self, is_normal: bool, is_native_menu: bool) {
         self.ivars().is_normal.set(is_normal);
+        self.ivars().is_native_menu.set(is_native_menu);
         self.ivars().top_bar.setHidden(!is_normal);
         self.refresh_border_appearance();
         self.apply_subview_frames(self.bounds().size);
@@ -890,6 +894,7 @@ impl ProxyContainerView {
 
     fn refresh_border_appearance(&self) {
         let is_normal = self.ivars().is_normal.get();
+        let is_native_menu = self.ivars().is_native_menu.get();
         let is_active = self.ivars().is_active.get();
         if let Some(layer) = self.layer() {
             if is_normal {
@@ -902,6 +907,12 @@ impl ProxyContainerView {
                 layer.setMasksToBounds(true);
                 layer.setBorderWidth(1.0);
                 layer.setBorderColor(Some(&border.CGColor()));
+            } else if is_native_menu {
+                // 原生右键菜单走 NV12 不透明硬编后四角可能存在极小外白尖，8pt 圆角裁剪搭配 NSWindow 阴影还原原生质感。
+                layer.setCornerRadius(8.0);
+                layer.setMasksToBounds(true);
+                layer.setBorderWidth(0.0);
+                layer.setBorderColor(None);
             } else {
                 layer.setCornerRadius(0.0);
                 layer.setMasksToBounds(false);

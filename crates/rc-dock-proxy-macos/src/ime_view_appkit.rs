@@ -42,6 +42,8 @@ use crate::ime_view::{
 };
 use crate::ime_view_helpers::{extract_file_urls_from_dragging, extract_objc_text};
 use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
+use crate::proxy_window_appkit::ACTIVE_MANAGER;
+use dispatch2::{DispatchQueue, DispatchTime};
 
 /// 供 `ProxyInteractiveView` 持有的内部可变状态。
 pub(crate) struct InteractiveViewIvars {
@@ -60,6 +62,9 @@ pub(crate) struct InteractiveViewIvars {
     pub(crate) marked_text: RefCell<String>,
     pub(crate) last_click_window_pt: Cell<Option<(f64, f64)>>,
     pub(crate) last_hover_sent: Cell<Option<Instant>>,
+    pub(crate) pending_hover_norm: Cell<Option<(u16, u16)>>,
+    pub(crate) hover_flush_gen: Cell<u64>,
+    pub(crate) scheduled_flush_gen: Cell<Option<u64>>,
     pub(crate) tracker: RefCell<PressedInputTracker>,
     pub(crate) pinch_zoom: RefCell<PinchZoomAccumulator>,
     pub(crate) is_local_left_down: Cell<bool>,
@@ -158,11 +163,15 @@ define_class!(
         }
 
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _event: &NSEvent) {
+        fn mouse_entered(&self, event: &NSEvent) {
             self.ivars().is_mouse_inside.set(true);
             let cur = self.ivars().current_cursor.borrow().clone();
             if let Some(cur) = cur {
                 cur.set();
+            }
+            if !self.ivars().watch_only.get() {
+                self.ivars().last_hover_sent.set(Some(Instant::now()));
+                self.send_mouse_move(event);
             }
         }
 
@@ -170,6 +179,17 @@ define_class!(
         fn mouse_exited(&self, _event: &NSEvent) {
             self.ivars().is_mouse_inside.set(false);
             NSCursor::arrowCursor().set();
+            self.cancel_pending_hover_flush();
+            let wid = self.ivars().window_id.get();
+            if wid != 0
+                && !self.ivars().watch_only.get()
+                && !self.ivars().tracker.borrow().has_pressed_mouse_buttons()
+            {
+                self.ivars().ipc.send_control(&ProxyToParentControl::Input {
+                    window_id: wid,
+                    event: ProxyInputPayload::Sync,
+                });
+            }
         }
 
         #[unsafe(method(cursorUpdate:))]
@@ -187,14 +207,59 @@ define_class!(
             if self.ivars().watch_only.get() {
                 return;
             }
-            let now = Instant::now();
-            if self
-                .ivars()
-                .last_hover_sent
-                .get()
-                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(16))
-            {
+            let wid = self.ivars().window_id.get();
+            if wid == 0 {
                 return;
+            }
+            self.ivars().is_mouse_inside.set(true);
+            let now = Instant::now();
+            if let Some(prev) = self.ivars().last_hover_sent.get() {
+                let elapsed = now.duration_since(prev);
+                let interval = Duration::from_millis(16);
+                if elapsed < interval {
+                    let (nx, ny) = self.event_to_normalized_point(event);
+                    self.ivars().pending_hover_norm.set(Some((nx, ny)));
+                    let gen = self.ivars().hover_flush_gen.get();
+                    if self.ivars().scheduled_flush_gen.get() != Some(gen) {
+                        self.ivars().scheduled_flush_gen.set(Some(gen));
+                        let rem_ns = interval
+                            .saturating_sub(elapsed)
+                            .as_nanos()
+                            .clamp(1_000_000, 16_000_000) as i64;
+                        let when = DispatchTime::NOW.time(rem_ns);
+                        let _ = DispatchQueue::main().after(when, move || {
+                            let view_opt = ACTIVE_MANAGER.with(|cell| {
+                                let mgr_rc = cell.borrow().clone()?;
+                                let mgr = mgr_rc.try_borrow().ok()?;
+                                mgr.windows.get(&wid).map(|w| w.view.clone())
+                            });
+                            if let Some(view) = view_opt {
+                                if view.ivars().scheduled_flush_gen.get() == Some(gen)
+                                    && view.ivars().hover_flush_gen.get() == gen
+                                {
+                                    view.ivars().scheduled_flush_gen.set(None);
+                                    if let Some((px, py)) = view.ivars().pending_hover_norm.take() {
+                                        if view.ivars().is_mouse_inside.get()
+                                            && !view.ivars().watch_only.get()
+                                        {
+                                            view.ivars().last_hover_sent.set(Some(Instant::now()));
+                                            view.ivars().ipc.send_control(
+                                                &ProxyToParentControl::Input {
+                                                    window_id: wid,
+                                                    event: ProxyInputPayload::MouseMove {
+                                                        x: px,
+                                                        y: py,
+                                                    },
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    return;
+                }
             }
             self.ivars().last_hover_sent.set(Some(now));
             self.send_mouse_move(event);

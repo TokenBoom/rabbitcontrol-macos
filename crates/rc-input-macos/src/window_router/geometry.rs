@@ -10,13 +10,35 @@ use std::time::{Duration, Instant};
 
 use rc_input::MouseButton;
 
-use super::cg_bridge::{query_target_app_has_open_floating_popover, warp_cursor_and_associate};
+use super::cg_bridge::{
+    query_current_cursor_position, query_target_app_has_open_floating_popover,
+    warp_cursor_and_associate,
+};
 
 /// `mouseUp` 后归还宿主机物理光标的延迟（等待目标应用完成点击派发与弹窗弹出）。
 pub const MOUSE_UP_CURSOR_RESTORE_DELAY: Duration = Duration::from_millis(180);
 
-/// 滚轮事件后归还宿主机物理光标的延迟。
+/// 滚轮事件后归还宿主机物理光标的延迟（物理屏常规窗）。
 pub const SCROLL_CURSOR_RESTORE_DELAY: Duration = Duration::from_millis(20);
+
+/// 悬停态兜底归还宿主机物理光标的延迟（3.0s 足够覆盖 macOS/浏览器/Electron 500–800ms Tooltip，
+/// 同时在控制端异常断开未发离窗信号时自动回收）。
+pub const HOVER_CURSOR_RESTORE_DELAY: Duration = Duration::from_millis(3000);
+
+/// 鼠标移出代理窗（`InputEvent::Sync`）或悬停弹窗关闭后的快速归还延迟（120ms 宽限无缝覆盖父窗→子菜单跨窗交接）。
+pub const LEAVE_CURSOR_RESTORE_DELAY: Duration = Duration::from_millis(120);
+
+/// 物理屏悬浮顶层遮挡在屏窗口快照缓存 TTL（80ms，严格封顶 `<= 12.5 Hz` Mach IPC 且 0pt 空间误差）。
+pub const HOVER_OCCLUSION_CACHE_TTL: Duration = Duration::from_millis(80);
+
+/// 在屏窗口遮挡快照单次缓存窗口数上限。
+pub const MAX_OCCLUSION_SNAPSHOT_WINDOWS: usize = 256;
+
+/// `CGEventPost` 异步落位稳定窗口（40ms）：仅当距上次注入已满此窗口才执行本地物理鼠接管判定，避免异步延迟误判。
+pub const PHYSICAL_MOUSE_SETTLE_WINDOW: Duration = Duration::from_millis(40);
+
+/// 判定宿主机本地用户主动移动物理鼠标的最小欧氏位移阈值（逻辑点）。
+pub const PHYSICAL_MOUSE_TAKEOVER_TOLERANCE_PT: f64 = 8.0;
 
 /// 检测到目标应用存在打开的浮动弹窗/菜单时的延后重试间隔（防止 `mouseExited` 关闭弹窗）。
 pub const POPOVER_RESTORE_RETRY_DELAY: Duration = Duration::from_millis(350);
@@ -343,6 +365,49 @@ pub fn key_requires_hid_tap(
         || (keycode == 53 && (is_mouse_button_down || has_open_popover))
 }
 
+/// 在屏候选窗口 Z 序快照缓存（用于物理屏 0pt 精确悬浮遮挡判定，封顶 `<= 12.5 Hz` Mach IPC）。
+pub(crate) struct HoverOcclusionSnapshot {
+    pub(crate) cached_at: Instant,
+    pub(crate) target_pid: i32,
+    pub(crate) windows: Vec<WindowTargetInfo>,
+}
+
+impl HoverOcclusionSnapshot {
+    #[must_use]
+    pub(crate) fn topmost_at(&self, x: f64, y: f64) -> Option<WindowTargetInfo> {
+        self.windows
+            .iter()
+            .copied()
+            .find(|w| w.raw_frame.contains(x, y))
+    }
+}
+
+/// 判定归还宿主机光标前，宿主机本地用户是否已主动移动物理鼠标接管光标。
+///
+/// 满足以下全部条件才判定接管：
+/// 1. 当前光标不在虚拟屏内（虚拟屏内光标永不误判为物理用户接管，防永久滞留不可见虚拟屏）；
+/// 2. 距上次注入已满 [`PHYSICAL_MOUSE_SETTLE_WINDOW`]（避开 `CGEventPost` 异步落位延迟）；
+/// 3. 当前光标与上次注入点欧氏距离 `> PHYSICAL_MOUSE_TAKEOVER_TOLERANCE_PT`（8.0pt）。
+#[must_use]
+pub(crate) fn is_physical_mouse_takeover(
+    cur_pos: Option<(f64, f64)>,
+    last_injected: Option<(f64, f64)>,
+    elapsed_since_inject: Option<Duration>,
+    vd_bounds: Option<WindowRect>,
+) -> bool {
+    let (Some(cur), Some(injected), Some(elapsed)) = (cur_pos, last_injected, elapsed_since_inject)
+    else {
+        return false;
+    };
+    if vd_bounds.is_some_and(|vb| vb.contains(cur.0, cur.1)) {
+        return false;
+    }
+    if elapsed < PHYSICAL_MOUSE_SETTLE_WINDOW {
+        return false;
+    }
+    (cur.0 - injected.0).hypot(cur.1 - injected.1) > PHYSICAL_MOUSE_TAKEOVER_TOLERANCE_PT
+}
+
 /// 待执行的宿主机光标归还任务。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PendingCursorRestore {
@@ -354,77 +419,113 @@ pub(crate) struct PendingCursorRestore {
 
 #[derive(Default)]
 struct RestoreWorkerState {
+    generation: u64,
     saved_host_cursor: Option<(f64, f64)>,
+    last_injected_cursor_pos: Option<(f64, f64)>,
+    last_injected_at: Option<Instant>,
+    virtual_display_bounds: Option<WindowRect>,
     pending: Option<PendingCursorRestore>,
     mouse_down: bool,
     shutdown: bool,
 }
 
 type PopoverCheckFn = Box<dyn Fn(i32) -> bool + Send + 'static>;
-type WarpCursorFn = Box<dyn Fn(f64, f64) + Send + 'static>;
+type WarpCursorFn = Arc<dyn Fn(f64, f64) + Send + Sync + 'static>;
+type CurrentCursorFn = Arc<dyn Fn() -> Option<(f64, f64)> + Send + Sync + 'static>;
 
 /// 延迟光标归还后台线程（`Drop` 同步回收，避免阻塞输入热路径）。
 ///
-/// 唯一拥有 `saved_host_cursor` 与 `pending` 归还状态（P1-7）：归还完成后原子清空
-/// `saved_host_cursor`，防止后续点击仍被旧坐标拉回或由上层重复瞬移。
+/// 唯一拥有 `saved_host_cursor` 与 `pending` 归还状态（P1-7），并通过单调 `generation`
+/// 防锁外 I/O（`has_popover` / `current_cursor_pos`）期间的 TOCTOU/ABA 误拉，同时在归还前
+/// 检测本地物理鼠接管，绝不倒拉宿主机本地用户的鼠标。
 pub(crate) struct CursorRestoreWorker {
     shared: Arc<(Mutex<RestoreWorkerState>, Condvar)>,
+    warp: WarpCursorFn,
+    current_cursor_pos: CurrentCursorFn,
     thread: Option<JoinHandle<()>>,
 }
 
 impl CursorRestoreWorker {
     pub(crate) fn spawn() -> Self {
-        Self::spawn_with_hooks(
+        Self::spawn_with_cursor_hook(
             Box::new(query_target_app_has_open_floating_popover),
-            Box::new(warp_cursor_and_associate),
+            Arc::new(warp_cursor_and_associate),
+            Arc::new(query_current_cursor_position),
         )
     }
 
-    pub(crate) fn spawn_with_hooks(has_popover: PopoverCheckFn, warp: WarpCursorFn) -> Self {
+    #[cfg(test)]
+    pub(crate) fn spawn_with_hooks(
+        has_popover: PopoverCheckFn,
+        warp: Box<dyn Fn(f64, f64) + Send + Sync + 'static>,
+    ) -> Self {
+        Self::spawn_with_cursor_hook(has_popover, Arc::from(warp), Arc::new(|| None))
+    }
+
+    pub(crate) fn spawn_with_cursor_hook(
+        has_popover: PopoverCheckFn,
+        warp: WarpCursorFn,
+        current_cursor_pos: CurrentCursorFn,
+    ) -> Self {
         let shared = Arc::new((Mutex::new(RestoreWorkerState::default()), Condvar::new()));
         let bg = Arc::clone(&shared);
+        let warp_bg = Arc::clone(&warp);
+        let cur_bg = Arc::clone(&current_cursor_pos);
         let thread = thread::Builder::new()
             .name("rc-win-cursor-restore".to_string())
-            .spawn(move || Self::run_loop(bg, has_popover, warp))
+            .spawn(move || Self::run_loop(bg, has_popover, warp_bg, cur_bg))
             .ok();
-        Self { shared, thread }
+        Self {
+            shared,
+            warp,
+            current_cursor_pos,
+            thread,
+        }
     }
 
     fn run_loop(
         shared: Arc<(Mutex<RestoreWorkerState>, Condvar)>,
         has_popover: PopoverCheckFn,
         warp: WarpCursorFn,
+        current_cursor_pos: CurrentCursorFn,
     ) {
         let (lock, cvar) = &*shared;
         loop {
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.shutdown {
-                return;
-            }
-            let Some(task) = guard.pending else {
-                let _g = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                continue;
-            };
-            let now = Instant::now();
-            if now < task.due_at {
-                let wait = task.due_at.saturating_duration_since(now);
-                let _ = cvar
-                    .wait_timeout(guard, wait)
-                    .unwrap_or_else(|e| e.into_inner());
-                continue;
-            }
-            if guard.mouse_down {
+            let (task, task_gen, last_injected, last_injected_at) = {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    return;
+                }
+                let Some(task) = guard.pending else {
+                    let _g = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                let now = Instant::now();
+                if now < task.due_at {
+                    let wait = task.due_at.saturating_duration_since(now);
+                    let _ = cvar
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if guard.mouse_down {
+                    guard.pending = None;
+                    continue;
+                }
                 guard.pending = None;
-                continue;
-            }
-            guard.pending = None;
-            drop(guard);
+                (
+                    task,
+                    guard.generation,
+                    guard.last_injected_cursor_pos,
+                    guard.last_injected_at,
+                )
+            };
 
-            // 归还前检测目标 App 是否有打开的 Popover / Menu，有则延后 350ms 重试防 `mouseExited` 关弹窗；
-            // 达到最大重试上限（默认 10 次 = 3.5s）时停止延后并强制归还光标，避免常驻浮窗永久劫持宿主机光标。
+            // 锁外检测目标 App 是否有打开的 Popover / Menu，有则延后 350ms 重试防 `mouseExited` 关弹窗；
+            // 达到最大重试上限（默认 10 次 = 3.5s）时停止延后，避免常驻浮窗永久劫持宿主机光标。
             if task.retries < MAX_POPOVER_RESTORE_RETRIES && has_popover(task.target_pid) {
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !g.shutdown && !g.mouse_down && g.pending.is_none() {
+                if g.generation == task_gen && !g.shutdown && !g.mouse_down && g.pending.is_none() {
                     let target_pos = g.saved_host_cursor.unwrap_or(task.target_pos);
                     g.pending = Some(PendingCursorRestore {
                         due_at: Instant::now() + POPOVER_RESTORE_RETRY_DELAY,
@@ -433,32 +534,86 @@ impl CursorRestoreWorker {
                         retries: task.retries.saturating_add(1),
                     });
                 }
-            } else {
-                warp(task.target_pos.0, task.target_pos.1);
+                continue;
+            }
+
+            // 锁外查询当前系统指针，随后重新加锁校验 generation 杜绝 TOCTOU/ABA。
+            let cur_pos = current_cursor_pos();
+            let warp_target = {
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !g.mouse_down && g.pending.is_none() {
+                if g.generation != task_gen || g.shutdown || g.mouse_down || g.pending.is_some() {
+                    None
+                } else {
+                    let taken_over = is_physical_mouse_takeover(
+                        cur_pos,
+                        last_injected,
+                        last_injected_at.map(|t| t.elapsed()),
+                        g.virtual_display_bounds,
+                    );
                     g.saved_host_cursor = None;
+                    g.last_injected_cursor_pos = None;
+                    g.last_injected_at = None;
+                    g.generation = g.generation.wrapping_add(1);
+                    if taken_over {
+                        None
+                    } else {
+                        Some(task.target_pos)
+                    }
                 }
+            };
+            if let Some((tx, ty)) = warp_target {
+                warp(tx, ty);
             }
         }
     }
 
-    /// 取消未到期的归还任务，并仅在当前未保存宿主机光标时记录新坐标。
-    pub(crate) fn cancel_and_capture_saved_cursor(&self, pos: (f64, f64)) {
+    /// 取消未到期的归还任务；在当前未保存宿主机光标、或确认本地物理鼠标已主动接管移动时更新保存坐标。
+    pub(crate) fn cancel_and_capture_saved_cursor(
+        &self,
+        pos: (f64, f64),
+        is_live_physical_sample: bool,
+    ) {
         let (lock, cvar) = &*self.shared;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
         g.pending = None;
-        if g.saved_host_cursor.is_none() {
+        let physical_takeover = is_live_physical_sample
+            && is_physical_mouse_takeover(
+                Some(pos),
+                g.last_injected_cursor_pos,
+                g.last_injected_at.map(|t| t.elapsed()),
+                g.virtual_display_bounds,
+            );
+        if g.saved_host_cursor.is_none() || physical_takeover {
             g.saved_host_cursor = Some(pos);
         }
         cvar.notify_one();
+    }
+
+    /// 记录最近一次由路由器注入的目标坐标与时刻（用于本地物理鼠接管判定）。
+    pub(crate) fn record_injected_cursor_pos(&self, pos: (f64, f64)) {
+        let (lock, _) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
+        g.last_injected_cursor_pos = Some(pos);
+        g.last_injected_at = Some(Instant::now());
+    }
+
+    /// 同步当前隔离虚拟屏边界（防将虚拟屏上的光标误判为物理鼠接管）。
+    pub(crate) fn set_virtual_display_bounds(&self, bounds: Option<WindowRect>) {
+        let (lock, _) = &*self.shared;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.virtual_display_bounds = bounds;
     }
 
     /// 清空已保存的宿主机光标与挂起任务（非静默且无虚拟屏时调用）。
     pub(crate) fn clear_saved_cursor(&self) {
         let (lock, cvar) = &*self.shared;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
         g.saved_host_cursor = None;
+        g.last_injected_cursor_pos = None;
+        g.last_injected_at = None;
         g.pending = None;
         cvar.notify_one();
     }
@@ -466,6 +621,7 @@ impl CursorRestoreWorker {
     pub(crate) fn cancel(&self) {
         let (lock, cvar) = &*self.shared;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.generation = g.generation.wrapping_add(1);
         g.pending = None;
         cvar.notify_one();
     }
@@ -475,6 +631,7 @@ impl CursorRestoreWorker {
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.mouse_down = down;
         if down {
+            g.generation = g.generation.wrapping_add(1);
             g.pending = None;
         }
         cvar.notify_one();
@@ -489,6 +646,7 @@ impl CursorRestoreWorker {
         let Some(target_pos) = g.saved_host_cursor else {
             return;
         };
+        g.generation = g.generation.wrapping_add(1);
         g.pending = Some(PendingCursorRestore {
             due_at,
             target_pos,
@@ -496,6 +654,33 @@ impl CursorRestoreWorker {
             retries: 0,
         });
         cvar.notify_one();
+    }
+
+    /// 会话退场/全部放键时立即归还已保存的宿主机光标（锁外执行查询与 `warp`，同样尊重物理鼠接管）。
+    pub(crate) fn restore_now_if_saved(&self) {
+        let snapshot = {
+            let (lock, cvar) = &*self.shared;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.generation = g.generation.wrapping_add(1);
+            g.pending = None;
+            let saved = g.saved_host_cursor.take();
+            let last_injected = g.last_injected_cursor_pos.take();
+            let last_injected_at = g.last_injected_at.take();
+            let vd_bounds = g.virtual_display_bounds;
+            cvar.notify_one();
+            saved.map(|pos| (pos, last_injected, last_injected_at, vd_bounds))
+        };
+        if let Some((saved_pos, last_injected, last_injected_at, vd_bounds)) = snapshot {
+            let cur_pos = (self.current_cursor_pos)();
+            if !is_physical_mouse_takeover(
+                cur_pos,
+                last_injected,
+                last_injected_at.map(|t| t.elapsed()),
+                vd_bounds,
+            ) {
+                (self.warp)(saved_pos.0, saved_pos.1);
+            }
+        }
     }
 }
 

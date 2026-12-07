@@ -60,9 +60,9 @@ pub fn create_window_sck_backend(
 /// 单应用窗口级 ScreenCaptureKit 采集后端（实现 [`CaptureBackend`]）。
 ///
 /// 针对单个 `CGWindowID` 建立 `SCContentFilter(desktopIndependentWindow:)` 采集流：
-/// - 正常窗与原生 `NSMenu`（`layer >= 100`）：直接 `shouldBeOpaque = true` + `'420v'` 零拷贝；
-/// - 自定义浮动弹窗（`0 < layer < 100`）：首帧 `32BGRA` + `shouldBeOpaque = false` 执行
-///   16×12 网格幽灵壳过滤、透明阴影外框裁剪（触发 `cfg.on_content_inset`）与毛玻璃热切不透明；
+/// - 正常窗（`layer == 0`）：直接 `shouldBeOpaque = true` + `'420v'` 零拷贝；
+/// - 浮动弹窗与原生 `NSMenu`（`layer > 0`）：首帧 `32BGRA` + `shouldBeOpaque = false` 执行
+///   16×12 网格幽灵壳过滤、透明阴影外框双趟精确裁剪（触发 `cfg.on_content_inset`）与毛玻璃热切不透明；
 /// - 窗口最小化进入被动静默挂起（`next_frame` 返回 `Ok(None)`，绝不反复触发 `Rebuild`）；
 /// - 窗口关闭上报不可恢复 [`InvalidationReason::WindowClosed`]；
 /// - 建流 `140ms`/`450ms` 零帧时经 `SCScreenshotManager` 补拍首帧；非弹窗停动 `180ms` 重发一次锐化帧。
@@ -105,8 +105,10 @@ pub struct WindowSckBackend {
     /// 首帧触发 `AlphaTrimDecision::Crop` 且输出尺寸变化时暂存的已裁剪首帧：
     /// 在 `ResolutionChanged` 重配置后的下一次 `next_frame()` 立即交付，避免静态自定义弹窗永远空白。
     pending_cropped_first_frame: Option<(PixelBufferHandle, u64)>,
-    /// 是否已完成首帧透明阴影 / 毛玻璃判定（非自定义弹窗恒为 `true`）。
+    /// 是否已完成首帧透明阴影 / 毛玻璃判定（常规窗恒为 `true`）。
     alpha_trim_done: bool,
+    /// 是否曾向上游上报过非零 `content_inset`（跨 `rebuild()` 持久化，用于 Resize/重建变回无边距时显式发零清除）。
+    reported_content_inset: bool,
     /// 是否处于焦点态（决定非弹窗的 QoS 等级；默认 `false` 即 `UserInitiated`）。
     is_focused: bool,
     /// 最近一次应用到采集线程的 QoS（避免每帧重复 pthread 系统调用）。
@@ -175,6 +177,7 @@ impl WindowSckBackend {
             bgra_crop_pool: None,
             pending_cropped_first_frame: None,
             alpha_trim_done: !initial_kind.uses_bgra_alpha_probe(),
+            reported_content_inset: false,
             is_focused: false,
             applied_thread_qos: None,
             minimized: false,
@@ -313,6 +316,9 @@ impl WindowSckBackend {
                 self.bgra_crop_pool = None;
                 self.pending_cropped_first_frame = None;
                 self.alpha_trim_done = !meta.kind.uses_bgra_alpha_probe();
+                if !meta.kind.uses_bgra_alpha_probe() {
+                    self.clear_reported_content_inset_if_needed();
+                }
                 self.minimized = false;
                 self.origin_pts_us = None;
                 self.stream_started_at = now;
@@ -586,6 +592,24 @@ impl WindowSckBackend {
         }))
     }
 
+    /// 若曾上报过非零 `content_inset`，向上游补发零尺寸 `RectF` 清除过期裁剪框。
+    fn clear_reported_content_inset_if_needed(&mut self) {
+        if self.reported_content_inset {
+            self.reported_content_inset = false;
+            if let Some(cb) = &self.cfg.on_content_inset {
+                cb(
+                    self.window_id,
+                    rc_pipeline::RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                );
+            }
+        }
+    }
+
     /// 处理单帧候选 `PixelBufferHandle`（幽灵壳过滤 → 首帧阴影裁剪/毛玻璃热切 → GPU 零拷贝 NV12 切换 → 封装 `CapturedFrame`）。
     ///
     /// 返回 `Ok(None)` 表示该帧被静默丢弃（幽灵壳 / 尺寸失配），`Err(ResolutionChanged)` 表示首帧阴影裁剪改变了输出分辨率
@@ -618,6 +642,7 @@ impl WindowSckBackend {
                     self.alpha_trim_done = true;
                     match decision {
                         AlphaTrimDecision::NoTrim | AlphaTrimDecision::SwitchToOpaque => {
+                            self.clear_reported_content_inset_if_needed();
                             if let Some((handles, _, _)) = &self.live {
                                 let _ = handles.switch_to_nv12_opaque(None);
                             }
@@ -628,6 +653,7 @@ impl WindowSckBackend {
                         } => {
                             if let Some(cb) = &self.cfg.on_content_inset {
                                 cb(self.window_id, content_inset);
+                                self.reported_content_inset = true;
                             }
                             let cropped_res = ensure_minimum_encode_dimensions_capped(
                                 pixel_crop.width as u32,
@@ -690,6 +716,7 @@ impl WindowSckBackend {
                 }
                 BgraInspectResult::NotBgra => {
                     self.alpha_trim_done = true;
+                    self.clear_reported_content_inset_if_needed();
                 }
             }
         }

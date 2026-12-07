@@ -485,6 +485,12 @@ impl PressedInputTracker {
         self.pressed_keys.contains(&scancode)
     }
 
+    /// 当前是否有任意鼠标按键处于按住未释放状态。
+    #[must_use]
+    pub fn has_pressed_mouse_buttons(&self) -> bool {
+        !self.pressed_buttons.is_empty()
+    }
+
     /// 当前是否有任意键鼠处于按住未释放状态。
     #[must_use]
     pub fn has_any_pressed(&self) -> bool {
