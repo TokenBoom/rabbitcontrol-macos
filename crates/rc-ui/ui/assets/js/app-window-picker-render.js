@@ -268,11 +268,44 @@
     topRow.appendChild(searchWrap);
 
     var ctrlActions = ns.el("div", "app-picker__controls-actions");
+
+    var schemeGroup = ns.el("div", "app-picker__scheme-group");
+    schemeGroup.setAttribute("role", "group");
+    schemeGroup.setAttribute("aria-label", "窗口采集显示方案");
+
+    var btnPhysical = makeBtn("app-picker__scheme-btn", "物理屏", function () {
+      if (activePickerCtx) {
+        core().syncDisplayScheme(activePickerCtx, "physical_screen", "切换物理屏直采失败：");
+      }
+    });
+    btnPhysical.title = "物理屏直采：不移动远端窗口位置";
+    var btnVirtual = makeBtn("app-picker__scheme-btn", "虚拟屏 2×", function () {
+      if (activePickerCtx) {
+        core().syncDisplayScheme(activePickerCtx, "virtual_display", "切换虚拟屏隔离失败：");
+      }
+    });
+    btnVirtual.title =
+      "虚拟屏隔离（2× HiDPI）：在独立 2× Retina 虚拟屏运行共享窗口，关闭应用窗口后自动移回物理屏";
+    schemeGroup.appendChild(btnPhysical);
+    schemeGroup.appendChild(btnVirtual);
+    ctrlActions.appendChild(schemeGroup);
+
+    var btnRescue = makeBtn(
+      "rc-btn rc-btn--secondary app-picker__rescue-btn",
+      "移回主屏",
+      function () {
+        if (activePickerCtx) core().handleRescueWindows(activePickerCtx);
+      }
+    );
+    btnRescue.title = "将虚拟屏中的共享窗口立即移回被控端主物理屏";
+    btnRescue.hidden = true;
+    ctrlActions.appendChild(btnRescue);
+
     var btnSettings = ns.el("button", "app-picker__settings-toggle");
     btnSettings.type = "button";
     btnSettings.setAttribute("aria-expanded", "false");
     btnSettings.setAttribute("aria-controls", "appPickerSettingsPanel");
-    btnSettings.appendChild(ns.el("span", null, "采集与音频设置"));
+    btnSettings.appendChild(ns.el("span", null, "音频设置"));
     var chev = ns.el("span", "app-picker__settings-chevron");
     chev.appendChild(ns.useIcon("chevron-down", 14));
     btnSettings.appendChild(chev);
@@ -283,19 +316,10 @@
     });
     ctrlActions.appendChild(btnSettings);
 
-    var btnRescue = makeBtn(
-      "rc-btn rc-btn--secondary app-picker__rescue-btn",
-      "一键移回主屏",
-      function () {
-        if (activePickerCtx) core().handleRescueWindows(activePickerCtx);
-      }
-    );
-    btnRescue.hidden = true;
-    ctrlActions.appendChild(btnRescue);
     topRow.appendChild(ctrlActions);
     controls.appendChild(topRow);
 
-    /* 可折叠设置面板：纯白话单行说明 */
+    /* 可折叠音频设置面板 */
     var panel = ns.el("div", "app-picker__settings-panel");
     panel.id = "appPickerSettingsPanel";
     panel.hidden = true;
@@ -343,48 +367,10 @@
     rowMute.appendChild(muteInfo);
     panel.appendChild(rowMute);
 
-    /* 3. 显示方案分段控件 */
-    var rowScheme = ns.el("div", "app-picker__setting-row");
-    var schemeInfo = ns.el("div", "app-picker__setting-info");
-    schemeInfo.appendChild(ns.el("span", "app-picker__setting-title", "窗口采集显示方案"));
-    var schemeNotes = ns.el("div", "app-picker__scheme-notes");
-    var notePhysical = ns.el(
-      "span",
-      "app-picker__scheme-note",
-      "物理屏直采：不移动远端窗口位置，推荐日常使用"
-    );
-    var noteVirtual = ns.el(
-      "span",
-      "app-picker__scheme-note",
-      "虚拟屏隔离（2× HiDPI）：在独立 2× Retina 虚拟屏运行共享窗口，1× 外接屏/无屏主机也可获得锐利文字；断开自动移回主屏"
-    );
-    schemeNotes.appendChild(notePhysical);
-    schemeNotes.appendChild(noteVirtual);
-    schemeInfo.appendChild(schemeNotes);
-    rowScheme.appendChild(schemeInfo);
-
-    var schemeGroup = ns.el("div", "app-picker__scheme-group");
-    schemeGroup.setAttribute("role", "group");
-    schemeGroup.setAttribute("aria-label", "窗口采集显示方案");
-
-    var btnPhysical = makeBtn("app-picker__scheme-btn", "物理屏直采", function () {
-      if (activePickerCtx) {
-        core().syncDisplayScheme(activePickerCtx, "physical_screen", "切换物理屏直采失败：");
-      }
-    });
-    var btnVirtual = makeBtn("app-picker__scheme-btn", "虚拟屏隔离（2× HiDPI）", function () {
-      if (activePickerCtx) {
-        core().syncDisplayScheme(activePickerCtx, "virtual_display", "切换虚拟屏隔离失败：");
-      }
-    });
-    schemeGroup.appendChild(btnPhysical);
-    schemeGroup.appendChild(btnVirtual);
-    rowScheme.appendChild(schemeGroup);
-    panel.appendChild(rowScheme);
-
     controls.appendChild(panel);
 
     refs.searchInput = searchInput;
+    refs.schemeGroup = schemeGroup;
     refs.btnSettings = btnSettings;
     refs.btnRescue = btnRescue;
     refs.settingsPanel = panel;
@@ -394,8 +380,6 @@
     refs.chkMute = chkMute;
     refs.btnPhysical = btnPhysical;
     refs.btnVirtual = btnVirtual;
-    refs.notePhysical = notePhysical;
-    refs.noteVirtual = noteVirtual;
     return controls;
   }
 
@@ -426,15 +410,34 @@
     var isVirtual = st.displayScheme === "virtual_display";
     var readOnly = Boolean(c.isReadOnly(ctx));
     var busyOrReadOnly = Boolean(st.connecting || readOnly);
+    var unsupported = isUnsupportedState(ctx, device);
+    var supportsVirtualDisplay =
+      st.capabilities ? st.capabilities.supports_window_virtual_display : null;
+    var tauriWindowModeReady =
+      !ctx.IS_TAURI ||
+      Boolean(
+        c.hasReadyConnection(ctx, device) &&
+          st.capabilitiesReceived &&
+          st.capabilities &&
+          st.capabilities.supports_window_mode &&
+          !st.lastError
+      );
+    var hideSchemeSwitch = Boolean(
+      unsupported || supportsVirtualDisplay === false || !tauriWindowModeReady
+    );
+    var hasOpenOrOpeningApps = st.activeApps.length > 0 || st.desiredApps.length > 0;
 
     if (document.activeElement !== refs.searchInput && refs.searchInput.value !== st.query) {
       refs.searchInput.value = st.query;
+    }
+    if (refs.schemeGroup) {
+      refs.schemeGroup.hidden = hideSchemeSwitch;
     }
     refs.btnSettings.disabled = Boolean(st.connecting);
     refs.btnSettings.setAttribute("aria-expanded", st.settingsOpen ? "true" : "false");
     refs.settingsPanel.hidden = !st.settingsOpen;
 
-    refs.btnRescue.hidden = !isVirtual;
+    refs.btnRescue.hidden = Boolean(hideSchemeSwitch || !isVirtual || !hasOpenOrOpeningApps);
     refs.btnRescue.disabled = busyOrReadOnly;
 
     refs.chkAudio.checked = Boolean(st.audioEnabled);
@@ -452,9 +455,9 @@
     refs.btnVirtual.classList.toggle("is-active", isVirtual);
     refs.btnVirtual.setAttribute("aria-pressed", isVirtual ? "true" : "false");
     refs.btnVirtual.disabled = busyOrReadOnly;
-
-    refs.notePhysical.classList.toggle("is-current", !isVirtual);
-    refs.noteVirtual.classList.toggle("is-current", isVirtual);
+    refs.btnVirtual.title = st.displaySchemeAuto
+      ? "虚拟屏隔离（2× HiDPI）：已为 1× 物理屏自动启用，关闭应用窗口后自动移回物理屏"
+      : "虚拟屏隔离（2× HiDPI）：在独立 2× Retina 虚拟屏运行共享窗口，关闭应用窗口后自动移回物理屏";
   }
 
   function renderBannerErrorSlot(ctx) {
@@ -967,6 +970,8 @@
     var supportsWindowMode =
       !ctx.IS_TAURI ||
       Boolean(st.capabilitiesReceived && st.capabilities && st.capabilities.supports_window_mode);
+    var virtualDisplayAllowed =
+      !st.capabilities || st.capabilities.supports_window_virtual_display !== false;
     var shouldShow = Boolean(
       dpr >= 1.5 &&
         st.displayScheme === "physical_screen" &&
@@ -976,6 +981,7 @@
         !isHostLockedState(ctx, device) &&
         !isUnsupportedState(ctx, device) &&
         supportsWindowMode &&
+        virtualDisplayAllowed &&
         isHost1xDisplay &&
         st.dismissed1xHintKey !== hintKey
     );

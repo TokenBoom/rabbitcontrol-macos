@@ -21,7 +21,9 @@
     capabilitiesReceived: false, capabilitiesTimedOut: false, capabilities: defaultCapabilities(),
     apps: [], icons: {}, activeApps: [], desiredApps: [], topology: [],
     audioEnabled: true, muteHost: true, audioMode: "shared_apps_only",
-    displayScheme: "physical_screen", badges: {}, watchOnly: false,
+    displayScheme: "physical_screen", displaySchemeAuto: false, displaySchemeRev: 0,
+    confirmedDisplayScheme: "physical_screen", confirmedDisplaySchemeAuto: false,
+    badges: {}, watchOnly: false,
     hostScreenLocked: false, hostLoginWindow: false, hostLockUsername: "",
     supportsDesktopUnlock: false, canDesktopUnlock: false,
     privacyMode: "off", privacyPreset: "preset-1", privacySupported: true,
@@ -34,6 +36,7 @@
 
   var pickerGen = 0;
   var refreshSeq = 0;
+  var displaySchemeSyncSeq = 0;
   var refreshInFlight = false;
   var focusingApps = {};
   var openingApps = {};
@@ -44,44 +47,19 @@
   var lastWireCtx = null;
 
   function renderIfAvailable(ctx) {
-    if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") {
-      ns._pickerRender.renderPicker(ctx);
-    }
+    if (ns._pickerRender && typeof ns._pickerRender.renderPicker === "function") ns._pickerRender.renderPicker(ctx);
   }
-
   function syncExternalBadges(ctx) {
-    if (ns._pickerRender && typeof ns._pickerRender.syncExternalWindowModeBadges === "function") {
-      ns._pickerRender.syncExternalWindowModeBadges(ctx);
-    }
+    if (ns._pickerRender && typeof ns._pickerRender.syncExternalWindowModeBadges === "function") ns._pickerRender.syncExternalWindowModeBadges(ctx);
   }
-
-  function isSafePngBase64(raw) {
-    return multi().isSafePngBase64(raw);
-  }
-
-  function localizeWindowModeError(raw) {
-    return multi().localizeWindowModeError(raw);
-  }
-
-  function normalizeDeviceKey(raw) {
-    return multi().normalizeDeviceKey(raw);
-  }
-
-  function sameDeviceKey(a, b) {
-    return multi().sameDeviceKey(a, b);
-  }
-
-  function computeDeviceKey(ctx, device) {
-    return multi().computeDeviceKeyForPicker(ctx, pickerState, device);
-  }
-
-  function findSessionForPicker(ctx, device) {
-    return multi().findSessionForPicker(ctx, pickerState, device || currentDeviceForPicker(ctx));
-  }
-
-  function resolveCurrentPickerSid(ctx, device) {
-    return multi().resolvePickerSessionId(ctx, pickerState, device || currentDeviceForPicker(ctx));
-  }
+  function isSafePngBase64(raw) { return multi().isSafePngBase64(raw); }
+  function localizeWindowModeError(raw) { return multi().localizeWindowModeError(raw); }
+  function normalizeDeviceKey(raw) { return multi().normalizeDeviceKey(raw); }
+  function sameDeviceKey(a, b) { return multi().sameDeviceKey(a, b); }
+  function computeDeviceKey(ctx, device) { return multi().computeDeviceKeyForPicker(ctx, pickerState, device); }
+  function findSessionForPicker(ctx, device) { return multi().findSessionForPicker(ctx, pickerState, device || currentDeviceForPicker(ctx)); }
+  function resolveCurrentPickerSid(ctx, device) { return multi().resolvePickerSessionId(ctx, pickerState, device || currentDeviceForPicker(ctx)); }
+  function hasReadyConnection(ctx, device) { return multi().hasReadyConnectionForPicker(ctx, pickerState, device || currentDeviceForPicker(ctx)); }
 
   function currentDeviceForPicker(ctx) {
     if (pickerState.targetDevice) {
@@ -92,10 +70,6 @@
       return pickerState.targetDevice;
     }
     return ns.findDevice(ctx, ctx.state.deviceId);
-  }
-
-  function hasReadyConnection(ctx, device) {
-    return multi().hasReadyConnectionForPicker(ctx, pickerState, device || currentDeviceForPicker(ctx));
   }
 
   function clearAwaitingAppsTimer() {
@@ -181,6 +155,7 @@
   function bumpPickerEpoch() {
     pickerGen += 1;
     refreshSeq += 1;
+    displaySchemeSyncSeq += 1;
     refreshInFlight = false;
     focusingApps = {};
     clearAwaitingAppsTimer();
@@ -573,29 +548,49 @@
       renderIfAvailable(ctx);
       return;
     }
-    if (!ctx.IS_TAURI || typeof ctx.Bridge.windowModeSetDisplayScheme !== "function") {
-      pickerState.displayScheme = scheme;
+    var blocked = multi().isDisplaySchemeSwitchBlocked(
+      ctx,
+      pickerState,
+      scheme,
+      hasReadyConnection(ctx, currentDeviceForPicker(ctx))
+    );
+    if (blocked) {
+      if (blocked === "unsupported") ns.toast(ctx, "当前被控端暂不支持虚拟屏隔离");
       renderIfAvailable(ctx);
       return;
     }
-    var prevScheme = pickerState.displayScheme;
+    if (scheme === pickerState.displayScheme && !pickerState.displaySchemeAuto) return;
+    if (!ctx.IS_TAURI || typeof ctx.Bridge.windowModeSetDisplayScheme !== "function") {
+      pickerState.displayScheme = scheme;
+      pickerState.displaySchemeAuto = false;
+      pickerState.confirmedDisplayScheme = scheme;
+      pickerState.confirmedDisplaySchemeAuto = false;
+      renderIfAvailable(ctx);
+      return;
+    }
     var gen = pickerGen;
+    var seq = ++displaySchemeSyncSeq;
     var sid = resolveCurrentPickerSid(ctx);
     pickerState.displayScheme = scheme;
+    pickerState.displaySchemeAuto = false;
     renderIfAvailable(ctx);
     ctx.Bridge.windowModeSetDisplayScheme(scheme, false, sid)
       .then(function (snap) {
-        if (gen !== pickerGen) return;
+        if (gen !== pickerGen || seq !== displaySchemeSyncSeq) return;
         applySnapshot(snap);
         renderIfAvailable(ctx);
       })
       .catch(function (err) {
-        if (gen !== pickerGen) return;
-        pickerState.displayScheme = scheme === "virtual_display" ? "physical_screen" : prevScheme || "physical_screen";
-        if (scheme === "virtual_display") {
-          pickerState.dismissed1xHintKey = currentHintKey(pickerState);
-        }
-        showBannerMessage(ctx, errPrefix + localizeWindowModeError(err));
+        if (gen !== pickerGen || seq !== displaySchemeSyncSeq) return;
+        var localized = localizeWindowModeError(err);
+        multi().applyDisplaySchemeRollback(
+          pickerState,
+          scheme,
+          err,
+          localized,
+          currentHintKey(pickerState)
+        );
+        showBannerMessage(ctx, errPrefix + localized);
         renderIfAvailable(ctx);
       });
   }
@@ -607,22 +602,23 @@
       return;
     }
     if (!ctx.IS_TAURI || typeof ctx.Bridge.windowModeRescueWindows !== "function") {
-      pickerState.displayScheme = "physical_screen";
+      displaySchemeSyncSeq += 1;
+      multi().applyDisplaySchemeFallback(pickerState, null, "");
       ns.toast(ctx, "已请求将所有窗口移回主屏");
       renderIfAvailable(ctx);
       return;
     }
     var gen = pickerGen;
-    var sid = resolveCurrentPickerSid(ctx);
-    ctx.Bridge.windowModeRescueWindows(sid)
+    var seq = ++displaySchemeSyncSeq;
+    ctx.Bridge.windowModeRescueWindows(resolveCurrentPickerSid(ctx))
       .then(function (snap) {
-        if (gen !== pickerGen) return;
+        if (gen !== pickerGen || seq !== displaySchemeSyncSeq) return;
         applySnapshot(snap);
         ns.toast(ctx, "已将虚拟屏窗口移回被控端主物理屏");
         renderIfAvailable(ctx);
       })
       .catch(function (err) {
-        if (gen !== pickerGen) return;
+        if (gen !== pickerGen || seq !== displaySchemeSyncSeq) return;
         showBannerMessage(ctx, "移回主屏失败：" + localizeWindowModeError(err));
       });
   }
@@ -662,7 +658,8 @@
     var sid = resolveCurrentPickerSid(ctx);
     clearBannerError(ctx);
     markAppOpening(ctx, app.app_id);
-    ctx.Bridge.windowModeOpenApp(app.app_id, pickerState.displayScheme, sid)
+    /* 传 null 以 Rust 后端 cache.display_scheme 为单一真源，避免策略 2 自动切换事件在途时被旧前端态覆盖 */
+    ctx.Bridge.windowModeOpenApp(app.app_id, null, sid)
       .then(function (snap) {
         if (gen !== pickerGen) return;
         var res = applySnapshot(snap);
@@ -1125,8 +1122,8 @@
           if (pickerState.sessionId == null && errSid) {
             pickerState.sessionId = errSid;
           }
-          pickerState.displayScheme = "physical_screen";
-          pickerState.dismissed1xHintKey = currentHintKey(pickerState);
+          displaySchemeSyncSeq += 1;
+          multi().applyDisplaySchemeFallback(pickerState, err, currentHintKey(pickerState));
           if (localized.indexOf("已回退") === -1) {
             localized = "隔离虚拟屏创建失败（" + localized + "），已回退为物理屏直采";
           }

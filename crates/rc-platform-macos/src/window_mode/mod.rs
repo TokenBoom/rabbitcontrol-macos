@@ -121,6 +121,10 @@ impl WindowPlatformHooks for MacosWindowPlatformHooks {
         cfg!(target_os = "macos")
     }
 
+    fn supports_window_virtual_display(&self) -> Option<bool> {
+        Some(cfg!(target_os = "macos"))
+    }
+
     fn list_apps(&self) -> Result<Vec<RemoteAppInfo>, String> {
         catalog::list_remote_apps()
     }

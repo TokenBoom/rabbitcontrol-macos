@@ -680,22 +680,25 @@ pub(super) fn dispatch_polled_session_batch(
         let mut security_dirty = false;
         let mut wm_state_dirty = false;
         let update_cache_if_live =
-            |f: &mut dyn FnMut(&mut crate::window_mode::WindowModeCache)| -> bool {
+            |f: &mut dyn FnMut(&mut crate::window_mode::WindowModeCache, bool)| -> bool {
                 let slot = batch.entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                if batch.entry.open_epoch.load(Ordering::Acquire) != batch.open_epoch_at_poll
-                    || !slot
-                        .active
-                        .as_ref()
-                        .is_some_and(|a| a.handle_gen == handle_gen && !a.disconnecting)
-                {
+                let Some(active) = slot
+                    .active
+                    .as_ref()
+                    .filter(|a| a.handle_gen == handle_gen && !a.disconnecting)
+                else {
+                    return false;
+                };
+                if batch.entry.open_epoch.load(Ordering::Acquire) != batch.open_epoch_at_poll {
                     return false;
                 }
+                let watch_only = active.watch_only;
                 let mut caches = st
                     .window_mode
                     .caches
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                f(caches.entry_mut(sid));
+                f(caches.entry_mut(sid), watch_only);
                 true
             };
         for upd in batch.updates {
@@ -710,7 +713,7 @@ pub(super) fn dispatch_polled_session_batch(
                     supports_desktop_unlock,
                     ..
                 } => {
-                    if update_cache_if_live(&mut |cache| {
+                    if update_cache_if_live(&mut |cache, _| {
                         cache.host_screen_locked = *locked;
                         cache.host_login_window = *login_window;
                         cache.host_lock_username = username.clone();
@@ -726,7 +729,7 @@ pub(super) fn dispatch_polled_session_batch(
                     preset,
                     supported,
                 } => {
-                    if update_cache_if_live(&mut |cache| {
+                    if update_cache_if_live(&mut |cache, _| {
                         cache.privacy_mode = mode.clone();
                         cache.privacy_preset = preset.clone();
                         cache.privacy_supported = *supported;
@@ -735,7 +738,7 @@ pub(super) fn dispatch_polled_session_batch(
                     }
                 }
                 SessionUpdate::HostMuteState { muted, .. } => {
-                    if update_cache_if_live(&mut |cache| {
+                    if update_cache_if_live(&mut |cache, _| {
                         cache.host_system_muted = *muted;
                     }) {
                         security_dirty = true;
@@ -746,7 +749,7 @@ pub(super) fn dispatch_polled_session_batch(
                     peer_cert_fingerprint,
                     ..
                 } => {
-                    if update_cache_if_live(&mut |cache| {
+                    if update_cache_if_live(&mut |cache, _| {
                         cache.transport_label = transport.clone();
                         cache.peer_fingerprint = peer_cert_fingerprint.clone();
                     }) {
@@ -775,9 +778,12 @@ pub(super) fn dispatch_polled_session_batch(
                 }
                 SessionUpdate::DisplayConfig { display_hidpi, .. } => {
                     let mut changed = false;
-                    if update_cache_if_live(&mut |cache| {
+                    if update_cache_if_live(&mut |cache, watch_only| {
                         if cache.host_display_hidpi != Some(*display_hidpi) {
                             cache.host_display_hidpi = Some(*display_hidpi);
+                            changed = true;
+                        }
+                        if crate::window_mode::reconcile_auto_display_scheme(cache, watch_only) {
                             changed = true;
                         }
                     }) && changed

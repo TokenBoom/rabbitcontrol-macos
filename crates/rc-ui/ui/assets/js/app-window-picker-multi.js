@@ -23,7 +23,8 @@
       supports_unicode_text_input: false,
       supports_app_audio: false,
       supports_window_notifications: false,
-      supports_window_file_drop: false
+      supports_window_file_drop: false,
+      supports_window_virtual_display: null
     };
   }
 
@@ -71,6 +72,13 @@
     return Boolean(obj[snakeKey] !== undefined ? obj[snakeKey] : obj[camelKey]);
   }
 
+  function pickTriStateBool(obj, snakeKey, camelKey) {
+    var val = obj[snakeKey] !== undefined ? obj[snakeKey] : obj[camelKey];
+    if (val === true) return true;
+    if (val === false) return false;
+    return null;
+  }
+
   function eventMeta(obj) {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { dk: "", sid: null };
     return {
@@ -101,6 +109,11 @@
         c,
         "supports_window_file_drop",
         "supportsWindowFileDrop"
+      ),
+      supports_window_virtual_display: pickTriStateBool(
+        c,
+        "supports_window_virtual_display",
+        "supportsWindowVirtualDisplay"
       )
     };
   }
@@ -457,6 +470,11 @@
     pickerState.sessionId = null;
     pickerState.activeDeviceKey = "";
     pickerState.hostDisplayHidpi = null;
+    pickerState.displayScheme = "physical_screen";
+    pickerState.displaySchemeAuto = false;
+    pickerState.displaySchemeRev = 0;
+    pickerState.confirmedDisplayScheme = "physical_screen";
+    pickerState.confirmedDisplaySchemeAuto = false;
     pickerState.dismissed1xHintKey = "";
   }
 
@@ -515,8 +533,26 @@
     if (typeof snap.audioEnabled === "boolean") pickerState.audioEnabled = snap.audioEnabled;
     if (typeof snap.muteHost === "boolean") pickerState.muteHost = snap.muteHost;
     if (typeof snap.audioMode === "string" && snap.audioMode) pickerState.audioMode = snap.audioMode;
-    if (typeof snap.displayScheme === "string" && snap.displayScheme) {
-      pickerState.displayScheme = snap.displayScheme;
+    var rawRev =
+      snap.displaySchemeRev !== undefined ? snap.displaySchemeRev : snap.display_scheme_rev;
+    var snapRev = rawRev !== undefined && rawRev !== null ? Number(rawRev) : NaN;
+    var curRev = Number(pickerState.displaySchemeRev || 0);
+    var staleSchemeRev = Number.isFinite(snapRev) && snapRev > 0 && curRev > 0 && snapRev < curRev;
+    if (!staleSchemeRev) {
+      if (Number.isFinite(snapRev) && snapRev > curRev) {
+        pickerState.displaySchemeRev = snapRev;
+      }
+      if (typeof snap.displayScheme === "string" && snap.displayScheme) {
+        pickerState.displayScheme = snap.displayScheme;
+        pickerState.confirmedDisplayScheme = snap.displayScheme;
+      }
+      if (typeof snap.displaySchemeAuto === "boolean") {
+        pickerState.displaySchemeAuto = snap.displaySchemeAuto;
+        pickerState.confirmedDisplaySchemeAuto = snap.displaySchemeAuto;
+      } else if (typeof snap.display_scheme_auto === "boolean") {
+        pickerState.displaySchemeAuto = snap.display_scheme_auto;
+        pickerState.confirmedDisplaySchemeAuto = snap.display_scheme_auto;
+      }
     }
     if (snap.badges && typeof snap.badges === "object") {
       var nextBadges = {};
@@ -531,6 +567,56 @@
     }
   }
 
+  function applyDisplaySchemeFallback(pickerState, errObj, hintKey) {
+    var rawRev = errObj
+      ? errObj.displaySchemeRev !== undefined
+        ? errObj.displaySchemeRev
+        : errObj.display_scheme_rev
+      : undefined;
+    var errRev = rawRev !== undefined && rawRev !== null ? Number(rawRev) : NaN;
+    if (Number.isFinite(errRev) && errRev > Number(pickerState.displaySchemeRev || 0)) {
+      pickerState.displaySchemeRev = errRev;
+    }
+    pickerState.displayScheme = "physical_screen";
+    pickerState.displaySchemeAuto = false;
+    pickerState.confirmedDisplayScheme = "physical_screen";
+    pickerState.confirmedDisplaySchemeAuto = false;
+    if (hintKey) pickerState.dismissed1xHintKey = hintKey;
+  }
+
+  function applyDisplaySchemeRollback(pickerState, scheme, err, localized, hintKey) {
+    var isVdFailure =
+      scheme === "virtual_display" &&
+      (localized.indexOf("虚拟屏") !== -1 ||
+        String(err || "").toLowerCase().indexOf("virtual display") !== -1);
+    if (isVdFailure) {
+      applyDisplaySchemeFallback(pickerState, null, hintKey);
+    } else {
+      pickerState.displayScheme = pickerState.confirmedDisplayScheme || "physical_screen";
+      pickerState.displaySchemeAuto = Boolean(pickerState.confirmedDisplaySchemeAuto);
+    }
+  }
+
+  function isDisplaySchemeSwitchBlocked(ctx, pickerState, scheme, ready) {
+    if (
+      ctx.IS_TAURI &&
+      (!ready ||
+        !pickerState.capabilitiesReceived ||
+        !(pickerState.capabilities && pickerState.capabilities.supports_window_mode) ||
+        Boolean(pickerState.lastError))
+    ) {
+      return "not_ready";
+    }
+    if (
+      scheme === "virtual_display" &&
+      pickerState.capabilities &&
+      pickerState.capabilities.supports_window_virtual_display === false
+    ) {
+      return "unsupported";
+    }
+    return "";
+  }
+
   ns._pickerMulti = {
     defaultCapabilities: defaultCapabilities,
     isSafePngBase64: isSafePngBase64,
@@ -541,6 +627,9 @@
     resetSnapshotFields: resetSnapshotFields,
     syncSessionForPlaceholder: syncSessionForPlaceholder,
     mergeSnapshotFields: mergeSnapshotFields,
+    applyDisplaySchemeFallback: applyDisplaySchemeFallback,
+    applyDisplaySchemeRollback: applyDisplaySchemeRollback,
+    isDisplaySchemeSwitchBlocked: isDisplaySchemeSwitchBlocked,
     normalizeDeviceKey: normalizeDeviceKey,
     sameDeviceKey: sameDeviceKey,
     parsePositiveSid: parsePositiveSid,

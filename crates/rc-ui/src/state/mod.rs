@@ -682,7 +682,7 @@ impl AppState {
                 loaded_prefs.window_display_scheme.as_str(),
             ));
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded_prefs;
-            let _ = self.window_mode.record_display_scheme_pref_intent(scheme);
+            let _ = self.window_mode.record_display_scheme_rebind_intent(scheme);
             {
                 let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
                 if host.handle.is_none() {

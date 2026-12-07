@@ -46,11 +46,79 @@ pub(crate) fn display_scheme_to_pref_str(mode: WindowDisplaySchemeMode) -> &'sta
     }
 }
 
-/// 63 位意图代次掩码（最高 1 位保留给 `mode` 位打包，且显式写回绕跳过 `0` 以区分启动初态）。
-const DISPLAY_SCHEME_INTENT_SEQ_MASK: u64 = u64::MAX >> 1;
+/// 从持久化偏好与内存意图解析出的会话初始窗口显示方案及其显式来源标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedDisplayScheme {
+    /// 初始显示方案。
+    pub(crate) scheme: WindowDisplaySchemeMode,
+    /// `true` 表示用户曾为该设备显式指定方案，禁止策略 2 自动改写。
+    pub(crate) explicit: bool,
+}
 
-fn encode_display_scheme_bit(mode: WindowDisplaySchemeMode) -> u64 {
-    u64::from(matches!(mode, WindowDisplaySchemeMode::VirtualDisplay))
+/// 单调递增会话级 `display_scheme_rev`（绕回跳过 `0`），供前端屏蔽迟到 `"window-mode://state"` 乱序覆写。
+#[inline]
+pub(crate) fn bump_display_scheme_rev(cache: &mut WindowModeCache) {
+    cache.display_scheme_rev = cache.display_scheme_rev.wrapping_add(1).max(1);
+}
+
+/// 策略 2（1× 非 HiDPI 自动启用 2× 虚拟屏，2× 默认物理屏，不支持虚拟屏的宿主强制物理屏）纯内存状态收敛。
+///
+/// 返回 `true` 表示 `cache.display_scheme`（或 `window_mode_vd_requested`）发生变化，调用方应广播最新快照。
+pub(crate) fn reconcile_auto_display_scheme(cache: &mut WindowModeCache, watch_only: bool) -> bool {
+    if cache.capabilities_received
+        && cache.capabilities.supports_window_virtual_display == Some(false)
+    {
+        if cache.display_scheme != WindowDisplaySchemeMode::PhysicalScreen
+            || cache.window_mode_vd_requested
+            || cache.display_scheme_auto
+        {
+            cache.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+            cache.display_scheme_auto = false;
+            cache.window_mode_vd_requested = false;
+            bump_display_scheme_rev(cache);
+            return true;
+        }
+        return false;
+    }
+
+    if watch_only
+        || cache.display_scheme_explicit
+        || cache.vd_auto_suppressed
+        || !cache.desired_open_apps.is_empty()
+        || !cache.topology.is_empty()
+        || !cache.capabilities_received
+        || !cache.capabilities.supports_window_mode
+    {
+        return false;
+    }
+
+    let (desired, next_auto) = if cache.capabilities.supports_window_virtual_display == Some(true)
+        && cache.host_display_hidpi == Some(false)
+    {
+        (WindowDisplaySchemeMode::VirtualDisplay, true)
+    } else if cache.host_display_hidpi == Some(true) {
+        (WindowDisplaySchemeMode::PhysicalScreen, false)
+    } else {
+        return false;
+    };
+
+    if cache.display_scheme != desired || cache.display_scheme_auto != next_auto {
+        cache.display_scheme = desired;
+        cache.display_scheme_auto = next_auto;
+        bump_display_scheme_rev(cache);
+        true
+    } else {
+        false
+    }
+}
+
+/// 62 位意图代次掩码（低 2 位分别打包 `explicit` 与 `mode`，且显式写回绕跳过 `0` 以区分启动初态）。
+const DISPLAY_SCHEME_INTENT_SEQ_MASK: u64 = u64::MAX >> 2;
+
+fn encode_display_scheme_bits(mode: WindowDisplaySchemeMode, explicit: bool) -> u64 {
+    let mode_bit = u64::from(matches!(mode, WindowDisplaySchemeMode::VirtualDisplay));
+    let explicit_bit = u64::from(explicit) << 1;
+    explicit_bit | mode_bit
 }
 
 fn next_display_scheme_intent_seq(cur_seq: u64) -> u64 {
@@ -62,13 +130,19 @@ fn next_display_scheme_intent_seq(cur_seq: u64) -> u64 {
     }
 }
 
-fn decode_display_scheme_intent(packed: u64) -> (u64, WindowDisplaySchemeMode) {
-    let seq = (packed >> 1) & DISPLAY_SCHEME_INTENT_SEQ_MASK;
-    let mode = if (packed & 1) == 1 {
+fn decode_display_scheme_intent_full(packed: u64) -> (u64, WindowDisplaySchemeMode, bool) {
+    let seq = (packed >> 2) & DISPLAY_SCHEME_INTENT_SEQ_MASK;
+    let explicit = (packed & 0b10) != 0;
+    let mode = if (packed & 0b01) != 0 {
         WindowDisplaySchemeMode::VirtualDisplay
     } else {
         WindowDisplaySchemeMode::PhysicalScreen
     };
+    (seq, mode, explicit)
+}
+
+fn decode_display_scheme_intent(packed: u64) -> (u64, WindowDisplaySchemeMode) {
+    let (seq, mode, _) = decode_display_scheme_intent_full(packed);
     (seq, mode)
 }
 
@@ -105,6 +179,10 @@ pub struct WindowModeStateSnapshot {
     pub audio_mode: WindowAudioMode,
     /// 当前宿主机窗口采集显示方案（`"physical_screen"` / `"virtual_display"`）。
     pub display_scheme: WindowDisplaySchemeMode,
+    /// 当前会话的 `VirtualDisplay` 是否由策略 2（1× 非 HiDPI 自动清晰）自动启用（用户未显式保存偏好）。
+    pub display_scheme_auto: bool,
+    /// 单调递增的会话级显示方案版本号，供前端屏蔽并发/迟到 `"window-mode://state"` 乱序覆写。
+    pub display_scheme_rev: u64,
     /// 各应用最新未读红点角标文案（`app_id -> badge_label`）。
     pub badges: HashMap<String, Option<String>>,
     /// 当前活跃共享窗口拓扑快照。
@@ -158,6 +236,15 @@ pub(crate) struct WindowModeCache {
     pub(crate) mute_host: bool,
     pub(crate) audio_mode: WindowAudioMode,
     pub(crate) display_scheme: WindowDisplaySchemeMode,
+    /// 当前会话的 `VirtualDisplay` 是否由策略 2（1× 非 HiDPI 自动清晰）显式触发（避免旧全局虚拟屏误报自动态）。
+    pub(crate) display_scheme_auto: bool,
+    /// 单调递增的会话级显示方案版本号（受 Level 4 `caches` 锁保护，每次变更递增）。
+    pub(crate) display_scheme_rev: u64,
+    /// 当前会话的显示方案是否来自用户显式配置（设备级持久化偏好或本会话手动切换）；
+    /// 为 `false` 时允许策略 2 在 1× 非 HiDPI 且宿主支持虚拟屏时自动启用 `VirtualDisplay`。
+    pub(crate) display_scheme_explicit: bool,
+    /// 本会话内是否因 `VirtualDisplayError` 或主动救回主屏而抑制策略 2 再次自动切入虚拟屏（防乒乓循环）。
+    pub(crate) vd_auto_suppressed: bool,
     /// 本次活动会话内是否曾由单应用窗口模式显式向宿主机发起过 `VirtualDisplay` 请求
     ///（用于区分窗口模式隔离虚拟屏失败与全屏桌面自建虚拟屏失败，防止全屏错误误回滚窗口偏好）。
     pub(crate) window_mode_vd_requested: bool,
@@ -197,6 +284,10 @@ impl Default for WindowModeCache {
             mute_host: true,
             audio_mode: WindowAudioMode::SharedAppsOnly,
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            display_scheme_auto: false,
+            display_scheme_rev: 0,
+            display_scheme_explicit: false,
+            vd_auto_suppressed: false,
             window_mode_vd_requested: false,
             replayed_for_handle_gen: None,
             cursor_kind_by_shape_id: HashMap::new(),
@@ -388,8 +479,9 @@ impl WindowModeRuntime {
                 app_handle,
                 caches: Mutex::new(WindowModeCaches::new(initial_display_scheme)),
                 picker_slot: AtomicU64::new(PICKER_SLOT_CLOSED),
-                display_scheme_pref_intent: AtomicU64::new(encode_display_scheme_bit(
+                display_scheme_pref_intent: AtomicU64::new(encode_display_scheme_bits(
                     initial_display_scheme,
+                    initial_display_scheme == WindowDisplaySchemeMode::VirtualDisplay,
                 )),
                 device_display_scheme_seq: AtomicU64::new(0),
             },
@@ -442,6 +534,8 @@ impl WindowModeRuntime {
                 mute_host: cache.mute_host,
                 audio_mode: cache.audio_mode,
                 display_scheme: cache.display_scheme,
+                display_scheme_auto: cache.display_scheme_auto,
+                display_scheme_rev: cache.display_scheme_rev,
                 badges: cache.badges.clone(),
                 topology: cache.topology.clone(),
                 watch_only,
@@ -479,6 +573,8 @@ impl WindowModeRuntime {
                 mute_host: def.mute_host,
                 audio_mode: def.audio_mode,
                 display_scheme: def.display_scheme,
+                display_scheme_auto: false,
+                display_scheme_rev: 0,
                 badges: HashMap::new(),
                 topology: Vec::new(),
                 watch_only,
@@ -530,40 +626,39 @@ impl WindowModeRuntime {
         caches.get(sid).is_none_or(|c| c.audio_enabled)
     }
 
-    /// 原子记录最新一次应持久化的显示方案意图并返回单调非零写入代次 `seq`。
+    /// 原子记录最新一次用户显式持久化显示方案意图（`explicit = true`）并返回单调非零写入代次 `seq`。
     pub(crate) fn record_display_scheme_pref_intent(&self, mode: WindowDisplaySchemeMode) -> u64 {
-        let bit = encode_display_scheme_bit(mode);
+        self.record_display_scheme_intent_with_explicit(mode, true)
+    }
+
+    /// 切换配置目录重绑时推进全局代次 `seq` 以失效旧目录在途写盘，但不把默认 `PhysicalScreen` 误标为用户显式偏好。
+    pub(crate) fn record_display_scheme_rebind_intent(&self, mode: WindowDisplaySchemeMode) -> u64 {
+        self.record_display_scheme_intent_with_explicit(
+            mode,
+            mode == WindowDisplaySchemeMode::VirtualDisplay,
+        )
+    }
+
+    fn record_display_scheme_intent_with_explicit(
+        &self,
+        mode: WindowDisplaySchemeMode,
+        explicit: bool,
+    ) -> u64 {
+        let bits = encode_display_scheme_bits(mode, explicit);
         let prev = self
             .display_scheme_pref_intent
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next_seq = next_display_scheme_intent_seq(cur >> 1);
-                Some((next_seq << 1) | bit)
+                let next_seq = next_display_scheme_intent_seq(cur >> 2);
+                Some((next_seq << 2) | bits)
             })
             .unwrap_or_else(|e| e);
-        next_display_scheme_intent_seq(prev >> 1)
+        next_display_scheme_intent_seq(prev >> 2)
     }
 
     /// 读取最新一次显示方案持久化意图 `(seq, mode)`。
     #[must_use]
     pub(crate) fn latest_display_scheme_pref_intent(&self) -> (u64, WindowDisplaySchemeMode) {
         decode_display_scheme_intent(self.display_scheme_pref_intent.load(Ordering::Acquire))
-    }
-
-    /// 解析当前生效的持久化显示方案偏好：
-    /// 若存在已提交或仍在途的非救窗显式意图（`seq > 0`），直接采用最新原子意图，
-    /// 避免在 `spawn_blocking` 写盘完成前新建/重连会话读到 `state.prefs` 旧值发生回滚覆盖；
-    /// 启动初态（`seq == 0`）回退至 `state.prefs` 解析结果。
-    #[must_use]
-    pub(crate) fn resolve_persisted_display_scheme(
-        &self,
-        fallback_from_prefs: WindowDisplaySchemeMode,
-    ) -> WindowDisplaySchemeMode {
-        let (seq, mode) = self.latest_display_scheme_pref_intent();
-        if seq > 0 {
-            mode
-        } else {
-            fallback_from_prefs
-        }
     }
 
     /// 分配下一个单调非零的按设备显示方案意图代次。
@@ -594,28 +689,6 @@ impl WindowModeRuntime {
         };
         let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
         caches.device_scheme_intents.get(&norm_key).copied()
-    }
-
-    /// 解析指定设备当前生效的持久化显示方案偏好：
-    /// 优先采用该设备在途/已提交的最新意图；若无则回退 `fallback_from_prefs`（已按「设备偏好 → 全局兜底」求值）。
-    #[must_use]
-    pub(crate) fn resolve_persisted_display_scheme_for_device(
-        &self,
-        device_key: Option<&str>,
-        fallback_from_prefs: WindowDisplaySchemeMode,
-    ) -> WindowDisplaySchemeMode {
-        if let Some(norm_key) =
-            device_key.and_then(rc_ui::app_prefs::normalize_device_window_scheme_key)
-        {
-            let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(seq, mode)) = caches.device_scheme_intents.get(&norm_key) {
-                if seq > 0 {
-                    return mode;
-                }
-            }
-            return fallback_from_prefs;
-        }
-        self.resolve_persisted_display_scheme(fallback_from_prefs)
     }
 
     /// 在切换配置存储目录并已在 `prefs_io_lock` 内刷新意图槽后，同步空闲默认显示方案并清空旧目录按设备意图缓存。
@@ -764,6 +837,7 @@ impl WindowModeRuntime {
     pub(crate) fn reset_cache_for_new_session(cache: &mut WindowModeCache) {
         cache.capabilities_received = false;
         cache.window_mode_vd_requested = false;
+        cache.vd_auto_suppressed = false;
         cache.replayed_for_handle_gen = None;
         cache.topology.clear();
         cache.detached_window_ids.clear();
@@ -780,18 +854,50 @@ impl WindowModeRuntime {
         cache.host_display_hidpi = None;
     }
 
-    /// 结合 `AppPrefs` 与内存中最新意图，解析指定设备最终应生效的窗口显示方案。
+    /// 结合 `AppPrefs` 与内存中最新意图，解析指定设备最终应生效的窗口显示方案及是否显式配置。
     pub(crate) fn resolve_display_scheme_for_prefs(
         &self,
         prefs: &rc_ui::app_prefs::AppPrefs,
         device_key: &str,
-    ) -> WindowDisplaySchemeMode {
-        let fallback = commands::parse_display_scheme(Some(
-            prefs
-                .window_display_scheme_for_device(device_key)
-                .unwrap_or(prefs.window_display_scheme.as_str()),
-        ));
-        self.resolve_persisted_display_scheme_for_device(Some(device_key), fallback)
+    ) -> ResolvedDisplayScheme {
+        if let Some(norm_key) = rc_ui::app_prefs::normalize_device_window_scheme_key(device_key) {
+            {
+                let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&(seq, mode)) = caches.device_scheme_intents.get(&norm_key) {
+                    if seq > 0 {
+                        return ResolvedDisplayScheme {
+                            scheme: mode,
+                            explicit: true,
+                        };
+                    }
+                }
+            }
+            if let Some(raw) = prefs.window_display_scheme_for_device(&norm_key) {
+                return ResolvedDisplayScheme {
+                    scheme: commands::parse_display_scheme(Some(raw)),
+                    explicit: true,
+                };
+            }
+            // 未按设备显式配置：以 PhysicalScreen 为连接前安全初态，待能力帧与 DisplayConfig 到达后由策略 2 自动决策。
+            return ResolvedDisplayScheme {
+                scheme: WindowDisplaySchemeMode::PhysicalScreen,
+                explicit: false,
+            };
+        }
+        let (seq, mode, explicit) = decode_display_scheme_intent_full(
+            self.display_scheme_pref_intent.load(Ordering::Acquire),
+        );
+        if seq > 0 {
+            return ResolvedDisplayScheme {
+                scheme: mode,
+                explicit,
+            };
+        }
+        let fallback = commands::parse_display_scheme(Some(prefs.window_display_scheme.as_str()));
+        ResolvedDisplayScheme {
+            scheme: fallback,
+            explicit: fallback == WindowDisplaySchemeMode::VirtualDisplay,
+        }
     }
 
     #[cfg(test)]

@@ -327,31 +327,21 @@ pub fn window_mode_open_app(
             return Err("观看模式为只读，无法执行单应用窗口控制操作".to_string());
         }
     }
-    let (scheme, audio_enabled, mute_host, audio_mode) = {
+    let (audio_enabled, mute_host, audio_mode) = {
         let caches = state
             .window_mode
             .caches
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(cache) = caches.get(sid) {
-            let scheme = if display_scheme.is_some() {
-                parse_display_scheme(display_scheme.as_deref())
-            } else {
-                cache.display_scheme
-            };
             let eff_audio_mode = if cache.audio_enabled {
                 cache.audio_mode
             } else {
                 WindowAudioMode::Muted
             };
-            (scheme, cache.audio_enabled, cache.mute_host, eff_audio_mode)
+            (cache.audio_enabled, cache.mute_host, eff_audio_mode)
         } else {
-            let scheme = if display_scheme.is_some() {
-                parse_display_scheme(display_scheme.as_deref())
-            } else {
-                caches.default_display_scheme
-            };
-            (scheme, true, true, WindowAudioMode::SharedAppsOnly)
+            (true, true, WindowAudioMode::SharedAppsOnly)
         }
     };
     send_ctrl_to_session(
@@ -371,27 +361,56 @@ pub fn window_mode_open_app(
     state
         .dock_proxies
         .mark_user_initiated_open_for_session(sid, &trimmed);
-    send_ctrl_and_update_cache(
-        &state,
-        sid,
-        DisplayControlMsg::WindowOpenAppReq {
-            app_id: trimmed.clone(),
-            display_scheme: scheme,
-        },
-        true,
-        |cache| {
-            if !cache.desired_open_apps.iter().any(|id| id == &trimmed) {
-                cache.desired_open_apps.push(trimmed.clone());
-            }
-            cache.detached_window_ids.retain(|_, aid| aid != &trimmed);
-            if display_scheme.is_some() {
-                cache.display_scheme = scheme;
-            }
-            if scheme == WindowDisplaySchemeMode::VirtualDisplay {
-                cache.window_mode_vd_requested = true;
-            }
-        },
-    )?;
+    // 在单次 `entry.state (Level 3) -> window_mode.caches (Level 4)` 临界区内原子解析最终生效的 display_scheme
+    //（含 Windows `Some(false)` 强制降级与并发 `VirtualDisplayError`/救窗保护）并下发 `WindowOpenAppReq`，消除 TOCTOU。
+    {
+        let Some(entry) = state.get_session_entry(sid) else {
+            return Err("当前无活动远控会话".to_string());
+        };
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) else {
+            return Err("当前无活动远控会话".to_string());
+        };
+        if active.watch_only {
+            return Err("观看模式为只读，无法执行单应用窗口控制操作".to_string());
+        }
+        let mut caches = state
+            .window_mode
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cache = caches.entry_mut(sid);
+        let requested = if display_scheme.is_some() {
+            parse_display_scheme(display_scheme.as_deref())
+        } else {
+            cache.display_scheme
+        };
+        let effective_scheme = if cache.capabilities_received
+            && cache.capabilities.supports_window_virtual_display == Some(false)
+        {
+            WindowDisplaySchemeMode::PhysicalScreen
+        } else {
+            requested
+        };
+        active
+            .handle
+            .send_window_ctrl(DisplayControlMsg::WindowOpenAppReq {
+                app_id: trimmed.clone(),
+                display_scheme: effective_scheme,
+            });
+        if !cache.desired_open_apps.iter().any(|id| id == &trimmed) {
+            cache.desired_open_apps.push(trimmed.clone());
+        }
+        cache.detached_window_ids.retain(|_, aid| aid != &trimmed);
+        if display_scheme.is_some() {
+            cache.display_scheme = effective_scheme;
+            cache.display_scheme_auto = false;
+            super::bump_display_scheme_rev(cache);
+        }
+        if effective_scheme == WindowDisplaySchemeMode::VirtualDisplay {
+            cache.window_mode_vd_requested = true;
+        }
+    }
     let snap = state
         .window_mode
         .snapshot_incremental_for_session(&state.dock_proxies, sid);
@@ -563,17 +582,26 @@ pub fn window_mode_set_display_scheme(
         }
         let session_device_key =
             rc_ui::app_prefs::normalize_device_window_scheme_key(active.meta.device_key.as_str());
+        let mut caches = state
+            .window_mode
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !rescue
+            && parsed_scheme == WindowDisplaySchemeMode::VirtualDisplay
+            && caches.get(sid).is_some_and(|c| {
+                c.capabilities_received
+                    && c.capabilities.supports_window_virtual_display == Some(false)
+            })
+        {
+            return Err("当前被控端暂不支持虚拟屏隔离".to_string());
+        }
         active
             .handle
             .send_window_ctrl(DisplayControlMsg::WindowDisplayScheme {
                 scheme: parsed_scheme,
                 rescue_to_main: rescue,
             });
-        let mut caches = state
-            .window_mode
-            .caches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         let effective_dk = session_device_key.or_else(|| {
             caches
                 .get(sid)
@@ -583,6 +611,14 @@ pub fn window_mode_set_display_scheme(
         {
             let cache = caches.entry_mut(sid);
             cache.display_scheme = parsed_scheme;
+            cache.display_scheme_auto = false;
+            super::bump_display_scheme_rev(cache);
+            if rescue {
+                cache.vd_auto_suppressed = true;
+            } else {
+                cache.display_scheme_explicit = true;
+                cache.vd_auto_suppressed = false;
+            }
             cache.window_mode_vd_requested =
                 !rescue && parsed_scheme == WindowDisplaySchemeMode::VirtualDisplay;
         }

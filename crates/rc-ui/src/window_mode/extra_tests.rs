@@ -198,6 +198,7 @@ fn p1_4_capabilities_false_resets_replayed_for_handle_gen_for_same_sid_replay() 
         77,
         1,
         Some("dev-1".to_string()),
+        false,
         supported
     ));
     assert_eq!(
@@ -218,6 +219,7 @@ fn p1_4_capabilities_false_resets_replayed_for_handle_gen_for_same_sid_replay() 
         77,
         1,
         Some("dev-1".to_string()),
+        false,
         unsupported
     ));
     assert_eq!(
@@ -238,6 +240,7 @@ fn p1_4_capabilities_false_resets_replayed_for_handle_gen_for_same_sid_replay() 
         77,
         2,
         Some("dev-1".to_string()),
+        false,
         supported
     ));
     assert_eq!(
@@ -443,12 +446,25 @@ fn b3_4_virtual_display_error_reverts_window_mode_and_rolls_back_pref_without_bl
             .unwrap()
             .window_mode_vd_requested
     );
-    // 瞬态 VirtualDisplayError 仅回退当前会话运行态，绝不覆写已持久化的偏好意图与磁盘文件。
+    // 瞬态 VirtualDisplayError 仅回退当前会话运行态并置位 vd_auto_suppressed，绝不覆写已持久化的偏好意图与磁盘文件。
+    assert!(
+        state
+            .window_mode
+            .caches
+            .lock()
+            .unwrap()
+            .get(88)
+            .unwrap()
+            .vd_auto_suppressed
+    );
     assert_eq!(
         state
             .window_mode
-            .resolve_persisted_display_scheme(WindowDisplaySchemeMode::PhysicalScreen),
-        WindowDisplaySchemeMode::VirtualDisplay
+            .resolve_display_scheme_for_prefs(&rc_ui::app_prefs::AppPrefs::default(), ""),
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            explicit: true,
+        }
     );
     assert_eq!(
         app_prefs::load_from_path(&prefs_path).window_display_scheme,
@@ -502,20 +518,20 @@ fn b3_4_virtual_display_error_reverts_window_mode_and_rolls_back_pref_without_bl
     assert_eq!(
         state
             .window_mode
-            .resolve_persisted_display_scheme_for_device(
-                Some("mac-mini-1"),
-                WindowDisplaySchemeMode::VirtualDisplay
-            ),
-        WindowDisplaySchemeMode::PhysicalScreen
+            .resolve_display_scheme_for_prefs(&loaded, "mac-mini-1"),
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            explicit: true,
+        }
     );
     assert_eq!(
         state
             .window_mode
-            .resolve_persisted_display_scheme_for_device(
-                Some("macbook-pro-1"),
-                WindowDisplaySchemeMode::VirtualDisplay
-            ),
-        WindowDisplaySchemeMode::VirtualDisplay
+            .resolve_display_scheme_for_prefs(&loaded, "macbook-pro-1"),
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            explicit: false,
+        }
     );
 
     seed_prefs.window_display_scheme = "physical_screen".to_string();
@@ -557,7 +573,10 @@ fn b4_on_session_attached_applies_saved_display_scheme_and_preserves_same_device
         false,
         true,
         "preset-1".to_string(),
-        WindowDisplaySchemeMode::VirtualDisplay,
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            explicit: true,
+        },
     );
     assert_eq!(
         state
@@ -594,7 +613,10 @@ fn b4_on_session_attached_applies_saved_display_scheme_and_preserves_same_device
         false,
         true,
         "preset-1".to_string(),
-        WindowDisplaySchemeMode::VirtualDisplay,
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            explicit: true,
+        },
     );
     assert_eq!(
         state
@@ -619,7 +641,10 @@ fn b4_on_session_attached_applies_saved_display_scheme_and_preserves_same_device
         false,
         true,
         "preset-1".to_string(),
-        WindowDisplaySchemeMode::VirtualDisplay,
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            explicit: true,
+        },
     );
     {
         let caches = state.window_mode.caches.lock().unwrap();
@@ -685,7 +710,10 @@ fn fullscreen_virtual_display_error_does_not_clobber_persisted_window_display_sc
         false,
         true,
         "preset-1".to_string(),
-        WindowDisplaySchemeMode::VirtualDisplay,
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            explicit: true,
+        },
     );
     let mut active = ActiveSession::new(55, handle, false);
     let active_gen = active.handle_gen;
@@ -747,7 +775,10 @@ fn multi_session_concurrent_window_mode_isolates_caches_proxies_and_picker() {
         false,
         true,
         "preset-1".to_string(),
-        WindowDisplaySchemeMode::PhysicalScreen,
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            explicit: false,
+        },
     );
     on_session_attached(
         &state,
@@ -759,7 +790,10 @@ fn multi_session_concurrent_window_mode_isolates_caches_proxies_and_picker() {
         false,
         true,
         "preset-2".to_string(),
-        WindowDisplaySchemeMode::VirtualDisplay,
+        super::ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::VirtualDisplay,
+            explicit: true,
+        },
     );
     let mut a1 = ActiveSession::new(1, h1, false);
     a1.meta.device_key = "dev-1".to_string();
@@ -863,4 +897,202 @@ fn multi_session_concurrent_window_mode_isolates_caches_proxies_and_picker() {
     );
     state.window_mode.bind_unbound_picker_to_session(2);
     assert!(state.window_mode.is_picker_open_for_session(2));
+}
+
+#[test]
+fn strategy2_auto_display_scheme_handles_ordering_windows_explicit_and_suppression() {
+    use super::{reconcile_auto_display_scheme, ResolvedDisplayScheme, WindowModeCache};
+
+    let mac_caps = WindowModeCapabilities {
+        supports_window_mode: true,
+        max_window_streams: 8,
+        supports_window_virtual_display: Some(true),
+        ..WindowModeCapabilities::default()
+    };
+    let win_caps = WindowModeCapabilities {
+        supports_window_mode: true,
+        max_window_streams: 8,
+        supports_window_virtual_display: Some(false),
+        ..WindowModeCapabilities::default()
+    };
+    let legacy_caps = WindowModeCapabilities {
+        supports_window_mode: true,
+        max_window_streams: 8,
+        supports_window_virtual_display: None,
+        ..WindowModeCapabilities::default()
+    };
+
+    // 1) 顺序 A：DisplayConfig(1x) 先到 -> Caps(macOS Some(true)) 后到 -> 自动切 VirtualDisplay。
+    let mut c1 = WindowModeCache {
+        host_display_hidpi: Some(false),
+        ..WindowModeCache::default()
+    };
+    assert!(!reconcile_auto_display_scheme(&mut c1, false));
+    c1.capabilities_received = true;
+    c1.capabilities = mac_caps;
+    assert!(reconcile_auto_display_scheme(&mut c1, false));
+    assert_eq!(c1.display_scheme, WindowDisplaySchemeMode::VirtualDisplay);
+    assert!(!c1.display_scheme_explicit);
+
+    // 1b) 1x 显示器换成 2x Retina（host_display_hidpi=Some(true)）且未开窗 -> 自动回 PhysicalScreen。
+    c1.host_display_hidpi = Some(true);
+    assert!(reconcile_auto_display_scheme(&mut c1, false));
+    assert_eq!(c1.display_scheme, WindowDisplaySchemeMode::PhysicalScreen);
+
+    // 2) 顺序 B：Caps(macOS Some(true)) 先到 -> DisplayConfig(1x) 后到 -> 自动切 VirtualDisplay。
+    let mut c2 = WindowModeCache {
+        capabilities_received: true,
+        capabilities: mac_caps,
+        ..WindowModeCache::default()
+    };
+    assert!(!reconcile_auto_display_scheme(&mut c2, false));
+    c2.host_display_hidpi = Some(false);
+    assert!(reconcile_auto_display_scheme(&mut c2, false));
+    assert_eq!(c2.display_scheme, WindowDisplaySchemeMode::VirtualDisplay);
+
+    // 3) Windows 宿主机（Some(false)）：即便 1x 且 cache 初始误处 VirtualDisplay，也必须收敛回 PhysicalScreen。
+    let mut c_win = WindowModeCache {
+        display_scheme: WindowDisplaySchemeMode::VirtualDisplay,
+        display_scheme_explicit: true,
+        window_mode_vd_requested: true,
+        capabilities_received: true,
+        capabilities: win_caps,
+        host_display_hidpi: Some(false),
+        ..WindowModeCache::default()
+    };
+    assert!(reconcile_auto_display_scheme(&mut c_win, false));
+    assert_eq!(
+        c_win.display_scheme,
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+    assert!(!c_win.window_mode_vd_requested);
+
+    // 4) 老版本宿主（None）：保守不自动强切。
+    let mut c_legacy = WindowModeCache {
+        capabilities_received: true,
+        capabilities: legacy_caps,
+        host_display_hidpi: Some(false),
+        ..WindowModeCache::default()
+    };
+    assert!(!reconcile_auto_display_scheme(&mut c_legacy, false));
+    assert_eq!(
+        c_legacy.display_scheme,
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+
+    // 5) 用户显式选过 PhysicalScreen、本会话报错/救窗抑制、已开窗或 watch_only 时均禁止自动切入。
+    for (desc, mut cache, watch_only) in [
+        (
+            "explicit",
+            WindowModeCache {
+                display_scheme_explicit: true,
+                capabilities_received: true,
+                capabilities: mac_caps,
+                host_display_hidpi: Some(false),
+                ..WindowModeCache::default()
+            },
+            false,
+        ),
+        (
+            "vd_auto_suppressed",
+            WindowModeCache {
+                vd_auto_suppressed: true,
+                capabilities_received: true,
+                capabilities: mac_caps,
+                host_display_hidpi: Some(false),
+                ..WindowModeCache::default()
+            },
+            false,
+        ),
+        (
+            "has_open_app",
+            WindowModeCache {
+                desired_open_apps: vec!["com.apple.Safari".to_string()],
+                capabilities_received: true,
+                capabilities: mac_caps,
+                host_display_hidpi: Some(false),
+                ..WindowModeCache::default()
+            },
+            false,
+        ),
+        (
+            "watch_only",
+            WindowModeCache {
+                capabilities_received: true,
+                capabilities: mac_caps,
+                host_display_hidpi: Some(false),
+                ..WindowModeCache::default()
+            },
+            true,
+        ),
+    ] {
+        assert!(
+            !reconcile_auto_display_scheme(&mut cache, watch_only),
+            "case {desc} must not auto-switch to VirtualDisplay"
+        );
+        assert_eq!(
+            cache.display_scheme,
+            WindowDisplaySchemeMode::PhysicalScreen
+        );
+    }
+
+    // 6) resolve_display_scheme_for_prefs：未按设备显式保存的旧 prefs.json（默认 physical_screen）返回 explicit=false；
+    //    已按设备保存的返回 explicit=true。
+    let state = AppState::new_for_test();
+    let mut prefs = rc_ui::app_prefs::AppPrefs::default();
+    assert_eq!(
+        state
+            .window_mode
+            .resolve_display_scheme_for_prefs(&prefs, "mac-mini-1"),
+        ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            explicit: false,
+        }
+    );
+    prefs.set_window_display_scheme_for_device("mac-mini-1", "physical_screen");
+    assert_eq!(
+        state
+            .window_mode
+            .resolve_display_scheme_for_prefs(&prefs, "mac-mini-1"),
+        ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            explicit: true,
+        }
+    );
+
+    // 7) Defect 2/3 回归：
+    //    - 仅由 reconcile_auto_display_scheme 自动切换为 VirtualDisplay 时 display_scheme_auto == true；
+    //    - 懒创建的 entry_mut（即使 default_display_scheme == VirtualDisplay）绝不误报 display_scheme_auto == true；
+    //    - rebind_intent(PhysicalScreen) 推进 seq 取消旧目录写盘，但不将匿名会话误标为 explicit=true。
+    assert!(c2.display_scheme_auto);
+    assert!(!c1.display_scheme_auto);
+    assert!(!c_win.display_scheme_auto);
+
+    let (rt_vd, coord_vd) = super::WindowModeRuntime::new_with_coordinator(
+        false,
+        WindowDisplaySchemeMode::VirtualDisplay,
+        None,
+    );
+    {
+        let mut caches = rt_vd.caches.lock().unwrap();
+        let _ = caches.entry_mut(99);
+    }
+    assert!(
+        !rt_vd.snapshot_for_session(&coord_vd, 99).display_scheme_auto,
+        "lazy entry_mut with legacy default VirtualDisplay must not falsely report display_scheme_auto"
+    );
+
+    let seq_rebind = state
+        .window_mode
+        .record_display_scheme_rebind_intent(WindowDisplaySchemeMode::PhysicalScreen);
+    assert!(seq_rebind > 0);
+    assert_eq!(
+        state
+            .window_mode
+            .resolve_display_scheme_for_prefs(&rc_ui::app_prefs::AppPrefs::default(), ""),
+        ResolvedDisplayScheme {
+            scheme: WindowDisplaySchemeMode::PhysicalScreen,
+            explicit: false,
+        }
+    );
 }

@@ -410,6 +410,7 @@ fn register_all_exposes_window_platform_hooks_and_wave2b_slots() {
     assert!(hooks.supports_app_audio());
     assert!(hooks.supports_window_notifications());
     assert!(hooks.supports_window_file_drop());
+    assert_eq!(hooks.supports_window_virtual_display(), Some(true));
 
     let direct = MacosWindowPlatformHooks::new();
     assert!(direct.create_topology_monitor().is_some());

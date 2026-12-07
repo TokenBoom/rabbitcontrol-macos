@@ -50,7 +50,7 @@ pub(crate) fn on_session_attached_for_epoch(
     pref_lock_on_exit: bool,
     pref_restore_audio: bool,
     pref_privacy_preset: String,
-    pref_window_display_scheme: WindowDisplaySchemeMode,
+    pref_window_display_scheme: super::ResolvedDisplayScheme,
 ) {
     use std::sync::atomic::Ordering;
 
@@ -83,7 +83,10 @@ pub(crate) fn on_session_attached_for_epoch(
         cache.session_id = Some(sid);
         cache.device_key = next_device_key;
         if !is_same_device_reconnect {
-            cache.display_scheme = pref_window_display_scheme;
+            cache.display_scheme = pref_window_display_scheme.scheme;
+            cache.display_scheme_auto = false;
+            cache.display_scheme_explicit = pref_window_display_scheme.explicit;
+            super::bump_display_scheme_rev(cache);
         }
         cache.lock_on_exit = pref_lock_on_exit;
         cache.host_restore_audio_on_exit = pref_restore_audio;
@@ -204,7 +207,7 @@ pub(crate) fn on_session_attached(
     pref_lock_on_exit: bool,
     pref_restore_audio: bool,
     pref_privacy_preset: String,
-    pref_window_display_scheme: WindowDisplaySchemeMode,
+    pref_window_display_scheme: super::ResolvedDisplayScheme,
 ) {
     if sid == 0 {
         return;
@@ -227,7 +230,10 @@ pub(crate) fn on_session_attached(
         cache.session_id = Some(sid);
         cache.device_key = next_device_key;
         if !is_same_device_reconnect {
-            cache.display_scheme = pref_window_display_scheme;
+            cache.display_scheme = pref_window_display_scheme.scheme;
+            cache.display_scheme_auto = false;
+            cache.display_scheme_explicit = pref_window_display_scheme.explicit;
+            super::bump_display_scheme_rev(cache);
         }
         cache.lock_on_exit = pref_lock_on_exit;
         cache.host_restore_audio_on_exit = pref_restore_audio;
@@ -386,7 +392,10 @@ pub(crate) fn apply_virtual_display_error_state(
             && cache.window_mode_vd_requested
         {
             cache.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
+            cache.display_scheme_auto = false;
             cache.window_mode_vd_requested = false;
+            cache.vd_auto_suppressed = true;
+            super::bump_display_scheme_rev(cache);
             device_key
         } else {
             return None;
@@ -420,6 +429,7 @@ pub(crate) fn handle_virtual_display_error(
             "message": message,
             "restartRequired": false,
             "virtualDisplayFallback": true,
+            "displaySchemeRev": snap.display_scheme_rev,
         }),
     );
 }
@@ -648,6 +658,7 @@ pub(crate) fn apply_window_mode_capabilities_state(
     sid: u64,
     handle_gen: u64,
     device_key: Option<String>,
+    watch_only: bool,
     caps: rc_ui::display_ctrl::WindowModeCapabilities,
 ) -> bool {
     if sid == 0 {
@@ -667,6 +678,7 @@ pub(crate) fn apply_window_mode_capabilities_state(
         if !caps.supports_window_mode {
             cache.replayed_for_handle_gen = None;
         }
+        let _ = super::reconcile_auto_display_scheme(cache, watch_only);
         caps.supports_window_mode && cache.apps.is_empty()
     };
     if caps.supports_window_mode {
@@ -693,6 +705,7 @@ pub(crate) fn handle_window_session_update(
     if sid == 0 {
         return true;
     }
+    let mut watch_only_for_caps = false;
     if let SessionUpdate::WindowModeCapabilities(caps) = upd {
         if let Some(entry) = st.get_session_entry(sid) {
             let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -702,6 +715,7 @@ pub(crate) fn handle_window_session_update(
                 .filter(|a| a.handle_gen == handle_gen && !a.disconnecting)
             {
                 active.last_window_mode_caps = Some(*caps);
+                watch_only_for_caps = active.watch_only;
             }
         }
     }
@@ -718,6 +732,7 @@ pub(crate) fn handle_window_session_update(
                 sid,
                 handle_gen,
                 device_key.clone(),
+                watch_only_for_caps,
                 *caps,
             );
             if should_auto_list_apps {
