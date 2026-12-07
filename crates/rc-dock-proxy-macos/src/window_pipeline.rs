@@ -610,7 +610,7 @@ impl WindowVideoPipeline {
 
                 let mut maybe_request_idr = |reason: u8| {
                     let should_req =
-                        last_idr_req_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(250));
+                        last_idr_req_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
                     if should_req {
                         last_idr_req_at = Some(Instant::now());
                         if let Some(cb) = &on_request_idr {

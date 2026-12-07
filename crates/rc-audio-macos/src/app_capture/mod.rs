@@ -154,7 +154,13 @@ fn extract_stereo_f32_impl(
             }
             if buffers.len() >= 2 && buffers[1].len() / 4 >= frames {
                 let b1 = buffers[1];
-                for (l_b, r_b) in b0.chunks_exact(4).zip(b1.chunks_exact(4)).take(frames) {
+                for (l_b, r_b) in b0
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b1.as_chunks::<4>().0)
+                    .take(frames)
+                {
                     left_out.push(read_f32_bytes(
                         [l_b[0], l_b[1], l_b[2], l_b[3]],
                         spec.is_big_endian,
@@ -165,7 +171,7 @@ fn extract_stereo_f32_impl(
                     ));
                 }
             } else {
-                for l_b in b0.chunks_exact(4).take(frames) {
+                for l_b in b0.as_chunks::<4>().0.iter().take(frames) {
                     let s = read_f32_bytes([l_b[0], l_b[1], l_b[2], l_b[3]], spec.is_big_endian);
                     left_out.push(s);
                     right_out.push(s);
@@ -212,7 +218,13 @@ fn extract_stereo_f32_impl(
             }
             if buffers.len() >= 2 && buffers[1].len() / 2 >= frames {
                 let b1 = buffers[1];
-                for (l_b, r_b) in b0.chunks_exact(2).zip(b1.chunks_exact(2)).take(frames) {
+                for (l_b, r_b) in b0
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(b1.as_chunks::<2>().0)
+                    .take(frames)
+                {
                     left_out.push(
                         f32::from(read_i16_bytes([l_b[0], l_b[1]], spec.is_big_endian)) * SCALE,
                     );
@@ -221,7 +233,7 @@ fn extract_stereo_f32_impl(
                     );
                 }
             } else {
-                for l_b in b0.chunks_exact(2).take(frames) {
+                for l_b in b0.as_chunks::<2>().0.iter().take(frames) {
                     let s = f32::from(read_i16_bytes([l_b[0], l_b[1]], spec.is_big_endian)) * SCALE;
                     left_out.push(s);
                     right_out.push(s);

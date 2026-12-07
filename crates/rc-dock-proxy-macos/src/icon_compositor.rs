@@ -293,12 +293,12 @@ fn decode_png_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
     match info.color_type {
         png::ColorType::Rgba => pixels.extend_from_slice(slice),
         png::ColorType::Rgb => {
-            for chunk in slice.chunks_exact(3) {
+            for chunk in slice.as_chunks::<3>().0 {
                 pixels.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for chunk in slice.chunks_exact(2) {
+            for chunk in slice.as_chunks::<2>().0 {
                 pixels.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
         }

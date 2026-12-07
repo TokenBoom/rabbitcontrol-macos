@@ -526,7 +526,7 @@ fn vt_output_callback_routes_sync_and_pipelined_separately() {
     unsafe {
         vt_output_callback(
             refcon,
-            1usize as *mut c_void,
+            std::ptr::dangling_mut::<c_void>(),
             0,
             K_VTENCODE_INFO_FRAME_DROPPED,
             std::ptr::null_mut(),

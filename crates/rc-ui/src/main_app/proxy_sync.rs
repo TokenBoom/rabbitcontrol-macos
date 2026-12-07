@@ -151,7 +151,7 @@ fn sync_proxy_state_and_emit(
         agent_reachable = true;
         let cur = *cur;
         let prev = prev_agent.as_ref();
-        if prev.map_or(true, |p| p.enabled != cur.enabled) {
+        if prev.is_none_or(|p| p.enabled != cur.enabled) {
             if cur.enabled {
                 if let (Some(listen_addr), Some(display_addr)) =
                     (cur.listen_addr.clone(), cur.display_addr.clone())
@@ -196,7 +196,7 @@ fn sync_proxy_state_and_emit(
         if let Some(ref new_ap) = cur.pending_approval {
             let is_new = prev
                 .and_then(|p| p.pending_approval.as_ref())
-                .map_or(true, |old| old.generation != new_ap.generation);
+                .is_none_or(|old| old.generation != new_ap.generation);
             if is_new {
                 let _ = app.emit(
                     "host://update",
@@ -239,7 +239,7 @@ fn sync_proxy_state_and_emit(
     {
         agent_reachable = true;
         let raw = *srv;
-        let changed = prev_server.as_ref().map_or(true, |prev| {
+        let changed = prev_server.as_ref().is_none_or(|prev| {
             prev.enabled != raw.enabled
                 || prev.server_host != raw.server_host
                 || prev.signal_port != raw.signal_port
@@ -424,7 +424,7 @@ pub(crate) fn start_status_sync_worker(app: AppHandle) {
                     prev_proxy_agent = None;
                     prev_proxy_server = None;
                     quit_watchdog.reset();
-                    if sync_tick % 2 == 0 {
+                    if sync_tick.is_multiple_of(2) {
                         commands::sync_standalone_status_bar(&st);
                     }
                 }

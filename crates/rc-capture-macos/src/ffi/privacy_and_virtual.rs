@@ -3,7 +3,7 @@
 //!
 //! 所有 `unsafe` FFI 均附 `// SAFETY:` 说明。
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -698,9 +698,8 @@ fn activate_virtual_display_hidpi_mode(
                     if attempt + 1 == MAX_ATTEMPTS =>
                 {
                     // 最终尝试仍未发现 2× 模式：若当前落在了 3840x2160@1x（尺寸 != logical），显式回退至 logical@1x。
-                    let needs_fallback = cur_metrics.map_or(true, |(cw, ch, _, _, _, _)| {
-                        cw != logical_w || ch != logical_h
-                    });
+                    let needs_fallback = cur_metrics
+                        .is_none_or(|(cw, ch, _, _, _, _)| cw != logical_w || ch != logical_h);
                     if needs_fallback {
                         // SAFETY: `index < raw_modes.len()`，`modes` CFArray 在调用期间保活。
                         if let Err(status) = unsafe {
@@ -964,10 +963,7 @@ pub(crate) fn create_virtual_display_with_refresh(
             _queue: queue,
         });
 
-    let _ = (
-        CStr::from_bytes_with_nul(b"\0"),
-        std::mem::size_of::<c_char>(),
-    );
+    let _ = (c"", std::mem::size_of::<c_char>());
     Ok(info)
 }
 

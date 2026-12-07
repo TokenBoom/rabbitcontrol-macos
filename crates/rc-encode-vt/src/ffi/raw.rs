@@ -360,11 +360,7 @@ unsafe fn lookup_optional_vt_cfstring(symbol: &'static CStr) -> Option<*const CF
 /// `kVTCompressionPropertyKey_MinAllowedFrameQP`（macOS 13.0+ 可选符号，缺失时返回 `None`）。
 pub(crate) fn optional_min_allowed_frame_qp_key() -> Option<*const CFString> {
     static KEY: OnceLock<Option<usize>> = OnceLock::new();
-    const SYM: &CStr =
-        match CStr::from_bytes_with_nul(b"kVTCompressionPropertyKey_MinAllowedFrameQP\0") {
-            Ok(s) => s,
-            Err(_) => panic!("valid CStr"),
-        };
+    const SYM: &CStr = c"kVTCompressionPropertyKey_MinAllowedFrameQP";
     let cached = KEY.get_or_init(|| {
         // SAFETY: `kVTCompressionPropertyKey_MinAllowedFrameQP` 为 VideoToolbox `const CFStringRef` 导出符号。
         unsafe { lookup_optional_vt_cfstring(SYM) }.map(|p| p as usize)
@@ -375,11 +371,7 @@ pub(crate) fn optional_min_allowed_frame_qp_key() -> Option<*const CFString> {
 /// `kVTCompressionPropertyKey_SpatialAdaptiveQPLevel`（macOS 15.0+ 可选符号，缺失时返回 `None`）。
 pub(crate) fn optional_spatial_adaptive_qp_level_key() -> Option<*const CFString> {
     static KEY: OnceLock<Option<usize>> = OnceLock::new();
-    const SYM: &CStr =
-        match CStr::from_bytes_with_nul(b"kVTCompressionPropertyKey_SpatialAdaptiveQPLevel\0") {
-            Ok(s) => s,
-            Err(_) => panic!("valid CStr"),
-        };
+    const SYM: &CStr = c"kVTCompressionPropertyKey_SpatialAdaptiveQPLevel";
     let cached = KEY.get_or_init(|| {
         // SAFETY: `kVTCompressionPropertyKey_SpatialAdaptiveQPLevel` 为 VideoToolbox `const CFStringRef` 导出符号。
         unsafe { lookup_optional_vt_cfstring(SYM) }.map(|p| p as usize)
@@ -390,11 +382,7 @@ pub(crate) fn optional_spatial_adaptive_qp_level_key() -> Option<*const CFString
 /// `kVTCompressionPropertyKey_AllowOpenGOP`（macOS 10.14+ 可选符号，缺失时返回 `None`）。
 pub(crate) fn optional_allow_open_gop_key() -> Option<*const CFString> {
     static KEY: OnceLock<Option<usize>> = OnceLock::new();
-    const SYM: &CStr = match CStr::from_bytes_with_nul(b"kVTCompressionPropertyKey_AllowOpenGOP\0")
-    {
-        Ok(s) => s,
-        Err(_) => panic!("valid CStr"),
-    };
+    const SYM: &CStr = c"kVTCompressionPropertyKey_AllowOpenGOP";
     let cached = KEY.get_or_init(|| {
         // SAFETY: `kVTCompressionPropertyKey_AllowOpenGOP` 为 VideoToolbox `const CFStringRef` 导出符号。
         unsafe { lookup_optional_vt_cfstring(SYM) }.map(|p| p as usize)

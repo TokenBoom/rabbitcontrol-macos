@@ -189,8 +189,10 @@ pub(crate) fn bgra_to_rgba8(
         let start_col = 0usize;
 
         for (s, d) in s_row[start_col * 4..]
-            .chunks_exact(4)
-            .zip(d_row[start_col * 4..].chunks_exact_mut(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d_row[start_col * 4..].as_chunks_mut::<4>().0)
         {
             d[0] = s[2];
             d[1] = s[1];
@@ -328,7 +330,7 @@ fn nv12_row_bt709_to_rgba8_scalar(
 
     for (i, (&y_byte, dst)) in y_row[start_col..width]
         .iter()
-        .zip(dst_row[start_col * 4..width * 4].chunks_exact_mut(4))
+        .zip(dst_row[start_col * 4..width * 4].as_chunks_mut::<4>().0)
         .enumerate()
     {
         let col = start_col + i;

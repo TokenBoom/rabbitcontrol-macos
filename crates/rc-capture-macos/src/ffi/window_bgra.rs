@@ -416,10 +416,7 @@ pub(crate) fn crop_bgra_pixel_buffer_with_pool(
         return None;
     }
 
-    if pool_slot
-        .as_ref()
-        .map_or(true, |p| p.resolution() != dst_res)
-    {
+    if pool_slot.as_ref().is_none_or(|p| p.resolution() != dst_res) {
         *pool_slot = BgraCropPool::new(dst_res);
     }
     let dst_pb = pool_slot

@@ -79,7 +79,7 @@ fn measurement_duration_us(
 fn drop_drain_frames(frames: &mut Vec<FrameObservation>, window_end_us: u32) -> u64 {
     let mut dropped = 0u64;
     frames.retain(|f| {
-        let keep = f.presented_us.map_or(true, |p| p <= window_end_us);
+        let keep = f.presented_us.is_none_or(|p| p <= window_end_us);
         if !keep {
             dropped += 1;
         }

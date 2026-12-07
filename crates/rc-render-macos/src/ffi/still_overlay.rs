@@ -232,8 +232,8 @@ impl GpuContext {
         let ch = canvas_size.1.max(1);
         if rect.width == 0
             || rect.height == 0
-            || rect.x.checked_add(rect.width).map_or(true, |x1| x1 > cw)
-            || rect.y.checked_add(rect.height).map_or(true, |y1| y1 > ch)
+            || rect.x.checked_add(rect.width).is_none_or(|x1| x1 > cw)
+            || rect.y.checked_add(rect.height).is_none_or(|y1| y1 > ch)
         {
             return Err(format!(
                 "静帧叠加矩形越界或为空: {rect:?} (canvas {cw}x{ch})"
@@ -264,7 +264,7 @@ impl GpuContext {
             PixelFormat::Bgra8 => {
                 plane.swizzle_buf.clear();
                 plane.swizzle_buf.reserve(pixels.len());
-                for px in pixels.chunks_exact(4) {
+                for px in pixels.as_chunks::<4>().0 {
                     plane
                         .swizzle_buf
                         .extend_from_slice(&[px[2], px[1], px[0], px[3]]);

@@ -249,16 +249,14 @@ impl ContentAdaptiveRateController {
             let hold_ok = if ts_saturated {
                 next_low_demand_streak >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
             } else {
-                next_low_demand_since_ts_us.map_or(true, |since| {
-                    frame_ts_us.wrapping_sub(since) >= Self::DECAY_HOLD_US
-                })
+                next_low_demand_since_ts_us
+                    .is_none_or(|since| frame_ts_us.wrapping_sub(since) >= Self::DECAY_HOLD_US)
             };
             let cooldown_ok = if ts_saturated {
                 next_frames_since_decay >= Self::SATURATED_DECAY_COOLDOWN_FRAMES
             } else {
-                next_last_decay_ts_us.map_or(true, |last| {
-                    frame_ts_us.wrapping_sub(last) >= Self::DECAY_COOLDOWN_US
-                })
+                next_last_decay_ts_us
+                    .is_none_or(|last| frame_ts_us.wrapping_sub(last) >= Self::DECAY_COOLDOWN_US)
             };
             if next_low_demand_streak >= Self::DECAY_STREAK_MIN && hold_ok && cooldown_ok {
                 // 每拍温和向 desired_bps 靠拢 max(25% 差值, 10% 当前码率)，差值不足 10% 时不再重复写属性，

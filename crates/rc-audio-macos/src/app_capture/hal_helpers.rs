@@ -11,7 +11,7 @@
 #![deny(missing_docs)]
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -209,15 +209,12 @@ pub(crate) fn resolve_tap_symbols() -> Option<&'static TapSymbols> {
         if !macos_version_at_least_14_2() {
             return None;
         }
-        let tap_cls_name = CStr::from_bytes_with_nul(b"CATapDescription\0").ok()?;
+        let tap_cls_name = c"CATapDescription";
         AnyClass::get(tap_cls_name)?;
 
-        let core_audio_path = CStr::from_bytes_with_nul(
-            b"/System/Library/Frameworks/CoreAudio.framework/CoreAudio\0",
-        )
-        .ok()?;
-        let create_name = CStr::from_bytes_with_nul(b"AudioHardwareCreateProcessTap\0").ok()?;
-        let destroy_name = CStr::from_bytes_with_nul(b"AudioHardwareDestroyProcessTap\0").ok()?;
+        let core_audio_path = c"/System/Library/Frameworks/CoreAudio.framework/CoreAudio";
+        let create_name = c"AudioHardwareCreateProcessTap";
+        let destroy_name = c"AudioHardwareDestroyProcessTap";
 
         // SAFETY: 使用系统绝对路径以 `RTLD_LAZY | RTLD_NOLOAD` 获取已链接的 CoreAudio 框架句柄。
         let handle = unsafe {
@@ -253,9 +250,7 @@ pub(crate) fn resolve_tap_symbols() -> Option<&'static TapSymbols> {
 }
 
 fn macos_version_at_least_14_2() -> bool {
-    let Ok(key) = CStr::from_bytes_with_nul(b"kern.osproductversion\0") else {
-        return false;
-    };
+    let key = c"kern.osproductversion";
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: `kern.osproductversion` 为只读 sysctl 字符串查询，写入 `buf[..len]`。

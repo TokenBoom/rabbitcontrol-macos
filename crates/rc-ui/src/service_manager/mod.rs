@@ -438,10 +438,10 @@ mod macos_imp {
             let other_bundle = current_bundle.as_deref().is_some_and(|cur| {
                 daemon_plist_bin
                     .as_deref()
-                    .map_or(true, |b| is_plist_pointing_to_other_bundle(b, Some(cur)))
+                    .is_none_or(|b| is_plist_pointing_to_other_bundle(b, Some(cur)))
                     || agent_plist_bin
                         .as_deref()
-                        .map_or(true, |b| is_plist_pointing_to_other_bundle(b, Some(cur)))
+                        .is_none_or(|b| is_plist_pointing_to_other_bundle(b, Some(cur)))
             });
 
             let plist_security_outdated = daemon_plist_xml

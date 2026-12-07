@@ -487,7 +487,7 @@ impl DockProxyIpcClient {
                     }
                 }
             })
-            .map_err(|err| {
+            .inspect_err(|_err| {
                 stopped.store(true, Ordering::Release);
                 {
                     let (lock, cvar) = &*tx_queue;
@@ -495,7 +495,6 @@ impl DockProxyIpcClient {
                     cvar.notify_all();
                 }
                 let _ = shutdown_clone.shutdown(std::net::Shutdown::Both);
-                err
             })?;
 
         Ok(Self {

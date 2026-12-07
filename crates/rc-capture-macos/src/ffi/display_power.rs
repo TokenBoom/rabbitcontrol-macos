@@ -139,7 +139,7 @@ pub(crate) fn select_display_scale_for_window(
         let ix = (win_right.min(d_right) - origin_x.max(dx)).max(0.0);
         let iy = (win_bottom.min(d_bottom) - origin_y.max(dy)).max(0.0);
         let overlap = ix * iy;
-        if overlap > 0.0 && best_overlap.map_or(true, |(best, _)| overlap > best) {
+        if overlap > 0.0 && best_overlap.is_none_or(|(best, _)| overlap > best) {
             best_overlap = Some((overlap, scale));
         }
     }

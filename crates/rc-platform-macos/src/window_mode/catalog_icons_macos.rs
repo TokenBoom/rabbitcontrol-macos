@@ -116,7 +116,7 @@ unsafe fn ns_image_to_straight_rgba(ns_image: *mut AnyObject, target_size: u32) 
         CGContextRelease(ctx);
         CGColorSpaceRelease(color_space);
     }
-    for chunk in pixels.chunks_exact_mut(4) {
+    for chunk in pixels.as_chunks_mut::<4>().0 {
         let a = u16::from(chunk[3]);
         if a > 0 && a < 255 {
             chunk[0] = ((u16::from(chunk[0]) * 255) / a).min(255) as u8;

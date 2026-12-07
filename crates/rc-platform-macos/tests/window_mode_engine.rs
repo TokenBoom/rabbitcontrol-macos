@@ -175,7 +175,7 @@ fn live_icon_bfs_strips_translucent_dock_shelf_and_normalizes_128_png() {
     let shelf_r = ((210u16 * u16::from(shelf_a)) / 255) as u8;
     let shelf_g = ((215u16 * u16::from(shelf_a)) / 255) as u8;
     let shelf_b = ((225u16 * u16::from(shelf_a)) / 255) as u8;
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         px[0] = shelf_r;
         px[1] = shelf_g;
         px[2] = shelf_b;

@@ -164,7 +164,7 @@ impl CoordinatorInner {
                             && self
                                 .topo_locks
                                 .get(&sid)
-                                .map_or(true, |lock| Arc::strong_count(lock) == 1)
+                                .is_none_or(|lock| Arc::strong_count(lock) == 1)
                     })
                     .min_by_key(|(_, st)| st.session_epoch)
                     .map(|(&sid, _)| sid);

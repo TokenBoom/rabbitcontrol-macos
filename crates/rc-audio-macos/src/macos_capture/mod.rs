@@ -222,8 +222,12 @@ fn extract_stereo_i16_from_buffers(buffers: &[&[u8]], spec: PcmFormatSpec, out: 
                 let right = buffers[1];
                 let frames = (left.len() / 4).min(right.len() / 4);
                 out.reserve(frames * 2);
-                for (l_bytes, r_bytes) in
-                    left.chunks_exact(4).zip(right.chunks_exact(4)).take(frames)
+                for (l_bytes, r_bytes) in left
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(right.as_chunks::<4>().0)
+                    .take(frames)
                 {
                     let l = f32_to_i16(read_f32(
                         [l_bytes[0], l_bytes[1], l_bytes[2], l_bytes[3]],
@@ -240,7 +244,7 @@ fn extract_stereo_i16_from_buffers(buffers: &[&[u8]], spec: PcmFormatSpec, out: 
                 // 单声道非交错 Float32：复制到双声道。
                 let mono = buffers[0];
                 out.reserve((mono.len() / 4) * 2);
-                for b in mono.chunks_exact(4) {
+                for b in mono.as_chunks::<4>().0 {
                     let s = f32_to_i16(read_f32([b[0], b[1], b[2], b[3]], spec.is_big_endian));
                     out.push(s);
                     out.push(s);
@@ -279,8 +283,12 @@ fn extract_stereo_i16_from_buffers(buffers: &[&[u8]], spec: PcmFormatSpec, out: 
                 let right = buffers[1];
                 let frames = (left.len() / 2).min(right.len() / 2);
                 out.reserve(frames * 2);
-                for (l_bytes, r_bytes) in
-                    left.chunks_exact(2).zip(right.chunks_exact(2)).take(frames)
+                for (l_bytes, r_bytes) in left
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(right.as_chunks::<2>().0)
+                    .take(frames)
                 {
                     out.push(read_i16([l_bytes[0], l_bytes[1]], spec.is_big_endian));
                     out.push(read_i16([r_bytes[0], r_bytes[1]], spec.is_big_endian));
@@ -288,7 +296,7 @@ fn extract_stereo_i16_from_buffers(buffers: &[&[u8]], spec: PcmFormatSpec, out: 
             } else {
                 let mono = buffers[0];
                 out.reserve(mono.len());
-                for b in mono.chunks_exact(2) {
+                for b in mono.as_chunks::<2>().0 {
                     let s = read_i16([b[0], b[1]], spec.is_big_endian);
                     out.push(s);
                     out.push(s);

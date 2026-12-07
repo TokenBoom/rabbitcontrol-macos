@@ -736,9 +736,9 @@ impl RouterCore {
                     for _ in 0..WINDOW_RAISE_VERIFY_ATTEMPTS {
                         self.ops.settle_sleep(WINDOW_RAISE_SETTLE_STEP);
                         let after = self.ops.topmost_window_at_point(px, py, target.pid);
-                        if after.map_or(true, |t| {
-                            t.pid == target.pid || t.window_id == target.window_id
-                        }) {
+                        if after
+                            .is_none_or(|t| t.pid == target.pid || t.window_id == target.window_id)
+                        {
                             uncovered = true;
                             break;
                         }

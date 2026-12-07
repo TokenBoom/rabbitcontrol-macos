@@ -679,7 +679,7 @@ fn resolve_ax_get_window_fn() -> Option<AxGetWindowFn> {
         } else {
             handle
         };
-        let sym_name = CStr::from_bytes_with_nul(b"_AXUIElementGetWindow\0").ok()?;
+        let sym_name = c"_AXUIElementGetWindow";
         // SAFETY: `sym_name` 为合法 NUL 结尾 C 字符串，`dlsym` 返回可为空函数地址。
         let sym = unsafe { libc::dlsym(lookup_handle, sym_name.as_ptr()) };
         if sym.is_null() {
@@ -703,8 +703,8 @@ fn resolve_front_process_syms() -> Option<FrontProcessSyms> {
         if app_svc.is_null() || skylight.is_null() {
             return None;
         }
-        let s1_name = CStr::from_bytes_with_nul(b"GetProcessForPID\0").ok()?;
-        let s2_name = CStr::from_bytes_with_nul(b"_SLPSSetFrontProcessWithOptions\0").ok()?;
+        let s1_name = c"GetProcessForPID";
+        let s2_name = c"_SLPSSetFrontProcessWithOptions";
         // SAFETY: 系统框架句柄与 C 字符串均合法。
         let s1 = unsafe { libc::dlsym(app_svc, s1_name.as_ptr()) };
         // SAFETY: 同上。

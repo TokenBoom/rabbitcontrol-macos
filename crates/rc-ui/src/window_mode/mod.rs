@@ -491,26 +491,20 @@ impl WindowModeRuntime {
             return true;
         }
         let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
-        caches.get(sid).map_or(true, |c| c.audio_enabled)
+        caches.get(sid).is_none_or(|c| c.audio_enabled)
     }
 
     /// 原子记录最新一次应持久化的显示方案意图并返回单调非零写入代次 `seq`。
     pub(crate) fn record_display_scheme_pref_intent(&self, mode: WindowDisplaySchemeMode) -> u64 {
         let bit = encode_display_scheme_bit(mode);
-        let mut cur = self.display_scheme_pref_intent.load(Ordering::Acquire);
-        loop {
-            let next_seq = next_display_scheme_intent_seq(cur >> 1);
-            let next = (next_seq << 1) | bit;
-            match self.display_scheme_pref_intent.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return next_seq,
-                Err(actual) => cur = actual,
-            }
-        }
+        let prev = self
+            .display_scheme_pref_intent
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_seq = next_display_scheme_intent_seq(cur >> 1);
+                Some((next_seq << 1) | bit)
+            })
+            .unwrap_or_else(|e| e);
+        next_display_scheme_intent_seq(prev >> 1)
     }
 
     /// 读取最新一次显示方案持久化意图 `(seq, mode)`。

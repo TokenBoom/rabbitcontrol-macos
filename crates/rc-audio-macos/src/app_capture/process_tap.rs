@@ -17,7 +17,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![deny(missing_docs)]
 
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -211,10 +211,8 @@ impl ActiveTap {
         shared: Arc<AppAudioShared>,
         signal_ptr: *const TapSignal,
     ) -> Result<Self, String> {
-        let tap_cls_name = CStr::from_bytes_with_nul(b"CATapDescription\0")
-            .map_err(|_| "invalid class name".to_string())?;
-        let uuid_cls_name =
-            CStr::from_bytes_with_nul(b"NSUUID\0").map_err(|_| "invalid class name".to_string())?;
+        let tap_cls_name = c"CATapDescription";
+        let uuid_cls_name = c"NSUUID";
         let tap_cls = AnyClass::get(tap_cls_name)
             .ok_or_else(|| "CATapDescription class unavailable".to_string())?;
         let uuid_cls =

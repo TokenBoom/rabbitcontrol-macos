@@ -453,7 +453,7 @@ fn video_fast_path_streams_burst_in_order() {
                 let idx = rc_clone.fetch_add(1, Ordering::AcqRel);
                 assert_eq!(pkt.window_id, 55);
                 assert_eq!(pkt.timestamp_us, (idx as u64) + 1);
-                if (idx + 1) % batch_size == 0 {
+                if (idx + 1).is_multiple_of(batch_size) {
                     let _ = batch_tx.send(pkt.timestamp_us);
                 }
                 if idx + 1 == total {
@@ -479,7 +479,7 @@ fn video_fast_path_streams_burst_in_order() {
             data: vec![0xAA; 2048],
         });
         assert!(ok);
-        if (seq as usize) % batch_size == 0 {
+        if (seq as usize).is_multiple_of(batch_size) {
             let ack = batch_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("batch drained");

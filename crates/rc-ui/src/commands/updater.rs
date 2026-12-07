@@ -787,7 +787,7 @@ pub async fn trigger_remote_update(
             .map(|s| s.trim().trim_start_matches(['v', 'V']))
             .filter(|s| !s.is_empty());
         let release = match cached {
-            Some(r) if wanted.map_or(true, |w| w.eq_ignore_ascii_case(&r.version)) => r,
+            Some(r) if wanted.is_none_or(|w| w.eq_ignore_ascii_case(&r.version)) => r,
             _ => {
                 let fresh = rc_ui::updater_macos::fetch_latest_release(&mirror_url)?;
                 *state

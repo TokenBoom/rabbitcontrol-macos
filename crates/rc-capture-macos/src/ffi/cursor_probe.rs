@@ -98,7 +98,7 @@ impl Drop for BitmapContextGuard {
 /// 将 CoreGraphics `kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little` 预乘 BGRA8
 /// 原地还原为直通 alpha BGRA8（与 `rc-render-macos` Metal 光标着色器匹配）。
 pub(crate) fn unpremultiply_bgra_in_place(bgra: &mut [u8]) {
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             px[0] = 0;
@@ -119,7 +119,7 @@ pub(crate) fn unpremultiply_bgra_in_place(bgra: &mut [u8]) {
 /// 若所有像素 `alpha == 0`（如宿主设置空白透明占位光标或后台图像尚未绘制），
 /// 上层绝不可将其作为 `visible = true` 的自定义光标下发，否则对端智能鼠标会变隐形。
 pub(crate) fn has_visible_alpha(bgra: &[u8]) -> bool {
-    bgra.chunks_exact(4).any(|px| px[3] > 0)
+    bgra.as_chunks::<4>().0.iter().any(|px| px[3] > 0)
 }
 
 /// 构造表示当前被控端光标不可见的 [`HostCursorInfo`]。
