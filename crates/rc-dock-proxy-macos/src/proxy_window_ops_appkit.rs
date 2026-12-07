@@ -449,12 +449,21 @@ pub(crate) fn upsert_window_on_main(
     };
 
     let main_screen = visible_screen_rect_for(None, mtm);
-    let (init_rect, video_w, video_h) = if is_normal {
+    let (init_rect, video_w, video_h, initial_clamp_resize) = if is_normal {
         let rw = f64::from(spec.width).max(min_w);
         let rh = f64::from(spec.height).max(min_h);
         let placed = compute_initial_normal_window_frame(rw, rh, normal_count, main_screen);
         let vw = placed.width;
         let vh = (placed.height - REMOTE_TOP_BAR_HEIGHT_PT).max(min_h);
+        let clamp_resize = crate::proxy_window::compute_clamped_initial_resize_target(
+            spec.width,
+            spec.height,
+            vw,
+            vh,
+            spec.resizable,
+            watch_only,
+            spec.minimized,
+        );
         (
             CGRect::new(
                 CGPoint::new(placed.x, placed.y),
@@ -462,6 +471,7 @@ pub(crate) fn upsert_window_on_main(
             ),
             vw,
             vh,
+            clamp_resize,
         )
     } else {
         let (_, _, eff_sz) = apply_popover_content_inset(
@@ -482,6 +492,7 @@ pub(crate) fn upsert_window_on_main(
             ),
             pw,
             ph,
+            None,
         )
     };
 
@@ -663,6 +674,10 @@ pub(crate) fn upsert_window_on_main(
             if send_first {
                 mgr.sent_first_window_shown = true;
             }
+            let mut resize_guard = ResizeGuardState::new(video_w, video_h);
+            if initial_clamp_resize.is_some() {
+                resize_guard.arm_initial_rebound_guard(now_ms());
+            }
             mgr.windows.insert(
                 spec.window_id,
                 ManagedWindow {
@@ -676,7 +691,7 @@ pub(crate) fn upsert_window_on_main(
                     resizable: spec.resizable,
                     z_order: spec.z_order,
                     popover,
-                    resize_guard: ResizeGuardState::new(video_w, video_h),
+                    resize_guard,
                     closing_programmatically: false,
                     has_auto_sized: false,
                     last_remote_minimized: spec.minimized,
@@ -706,6 +721,13 @@ pub(crate) fn upsert_window_on_main(
                 win_to_show.orderFront(None);
                 let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
             }
+        }
+        if let Some((target_w, target_h)) = initial_clamp_resize {
+            ipc.send_control(&ProxyToParentControl::ResizeWindow {
+                window_id: spec.window_id,
+                width: target_w,
+                height: target_h,
+            });
         }
         if should_send_first_shown {
             ipc.send_control(&ProxyToParentControl::FirstWindowShown {

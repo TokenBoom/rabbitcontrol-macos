@@ -925,3 +925,43 @@ fn quit_remote_app_passes_app_id_and_flush_and_stop_drains_exit_messages() {
         server.stop();
     }
 }
+
+#[test]
+fn initial_clamp_resize_target_syncs_oversized_normal_window_once_with_rebound_guard() {
+    use rc_dock_proxy_macos::{compute_clamped_initial_resize_target, ResizeGuardState};
+
+    // 远端 1800×1000 在笔记本屏上被钳位到 1300×722：触发单次同步。
+    assert_eq!(
+        compute_clamped_initial_resize_target(1800, 1000, 1300.0, 722.0, true, false, false),
+        Some((1300, 722))
+    );
+    // 未被缩小（1:1 容纳或仅差 <= 1pt）不触发同步。
+    assert_eq!(
+        compute_clamped_initial_resize_target(1000, 700, 1000.0, 700.0, true, false, false),
+        None
+    );
+    assert_eq!(
+        compute_clamped_initial_resize_target(1000, 700, 999.5, 699.5, true, false, false),
+        None
+    );
+    // 不可缩放 / 只读观看 / 初始最小化均严禁发送 ResizeWindow。
+    assert_eq!(
+        compute_clamped_initial_resize_target(1800, 1000, 1300.0, 722.0, false, false, false),
+        None
+    );
+    assert_eq!(
+        compute_clamped_initial_resize_target(1800, 1000, 1300.0, 722.0, true, true, false),
+        None
+    );
+    assert_eq!(
+        compute_clamped_initial_resize_target(1800, 1000, 1300.0, 722.0, true, false, true),
+        None
+    );
+
+    // 验证 arm_initial_rebound_guard 提供 700ms 防回弹保护但不挂比例吸附令牌（零振荡）。
+    let mut guard = ResizeGuardState::new(1300.0, 722.0);
+    guard.arm_initial_rebound_guard(1_000);
+    assert!(guard.is_protected_from_remote_rebound(1_500));
+    assert!(!guard.is_protected_from_remote_rebound(1_700));
+    assert!(!guard.has_pending_snap());
+}

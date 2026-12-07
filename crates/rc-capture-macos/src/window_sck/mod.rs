@@ -42,9 +42,10 @@ use crate::ffi::{
 use self::shadow_crop::{
     compute_window_encode_resolution, ensure_minimum_encode_dimensions_capped,
     evaluate_window_geometry_action, select_geometry_poll_interval, select_window_dispatch_qos,
-    should_accept_window_frame, should_query_display_scale, should_trigger_window_resize,
-    AlphaTrimDecision, IdleRefineState, PixelCropRect, ScreenshotFallbackState, WindowCaptureKind,
-    WindowDispatchQos, WindowGeometryAction, INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS,
+    should_accept_window_frame, should_query_display_scale, should_trigger_scale_change,
+    should_trigger_window_resize, AlphaTrimDecision, IdleRefineState, PixelCropRect,
+    ScaleSettleState, ScreenshotFallbackState, WindowCaptureKind, WindowDispatchQos,
+    WindowGeometryAction, INITIAL_SCREENSHOT_FALLBACK_DELAYS_MS,
 };
 
 /// 创建单应用窗口级 ScreenCaptureKit 采集后端的工厂入口。
@@ -83,6 +84,8 @@ pub struct WindowSckBackend {
     last_window_origin: (f64, f64),
     /// 最近观测到的窗口所在在线显示器 backing scale（建流即种子化，防 1.5s 内首迁被 `None` 吞掉）。
     last_observed_display_scale: Option<f32>,
+    /// 迁入 2× 屏瞬间 `SCContentFilter::pointPixelScale` 滞后于真实显示器缩放时的有界延迟对齐状态机（跨 `rebuild()` 保活防风暴）。
+    scale_settle: ScaleSettleState,
     /// 上一次执行在线显示器 backing scale 查询的时刻。
     last_display_scale_check: Instant,
     /// 最近追踪的窗口逻辑尺寸（点）。
@@ -161,6 +164,7 @@ impl WindowSckBackend {
             point_pixel_scale: 1.0,
             last_window_origin: (0.0, 0.0),
             last_observed_display_scale: None,
+            scale_settle: ScaleSettleState::new(),
             last_display_scale_check: now,
             logical_size: (128.0, 128.0),
             window_layer: cfg.window_layer,
@@ -296,6 +300,8 @@ impl WindowSckBackend {
                 self.point_pixel_scale = meta.point_pixel_scale;
                 self.last_window_origin = seeded_origin;
                 self.last_observed_display_scale = Some(initial_cg_scale);
+                self.scale_settle
+                    .on_established(meta.point_pixel_scale, initial_cg_scale);
                 self.last_display_scale_check = now;
                 self.logical_size = meta.logical_size;
                 self.window_layer = meta.window_layer;
@@ -464,12 +470,15 @@ impl WindowSckBackend {
                 self.kind.is_floating_popover(),
             );
             let next_origin = (info.origin_x, info.origin_y);
-            let queried_cg_scale = if should_query_display_scale(
-                self.last_window_origin,
-                next_origin,
-                size_changed,
-                self.last_display_scale_check.elapsed(),
-            ) {
+            let stream_elapsed = self.stream_started_at.elapsed();
+            let settle_due = self.scale_settle.is_due(stream_elapsed);
+            let queried_cg_scale = if settle_due
+                || should_query_display_scale(
+                    self.last_window_origin,
+                    next_origin,
+                    size_changed,
+                    self.last_display_scale_check.elapsed(),
+                ) {
                 self.last_display_scale_check = Instant::now();
                 if next_origin.0.is_finite() && next_origin.1.is_finite() {
                     self.last_window_origin = next_origin;
@@ -484,13 +493,28 @@ impl WindowSckBackend {
                 None
             };
 
-            match evaluate_window_geometry_action(
+            let mut action = evaluate_window_geometry_action(
                 self.point_pixel_scale,
                 latest_filter_scale,
                 &mut self.last_observed_display_scale,
                 queried_cg_scale,
                 size_changed,
-            ) {
+            );
+            if !matches!(action, WindowGeometryAction::RebuildForScaleChange { .. }) {
+                if let Some(target_scale) = self.scale_settle.poll_due(
+                    stream_elapsed,
+                    self.point_pixel_scale,
+                    queried_cg_scale.or(self.last_observed_display_scale),
+                ) {
+                    if should_trigger_scale_change(self.point_pixel_scale, target_scale) {
+                        action = WindowGeometryAction::RebuildForScaleChange {
+                            next_scale: target_scale,
+                        };
+                    }
+                }
+            }
+
+            match action {
                 WindowGeometryAction::RebuildForScaleChange { next_scale } => {
                     // 跨 1×↔2× 显示器时 `scale_changed` 严格优先于 `size_changed`：
                     // 必须拆除 `self.live` 以在 `rebuild()` 经 `force_refresh = true` 重建新鲜 `SCContentFilter`。

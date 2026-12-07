@@ -38,8 +38,9 @@ pub use classify::{
 pub(crate) use monitor::poll_initial_windows_for_app;
 pub use monitor::{
     compute_display_scale_factor, compute_display_scale_factor_2d, merge_omitted_cg_windows,
-    resolve_window_scale_factor, should_query_sck_on_screen_only, should_refresh_pid_map,
-    DisplayScaleEntry, MacosWindowTopologyMonitor, PID_MAP_REFRESH_INTERVAL,
+    push_window_fast_signature_entry, resolve_window_scale_factor, should_query_sck_on_screen_only,
+    should_refresh_pid_map, DisplayScaleEntry, MacosWindowTopologyMonitor,
+    PID_MAP_REFRESH_INTERVAL,
 };
 
 /// 纯 Rust 四态拓扑状态机（无 OS 依赖，支持外置单测覆盖全部状态转换）。

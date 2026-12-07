@@ -10,7 +10,7 @@ use super::events::{
     classify_cursor_shape_kind, is_window_mode_update, mute_audio_if_idle_tools_only,
     on_session_attached, on_session_ended_terminal_state, reset_window_mode_for_new_connect_state,
 };
-use super::persist_window_display_scheme_blocking;
+use super::persist_window_display_scheme_blocking_for_device;
 use crate::state::tests::insert_active_session_for_test;
 use crate::state::{ActiveSession, ActiveSessionMeta, AppState};
 use rc_ui::app_prefs;
@@ -318,14 +318,16 @@ fn b4_display_scheme_persistence_atomic_intent_prevents_clobber_and_preserves_se
         .record_display_scheme_pref_intent(WindowDisplaySchemeMode::PhysicalScreen);
     assert!(seq2 > seq1);
 
-    assert!(persist_window_display_scheme_blocking(
+    assert!(persist_window_display_scheme_blocking_for_device(
         &state,
-        &prefs_path,
+        Some(&prefs_path),
+        None,
         seq2
     ));
-    assert!(!persist_window_display_scheme_blocking(
+    assert!(!persist_window_display_scheme_blocking_for_device(
         &state,
-        &prefs_path,
+        Some(&prefs_path),
+        None,
         seq1
     ));
 
@@ -339,9 +341,10 @@ fn b4_display_scheme_persistence_atomic_intent_prevents_clobber_and_preserves_se
     let seq3 = state
         .window_mode
         .record_display_scheme_pref_intent(WindowDisplaySchemeMode::VirtualDisplay);
-    assert!(persist_window_display_scheme_blocking(
+    assert!(persist_window_display_scheme_blocking_for_device(
         &state,
-        &prefs_path,
+        Some(&prefs_path),
+        None,
         seq3
     ));
     assert_eq!(
@@ -426,8 +429,8 @@ fn b3_4_virtual_display_error_reverts_window_mode_and_rolls_back_pref_without_bl
     app_prefs::save_to_path(&prefs_path, &seed_prefs).expect("seed virtual_display on disk");
     *state.prefs.lock().unwrap() = seed_prefs.clone();
 
-    let (dev_key, rollback_seq, snap) = apply_virtual_display_error_state(&state, 88, active_gen)
-        .expect("should revert virtual display");
+    let (dev_key, snap) = apply_virtual_display_error_state(&state, 88, active_gen)
+        .expect("should revert virtual display runtime state");
     assert_eq!(dev_key.as_deref(), Some("mac-mini-1"));
     assert_eq!(snap.display_scheme, WindowDisplaySchemeMode::PhysicalScreen);
     assert!(
@@ -440,31 +443,79 @@ fn b3_4_virtual_display_error_reverts_window_mode_and_rolls_back_pref_without_bl
             .unwrap()
             .window_mode_vd_requested
     );
-    assert!(rollback_seq > seq_virt);
+    // 瞬态 VirtualDisplayError 仅回退当前会话运行态，绝不覆写已持久化的偏好意图与磁盘文件。
     assert_eq!(
         state
             .window_mode
-            .resolve_persisted_display_scheme(WindowDisplaySchemeMode::VirtualDisplay),
-        WindowDisplaySchemeMode::PhysicalScreen
+            .resolve_persisted_display_scheme(WindowDisplaySchemeMode::PhysicalScreen),
+        WindowDisplaySchemeMode::VirtualDisplay
     );
-
-    assert!(persist_window_display_scheme_blocking(
-        &state,
-        &prefs_path,
-        rollback_seq
-    ));
-    assert!(!persist_window_display_scheme_blocking(
-        &state,
-        &prefs_path,
-        seq_virt
-    ));
     assert_eq!(
         app_prefs::load_from_path(&prefs_path).window_display_scheme,
-        "physical_screen"
+        "virtual_display"
+    );
+
+    // 验证按设备隔离持久化：mac-mini-1 切到 virtual_display 不影响 macbook-pro-1，且旧 seq 无法覆盖新 seq。
+    let seq_mini_v = state.window_mode.next_device_display_scheme_seq();
+    {
+        let mut caches = state.window_mode.caches.lock().unwrap();
+        caches.record_device_scheme_intent(
+            "mac-mini-1",
+            seq_mini_v,
+            WindowDisplaySchemeMode::VirtualDisplay,
+        );
+    }
+    let seq_mini_p = state.window_mode.next_device_display_scheme_seq();
+    {
+        let mut caches = state.window_mode.caches.lock().unwrap();
+        caches.record_device_scheme_intent(
+            "mac-mini-1",
+            seq_mini_p,
+            WindowDisplaySchemeMode::PhysicalScreen,
+        );
+    }
+    assert!(
+        !persist_window_display_scheme_blocking_for_device(
+            &state,
+            Some(&prefs_path),
+            Some("mac-mini-1"),
+            seq_mini_v
+        ),
+        "过期 seq 必须跳过写盘，绝不覆盖更新意图"
+    );
+    assert!(persist_window_display_scheme_blocking_for_device(
+        &state,
+        Some(&prefs_path),
+        Some("mac-mini-1"),
+        seq_mini_p
+    ));
+    let loaded = app_prefs::load_from_path(&prefs_path);
+    assert_eq!(
+        loaded.window_display_scheme_for_device("mac-mini-1"),
+        Some("physical_screen")
     );
     assert_eq!(
-        state.prefs.lock().unwrap().window_display_scheme,
-        "physical_screen"
+        loaded.window_display_scheme_for_device("macbook-pro-1"),
+        None,
+        "写入 mac-mini-1 绝不能污染其他设备偏好"
+    );
+    assert_eq!(
+        state
+            .window_mode
+            .resolve_persisted_display_scheme_for_device(
+                Some("mac-mini-1"),
+                WindowDisplaySchemeMode::VirtualDisplay
+            ),
+        WindowDisplaySchemeMode::PhysicalScreen
+    );
+    assert_eq!(
+        state
+            .window_mode
+            .resolve_persisted_display_scheme_for_device(
+                Some("macbook-pro-1"),
+                WindowDisplaySchemeMode::VirtualDisplay
+            ),
+        WindowDisplaySchemeMode::VirtualDisplay
     );
 
     seed_prefs.window_display_scheme = "physical_screen".to_string();
@@ -474,12 +525,14 @@ fn b3_4_virtual_display_error_reverts_window_mode_and_rolls_back_pref_without_bl
     let seq_noop = state
         .window_mode
         .record_display_scheme_pref_intent(WindowDisplaySchemeMode::PhysicalScreen);
-    assert!(persist_window_display_scheme_blocking(
+    assert!(persist_window_display_scheme_blocking_for_device(
         &state,
-        &prefs_path,
+        Some(&prefs_path),
+        None,
         seq_noop
     ));
     assert!(state.prefs.lock().unwrap().lock_on_exit);
+    assert!(seq_virt > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

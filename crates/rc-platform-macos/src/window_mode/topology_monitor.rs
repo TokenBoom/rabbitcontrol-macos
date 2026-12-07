@@ -67,6 +67,25 @@ pub fn compute_display_scale_factor_2d(
     )
 }
 
+/// 将单个受追踪可见窗口的几何与所在显示器 backing 缩放倍率打包进快速签名（含 `scale_factor`，
+/// 确保显示器原地切 1×↔2× HiDPI 或虚拟屏延迟就绪时不会因坐标未变被快速签名错误短路吞掉）。
+pub fn push_window_fast_signature_entry(
+    fast_sig: &mut Vec<i64>,
+    w: &CgWindowRecord,
+    display_scales: &[DisplayScaleEntry],
+) {
+    fast_sig.push(i64::from(w.window_id));
+    fast_sig.push(i64::from(w.layer));
+    fast_sig.push(w.bounds.x.round() as i64);
+    fast_sig.push(w.bounds.y.round() as i64);
+    fast_sig.push(w.bounds.width.round() as i64);
+    fast_sig.push(w.bounds.height.round() as i64);
+    fast_sig.push(i64::from(resolve_window_scale_factor(
+        w.bounds,
+        display_scales,
+    )));
+}
+
 /// 按窗口与在线显示器的最大重叠面积匹配所属显示器的 `scale_factor`（屏外或零面积时回退中心点与主屏）。
 #[must_use]
 pub fn resolve_window_scale_factor(frame: AxRect, displays: &[DisplayScaleEntry]) -> u16 {
@@ -324,7 +343,8 @@ impl TopologyWorkerInner {
         let pid_map = &self.cached_pid_map;
         let mut z_rank_by_wid: HashMap<u32, i32> = HashMap::new();
         let mut visible_ids: HashSet<u32> = HashSet::new();
-        let mut fast_sig: Vec<i64> = Vec::with_capacity(cg_on_screen.len() * 6);
+        let mut fast_sig: Vec<i64> = Vec::with_capacity(cg_on_screen.len() * 7);
+        let mut display_scales_opt: Option<Vec<DisplayScaleEntry>> = None;
 
         for (idx, w) in cg_on_screen.iter().enumerate() {
             if w.owner_pid <= 1 || w.owner_pid == my_pid || w.alpha <= 0.01 {
@@ -336,12 +356,8 @@ impl TopologyWorkerInner {
             z_rank_by_wid.insert(w.window_id, idx as i32);
             visible_ids.insert(w.window_id);
             if pid_map.contains_key(&w.owner_pid) {
-                fast_sig.push(i64::from(w.window_id));
-                fast_sig.push(i64::from(w.layer));
-                fast_sig.push(w.bounds.x.round() as i64);
-                fast_sig.push(w.bounds.y.round() as i64);
-                fast_sig.push(w.bounds.width.round() as i64);
-                fast_sig.push(w.bounds.height.round() as i64);
+                let scales = display_scales_opt.get_or_insert_with(snapshot_display_scales);
+                push_window_fast_signature_entry(&mut fast_sig, w, scales);
             }
         }
 
@@ -421,6 +437,7 @@ impl TopologyWorkerInner {
         let on_screen_only =
             should_query_sck_on_screen_only(off_space_ids.is_empty(), has_minimized);
         let sc_wins = sck_cache::get_shareable_windows(on_screen_only, false).unwrap_or_default();
+        // 慢路径经过 AX/SCK XPC 后必须重新采样最新显示器缩放快照，避免 T1 缩放与 T2 窗口坐标拼出跨纪元撕裂快照。
         let display_scales = snapshot_display_scales();
 
         let mut observed: Vec<ObservedWindow> = Vec::new();
@@ -477,7 +494,12 @@ impl TopologyWorkerInner {
             sck_was_empty,
         );
 
-        self.engine.update_fast_signature(fast_sig);
+        // 仅当慢路径期间显示器缩放列表未发生变化时才提交 T1 的 `fast_sig`；否则清空签名确保下一拍立即对账。
+        if display_scales_opt.as_deref() == Some(display_scales.as_slice()) {
+            self.engine.update_fast_signature(fast_sig);
+        } else {
+            self.engine.update_fast_signature(Vec::new());
+        }
         let step_out = self.engine.step(&observed, force);
 
         if ax_lookup::ax_is_process_trusted() {

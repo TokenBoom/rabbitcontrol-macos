@@ -456,6 +456,7 @@
     pickerState.watchOnly = false;
     pickerState.sessionId = null;
     pickerState.activeDeviceKey = "";
+    pickerState.hostDisplayHidpi = null;
     pickerState.dismissed1xHintKey = "";
   }
 
@@ -523,6 +524,11 @@
       pickerState.badges = nextBadges;
     }
     if (typeof snap.watchOnly === "boolean") pickerState.watchOnly = snap.watchOnly;
+    if (typeof snap.hostDisplayHidpi === "boolean") {
+      pickerState.hostDisplayHidpi = snap.hostDisplayHidpi;
+    } else if (snap.hostDisplayHidpi === null) {
+      pickerState.hostDisplayHidpi = null;
+    }
   }
 
   ns._pickerMulti = {

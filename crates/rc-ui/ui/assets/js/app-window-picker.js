@@ -27,6 +27,7 @@
     privacyMode: "off", privacyPreset: "preset-1", privacySupported: true,
     hostSystemMuted: false, hostRestoreAudioOnExit: true, lockOnExit: false,
     transportLabel: "", peerFingerprint: "",
+    hostDisplayHidpi: null,
     dismissed1xHintKey: "",
     settingsOpen: false, lastError: "", bannerError: "", bannerKind: "error", bannerAction: null
   };

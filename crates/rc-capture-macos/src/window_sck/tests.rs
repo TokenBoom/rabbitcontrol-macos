@@ -274,6 +274,7 @@ fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() 
         point_pixel_scale: 2.0,
         last_window_origin: (0.0, 0.0),
         last_observed_display_scale: Some(2.0),
+        scale_settle: super::shadow_crop::ScaleSettleState::new(),
         last_display_scale_check: now,
         logical_size: (100.0, 80.0),
         window_layer: 3,
@@ -506,6 +507,93 @@ fn cross_display_scale_edge_detection_avoids_storms_and_prioritizes_rebuild_over
         filter_edge,
         WindowGeometryAction::RebuildForScaleChange { next_scale: 1.0 }
     );
+}
+
+#[test]
+fn scale_settle_state_recovers_1x_migration_race_and_caps_compat_apps_without_storm() {
+    use super::shadow_crop::{ScaleSettleState, SCALE_SETTLE_RETRY_DELAYS_MS};
+
+    let mut settle = ScaleSettleState::new();
+
+    // 1) 刚迁入 2× 虚拟屏时 SCContentFilter 仍报 1.0，但 CG 显示器已报 2.0：武装第 1 次 220ms 延迟对齐。
+    settle.on_established(1.0, 2.0);
+    assert!(!settle.is_due(Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[0] - 1)));
+    assert_eq!(
+        settle.poll_due(Duration::from_millis(100), 1.0, Some(2.0)),
+        None
+    );
+    assert!(settle.is_due(Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[0])));
+    assert_eq!(
+        settle.poll_due(
+            Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[0]),
+            1.0,
+            Some(2.0)
+        ),
+        Some(2.0),
+        "第 1 次到期必须触发重建"
+    );
+    // 消耗后立刻撤防，等待 rebuild 后的下一次 on_established。
+    assert_eq!(
+        settle.poll_due(Duration::from_millis(999), 1.0, Some(2.0)),
+        None
+    );
+
+    // 2) 若第 1 次重建仍未追上（1× 兼容应用），武装第 2 次 650ms；第 2 次重建仍为 1.0 后永久静默（零风暴）。
+    settle.on_established(1.0, 2.0);
+    assert!(!settle.is_due(Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[1] - 1)));
+    assert_eq!(
+        settle.poll_due(
+            Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[1]),
+            1.0,
+            Some(2.0)
+        ),
+        Some(2.0),
+        "第 2 次到期允许最后一次对齐尝试"
+    );
+    settle.on_established(1.0, 2.0);
+    assert!(
+        !settle.is_due(Duration::from_secs(60)),
+        "超过 2 次上限后对 1× 兼容应用必须永久静默，绝不产生重建风暴"
+    );
+    assert_eq!(
+        settle.poll_due(Duration::from_secs(60), 1.0, Some(2.0)),
+        None
+    );
+
+    // 3) 窗口回到 1× 屏并稳定后复位配额；再次迁回 2× 屏时重新获得完整对齐配额。
+    settle.on_established(1.0, 1.0);
+    settle.on_established(1.0, 2.0);
+    assert!(settle.is_due(Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[0])));
+
+    // 4) 若在等待到期前窗口已搬回 1× 屏（current_display_scale=1.0），到期时主动清零状态且不触发无谓重建；
+    //    随后再次迁回 2× 屏应获得完整的 2 次对齐配额（不携带旧配额）。
+    assert_eq!(
+        settle.poll_due(
+            Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[0]),
+            1.0,
+            Some(2.0),
+        ),
+        Some(2.0)
+    );
+    settle.on_established(1.0, 2.0);
+    assert_eq!(
+        settle.poll_due(
+            Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[1]),
+            1.0,
+            Some(1.0),
+        ),
+        None
+    );
+    assert!(!settle.is_due(Duration::from_secs(10)));
+    settle.on_established(1.0, 2.0);
+    assert!(
+        settle.is_due(Duration::from_millis(SCALE_SETTLE_RETRY_DELAYS_MS[0])),
+        "收敛撤防后再次进入 2× 屏应从第 1 档 220ms 重新计时"
+    );
+
+    // 5) 重建后成功追平 2.0×，立即清零状态。
+    settle.on_established(2.0, 2.0);
+    assert!(!settle.is_due(Duration::from_secs(10)));
 }
 
 #[cfg(target_os = "macos")]

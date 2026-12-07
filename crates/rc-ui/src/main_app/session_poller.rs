@@ -678,6 +678,7 @@ pub(super) fn dispatch_polled_session_batch(
     if should_emit {
         let client_supports_av1 = local_client_supports_hardware_av1_decode();
         let mut security_dirty = false;
+        let mut wm_state_dirty = false;
         let update_cache_if_live =
             |f: &mut dyn FnMut(&mut crate::window_mode::WindowModeCache)| -> bool {
                 let slot = batch.entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -772,6 +773,18 @@ pub(super) fn dispatch_polled_session_batch(
                         }),
                     );
                 }
+                SessionUpdate::DisplayConfig { display_hidpi, .. } => {
+                    let mut changed = false;
+                    if update_cache_if_live(&mut |cache| {
+                        if cache.host_display_hidpi != Some(*display_hidpi) {
+                            cache.host_display_hidpi = Some(*display_hidpi);
+                            changed = true;
+                        }
+                    }) && changed
+                    {
+                        wm_state_dirty = true;
+                    }
+                }
                 SessionUpdate::VirtualDisplayError { message } => {
                     crate::window_mode::handle_virtual_display_error(
                         app, st, sid, handle_gen, message,
@@ -811,6 +824,13 @@ pub(super) fn dispatch_polled_session_batch(
             && batch.entry.open_epoch.load(Ordering::Acquire) == batch.open_epoch_at_poll
         {
             crate::window_mode::security::sync_security_state_for_session(app, st, sid);
+        } else if wm_state_dirty
+            && batch.entry.open_epoch.load(Ordering::Acquire) == batch.open_epoch_at_poll
+        {
+            let snap = st
+                .window_mode
+                .snapshot_incremental_for_session(&st.dock_proxies, sid);
+            let _ = app.emit("window-mode://state", &snap);
         }
         if batch.desktop_unlock_interrupted_by_reconnect {
             let _ = app.emit_to(

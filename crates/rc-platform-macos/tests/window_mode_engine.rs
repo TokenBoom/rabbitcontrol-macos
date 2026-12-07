@@ -489,3 +489,46 @@ fn display_scale_factor_rotated_4k_portrait_computes_200_percent() {
     assert_eq!(compute_display_scale_factor_2d(1920, 1080, 3840, 2160), 200);
     assert_eq!(compute_display_scale_factor_2d(1080, 1920, 1920, 1080), 100);
 }
+
+#[test]
+fn fast_signature_changes_when_display_scale_changes_in_place_without_moving_window() {
+    use rc_platform_macos::window_mode::ax_lookup::CgWindowRecord;
+    use rc_platform_macos::window_mode::topology::push_window_fast_signature_entry;
+
+    let win = CgWindowRecord {
+        window_id: 701,
+        owner_pid: 42,
+        owner_name: "Demo".to_string(),
+        name: "Doc".to_string(),
+        bounds: AxRect::new(100.0, 100.0, 800.0, 600.0),
+        layer: 0,
+        alpha: 1.0,
+        memory_usage: 1024,
+    };
+    let scales_1x = vec![DisplayScaleEntry {
+        bounds: AxRect::new(0.0, 0.0, 1920.0, 1080.0),
+        scale_factor: 100,
+        is_main: true,
+    }];
+    let scales_2x = vec![DisplayScaleEntry {
+        bounds: AxRect::new(0.0, 0.0, 1920.0, 1080.0),
+        scale_factor: 200,
+        is_main: true,
+    }];
+
+    let mut sig_1x = Vec::new();
+    push_window_fast_signature_entry(&mut sig_1x, &win, &scales_1x);
+    let mut sig_1x_repeat = Vec::new();
+    push_window_fast_signature_entry(&mut sig_1x_repeat, &win, &scales_1x);
+    let mut sig_2x = Vec::new();
+    push_window_fast_signature_entry(&mut sig_2x, &win, &scales_2x);
+
+    assert_eq!(
+        sig_1x, sig_1x_repeat,
+        "缩放不变时快速签名必须稳定一致以保持零开销短路"
+    );
+    assert_ne!(
+        sig_1x, sig_2x,
+        "窗口坐标尺寸未变但显示器原地切换 1×→2× 时，快速签名必须变化以触发拓扑刷新"
+    );
+}

@@ -315,6 +315,99 @@ pub enum WindowGeometryAction {
     },
 }
 
+/// 跨屏/迁入 2× 虚拟屏后 `SCContentFilter::pointPixelScale` 滞后于所在显示器真实 backing scale 时的有界延迟对齐节拍（ms）。
+///
+/// 最多触发 2 次（+220ms、+650ms）：
+/// - 正常应用迁入 2× 虚拟屏但 AppKit/WindowServer 异步切换慢于 30ms 时，在 220ms/650ms 窗口内自动重建并切上 2×；
+/// - 真正的 1× 低分辨率兼容应用在 2× 屏上最多尝试 2 次后即永久静默，杜绝同屏重建风暴。
+pub const SCALE_SETTLE_RETRY_DELAYS_MS: [u64; 2] = [220, 650];
+
+/// `SCContentFilter::pointPixelScale < display_backing_scale` 时的有界延迟对齐状态机（跨 `rebuild()` 持久化防风暴）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScaleSettleState {
+    target_display_scale: Option<f32>,
+    attempts_used: u8,
+    pending_delay_ms: Option<u64>,
+}
+
+impl ScaleSettleState {
+    /// 构造默认未武装状态。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            target_display_scale: None,
+            attempts_used: 0,
+            pending_delay_ms: None,
+        }
+    }
+
+    /// 在每次 `establish()` 建流完成后更新状态：
+    /// - 若流缩放已追平显示器真实缩放，立即清零全部尝试次数并撤防；
+    /// - 若流缩放落后于显示器真实缩放（如刚迁入 2× 虚拟屏但 `SCContentFilter` 仍停在 `1.0`）：
+    ///   对同一目标缩放沿用已消耗次数，超过 `SCALE_SETTLE_RETRY_DELAYS_MS.len()` 后永久静默（零风暴）。
+    pub fn on_established(&mut self, stream_scale: f32, display_scale: f32) {
+        if !stream_scale.is_finite()
+            || !display_scale.is_finite()
+            || display_scale <= stream_scale + POINT_PIXEL_SCALE_CHANGE_THRESHOLD
+        {
+            self.target_display_scale = None;
+            self.attempts_used = 0;
+            self.pending_delay_ms = None;
+            return;
+        }
+        let same_target = self
+            .target_display_scale
+            .is_some_and(|prev| (prev - display_scale).abs() <= POINT_PIXEL_SCALE_CHANGE_THRESHOLD);
+        if !same_target {
+            self.target_display_scale = Some(display_scale);
+            self.attempts_used = 0;
+        }
+        self.pending_delay_ms = SCALE_SETTLE_RETRY_DELAYS_MS
+            .get(usize::from(self.attempts_used))
+            .copied();
+    }
+
+    /// 是否存在已到期且待核验的延迟对齐任务（用于在到期拍主动补查一次最新显示器 backing scale）。
+    #[must_use]
+    pub fn is_due(&self, elapsed_since_stream_start: Duration) -> bool {
+        self.pending_delay_ms
+            .is_some_and(|delay_ms| elapsed_since_stream_start.as_millis() >= u128::from(delay_ms))
+    }
+
+    /// 评估当前拍是否应触发一次有界延迟对齐重建；返回 `Some(target_scale)` 时消耗一次尝试配额并撤防等待下次 `on_established`。
+    #[must_use]
+    pub fn poll_due(
+        &mut self,
+        elapsed_since_stream_start: Duration,
+        stream_scale: f32,
+        current_display_scale: Option<f32>,
+    ) -> Option<f32> {
+        let delay_ms = self.pending_delay_ms?;
+        if let Some(cur) = current_display_scale {
+            if !cur.is_finite() {
+                self.pending_delay_ms = None;
+                return None;
+            }
+            if cur <= stream_scale + POINT_PIXEL_SCALE_CHANGE_THRESHOLD
+                || self
+                    .target_display_scale
+                    .is_some_and(|t| (t - cur).abs() > POINT_PIXEL_SCALE_CHANGE_THRESHOLD)
+            {
+                self.target_display_scale = None;
+                self.attempts_used = 0;
+                self.pending_delay_ms = None;
+                return None;
+            }
+        }
+        if elapsed_since_stream_start.as_millis() < u128::from(delay_ms) {
+            return None;
+        }
+        self.pending_delay_ms = None;
+        self.attempts_used = self.attempts_used.saturating_add(1);
+        self.target_display_scale
+    }
+}
+
 /// 综合评估 `SCContentFilter::pointPixelScale` 与在线显示器 backing scale 的边沿变化：
 /// - `scale_changed` 严格优先于 `size_changed`（同拍两者同时命中时必须走 `RebuildForScaleChange`，
 ///   禁止原地 `updateConfiguration` 吞掉旧 1× `SCContentFilter`）；

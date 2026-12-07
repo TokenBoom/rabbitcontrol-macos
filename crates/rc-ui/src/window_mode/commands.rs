@@ -548,31 +548,61 @@ pub fn window_mode_set_display_scheme(
     } else {
         parse_display_scheme(Some(scheme.as_str()))
     };
-    let persist_seq = send_ctrl_and_update_cache(
-        &state,
-        sid,
-        DisplayControlMsg::WindowDisplayScheme {
-            scheme: parsed_scheme,
-            rescue_to_main: rescue,
-        },
-        true,
-        |cache| {
+    // 在标准 `entry.state (Level 3) -> window_mode.caches (Level 4)` 单次锁序内原子校验可写会话、
+    // 下发控制消息并记录按设备（或无设备键时全局）持久化意图，杜绝重入死锁与跨设备串台。
+    let persist_req = {
+        let Some(entry) = state.get_session_entry(sid) else {
+            return Err("当前无活动远控会话".to_string());
+        };
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) else {
+            return Err("当前无活动远控会话".to_string());
+        };
+        if active.watch_only {
+            return Err("观看模式为只读，无法执行单应用窗口控制操作".to_string());
+        }
+        let session_device_key =
+            rc_ui::app_prefs::normalize_device_window_scheme_key(active.meta.device_key.as_str());
+        active
+            .handle
+            .send_window_ctrl(DisplayControlMsg::WindowDisplayScheme {
+                scheme: parsed_scheme,
+                rescue_to_main: rescue,
+            });
+        let mut caches = state
+            .window_mode
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let effective_dk = session_device_key.or_else(|| {
+            caches
+                .get(sid)
+                .and_then(|c| c.device_key.as_deref())
+                .and_then(rc_ui::app_prefs::normalize_device_window_scheme_key)
+        });
+        {
+            let cache = caches.entry_mut(sid);
             cache.display_scheme = parsed_scheme;
             cache.window_mode_vd_requested =
                 !rescue && parsed_scheme == WindowDisplaySchemeMode::VirtualDisplay;
-            if !rescue {
-                Some(
-                    state
-                        .window_mode
-                        .record_display_scheme_pref_intent(parsed_scheme),
-                )
+        }
+        if !rescue {
+            if let Some(dk) = effective_dk {
+                let seq = state.window_mode.next_device_display_scheme_seq();
+                caches.record_device_scheme_intent(&dk, seq, parsed_scheme);
+                Some((Some(dk), seq))
             } else {
-                None
+                let seq = state
+                    .window_mode
+                    .record_display_scheme_pref_intent(parsed_scheme);
+                Some((None, seq))
             }
-        },
-    )?;
-    if let Some(seq) = persist_seq {
-        super::persist_window_display_scheme_async_with_seq(&app, seq);
+        } else {
+            None
+        }
+    };
+    if let Some((dk, seq)) = persist_req {
+        super::persist_window_display_scheme_async_with_seq_for_device(&app, dk, seq);
     }
     let snap = state
         .window_mode

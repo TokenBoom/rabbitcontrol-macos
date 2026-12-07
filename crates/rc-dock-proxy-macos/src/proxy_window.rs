@@ -130,6 +130,45 @@ impl WindowLevelKind {
     }
 }
 
+/// 判定 `Normal` 代理窗首次弹出时是否因本机屏幕 `visibleFrame` 空间受限而被缩小钳位，
+/// 若确被缩小（任一轴差值超过 `ASPECT_SNAP_TOLERANCE_PT`）且远端可缩放、非只读、未最小化，
+/// 返回应当向被控端单次同步的目标逻辑宽高 `(width, height)` 以恢复 1:1 像素对齐（杜绝非整数缩小糊字）。
+#[must_use]
+pub fn compute_clamped_initial_resize_target(
+    spec_w: u32,
+    spec_h: u32,
+    placed_video_w: f64,
+    placed_video_h: f64,
+    resizable: bool,
+    watch_only: bool,
+    minimized: bool,
+) -> Option<(u32, u32)> {
+    if !resizable
+        || watch_only
+        || minimized
+        || !placed_video_w.is_finite()
+        || !placed_video_h.is_finite()
+    {
+        return None;
+    }
+    let rw = f64::from(spec_w).max(NORMAL_WINDOW_MIN_CONTENT_WIDTH_PT);
+    let rh = f64::from(spec_h).max(NORMAL_WINDOW_MIN_VIDEO_HEIGHT_PT);
+    if (rw - placed_video_w) > ASPECT_SNAP_TOLERANCE_PT
+        || (rh - placed_video_h) > ASPECT_SNAP_TOLERANCE_PT
+    {
+        let target_w = placed_video_w
+            .round()
+            .max(NORMAL_WINDOW_MIN_CONTENT_WIDTH_PT) as u32;
+        let target_h = placed_video_h
+            .round()
+            .max(NORMAL_WINDOW_MIN_VIDEO_HEIGHT_PT) as u32;
+        if target_w < spec_w || target_h < spec_h {
+            return Some((target_w, target_h));
+        }
+    }
+    None
+}
+
 /// 将 `Normal` 窗口整体内容尺寸换算为发往 Host `ResizeWindow` 的视频区域逻辑尺寸（扣除 `28pt` 顶栏）。
 #[must_use]
 pub fn compute_normal_video_size_from_content(content_w: f64, content_h: f64) -> (u32, u32) {
@@ -358,6 +397,11 @@ impl ResizeGuardState {
         self.resize_snap_epoch = self.resize_snap_epoch.wrapping_add(1);
         self.pending_snap_epoch = Some(self.resize_snap_epoch);
         self.resize_snap_epoch
+    }
+
+    /// 首次弹出因屏幕钳位主动向远端发送单次 `ResizeWindow` 时开启 `700ms` 防回弹保护（不挂比例吸附定时器，杜绝振荡）。
+    pub fn arm_initial_rebound_guard(&mut self, now_ms: u64) {
+        self.last_resize_ended_ms = Some(now_ms);
     }
 
     /// 获取当前每窗 `resize_snap_epoch` 代际号。

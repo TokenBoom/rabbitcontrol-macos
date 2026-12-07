@@ -137,6 +137,8 @@ pub struct WindowModeStateSnapshot {
     pub transport_label: String,
     /// 对端设备证书指纹摘要（可选）。
     pub peer_fingerprint: Option<String>,
+    /// 被控端当前主显示器是否处于 HiDPI 模式（`Some(false)` 表示 1× 非 HiDPI，用于应用选择器未开窗前即展示 2× 虚拟屏引导）。
+    pub host_display_hidpi: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +176,7 @@ pub(crate) struct WindowModeCache {
     pub(crate) lock_on_exit: bool,
     pub(crate) transport_label: String,
     pub(crate) peer_fingerprint: Option<String>,
+    pub(crate) host_display_hidpi: Option<bool>,
 }
 
 impl Default for WindowModeCache {
@@ -210,6 +213,7 @@ impl Default for WindowModeCache {
             lock_on_exit: false,
             transport_label: String::new(),
             peer_fingerprint: None,
+            host_display_hidpi: None,
         }
     }
 }
@@ -226,6 +230,8 @@ const MAX_CACHED_WINDOW_MODE_SESSIONS: usize = 32;
 pub(crate) struct WindowModeCaches {
     pub(crate) default_display_scheme: WindowDisplaySchemeMode,
     pub(crate) by_sid: HashMap<u64, WindowModeCache>,
+    /// 按规范化 `device_key` 暂存最新一次待落盘/已提交的显示方案意图 `(seq, mode)`（上限对齐 `MAX_DEVICE_WINDOW_DISPLAY_SCHEMES`）。
+    pub(crate) device_scheme_intents: HashMap<String, (u64, WindowDisplaySchemeMode)>,
 }
 
 impl WindowModeCaches {
@@ -233,7 +239,33 @@ impl WindowModeCaches {
         Self {
             default_display_scheme,
             by_sid: HashMap::new(),
+            device_scheme_intents: HashMap::new(),
         }
+    }
+
+    pub(crate) fn record_device_scheme_intent(
+        &mut self,
+        normalized_device_key: &str,
+        seq: u64,
+        mode: WindowDisplaySchemeMode,
+    ) {
+        if !self
+            .device_scheme_intents
+            .contains_key(normalized_device_key)
+            && self.device_scheme_intents.len()
+                >= rc_ui::app_prefs::MAX_DEVICE_WINDOW_DISPLAY_SCHEMES
+        {
+            if let Some(oldest_key) = self
+                .device_scheme_intents
+                .iter()
+                .min_by_key(|(_, (s, _))| *s)
+                .map(|(k, _)| k.clone())
+            {
+                self.device_scheme_intents.remove(&oldest_key);
+            }
+        }
+        self.device_scheme_intents
+            .insert(normalized_device_key.to_string(), (seq, mode));
     }
 
     pub(crate) fn get(&self, sid: u64) -> Option<&WindowModeCache> {
@@ -278,9 +310,10 @@ pub struct WindowModeRuntime {
     /// `0` 表示关闭；`u64::MAX` 表示已打开但目标会话尚未完成无头建连；`1..u64::MAX` 表示已绑定具体 `sid`。
     pub(crate) picker_slot: AtomicU64,
     /// 单一原子槽打包 `(seq << 1) | bit`（bit: `0 = PhysicalScreen`, `1 = VirtualDisplay`），
-    /// 由 `window_mode_set_display_scheme`（仅 `!rescue`）与 `poller` 的 `VirtualDisplayError` 回退共用，
-    /// 彻底消除并发 `spawn_blocking` 写盘反写竞态与双原子撕裂。
+    /// 供全局兜底偏好写盘防乱序使用。
     pub(crate) display_scheme_pref_intent: AtomicU64,
+    /// 按设备显示方案持久化单调非零代次计数器（避免双击/并发 `spawn_blocking` 写盘乱序覆盖）。
+    pub(crate) device_display_scheme_seq: AtomicU64,
 }
 
 impl WindowModeRuntime {
@@ -358,6 +391,7 @@ impl WindowModeRuntime {
                 display_scheme_pref_intent: AtomicU64::new(encode_display_scheme_bit(
                     initial_display_scheme,
                 )),
+                device_display_scheme_seq: AtomicU64::new(0),
             },
             coordinator,
         )
@@ -424,6 +458,7 @@ impl WindowModeRuntime {
                 lock_on_exit: cache.lock_on_exit,
                 transport_label: cache.transport_label.clone(),
                 peer_fingerprint: cache.peer_fingerprint.clone(),
+                host_display_hidpi: cache.host_display_hidpi,
             }
         } else {
             let def = WindowModeCache {
@@ -460,6 +495,7 @@ impl WindowModeRuntime {
                 lock_on_exit: def.lock_on_exit,
                 transport_label: String::new(),
                 peer_fingerprint: None,
+                host_display_hidpi: None,
             }
         }
     }
@@ -530,10 +566,63 @@ impl WindowModeRuntime {
         }
     }
 
-    /// 在切换配置存储目录并已在 `prefs_io_lock` 内刷新意图槽后，同步空闲默认显示方案。
+    /// 分配下一个单调非零的按设备显示方案意图代次。
+    pub(crate) fn next_device_display_scheme_seq(&self) -> u64 {
+        loop {
+            let cur = self.device_display_scheme_seq.load(Ordering::Acquire);
+            let next = cur.wrapping_add(1).max(1);
+            if self
+                .device_display_scheme_seq
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    /// 读取指定设备的最新在途/已提交显示方案意图 `(seq, mode)`（`device_key` 为 `None` 或非法时回退全局槽）。
+    #[must_use]
+    pub(crate) fn latest_display_scheme_pref_intent_for_device(
+        &self,
+        device_key: Option<&str>,
+    ) -> Option<(u64, WindowDisplaySchemeMode)> {
+        let Some(norm_key) =
+            device_key.and_then(rc_ui::app_prefs::normalize_device_window_scheme_key)
+        else {
+            return Some(self.latest_display_scheme_pref_intent());
+        };
+        let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        caches.device_scheme_intents.get(&norm_key).copied()
+    }
+
+    /// 解析指定设备当前生效的持久化显示方案偏好：
+    /// 优先采用该设备在途/已提交的最新意图；若无则回退 `fallback_from_prefs`（已按「设备偏好 → 全局兜底」求值）。
+    #[must_use]
+    pub(crate) fn resolve_persisted_display_scheme_for_device(
+        &self,
+        device_key: Option<&str>,
+        fallback_from_prefs: WindowDisplaySchemeMode,
+    ) -> WindowDisplaySchemeMode {
+        if let Some(norm_key) =
+            device_key.and_then(rc_ui::app_prefs::normalize_device_window_scheme_key)
+        {
+            let caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&(seq, mode)) = caches.device_scheme_intents.get(&norm_key) {
+                if seq > 0 {
+                    return mode;
+                }
+            }
+            return fallback_from_prefs;
+        }
+        self.resolve_persisted_display_scheme(fallback_from_prefs)
+    }
+
+    /// 在切换配置存储目录并已在 `prefs_io_lock` 内刷新意图槽后，同步空闲默认显示方案并清空旧目录按设备意图缓存。
     pub(crate) fn sync_idle_display_scheme_cache(&self, mode: WindowDisplaySchemeMode) {
         let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
         caches.default_display_scheme = mode;
+        caches.device_scheme_intents.clear();
         for cache in caches.by_sid.values_mut() {
             if cache.session_id.is_none() {
                 cache.display_scheme = mode;
@@ -688,6 +777,21 @@ impl WindowModeRuntime {
         cache.host_system_muted = false;
         cache.transport_label.clear();
         cache.peer_fingerprint = None;
+        cache.host_display_hidpi = None;
+    }
+
+    /// 结合 `AppPrefs` 与内存中最新意图，解析指定设备最终应生效的窗口显示方案。
+    pub(crate) fn resolve_display_scheme_for_prefs(
+        &self,
+        prefs: &rc_ui::app_prefs::AppPrefs,
+        device_key: &str,
+    ) -> WindowDisplaySchemeMode {
+        let fallback = commands::parse_display_scheme(Some(
+            prefs
+                .window_display_scheme_for_device(device_key)
+                .unwrap_or(prefs.window_display_scheme.as_str()),
+        ));
+        self.resolve_persisted_display_scheme_for_device(Some(device_key), fallback)
     }
 
     #[cfg(test)]
@@ -699,23 +803,39 @@ impl WindowModeRuntime {
     }
 }
 
-/// 同步在 `prefs_io_lock -> file_lock -> prefs` 锁序内持久化 `window_display_scheme`（防双击乱序与 `service-managed` 覆写）。
+/// 同步在 `prefs_io_lock -> file_lock -> prefs` 锁序内持久化显示方案偏好（支持按 `device_key` 独立持久化，避免多设备串台）。
 ///
-/// 若在取得 `prefs_io_lock` 时已有更新的 `seq` 进入原子意图槽，本旧任务立即跳过（返回 `false`），
+/// 若在取得 `prefs_io_lock` 时已有更新的 `seq` 进入对应意图槽，本旧任务立即跳过（返回 `false`），
 /// 严禁把旧值反写覆盖新意图；仅当 `latest_seq == expected_seq` 时落盘并更新 `state.prefs`。
-pub(crate) fn persist_window_display_scheme_blocking(
+/// 当 `prefs_path` 为 `None` 时在取得 `prefs_io_lock` 后再解析 `default_prefs_path()`，防止跨配置目录重绑写错目录。
+pub(crate) fn persist_window_display_scheme_blocking_for_device(
     state: &crate::state::AppState,
-    prefs_path: &Path,
+    prefs_path: Option<&Path>,
+    device_key: Option<&str>,
     expected_seq: u64,
 ) -> bool {
+    let norm_device_key = device_key.and_then(rc_ui::app_prefs::normalize_device_window_scheme_key);
     let _io = state
         .prefs_io_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let (latest_seq, latest_mode) = state.window_mode.latest_display_scheme_pref_intent();
+    let Some((latest_seq, latest_mode)) = state
+        .window_mode
+        .latest_display_scheme_pref_intent_for_device(norm_device_key.as_deref())
+    else {
+        return false;
+    };
     if latest_seq != expected_seq {
         return false;
     }
+    let resolved_path;
+    let prefs_path = match prefs_path {
+        Some(path) => path,
+        None => {
+            resolved_path = rc_ui::app_prefs::default_prefs_path();
+            resolved_path.as_path()
+        }
+    };
     let target_str = display_scheme_to_pref_str(latest_mode);
     let _fl = rc_ui::config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
     let is_proxy_reload = state.is_service_proxy() && prefs_path.exists();
@@ -728,16 +848,25 @@ pub(crate) fn persist_window_display_scheme_blocking(
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     };
-    if next.window_display_scheme == target_str {
+    let changed = if let Some(ref dk) = norm_device_key {
+        next.set_window_display_scheme_for_device(dk, target_str)
+    } else if next.window_display_scheme == target_str {
+        false
+    } else {
+        next.window_display_scheme = target_str.to_string();
+        true
+    };
+    if !changed {
         let mut prefs_guard = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
         if is_proxy_reload {
             *prefs_guard = next;
+        } else if let Some(ref dk) = norm_device_key {
+            let _ = prefs_guard.set_window_display_scheme_for_device(dk, target_str);
         } else if prefs_guard.window_display_scheme != target_str {
             prefs_guard.window_display_scheme = target_str.to_string();
         }
         return true;
     }
-    next.window_display_scheme = target_str.to_string();
     if let Err(err) = rc_ui::app_prefs::save_to_path(prefs_path, &next) {
         eprintln!("[rc-ui] 保存窗口显示方案偏好失败: {err}");
         return false;
@@ -746,13 +875,21 @@ pub(crate) fn persist_window_display_scheme_blocking(
     true
 }
 
-/// 按已在 `window_mode.cache` 锁内原子记录的意图代次 `seq` 在 `spawn_blocking` 中异步写盘。
-pub(crate) fn persist_window_display_scheme_async_with_seq(app: &AppHandle, seq: u64) {
+/// 按已在 `window_mode.caches` 锁内原子记录的意图代次 `seq` 在 `spawn_blocking` 中异步写盘（按设备隔离）。
+pub(crate) fn persist_window_display_scheme_async_with_seq_for_device(
+    app: &AppHandle,
+    device_key: Option<String>,
+    seq: u64,
+) {
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<crate::state::AppState>();
-        let prefs_path = rc_ui::app_prefs::default_prefs_path();
-        let _ = persist_window_display_scheme_blocking(&st, &prefs_path, seq);
+        let _ = persist_window_display_scheme_blocking_for_device(
+            &st,
+            None,
+            device_key.as_deref(),
+            seq,
+        );
     });
 }
 

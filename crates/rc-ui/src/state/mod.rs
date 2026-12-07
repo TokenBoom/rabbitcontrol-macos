@@ -672,7 +672,7 @@ impl AppState {
             rt.last_status = rt.config.disabled_snapshot();
         }
 
-        let loaded_display_scheme = {
+        {
             let _io = self.prefs_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             let loaded_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
             rc_ui::proxy::set_global_proxy_config(loaded_prefs.proxy.clone());
@@ -683,20 +683,21 @@ impl AppState {
             ));
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded_prefs;
             let _ = self.window_mode.record_display_scheme_pref_intent(scheme);
-            let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            if host.handle.is_none() {
-                host.allow_remote_assist = allow_assist;
-                if let Some(pw) = custom_pw {
-                    host.password = pw;
-                    host.custom_password = true;
-                } else {
-                    host.custom_password = false;
+            {
+                let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                if host.handle.is_none() {
+                    host.allow_remote_assist = allow_assist;
+                    if let Some(pw) = custom_pw {
+                        host.password = pw;
+                        host.custom_password = true;
+                    } else {
+                        host.custom_password = false;
+                    }
                 }
             }
-            scheme
-        };
-        self.window_mode
-            .sync_idle_display_scheme_cache(loaded_display_scheme);
+            // 在 prefs_io_lock 保护内清空旧配置目录的按设备意图缓存，杜绝跨目录重绑时的旧盘回写或新意图被误清。
+            self.window_mode.sync_idle_display_scheme_cache(scheme);
+        }
         self.sync_input_gates();
     }
 

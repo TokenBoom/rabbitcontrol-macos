@@ -357,18 +357,18 @@ pub(crate) fn active_session_device_key_if_sid(
 
 /// 纯状态回退逻辑：收到对端 `SessionUpdate::VirtualDisplayError` 时校验活动会话 `sid`，
 /// 仅当该会话窗口模式处于 `VirtualDisplay` 且确曾由窗口模式显式请求过虚拟屏（`window_mode_vd_requested`）时，
-/// 原子回退该会话 `cache.display_scheme = PhysicalScreen`、清零 `window_mode_vd_requested`
-/// 并通过共用原子意图槽登记 `"physical_screen"` 回滚代次，返回 `(device_key, pref_seq, snapshot)`。
+/// 原子回退**当前会话运行态** `cache.display_scheme = PhysicalScreen` 并清零 `window_mode_vd_requested`，
+/// **不覆写用户持久化偏好**（防止一次锁屏/瞬态虚拟屏异常把 Mac mini 等 1× 设备永久降级回物理屏）。
 pub(crate) fn apply_virtual_display_error_state(
     st: &AppState,
     sid: u64,
     handle_gen: u64,
-) -> Option<(Option<String>, u64, super::WindowModeStateSnapshot)> {
+) -> Option<(Option<String>, super::WindowModeStateSnapshot)> {
     if sid == 0 {
         return None;
     }
     let entry = st.get_session_entry(sid)?;
-    let (device_key, rollback_seq) = {
+    let device_key = {
         let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         let active = slot
             .active
@@ -387,11 +387,7 @@ pub(crate) fn apply_virtual_display_error_state(
         {
             cache.display_scheme = WindowDisplaySchemeMode::PhysicalScreen;
             cache.window_mode_vd_requested = false;
-            // 在持 `entry.state -> caches` 锁期间原子核验代际并登记回滚意图，与 `window_mode_set_display_scheme` 全序串行化。
-            let seq = st
-                .window_mode
-                .record_display_scheme_pref_intent(WindowDisplaySchemeMode::PhysicalScreen);
-            (device_key, seq)
+            device_key
         } else {
             return None;
         }
@@ -399,12 +395,12 @@ pub(crate) fn apply_virtual_display_error_state(
     let snap = st
         .window_mode
         .snapshot_incremental_for_session(&st.dock_proxies, sid);
-    Some((device_key, rollback_seq, snap))
+    Some((device_key, snap))
 }
 
 /// 处理 `poller` 收到的 `SessionUpdate::VirtualDisplayError`：
 /// 保留 `"session://update"` 给全屏分支透传的同时，若该会话单应用窗口模式正处于 `VirtualDisplay`，
-/// 则回退为 `PhysicalScreen`、经共用原子意图槽回滚持久化偏好并向前端广播状态与结构化错误。
+/// 则仅回退本会话运行态为 `PhysicalScreen`（保留持久化偏好）并向前端广播状态与结构化错误。
 pub(crate) fn handle_virtual_display_error(
     app: &AppHandle,
     st: &AppState,
@@ -412,11 +408,9 @@ pub(crate) fn handle_virtual_display_error(
     handle_gen: u64,
     message: &str,
 ) {
-    let Some((device_key, seq, snap)) = apply_virtual_display_error_state(st, sid, handle_gen)
-    else {
+    let Some((device_key, snap)) = apply_virtual_display_error_state(st, sid, handle_gen) else {
         return;
     };
-    super::persist_window_display_scheme_async_with_seq(app, seq);
     let _ = app.emit("window-mode://state", &snap);
     let _ = app.emit(
         "window-mode://error",

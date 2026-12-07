@@ -121,14 +121,14 @@ pub use proxy_main::{
 };
 pub use proxy_window::{
     apply_popover_content_inset, clamp_normal_window_frame,
-    clamp_normal_window_frame_top_left_anchored, compute_initial_normal_window_frame,
-    compute_normal_video_size_from_content, compute_popover_frame,
-    compute_popover_frame_with_inset, format_remote_top_bar_title, request_proxy_app_terminate,
-    should_skip_redundant_normal_set_frame, ResizeGuardState, WindowLevelKind,
-    ASPECT_SNAP_DELAY_MS, ASPECT_SNAP_FALLBACK_DELAY_MS, ASPECT_SNAP_RATIO_THRESHOLD,
-    ASPECT_SNAP_TOLERANCE_PT, LIVE_RESIZE_THROTTLE_MS, NORMAL_WINDOW_MIN_CONTENT_WIDTH_PT,
-    NORMAL_WINDOW_MIN_VIDEO_HEIGHT_PT, POPOVER_MIN_SIZE_PT, POPOVER_SCREEN_MARGIN_PT,
-    POST_RESIZE_PROTECT_MS, REMOTE_TOP_BAR_HEIGHT_PT,
+    clamp_normal_window_frame_top_left_anchored, compute_clamped_initial_resize_target,
+    compute_initial_normal_window_frame, compute_normal_video_size_from_content,
+    compute_popover_frame, compute_popover_frame_with_inset, format_remote_top_bar_title,
+    request_proxy_app_terminate, should_skip_redundant_normal_set_frame, ResizeGuardState,
+    WindowLevelKind, ASPECT_SNAP_DELAY_MS, ASPECT_SNAP_FALLBACK_DELAY_MS,
+    ASPECT_SNAP_RATIO_THRESHOLD, ASPECT_SNAP_TOLERANCE_PT, LIVE_RESIZE_THROTTLE_MS,
+    NORMAL_WINDOW_MIN_CONTENT_WIDTH_PT, NORMAL_WINDOW_MIN_VIDEO_HEIGHT_PT, POPOVER_MIN_SIZE_PT,
+    POPOVER_SCREEN_MARGIN_PT, POST_RESIZE_PROTECT_MS, REMOTE_TOP_BAR_HEIGHT_PT,
 };
 #[cfg(target_os = "macos")]
 pub use window_pipeline::{

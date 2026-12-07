@@ -618,7 +618,7 @@ unsafe fn apply_cg_display_mode_for_session(
     Ok(())
 }
 
-/// 在 `CGVirtualDisplay::applySettings:` 成功后，通过有界短重试（最多 5 次 × 30ms）枚举并激活
+/// 在 `CGVirtualDisplay::applySettings:` 成功后，通过有界短重试（最多 16 次 × 40ms，最长 600ms 睡眠）枚举并激活
 /// 真正的 `logical_w × logical_h @ 2×` HiDPI 显示模式；若系统极端不支持 2× 且默认落在了
 /// `max_w × max_h @ 1×`，则显式回退至 `logical_w × logical_h @ 1×` 防止极小 UI。
 ///
@@ -629,8 +629,8 @@ fn activate_virtual_display_hidpi_mode(
     logical_h: u32,
     preferred_hz: f64,
 ) -> Option<f64> {
-    const MAX_ATTEMPTS: usize = 5;
-    const RETRY_DELAY: Duration = Duration::from_millis(30);
+    const MAX_ATTEMPTS: usize = 16;
+    const RETRY_DELAY: Duration = Duration::from_millis(40);
     let target_pw = logical_w.saturating_mul(2);
     let target_ph = logical_h.saturating_mul(2);
 
@@ -709,6 +709,9 @@ fn activate_virtual_display_hidpi_mode(
                                 "[rc-capture-macos] 虚拟屏 {display_id} 回退 {logical_w}x{logical_h}@1x 模式失败: CGError {status}"
                             );
                         } else {
+                            eprintln!(
+                                "[rc-capture-macos] 虚拟屏 {display_id} 在 {MAX_ATTEMPTS} 次重试后未找到 {logical_w}x{logical_h}@2x 模式，已回退 1× 模式"
+                            );
                             return (refresh_hz > 0).then_some(f64::from(refresh_hz));
                         }
                     }

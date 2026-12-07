@@ -962,6 +962,11 @@
     var device = c.currentDeviceForPicker(ctx);
     var dpr = Number(window.devicePixelRatio || 1);
     var hintKey = c.currentHintKey(st);
+    var isHost1xDisplay =
+      st.hostDisplayHidpi === false || hasActive1xNormalWindow(st.topology);
+    var supportsWindowMode =
+      !ctx.IS_TAURI ||
+      Boolean(st.capabilitiesReceived && st.capabilities && st.capabilities.supports_window_mode);
     var shouldShow = Boolean(
       dpr >= 1.5 &&
         st.displayScheme === "physical_screen" &&
@@ -969,7 +974,9 @@
         !st.connecting &&
         !st.lastError &&
         !isHostLockedState(ctx, device) &&
-        hasActive1xNormalWindow(st.topology) &&
+        !isUnsupportedState(ctx, device) &&
+        supportsWindowMode &&
+        isHost1xDisplay &&
         st.dismissed1xHintKey !== hintKey
     );
     if (!shouldShow) {

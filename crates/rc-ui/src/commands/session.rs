@@ -418,11 +418,9 @@ pub(super) async fn activate_session_with_cfg(
             } else {
                 p.privacy_preset.clone()
             },
-            state.window_mode.resolve_persisted_display_scheme(
-                crate::window_mode::commands::parse_display_scheme(Some(
-                    p.window_display_scheme.as_str(),
-                )),
-            ),
+            state
+                .window_mode
+                .resolve_display_scheme_for_prefs(&p, &meta.device_key),
         )
     };
 
