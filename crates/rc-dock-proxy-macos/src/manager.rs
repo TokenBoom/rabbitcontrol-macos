@@ -47,6 +47,13 @@ pub const MAX_APP_METADATA_ENTRIES: usize = 128;
 /// 代理子进程启动后未完成 `Hello` 握手的超时上限（超时则判定挂起并回收槽位与路由）。
 pub const PRE_HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
+type TopologyUpdateLockedResult = (
+    Result<(), DockProxyError>,
+    Vec<u64>,
+    Vec<String>,
+    Vec<(u64, u8)>,
+);
+
 /// 控制端多设备多应用 Dock 代理总协调器（线程安全，供 `rc-ui` 主状态与多路并发会话共享持有）。
 pub struct DockProxyCoordinator {
     pub(crate) config: DockProxyConfig,
@@ -645,10 +652,19 @@ impl DockProxyCoordinator {
             inner.session_topo_lock(session_id)
         };
         let topo_guard = session_topo_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (result, notify_sids, apps_to_activate) =
+        let (result, notify_sids, apps_to_activate, broken_idr_reqs) =
             self.handle_topology_update_locked(session_id, windows);
         drop(topo_guard);
 
+        for (sid, stream_id) in broken_idr_reqs {
+            self.sink.send_window_ctrl_for_session(
+                sid,
+                DisplayControlMsg::WindowRequestIdr {
+                    stream_id,
+                    reason: 0,
+                },
+            );
+        }
         for sid in notify_sids {
             self.sink
                 .on_proxy_list_changed_for_session(sid, self.active_app_ids_for_session(sid));
@@ -663,8 +679,9 @@ impl DockProxyCoordinator {
         &self,
         session_id: u64,
         windows: &[WindowTopologyItem],
-    ) -> (Result<(), DockProxyError>, Vec<u64>, Vec<String>) {
+    ) -> TopologyUpdateLockedResult {
         let mut notify_sids: Vec<u64> = Vec::new();
+        let mut broken_idr_reqs: Vec<(u64, u8)> = Vec::new();
         let push_notify = |list: &mut Vec<u64>, sid: u64| {
             if !list.contains(&sid) {
                 list.push(sid);
@@ -672,7 +689,12 @@ impl DockProxyCoordinator {
         };
 
         if self.client_locked.load(Ordering::Acquire) {
-            return (Err(DockProxyError::ClientLocked), notify_sids, Vec::new());
+            return (
+                Err(DockProxyError::ClientLocked),
+                notify_sids,
+                Vec::new(),
+                Vec::new(),
+            );
         }
         let topo_shutdown_epoch = self.shutdown_epoch.load(Ordering::Acquire);
         let topo_session_epoch = {
@@ -747,7 +769,7 @@ impl DockProxyCoordinator {
             if list_changed {
                 push_notify(&mut notify_sids, session_id);
             }
-            return (Ok(()), notify_sids, Vec::new());
+            return (Ok(()), notify_sids, Vec::new(), Vec::new());
         }
 
         // 仅检查当前会话尚未创建代理的新应用。
@@ -768,7 +790,7 @@ impl DockProxyCoordinator {
                 if list_changed {
                     push_notify(&mut notify_sids, session_id);
                 }
-                return (Err(err), notify_sids, Vec::new());
+                return (Err(err), notify_sids, Vec::new(), Vec::new());
             }
         }
 
@@ -784,7 +806,12 @@ impl DockProxyCoordinator {
                     if list_changed {
                         push_notify(&mut notify_sids, session_id);
                     }
-                    return (Err(DockProxyError::ClientLocked), notify_sids, Vec::new());
+                    return (
+                        Err(DockProxyError::ClientLocked),
+                        notify_sids,
+                        Vec::new(),
+                        Vec::new(),
+                    );
                 }
                 if self.shutdown_epoch.load(Ordering::Acquire) != topo_shutdown_epoch
                     || inner
@@ -796,7 +823,7 @@ impl DockProxyCoordinator {
                     if list_changed {
                         push_notify(&mut notify_sids, session_id);
                     }
-                    return (Ok(()), notify_sids, Vec::new());
+                    return (Ok(()), notify_sids, Vec::new(), Vec::new());
                 }
                 if inner.proxies.contains_key(&proxy_key) {
                     continue;
@@ -892,7 +919,7 @@ impl DockProxyCoordinator {
                         if list_changed {
                             push_notify(&mut notify_sids, session_id);
                         }
-                        return (Err(err), notify_sids, Vec::new());
+                        return (Err(err), notify_sids, Vec::new(), Vec::new());
                     }
                     first_non_fatal_err.get_or_insert(err);
                     continue;
@@ -969,13 +996,18 @@ impl DockProxyCoordinator {
                     if list_changed {
                         push_notify(&mut notify_sids, session_id);
                     }
-                    return (Err(DockProxyError::ClientLocked), notify_sids, Vec::new());
+                    return (
+                        Err(DockProxyError::ClientLocked),
+                        notify_sids,
+                        Vec::new(),
+                        Vec::new(),
+                    );
                 }
                 if epoch_changed {
                     if list_changed {
                         push_notify(&mut notify_sids, session_id);
                     }
-                    return (Ok(()), notify_sids, Vec::new());
+                    return (Ok(()), notify_sids, Vec::new(), Vec::new());
                 }
             } else if is_user_open && !apps_to_activate.iter().any(|k| k == raw_app_id) {
                 apps_to_activate.push(raw_app_id.clone());
@@ -994,7 +1026,7 @@ impl DockProxyCoordinator {
                 if list_changed {
                     push_notify(&mut notify_sids, session_id);
                 }
-                return (Ok(()), notify_sids, Vec::new());
+                return (Ok(()), notify_sids, Vec::new(), Vec::new());
             }
 
             // 2. 仅更新当前 `session_id` 下各活跃应用的窗口列表与视频路由。
@@ -1037,13 +1069,17 @@ impl DockProxyCoordinator {
                     inner
                         .window_to_app
                         .insert((session_id, item.window_id), proxy_key.clone());
-                    self.ipc.bind_window_route_for_session(
+                    if self.ipc.bind_window_route_for_session_no_cb(
                         session_id,
                         item.window_id,
                         item.stream_id,
                         &proxy_key,
                         (phys_w, phys_h),
-                    );
+                    ) && item.stream_id > 0
+                        && !broken_idr_reqs.contains(&(session_id, item.stream_id))
+                    {
+                        broken_idr_reqs.push((session_id, item.stream_id));
+                    }
                     let spec = ParentToProxyWindowSpec {
                         window_id: item.window_id,
                         stream_id: item.stream_id,
@@ -1082,7 +1118,7 @@ impl DockProxyCoordinator {
             Some(err) => Err(err),
             None => Ok(()),
         };
-        (outcome, notify_sids, apps_to_activate)
+        (outcome, notify_sids, apps_to_activate, broken_idr_reqs)
     }
 
     fn is_topo_epoch_stale(

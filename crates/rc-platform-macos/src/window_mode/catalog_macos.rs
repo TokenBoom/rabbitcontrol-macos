@@ -200,11 +200,26 @@ pub fn resolve_shared_pid_to_bundle_map_for_window_pids(
     shared_bundle_ids: &HashSet<String>,
     window_pids: &HashSet<i32>,
 ) -> HashMap<i32, String> {
+    try_resolve_shared_pid_to_bundle_map_for_window_pids(shared_bundle_ids, window_pids)
+        .unwrap_or_default()
+}
+
+/// 可区分主线程瞬态超时与合法全退出的共享 PID 归属解析：
+/// - 若 `snapshot_running_apps()` 返回空列表（主线程 500ms dispatch 超时，正常运行的 macOS 不可能无运行中 App），
+///   返回 `None` 供调用方保留旧 `cached_pid_map` 并在下拍重试；
+/// - 否则返回 `Some(map)`（当全部追踪应用合法 `Cmd+Q` 退出时返回 `Some(HashMap::new())`）。
+pub fn try_resolve_shared_pid_to_bundle_map_for_window_pids(
+    shared_bundle_ids: &HashSet<String>,
+    window_pids: &HashSet<i32>,
+) -> Option<HashMap<i32, String>> {
     if shared_bundle_ids.is_empty() {
-        return HashMap::new();
+        return Some(HashMap::new());
     }
     let my_pid = std::process::id() as i32;
     let running = snapshot_running_apps();
+    if running.is_empty() {
+        return None;
+    }
     let ppid_map = snapshot_ppid_map();
 
     let first_pass = resolve_pid_attribution(
@@ -215,7 +230,7 @@ pub fn resolve_shared_pid_to_bundle_map_for_window_pids(
         &HashMap::new(),
     );
     if first_pass.is_empty() {
-        return first_pass;
+        return Some(first_pass);
     }
     let mut exec_paths = HashMap::new();
     for &pid in window_pids {
@@ -226,9 +241,15 @@ pub fn resolve_shared_pid_to_bundle_map_for_window_pids(
         }
     }
     if exec_paths.is_empty() {
-        return first_pass;
+        return Some(first_pass);
     }
-    resolve_pid_attribution(my_pid, shared_bundle_ids, &running, &ppid_map, &exec_paths)
+    Some(resolve_pid_attribution(
+        my_pid,
+        shared_bundle_ids,
+        &running,
+        &ppid_map,
+        &exec_paths,
+    ))
 }
 
 /// 枚举当前可供拉窗的 macOS 应用程序列表（排除自身、RabbitControl 组件、系统 UI/Shell、输入法与不可见窗口）。

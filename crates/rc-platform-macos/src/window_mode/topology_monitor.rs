@@ -22,7 +22,10 @@ use rc_client_core::display_ctrl::WindowTopologyItem;
 use rc_client_core::display_ctrl::{WindowDisplaySchemeMode, DEFAULT_WINDOW_SCALE_FACTOR};
 use rc_client_core::window_platform::{WindowTopologyMonitor, WindowTopologySnapshot};
 
-use super::{ObservedWindow, PollCadenceScheduler, TopologyEngine, MAX_CAPTURABLE_POPOVER_LAYER};
+use super::{
+    is_capturable_popover_frame, ObservedWindow, PollCadenceScheduler, SckMissRetryTracker,
+    TopologyEngine, MAX_CAPTURABLE_POPOVER_LAYER,
+};
 use crate::window_mode::ax_lookup::{AxRect, CgWindowRecord};
 
 /// 单个在线显示器的逻辑区域与 backing 缩放百分比（每轮拓扑快照复用，避免逐窗重复查屏）。
@@ -249,6 +252,9 @@ pub fn should_refresh_pid_map(
     false
 }
 
+/// `SCShareableContent` 瞬态滞后于 `CGWindowList` 时的有界复查延迟。
+const SCK_MISS_RECHECK_DELAY: Duration = Duration::from_millis(80);
+
 /// 后台拓扑轮询线程内部私有状态（仅供后台线程独占访问，零锁竞争）。
 struct TopologyWorkerInner {
     engine: TopologyEngine,
@@ -257,6 +263,7 @@ struct TopologyWorkerInner {
     cached_pid_map: HashMap<i32, String>,
     pid_map_refreshed_at: Option<Instant>,
     last_seen_window_pids: HashSet<i32>,
+    sck_miss_retries: SckMissRetryTracker,
     display_scheme: WindowDisplaySchemeMode,
     force_next_publish: bool,
 }
@@ -270,6 +277,7 @@ impl TopologyWorkerInner {
             cached_pid_map: HashMap::new(),
             pid_map_refreshed_at: None,
             last_seen_window_pids: HashSet::new(),
+            sck_miss_retries: SckMissRetryTracker::default(),
             display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
             force_next_publish: true,
         }
@@ -281,6 +289,7 @@ impl TopologyWorkerInner {
         self.cached_pid_map.clear();
         self.pid_map_refreshed_at = None;
         self.last_seen_window_pids.clear();
+        self.sck_miss_retries.clear();
         self.force_next_publish = true;
     }
 
@@ -290,7 +299,7 @@ impl TopologyWorkerInner {
     }
 
     #[cfg(target_os = "macos")]
-    fn poll_macos_snapshot(&mut self) -> Option<WindowTopologySnapshot> {
+    fn poll_macos_snapshot(&mut self) -> (Option<WindowTopologySnapshot>, bool) {
         use crate::window_mode::{ax_lookup, catalog, private_apis, sck_cache};
 
         if self.tracked_apps.is_empty() {
@@ -298,8 +307,9 @@ impl TopologyWorkerInner {
             self.cached_pid_map.clear();
             self.pid_map_refreshed_at = None;
             self.last_seen_window_pids.clear();
+            self.sck_miss_retries.clear();
             let force = std::mem::take(&mut self.force_next_publish);
-            return self.engine.step(&[], force).snapshot;
+            return (self.engine.step(&[], force).snapshot, false);
         }
 
         let my_pid = std::process::id() as i32;
@@ -325,24 +335,30 @@ impl TopologyWorkerInner {
             &current_window_pids,
             &self.last_seen_window_pids,
         ) {
-            let refreshed_map = catalog::resolve_shared_pid_to_bundle_map_for_window_pids(
-                &shared_set,
-                &current_window_pids,
-            );
-            let mut pids: Vec<u32> = refreshed_map
-                .keys()
-                .filter_map(|&p| u32::try_from(p).ok())
-                .collect();
-            pids.sort_unstable();
-            self.tracked_pids = pids;
-            self.cached_pid_map = refreshed_map;
-            self.pid_map_refreshed_at = Some(now);
-            self.last_seen_window_pids = current_window_pids;
+            // 主线程瞬态超时返回 `None` 时保留旧 `cached_pid_map` 且不推进刷新时间戳，杜绝全窗蒸发 5 秒；
+            // 合法退出应用时返回 `Some(empty)` 正常清空。
+            if let Some(refreshed_map) =
+                catalog::try_resolve_shared_pid_to_bundle_map_for_window_pids(
+                    &shared_set,
+                    &current_window_pids,
+                )
+            {
+                let mut pids: Vec<u32> = refreshed_map
+                    .keys()
+                    .filter_map(|&p| u32::try_from(p).ok())
+                    .collect();
+                pids.sort_unstable();
+                self.tracked_pids = pids;
+                self.cached_pid_map = refreshed_map;
+                self.pid_map_refreshed_at = Some(now);
+                self.last_seen_window_pids = current_window_pids;
+            }
         }
 
         let pid_map = &self.cached_pid_map;
         let mut z_rank_by_wid: HashMap<u32, i32> = HashMap::new();
         let mut visible_ids: HashSet<u32> = HashSet::new();
+        let mut cg_expected_wids: HashSet<u32> = HashSet::new();
         let mut fast_sig: Vec<i64> = Vec::with_capacity(cg_on_screen.len() * 7);
         let mut display_scales_opt: Option<Vec<DisplayScaleEntry>> = None;
 
@@ -358,6 +374,12 @@ impl TopologyWorkerInner {
             if pid_map.contains_key(&w.owner_pid) {
                 let scales = display_scales_opt.get_or_insert_with(snapshot_display_scales);
                 push_window_fast_signature_entry(&mut fast_sig, w, scales);
+                let is_expected_normal =
+                    w.layer == 0 && w.bounds.width >= 140.0 && w.bounds.height >= 120.0;
+                let is_expected_popover = w.layer > 0 && is_capturable_popover_frame(w.bounds);
+                if is_expected_normal || is_expected_popover {
+                    cg_expected_wids.insert(w.window_id);
+                }
             }
         }
 
@@ -365,7 +387,7 @@ impl TopologyWorkerInner {
             && self.engine.minimized_windows().is_empty()
             && self.engine.matches_fast_signature(&fast_sig)
         {
-            return None;
+            return (None, false);
         }
 
         // CGS 全 Space 扫描（严格过滤 spaces == [] 幽灵窗）。
@@ -436,7 +458,23 @@ impl TopologyWorkerInner {
         let has_minimized = ax_meta.values().any(|m| m.0);
         let on_screen_only =
             should_query_sck_on_screen_only(off_space_ids.is_empty(), has_minimized);
-        let sc_wins = sck_cache::get_shareable_windows(on_screen_only, false).unwrap_or_default();
+        let sc_res = sck_cache::get_shareable_windows(on_screen_only, false);
+        let sc_ok = sc_res.is_ok();
+        let mut sc_wins = sc_res.unwrap_or_default();
+        let mut sc_win_ids: HashSet<u32> = sc_wins.iter().map(|w| w.window_id).collect();
+        // 仅当首次查询成功（可能命中 500ms 陈旧缓存）且缺失预期窗口时才强刷一次；
+        // 若首次已走实时 XPC 失败/超时（Err），不立刻背靠背二次挂起 2.5s XPC，交由 80ms 有界复查。
+        if sc_ok
+            && self
+                .sck_miss_retries
+                .needs_force_refresh(&cg_expected_wids, &sc_win_ids)
+        {
+            sc_wins = sck_cache::get_shareable_windows(on_screen_only, true).unwrap_or_default();
+            sc_win_ids = sc_wins.iter().map(|w| w.window_id).collect();
+        }
+        let has_pending_sck_miss = self
+            .sck_miss_retries
+            .reconcile_after_sck(&cg_expected_wids, &sc_win_ids);
         // 慢路径经过 AX/SCK XPC 后必须重新采样最新显示器缩放快照，避免 T1 缩放与 T2 窗口坐标拼出跨纪元撕裂快照。
         let display_scales = snapshot_display_scales();
 
@@ -494,8 +532,10 @@ impl TopologyWorkerInner {
             sck_was_empty,
         );
 
-        // 仅当慢路径期间显示器缩放列表未发生变化时才提交 T1 的 `fast_sig`；否则清空签名确保下一拍立即对账。
-        if display_scales_opt.as_deref() == Some(display_scales.as_slice()) {
+        // 仅当慢路径期间显示器缩放未变且不存在未达上限的新窗 SCK 缺失时才提交 `fast_sig`；
+        // 否则置空签名并触发 80ms 短补扫，彻底杜绝新右键菜单被陈旧缓存永久毒化踢出拓扑。
+        if display_scales_opt.as_deref() == Some(display_scales.as_slice()) && !has_pending_sck_miss
+        {
             self.engine.update_fast_signature(fast_sig);
         } else {
             self.engine.update_fast_signature(Vec::new());
@@ -514,7 +554,7 @@ impl TopologyWorkerInner {
             }
         }
 
-        step_out.snapshot
+        (step_out.snapshot, has_pending_sck_miss)
     }
 }
 
@@ -529,6 +569,7 @@ pub(crate) fn poll_initial_windows_for_app(
     inner.set_tracked_apps(vec![app_id.to_string()]);
     inner
         .poll_macos_snapshot()
+        .0
         .map(|snap| snap.windows)
         .unwrap_or_default()
 }
@@ -578,7 +619,7 @@ impl MacosWindowTopologyMonitor {
     #[must_use]
     pub fn new() -> Self {
         let mut inner = TopologyWorkerInner::new();
-        Self::spawn_with_poller(move |tracked_apps, scheme, _interacted, force| {
+        Self::spawn_with_poller_inner(move |tracked_apps, scheme, _interacted, force| {
             if let Some(apps) = tracked_apps {
                 inner.set_tracked_apps(apps);
             }
@@ -591,15 +632,15 @@ impl MacosWindowTopologyMonitor {
             #[cfg(target_os = "macos")]
             {
                 if cfg!(test) {
-                    return (None, inner.tracked_pids.clone());
+                    return (None, inner.tracked_pids.clone(), false);
                 }
-                let snap = inner.poll_macos_snapshot();
-                (snap, inner.tracked_pids.clone())
+                let (snap, needs_recheck) = inner.poll_macos_snapshot();
+                (snap, inner.tracked_pids.clone(), needs_recheck)
             }
             #[cfg(not(target_os = "macos"))]
             {
                 inner.force_next_publish = false;
-                (None, inner.tracked_pids.clone())
+                (None, inner.tracked_pids.clone(), false)
             }
         })
     }
@@ -613,6 +654,23 @@ impl MacosWindowTopologyMonitor {
                 bool,
                 bool,
             ) -> (Option<WindowTopologySnapshot>, Vec<u32>)
+            + Send
+            + 'static,
+    {
+        Self::spawn_with_poller_inner(move |tracked, scheme, interacted, force| {
+            let (snap, pids) = poller(tracked, scheme, interacted, force);
+            (snap, pids, false)
+        })
+    }
+
+    fn spawn_with_poller_inner<F>(mut poller: F) -> Self
+    where
+        F: FnMut(
+                Option<Vec<String>>,
+                Option<WindowDisplaySchemeMode>,
+                bool,
+                bool,
+            ) -> (Option<WindowTopologySnapshot>, Vec<u32>, bool)
             + Send
             + 'static,
     {
@@ -637,7 +695,16 @@ impl MacosWindowTopologyMonitor {
                             let dirty_scheme = guard.scheme_dirty;
                             let new_interaction = guard.interaction_seq != last_interaction_seq;
                             let force_now = guard.force_poll;
-                            if dirty_tracked || dirty_scheme || new_interaction || force_now {
+                            let now = Instant::now();
+                            if new_interaction {
+                                last_interaction_seq = guard.interaction_seq;
+                                if has_tracked_apps
+                                    || (dirty_tracked && !guard.tracked_apps.is_empty())
+                                {
+                                    cadence.on_user_interaction(now);
+                                }
+                            }
+                            if dirty_tracked || dirty_scheme || force_now {
                                 let t = dirty_tracked.then(|| {
                                     guard.tracked_dirty = false;
                                     has_tracked_apps = !guard.tracked_apps.is_empty();
@@ -647,13 +714,8 @@ impl MacosWindowTopologyMonitor {
                                     guard.scheme_dirty = false;
                                     guard.display_scheme
                                 });
-                                let got_interaction = new_interaction;
-                                if new_interaction {
-                                    last_interaction_seq = guard.interaction_seq;
-                                    cadence.on_user_interaction(Instant::now());
-                                }
                                 let f = std::mem::take(&mut guard.force_poll);
-                                break (t, s, got_interaction, f);
+                                break (t, s, new_interaction, f);
                             }
 
                             if !has_tracked_apps {
@@ -661,9 +723,9 @@ impl MacosWindowTopologyMonitor {
                                 continue;
                             }
 
-                            let now = Instant::now();
+                            // 交互仅追加不后推补扫槽，随后正常检查 `should_poll`，彻底杜绝 60–120Hz `MouseMove` 饿死轮询。
                             if cadence.should_poll(now) {
-                                break (None, None, false, false);
+                                break (None, None, new_interaction, false);
                             }
                             let next_due = cadence.next_poll_at(now);
                             let wait = next_due.saturating_duration_since(now);
@@ -677,15 +739,14 @@ impl MacosWindowTopologyMonitor {
                         }
                     };
 
-                    // 交互通知仅排入 45ms/140ms/260ms 补扫槽，不强制在 0ms 立刻重扫。
-                    if interacted && tracked_update.is_none() && scheme_update.is_none() && !force {
-                        continue;
-                    }
-
                     if tracked_update.is_some() || scheme_update.is_some() || force {
                         cadence.record_poll(Instant::now());
                     }
-                    let (snap_opt, pids) = poller(tracked_update, scheme_update, interacted, force);
+                    let (snap_opt, pids, needs_sck_recheck) =
+                        poller(tracked_update, scheme_update, interacted, force);
+                    if needs_sck_recheck {
+                        cadence.schedule_sck_recheck(Instant::now(), SCK_MISS_RECHECK_DELAY);
+                    }
 
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.stop_requested {

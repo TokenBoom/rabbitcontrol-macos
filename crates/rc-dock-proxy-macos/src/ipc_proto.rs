@@ -770,6 +770,12 @@ impl PendingBuffer {
         self.push_video_lazy(window_id, is_keyframe, || encoded_frame)
     }
 
+    /// 显式将指定窗口标记为参考链断裂并清空其已缓冲的残缺 P 帧（如预路由缓冲断链交接时）。
+    pub fn mark_window_broken(&mut self, window_id: u32) {
+        self.video_frames_by_window.remove(&window_id);
+        self.broken_windows.insert(window_id);
+    }
+
     /// 清理指定窗口的缓冲视频帧及断链标记（窗口关闭时调用）。
     pub fn remove_window(&mut self, window_id: u32) {
         self.video_frames_by_window.remove(&window_id);

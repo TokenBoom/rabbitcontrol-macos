@@ -18,7 +18,8 @@ use rc_platform_macos::window_mode::notif_badge::{
 };
 use rc_platform_macos::window_mode::topology::{
     compute_display_scale_factor, compute_display_scale_factor_2d, resolve_window_scale_factor,
-    DisplayScaleEntry, ObservedWindow, PollCadenceScheduler, TopologyEngine, NORMAL_POLL_INTERVAL,
+    DisplayScaleEntry, ObservedWindow, PollCadenceScheduler, SckMissRetryTracker, TopologyEngine,
+    MAX_SCK_MISS_RETRIES, NORMAL_POLL_INTERVAL,
 };
 use rc_platform_macos::{register_all, MacosWindowPlatformHooks};
 
@@ -65,6 +66,105 @@ fn poll_cadence_scheduler_750ms_and_three_stage_interaction_burst() {
     assert!(!sched.should_poll(t1 + Duration::from_millis(200)));
     assert!(sched.should_poll(t1 + Duration::from_millis(260)));
     assert!(!sched.should_poll(t1 + Duration::from_millis(400)));
+}
+
+#[test]
+fn poll_cadence_scheduler_never_starves_under_continuous_mouse_move_and_drains_overshot_slots() {
+    let mut sched = PollCadenceScheduler::new();
+    let t0 = Instant::now();
+    assert!(sched.should_poll(t0));
+
+    // 模拟 60Hz+ 持续鼠标移动（每 15ms 触发一次 on_user_interaction）：
+    // 第一个 45ms 补扫槽绝不可被持续推迟饿死！
+    sched.on_user_interaction(t0);
+    sched.on_user_interaction(t0 + Duration::from_millis(15));
+    sched.on_user_interaction(t0 + Duration::from_millis(30));
+    assert!(
+        sched.should_poll(t0 + Duration::from_millis(45)),
+        "持续 15ms 间隔交互不得饿死最早已排入的 45ms 补扫槽"
+    );
+
+    // 慢 XPC 一次跨过 45ms 与 140ms 两个槽位：rposition 必须一并排空，杜绝紧跟背靠背双扫
+    let t2 = t0 + Duration::from_millis(500);
+    sched.on_user_interaction(t2);
+    assert!(sched.should_poll(t2 + Duration::from_millis(150)));
+    assert!(
+        !sched.should_poll(t2 + Duration::from_millis(155)),
+        "跨过两槽后 rposition 应一次性排空，不得紧跟 5ms 双扫"
+    );
+    assert!(sched.should_poll(t2 + Duration::from_millis(260)));
+
+    // schedule_sck_recheck 有序插入且去重
+    let t3 = t2 + Duration::from_millis(500);
+    sched.schedule_sck_recheck(t3, Duration::from_millis(80));
+    sched.schedule_sck_recheck(t3, Duration::from_millis(85));
+    assert!(!sched.should_poll(t3 + Duration::from_millis(60)));
+    assert!(sched.should_poll(t3 + Duration::from_millis(80)));
+    assert!(!sched.should_poll(t3 + Duration::from_millis(90)));
+
+    // record_poll 必须排空已到期补扫槽，防止强制/脏标重扫后紧跟 0ms 双扫
+    let t4 = t3 + Duration::from_millis(500);
+    sched.on_user_interaction(t4);
+    sched.record_poll(t4 + Duration::from_millis(100));
+    assert!(
+        !sched.should_poll(t4 + Duration::from_millis(100)),
+        "record_poll 后已过期的 45ms 补扫槽必须被排空，不得立即 0ms 双扫"
+    );
+    assert!(sched.should_poll(t4 + Duration::from_millis(140)));
+}
+
+#[test]
+fn sck_miss_retry_tracker_forces_refresh_and_caps_unshareable_window_at_three_retries() {
+    use std::collections::HashSet;
+
+    let mut tracker = SckMissRetryTracker::default();
+    let expected: HashSet<u32> = [100, 200].into_iter().collect();
+    let sc_stale: HashSet<u32> = [100].into_iter().collect();
+    let sc_fresh: HashSet<u32> = [100, 200].into_iter().collect();
+
+    // 1) 首扫 200（新右键菜单）缺失 -> 需要 force_refresh；强刷后出现 -> 立即放行 fast_sig 提交
+    assert!(tracker.needs_force_refresh(&expected, &sc_stale));
+    assert!(!tracker.reconcile_after_sck(&expected, &sc_fresh));
+
+    // 2) 若 200 持续缺失（不可共享辅助窗），前 MAX_SCK_MISS_RETRIES(3) 次阻止 fast_sig 提交；
+    //    第 4 次不再强刷也不再阻止提交（0 无限 XPC 风暴）
+    for attempt in 0..MAX_SCK_MISS_RETRIES {
+        assert!(
+            tracker.needs_force_refresh(&expected, &sc_stale),
+            "第 {} 次缺失应触发 force_refresh",
+            attempt + 1
+        );
+        assert!(
+            tracker.reconcile_after_sck(&expected, &sc_stale),
+            "第 {} 次仍缺失应阻止提交 fast_sig",
+            attempt + 1
+        );
+    }
+    assert!(
+        !tracker.needs_force_refresh(&expected, &sc_stale),
+        "达上限后不得再无限 force_refresh"
+    );
+    assert!(
+        !tracker.reconcile_after_sck(&expected, &sc_stale),
+        "达上限后必须放行 fast_sig 提交避免风暴"
+    );
+
+    // 3) 容量溢出（257 个缺失窗口 > 256 上限）也必须在 MAX_SCK_MISS_RETRIES 后终止，绝不无限风暴
+    let mut overflow_tracker = SckMissRetryTracker::default();
+    let expected_257: HashSet<u32> = (1..=257).collect();
+    let empty_sc: HashSet<u32> = HashSet::new();
+    for _ in 0..MAX_SCK_MISS_RETRIES {
+        assert!(overflow_tracker.needs_force_refresh(&expected_257, &empty_sc));
+        assert!(overflow_tracker.reconcile_after_sck(&expected_257, &empty_sc));
+    }
+    assert!(
+        !overflow_tracker.needs_force_refresh(&expected_257, &empty_sc),
+        "超过 256 容量上限的未追踪窗口绝不可导致无限 force_refresh 风暴"
+    );
+    assert!(
+        !overflow_tracker.reconcile_after_sck(&expected_257, &empty_sc),
+        "超过 256 容量上限后必须停止阻塞 fast_sig 提交"
+    );
 }
 
 #[test]

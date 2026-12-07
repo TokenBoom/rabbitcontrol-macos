@@ -94,6 +94,73 @@ pub struct ObservedWindow {
     pub is_focused_or_main: bool,
 }
 
+/// 突发补扫槽去重间距（小于此间隔的两个相邻补扫槽合并，防背靠背双扫）。
+const BURST_DEDUP_WINDOW: Duration = Duration::from_millis(20);
+/// 突发补扫队列最大长度上限。
+const MAX_BURST_DEADLINES: usize = 4;
+/// 单个 `CGWindow` 缺失于 `SCShareableContent` 时的最大有界重试次数（防永久不可共享辅助窗无限 XPC 风暴）。
+pub const MAX_SCK_MISS_RETRIES: u8 = 3;
+/// `SckMissRetryTracker` 追踪表最大容量（按当前在屏窗口集合实时 `retain` 裁剪）。
+const MAX_SCK_MISS_TRACKED_WINDOWS: usize = 256;
+
+/// `SCShareableContent` 缺失新窗口的有界重试状态机（纯数据结构，零平台依赖）：
+/// - 防止 500ms `sck_cache` 陈旧缓存或 SCK 瞬态滞后毒化 `fast_sig`；
+/// - 单窗超过 [`MAX_SCK_MISS_RETRIES`] 次后放行 `fast_sig` 提交，杜绝不可共享辅助窗无限刷新风暴。
+#[derive(Debug, Default, Clone)]
+pub struct SckMissRetryTracker {
+    retries: std::collections::HashMap<u32, u8>,
+}
+
+impl SckMissRetryTracker {
+    /// 清空追踪状态（如切换追踪应用列表时）。
+    pub fn clear(&mut self) {
+        self.retries.clear();
+    }
+
+    /// 裁剪已离开在屏预期集合的窗口，并判断是否至少存在一个未达重试上限且在容量内的缺失窗口需要立即 `force_refresh`。
+    pub fn needs_force_refresh(
+        &mut self,
+        expected_wids: &std::collections::HashSet<u32>,
+        sc_wids: &std::collections::HashSet<u32>,
+    ) -> bool {
+        self.retries.retain(|wid, _| expected_wids.contains(wid));
+        expected_wids.iter().any(|wid| {
+            if sc_wids.contains(wid) {
+                return false;
+            }
+            match self.retries.get(wid).copied() {
+                Some(count) => count < MAX_SCK_MISS_RETRIES,
+                None => self.retries.len() < MAX_SCK_MISS_TRACKED_WINDOWS,
+            }
+        })
+    }
+
+    /// 在（可能已强刷后的）最新 `sc_wids` 上更新重试计数，返回是否仍存在未超上限的缺失窗口（`true` 表示本拍不得提交 `fast_sig`）。
+    pub fn reconcile_after_sck(
+        &mut self,
+        expected_wids: &std::collections::HashSet<u32>,
+        sc_wids: &std::collections::HashSet<u32>,
+    ) -> bool {
+        self.retries.retain(|wid, _| expected_wids.contains(wid));
+        let mut has_pending_miss = false;
+        for &wid in expected_wids {
+            if sc_wids.contains(&wid) {
+                self.retries.remove(&wid);
+            } else {
+                let cur = self.retries.get(&wid).copied().unwrap_or(0);
+                if cur < MAX_SCK_MISS_RETRIES
+                    && (self.retries.contains_key(&wid)
+                        || self.retries.len() < MAX_SCK_MISS_TRACKED_WINDOWS)
+                {
+                    self.retries.insert(wid, cur.saturating_add(1));
+                    has_pending_miss = true;
+                }
+            }
+        }
+        has_pending_miss
+    }
+}
+
 /// 交互补扫调度器（750ms 常态 + 45/140/260ms 交互三段补扫）。
 #[derive(Debug, Clone, Default)]
 pub struct PollCadenceScheduler {
@@ -108,17 +175,51 @@ impl PollCadenceScheduler {
         Self::default()
     }
 
-    /// 登记一次用户交互，排入 45ms / 140ms / 260ms 三段补扫时刻。
+    /// 登记一次用户交互，排入 45ms / 140ms / 260ms 三段补扫时刻；
+    /// 严格保留已早于 `now + 45ms` 的待触发槽位，杜绝 60–120Hz `MouseMove` 持续推迟饿死拓扑轮询。
     pub fn on_user_interaction(&mut self, now: Instant) {
+        let first_new = now + Duration::from_millis(POST_INTERACTION_RESCAN_DELAYS_MS[0]);
+        let earliest_pending = self
+            .burst_deadlines
+            .first()
+            .copied()
+            .filter(|&d| d < first_new);
         self.burst_deadlines.clear();
+        if let Some(earliest) = earliest_pending {
+            self.burst_deadlines.push(earliest);
+        }
         for ms in POST_INTERACTION_RESCAN_DELAYS_MS {
-            self.burst_deadlines.push(now + Duration::from_millis(ms));
+            let candidate = now + Duration::from_millis(ms);
+            let too_close = self.burst_deadlines.last().is_some_and(|&prev| {
+                candidate.saturating_duration_since(prev) < BURST_DEDUP_WINDOW
+            });
+            if !too_close && self.burst_deadlines.len() < MAX_BURST_DEADLINES {
+                self.burst_deadlines.push(candidate);
+            }
         }
     }
 
-    /// 判断 `now` 时刻是否应当执行一次轮询；若是则消耗到期补扫槽并刷新计时。
+    /// 追加一次有界短延迟补扫（用于 `SCShareableContent` 瞬态滞后于 `CGWindowList` 时的 80ms 复查）。
+    pub fn schedule_sck_recheck(&mut self, now: Instant, delay: Duration) {
+        let target = now + delay;
+        if self.burst_deadlines.iter().any(|&d| {
+            let diff = if d >= target {
+                d.saturating_duration_since(target)
+            } else {
+                target.saturating_duration_since(d)
+            };
+            diff < BURST_DEDUP_WINDOW
+        }) {
+            return;
+        }
+        self.burst_deadlines.push(target);
+        self.burst_deadlines.sort_unstable();
+        self.burst_deadlines.truncate(MAX_BURST_DEADLINES);
+    }
+
+    /// 判断 `now` 时刻是否应当执行一次轮询；若是则消耗全部已到期补扫槽（`rposition` 防慢 XPC 后背靠背双扫）并刷新计时。
     pub fn should_poll(&mut self, now: Instant) -> bool {
-        if let Some(pos) = self.burst_deadlines.iter().position(|&d| now >= d) {
+        if let Some(pos) = self.burst_deadlines.iter().rposition(|&d| now >= d) {
             self.burst_deadlines.drain(..=pos);
             self.last_poll_at = Some(now);
             return true;
@@ -136,8 +237,11 @@ impl PollCadenceScheduler {
         }
     }
 
-    /// 记录一次已执行的轮询时刻（如强制/脏标重扫后刷新常态节拍，避免紧随其后重复轮询）。
+    /// 记录一次已执行的轮询时刻（排空已到期补扫槽并刷新常态节拍，避免强制/脏标重扫后紧跟 0ms 双扫）。
     pub fn record_poll(&mut self, now: Instant) {
+        if let Some(pos) = self.burst_deadlines.iter().rposition(|&d| now >= d) {
+            self.burst_deadlines.drain(..=pos);
+        }
         self.last_poll_at = Some(now);
     }
 

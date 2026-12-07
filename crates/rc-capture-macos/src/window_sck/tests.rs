@@ -324,12 +324,12 @@ fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() 
     assert_eq!(backend.output_resolution, Resolution::new(168, 136));
     assert!(backend.alpha_trim_done);
     assert!(inset_seen.lock().unwrap().is_some());
-    assert_eq!(
+    assert!(
         backend
             .screenshot_fallback
-            .time_until_next(Duration::from_millis(50)),
-        None,
-        "暂存裁剪首帧后必须调用 screenshot_fallback.mark_frame_delivered()"
+            .time_until_next(Duration::from_millis(50))
+            .is_some(),
+        "暂存裁剪首帧尚未真正交付前应保持 screenshot_fallback 武装，防重建失败丢失补拍兜底"
     );
     let (stashed_buf, stashed_pts) = backend
         .pending_cropped_first_frame
@@ -338,11 +338,54 @@ fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() 
     assert_eq!(stashed_pts, 10_000);
     assert_eq!((stashed_buf.info().0, stashed_buf.info().1), (168, 136));
 
-    // 通过 finalize_delivered_frame 立即交付暂存首帧
+    // 通过 finalize_delivered_frame 立即交付暂存首帧，并在真实交付时解除 screenshot_fallback
     let delivered = backend
         .finalize_delivered_frame(stashed_buf, stashed_pts)
         .expect("finalize ok")
         .expect("stashed first frame emitted");
+    assert_eq!(
+        backend
+            .screenshot_fallback
+            .time_until_next(Duration::from_millis(50)),
+        None,
+        "首帧经 finalize_delivered_frame 真正交付后必须解除 screenshot_fallback"
+    );
+    assert_eq!(delivered.timestamp.0, 0);
+
+    // 验证后续正常递增时间戳不误加 +1us，回退/相等时间戳严格单调递增
+    let next_buf_ok = alloc_test_bgra_pixel_buffer(168, 136, |_, _| [0x44, 0x55, 0x66, 0xFF]);
+    let delivered2 = backend
+        .finalize_delivered_frame(next_buf_ok, 26_000)
+        .expect("finalize2 ok")
+        .expect("second frame emitted");
+    assert_eq!(delivered2.timestamp.0, 16_000, "正常递增帧不得误加 +1us");
+    let next_buf_eq = alloc_test_bgra_pixel_buffer(168, 136, |_, _| [0x44, 0x55, 0x66, 0xFF]);
+    let delivered3 = backend
+        .finalize_delivered_frame(next_buf_eq, 26_000)
+        .expect("finalize3 ok")
+        .expect("third frame emitted");
+    assert_eq!(
+        delivered3.timestamp.0, 16_001,
+        "相等/回退时间戳必须严格单调 +1us"
+    );
+
+    // 验证 SCScreenshotManager 补拍 PTS 清洗：过滤 kCMTimeZero(Some(0))、过期与未来 PTS
+    assert_eq!(
+        window_stream::WindowStreamHandles::sanitize_screenshot_pts_us(Some(0), 500_000),
+        500_000
+    );
+    assert_eq!(
+        window_stream::WindowStreamHandles::sanitize_screenshot_pts_us(Some(450_000), 500_000),
+        500_000
+    );
+    assert_eq!(
+        window_stream::WindowStreamHandles::sanitize_screenshot_pts_us(Some(550_000), 500_000),
+        500_000
+    );
+    assert_eq!(
+        window_stream::WindowStreamHandles::sanitize_screenshot_pts_us(Some(498_000), 500_000),
+        498_000
+    );
     assert_eq!(delivered.seq, CaptureSeq(1));
 }
 

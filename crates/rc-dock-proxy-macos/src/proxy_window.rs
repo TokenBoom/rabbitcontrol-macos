@@ -130,6 +130,21 @@ impl WindowLevelKind {
     }
 }
 
+/// 推导实际生效的 macOS AppKit `NSWindowLevel`：
+/// 原生右键/下拉菜单（`is_native_menu = true` 且为 `FloatingPopover`）提升至
+/// `NSPopUpMenuWindowLevel (101)`，避免被浮动面板或全屏辅助层遮挡；其余复用 `WindowLevelKind::macos_window_level`。
+#[must_use]
+pub const fn effective_macos_window_level(
+    level_kind: WindowLevelKind,
+    is_native_menu: bool,
+) -> isize {
+    if is_native_menu && matches!(level_kind, WindowLevelKind::FloatingPopover) {
+        101
+    } else {
+        level_kind.macos_window_level()
+    }
+}
+
 /// 判定 `Normal` 代理窗首次弹出时是否因本机屏幕 `visibleFrame` 空间受限而被缩小钳位，
 /// 若确被缩小（任一轴差值超过 `ASPECT_SNAP_TOLERANCE_PT`）且远端可缩放、非只读、未最小化，
 /// 返回应当向被控端单次同步的目标逻辑宽高 `(width, height)` 以恢复 1:1 像素对齐（杜绝非整数缩小糊字）。

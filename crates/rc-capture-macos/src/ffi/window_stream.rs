@@ -614,6 +614,16 @@ impl WindowStreamHandles {
         }
     }
 
+    /// 清洗 `SCScreenshotManager` 补拍帧的 PTS：
+    /// - 过滤 `kCMTimeZero`（`Some(0)`）、过期（`>= 10ms`）与未来/异时钟域异常值；
+    /// - 异常时统一回退至新鲜 `CMClockGetHostTimeClock` 微秒值，杜绝 `rc-sched` 22ms `Stale` 丢首帧。
+    #[inline]
+    pub(crate) fn sanitize_screenshot_pts_us(raw_pts: Option<u64>, now_host_us: u64) -> u64 {
+        raw_pts
+            .filter(|&p| p > 0 && now_host_us.abs_diff(p) < 10_000)
+            .unwrap_or(now_host_us)
+    }
+
     /// 通过 macOS 14+ `SCScreenshotManager` 补拍单张首帧（macOS 13 或失败时静默返回 `None`）。
     pub(crate) fn capture_screenshot_fallback(
         &self,
@@ -639,7 +649,7 @@ impl WindowStreamHandles {
                     // SAFETY: 回调期间 sample_buf 有效且非空；image_buffer 内部 retain +1 返回拥有型句柄。
                     let sb = unsafe { &*sample_buf };
                     image_buffer(sb).map(|buf| {
-                        let pts = pts_us(sb).unwrap_or_else(host_time_us);
+                        let pts = Self::sanitize_screenshot_pts_us(pts_us(sb), host_time_us());
                         (buf, pts)
                     })
                 };

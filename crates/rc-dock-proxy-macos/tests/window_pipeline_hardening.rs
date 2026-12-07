@@ -53,6 +53,7 @@ fn window_pipeline_options_configure_shared_gpu_drawables_and_pacing() {
     assert!(!popover_cfg.retain_last_frame);
     assert!(popover_cfg.share_process_gpu);
     assert_eq!(popover_cfg.maximum_drawable_count, 2);
+    assert!(!popover_cfg.async_present);
 
     let custom = WindowPipelineOptions {
         is_popover: false,

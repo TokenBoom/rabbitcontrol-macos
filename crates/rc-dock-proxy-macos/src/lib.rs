@@ -20,6 +20,8 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod ipc_client;
+mod ipc_framing;
+mod ipc_pre_route;
 mod ipc_proto;
 mod ipc_queue;
 mod ipc_security;
@@ -124,12 +126,13 @@ pub use proxy_window::{
     clamp_normal_window_frame_top_left_anchored, compute_clamped_initial_resize_target,
     compute_initial_normal_window_frame, compute_normal_video_size_from_content,
     compute_popover_frame, compute_popover_frame_with_inset,
-    compute_standalone_popover_inset_frame, format_remote_top_bar_title,
-    request_proxy_app_terminate, should_skip_redundant_normal_set_frame, ResizeGuardState,
-    WindowLevelKind, ASPECT_SNAP_DELAY_MS, ASPECT_SNAP_FALLBACK_DELAY_MS,
-    ASPECT_SNAP_RATIO_THRESHOLD, ASPECT_SNAP_TOLERANCE_PT, LIVE_RESIZE_THROTTLE_MS,
-    NORMAL_WINDOW_MIN_CONTENT_WIDTH_PT, NORMAL_WINDOW_MIN_VIDEO_HEIGHT_PT, POPOVER_MIN_SIZE_PT,
-    POPOVER_SCREEN_MARGIN_PT, POST_RESIZE_PROTECT_MS, REMOTE_TOP_BAR_HEIGHT_PT,
+    compute_standalone_popover_inset_frame, effective_macos_window_level,
+    format_remote_top_bar_title, request_proxy_app_terminate,
+    should_skip_redundant_normal_set_frame, ResizeGuardState, WindowLevelKind,
+    ASPECT_SNAP_DELAY_MS, ASPECT_SNAP_FALLBACK_DELAY_MS, ASPECT_SNAP_RATIO_THRESHOLD,
+    ASPECT_SNAP_TOLERANCE_PT, LIVE_RESIZE_THROTTLE_MS, NORMAL_WINDOW_MIN_CONTENT_WIDTH_PT,
+    NORMAL_WINDOW_MIN_VIDEO_HEIGHT_PT, POPOVER_MIN_SIZE_PT, POPOVER_SCREEN_MARGIN_PT,
+    POST_RESIZE_PROTECT_MS, REMOTE_TOP_BAR_HEIGHT_PT,
 };
 #[cfg(target_os = "macos")]
 pub use window_pipeline::{

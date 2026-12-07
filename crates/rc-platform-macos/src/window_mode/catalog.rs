@@ -36,6 +36,7 @@ pub use icons_imp::{fetch_app_icons, launch_or_reopen_app, terminate_app_gracefu
 pub use imp::{
     executable_path_for_pid, list_remote_apps, resolve_shared_pid_to_bundle_map,
     resolve_shared_pid_to_bundle_map_for_window_pids, snapshot_ppid_map, snapshot_running_apps,
+    try_resolve_shared_pid_to_bundle_map_for_window_pids,
 };
 
 #[cfg(not(target_os = "macos"))]

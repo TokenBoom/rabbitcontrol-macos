@@ -254,7 +254,7 @@ impl WindowPipelineOptions {
             vsync: false,
             session_start: Some(Instant::now()),
             cursor_compositing: false,
-            async_present: true,
+            async_present: !self.is_popover,
             retain_last_frame: false,
             maximum_drawable_count: self.effective_maximum_drawable_count(),
             share_process_gpu: true,
@@ -607,10 +607,12 @@ impl WindowVideoPipeline {
                 let mut last_idr_req_at: Option<Instant> = None;
                 let mut notified_first_frame = false;
                 let mut consecutive_rebuilds: u32 = 0;
+                let mut popover_first_present_retries: usize = 0;
 
-                let mut maybe_request_idr = |reason: u8| {
-                    let should_req =
-                        last_idr_req_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+                let mut maybe_request_idr = |reason: u8, force: bool| {
+                    let should_req = force
+                        || last_idr_req_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
                     if should_req {
                         last_idr_req_at = Some(Instant::now());
                         if let Some(cb) = &on_request_idr {
@@ -639,7 +641,7 @@ impl WindowVideoPipeline {
                     if req_idr {
                         // `reason = 0` (`DecoderNeedKeyframe`)，不可用 `1` (`WatchdogStall`)，
                         // 避免被控端在 450ms 后抑制关键帧请求。
-                        maybe_request_idr(0);
+                        maybe_request_idr(0, false);
                     }
                     let Some(pkt) = pkt_opt else {
                         continue;
@@ -660,7 +662,7 @@ impl WindowVideoPipeline {
                                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 st.decode_queue.mark_broken();
                             }
-                            maybe_request_idr(0);
+                            maybe_request_idr(0, false);
                             continue;
                         }
                         if need_clock_reset {
@@ -689,7 +691,7 @@ impl WindowVideoPipeline {
                                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                                     st.decode_queue.mark_broken();
                                 }
-                                maybe_request_idr(2);
+                                maybe_request_idr(2, false);
                                 continue;
                             }
                         }
@@ -764,7 +766,54 @@ impl WindowVideoPipeline {
                                     }
                                 }
                                 PresentOutcomeAction::TransientErrorKeepPlaceholder => {
-                                    // 保留占位图与 `notified_first_frame` 现状，等待下一帧真实成功上屏。
+                                    // 浮动弹窗/菜单首帧同步呈现失败（如瞬态 `nextDrawable == None`）时，
+                                    // 独立解码线程按 `[80, 160, 320]ms` 在条件变量上有限等待，超时仍无新帧则
+                                    // 断链并直接请求 `DecoderNeedKeyframe (0)`，避免静止菜单永久黑屏或占位。
+                                    const POPOVER_FIRST_PRESENT_RETRY_DELAYS_MS: [u64; 3] =
+                                        [80, 160, 320];
+                                    if options.is_popover
+                                        && !notified_first_frame
+                                        && popover_first_present_retries
+                                            < POPOVER_FIRST_PRESENT_RETRY_DELAYS_MS.len()
+                                    {
+                                        let delay = Duration::from_millis(
+                                            POPOVER_FIRST_PRESENT_RETRY_DELAYS_MS
+                                                [popover_first_present_retries],
+                                        );
+                                        let deadline = Instant::now() + delay;
+                                        let (should_break, should_req_idr) = {
+                                            let (lock, cv) = &*mb_worker;
+                                            let mut st =
+                                                lock.lock().unwrap_or_else(|e| e.into_inner());
+                                            loop {
+                                                if st.stop {
+                                                    break (true, false);
+                                                }
+                                                if st.decode_queue.has_work() {
+                                                    break (false, false);
+                                                }
+                                                let now = Instant::now();
+                                                if now >= deadline {
+                                                    st.decode_queue.mark_broken();
+                                                    break (false, true);
+                                                }
+                                                let (guard, _) = cv
+                                                    .wait_timeout(
+                                                        st,
+                                                        deadline.saturating_duration_since(now),
+                                                    )
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                st = guard;
+                                            }
+                                        };
+                                        if should_break {
+                                            break;
+                                        }
+                                        if should_req_idr {
+                                            popover_first_present_retries += 1;
+                                            maybe_request_idr(0, true);
+                                        }
+                                    }
                                 }
                                 PresentOutcomeAction::WorkerExitedRecover => {
                                     const MAX_CONSECUTIVE_RENDERER_REBUILDS: u32 = 3;
@@ -804,7 +853,7 @@ impl WindowVideoPipeline {
                                                     lock.lock().unwrap_or_else(|e| e.into_inner());
                                                 st.decode_queue.mark_broken();
                                             }
-                                            maybe_request_idr(0);
+                                            maybe_request_idr(0, false);
                                         }
                                         Err(rebuild_err) => {
                                             eprintln!(
@@ -828,7 +877,7 @@ impl WindowVideoPipeline {
                                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 st.decode_queue.mark_broken();
                             }
-                            maybe_request_idr(0);
+                            maybe_request_idr(0, false);
                         }
                         Ok(DecodeOutput::Nothing) => {}
                         Err(err) => {
@@ -845,7 +894,7 @@ impl WindowVideoPipeline {
                                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 st.decode_queue.mark_broken();
                             }
-                            maybe_request_idr(2);
+                            maybe_request_idr(2, false);
                         }
                     }
                 }

@@ -31,8 +31,9 @@ use classify::pick_preferred_primary_window;
 pub use classify::{
     detect_overlay_preview, is_capturable_popover_frame, is_main_bundle_process_window,
     is_normal_app_window, resolve_popover_anchor_id, MinimizedWindowState, ObservedWindow,
-    PollCadenceScheduler, SuppressedWindowState, MAX_CAPTURABLE_POPOVER_LAYER,
-    MENU_WINDOW_MIN_LAYER, NORMAL_POLL_INTERVAL, POST_INTERACTION_RESCAN_DELAYS_MS,
+    PollCadenceScheduler, SckMissRetryTracker, SuppressedWindowState, MAX_CAPTURABLE_POPOVER_LAYER,
+    MAX_SCK_MISS_RETRIES, MENU_WINDOW_MIN_LAYER, NORMAL_POLL_INTERVAL,
+    POST_INTERACTION_RESCAN_DELAYS_MS,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use monitor::poll_initial_windows_for_app;

@@ -16,10 +16,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSCursor, NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
-    NSProgressIndicator, NSTextCursorAccessoryPlacement, NSTextField, NSTextInputClient,
-    NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSApplication, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+    NSDraggingInfo, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
+    NSEventPhase, NSEventType, NSProgressIndicator, NSTextCursorAccessoryPlacement, NSTextField,
+    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -42,7 +42,7 @@ use crate::ime_view::{
 };
 use crate::ime_view_helpers::{extract_file_urls_from_dragging, extract_objc_text};
 use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
-use crate::proxy_window_appkit::ACTIVE_MANAGER;
+use crate::proxy_window_appkit::{activate_self_app, ACTIVE_MANAGER};
 use dispatch2::{DispatchQueue, DispatchTime};
 
 /// 供 `ProxyInteractiveView` 持有的内部可变状态。
@@ -315,8 +315,17 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            if let Some(win) = self.window() {
-                let _ = win.makeFirstResponder(Some(self));
+            if !self.ivars().watch_only.get() {
+                let app = NSApplication::sharedApplication(self.mtm());
+                if !app.isActive() {
+                    activate_self_app(&app);
+                }
+                if let Some(win) = self.window() {
+                    if win.canBecomeKeyWindow() {
+                        win.makeKeyAndOrderFront(None);
+                    }
+                    let _ = win.makeFirstResponder(Some(self));
+                }
             }
             self.send_mouse_button(event, 1, true);
         }

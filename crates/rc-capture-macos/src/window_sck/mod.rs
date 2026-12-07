@@ -567,7 +567,13 @@ impl WindowSckBackend {
         }
 
         self.screenshot_fallback.mark_frame_delivered();
-        let timestamp = self.pts_to_relative_ts(pts_us);
+        // 先保存上帧时间戳再计算相对时刻，保证正常递增帧绝不误加 +1us，回退/相等时严格单调递增。
+        let prev_ts = self.last_emitted_ts_us;
+        let mut timestamp = self.pts_to_relative_ts(pts_us);
+        if self.seq.0 > 0 && timestamp.0 <= prev_ts {
+            timestamp = Timestamp(prev_ts.saturating_add(1));
+            self.last_emitted_ts_us = timestamp.0;
+        }
         let next_seq = self.seq.0.checked_add(1).ok_or_else(|| {
             InvalidationReason::Unknown.to_capture_error("单窗采集序号耗尽 u64".to_string())
         })?;
@@ -617,7 +623,7 @@ impl WindowSckBackend {
     fn process_candidate_buffer(
         &mut self,
         buffer: PixelBufferHandle,
-        pts_us: u64,
+        mut pts_us: u64,
     ) -> Result<Option<CapturedFrame>> {
         let (buf_w, buf_h, _, _) = buffer.info();
         if buf_w != self.capture_resolution.width || buf_h != self.capture_resolution.height {
@@ -645,6 +651,9 @@ impl WindowSckBackend {
                             self.clear_reported_content_inset_if_needed();
                             if let Some((handles, _, _)) = &self.live {
                                 let _ = handles.switch_to_nv12_opaque(None);
+                                // 同步 `SCStream::updateConfiguration` XPC 可能耗时 10–50ms，
+                                // 刷新至新鲜主机时钟防止唯一首帧在 `rc-sched` 被 22ms `Stale` 丢弃。
+                                pts_us = pts_us.max(ffi::host_time_us());
                             }
                         }
                         AlphaTrimDecision::Crop {
@@ -681,6 +690,9 @@ impl WindowSckBackend {
                                     gate.begin_reconfigure(self.capture_resolution);
                                 }
                                 gate.finish_reconfigure();
+                                // 同步 `SCStream::updateConfiguration` XPC 后立刻刷新时间戳（覆盖小菜单
+                                // `cropped_res == output_resolution` 直落 `finalize_delivered_frame` 的路径）。
+                                pts_us = pts_us.max(ffi::host_time_us());
                                 ok
                             } else {
                                 false
@@ -699,7 +711,8 @@ impl WindowSckBackend {
                                 self.last_delivered_buffer = None;
                                 self.idle_refine.cancel();
                                 if let Some(first_buf) = cropped_first {
-                                    self.screenshot_fallback.mark_frame_delivered();
+                                    // 不在此处过早解除 `screenshot_fallback`：待 `finalize_delivered_frame`
+                                    // 真正交付首帧时自动解除，若中途重建失败仍保留补拍兜底。
                                     self.pending_cropped_first_frame = Some((first_buf, pts_us));
                                 }
                                 self.invalidation = Some(InvalidationReason::ResolutionChanged);
@@ -786,7 +799,14 @@ impl CaptureBackend for WindowSckBackend {
 
         if let Some((stashed_buf, stashed_pts)) = self.pending_cropped_first_frame.take() {
             self.last_frame_received_at = Instant::now();
-            if let Some(frame) = self.finalize_delivered_frame(stashed_buf, stashed_pts)? {
+            // 经历 `ResolutionChanged -> rebuild()` 往返后刷新至当前主机时钟，
+            // 避免静态菜单的唯一首帧被 `rc-sched` 22ms `DropReason::Stale` 丢弃。
+            let delivery_pts = if self.live.is_some() {
+                stashed_pts.max(ffi::host_time_us())
+            } else {
+                stashed_pts
+            };
+            if let Some(frame) = self.finalize_delivered_frame(stashed_buf, delivery_pts)? {
                 return Ok(Some(frame));
             }
         }
@@ -959,7 +979,11 @@ impl CaptureBackend for WindowSckBackend {
             Some(InvalidationReason::ResolutionChanged)
         ) {
             if let Some((_, mailbox, _)) = &self.live {
-                mailbox.clear_pending_frame();
+                // 若存在裁剪暂存首帧，`process_candidate_buffer` 已在 `begin_reconfigure` 内清过旧残帧，
+                // 不再抹掉重配后 SCK 可能已新产出的清晰帧。
+                if self.pending_cropped_first_frame.is_none() {
+                    mailbox.clear_pending_frame();
+                }
                 self.invalidation = None;
                 self.invalidation_msg.clear();
                 self.last_delivered_buffer = None;

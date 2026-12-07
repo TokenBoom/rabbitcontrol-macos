@@ -337,6 +337,12 @@ impl ChildChannel {
         outcome
     }
 
+    pub(crate) fn mark_window_broken(&self, window_id: u32) {
+        let (lock, _) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mark_window_broken(window_id);
+    }
+
     pub(crate) fn remove_window(&self, window_id: u32) {
         let (lock, _) = &*self.queue;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());

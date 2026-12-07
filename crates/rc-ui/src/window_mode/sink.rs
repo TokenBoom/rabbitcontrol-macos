@@ -181,7 +181,9 @@ impl DockProxyActionSink for UiDockProxyActionSink {
             if st.is_client_locked() {
                 return;
             }
-            if !should_allow_window_ctrl(st.dock_proxies.is_watch_only_for_session(sid), &msg) {
+            // 纵深防御：仅写/状态变更操作需要查询 `Coordinator::inner` 下的 `is_watch_only_for_session`，
+            // `WindowRequestIdr` 等只读/恢复请求短路放行，彻底避免任何路径重入 `Coordinator::inner`。
+            if is_window_ctrl_write_op(&msg) && st.dock_proxies.is_watch_only_for_session(sid) {
                 return;
             }
             if let DisplayControlMsg::WindowCloseAppReq { ref app_id, .. } = msg {

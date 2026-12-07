@@ -17,7 +17,8 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSImage, NSWindow, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSImage, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSData, NSOperationQueue, NSString};
@@ -30,9 +31,9 @@ use crate::ipc::{ParentToProxyControl, ParentToProxyWindowSpec, ProxyToParentCon
 use crate::proxy_window::{
     apply_popover_content_inset, clamp_normal_window_frame_top_left_anchored,
     compute_initial_normal_window_frame, compute_popover_frame_with_inset,
-    compute_standalone_popover_inset_frame, request_proxy_app_terminate,
-    should_skip_redundant_normal_set_frame, Rect2D, ResizeGuardState, WindowLevelKind,
-    ASPECT_SNAP_FALLBACK_DELAY_MS, ASPECT_SNAP_TOLERANCE_PT, POPOVER_MIN_SIZE_PT,
+    compute_standalone_popover_inset_frame, effective_macos_window_level,
+    request_proxy_app_terminate, should_skip_redundant_normal_set_frame, Rect2D, ResizeGuardState,
+    WindowLevelKind, ASPECT_SNAP_FALLBACK_DELAY_MS, ASPECT_SNAP_TOLERANCE_PT, POPOVER_MIN_SIZE_PT,
     REMOTE_TOP_BAR_HEIGHT_PT,
 };
 use crate::proxy_window_appkit::{
@@ -443,6 +444,10 @@ pub(crate) fn upsert_window_on_main(
             win.setStyleMask(NSWindowStyleMask::Borderless);
             hide_all_traffic_lights(&win);
             win.setContentMinSize(CGSize::new(POPOVER_MIN_SIZE_PT, POPOVER_MIN_SIZE_PT));
+            win.setCollectionBehavior(
+                NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::MoveToActiveSpace,
+            );
         }
         if prev_kind != level_kind {
             let bg = if is_normal {
@@ -452,7 +457,7 @@ pub(crate) fn upsert_window_on_main(
             };
             win.setBackgroundColor(Some(&bg));
         }
-        win.setLevel(level_kind.macos_window_level());
+        win.setLevel(effective_macos_window_level(level_kind, is_native_menu));
         win.setIgnoresMouseEvents(level_kind.ignores_mouse_events());
         win.setHidesOnDeactivate(level_kind.hides_on_deactivate());
         if let Some(rect) = resize_rect {
@@ -460,6 +465,12 @@ pub(crate) fn upsert_window_on_main(
         }
         if invalidate_shadow || chrome_changed {
             win.invalidateShadow();
+        }
+        if !is_normal
+            && NSApplication::sharedApplication(mtm).isActive()
+            && (!win.isVisible() || chrome_changed)
+        {
+            win.orderFrontRegardless();
         }
         if is_normal {
             if !prev_remote_minimized && spec.minimized && !is_currently_min {
@@ -580,10 +591,14 @@ pub(crate) fn upsert_window_on_main(
     } else {
         hide_all_traffic_lights(&window);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::MoveToActiveSpace,
+        );
     }
     window.setHasShadow(true);
     window.setAcceptsMouseMovedEvents(true);
-    window.setLevel(level_kind.macos_window_level());
+    window.setLevel(effective_macos_window_level(level_kind, is_native_menu));
     window.setIgnoresMouseEvents(level_kind.ignores_mouse_events());
     window.setHidesOnDeactivate(level_kind.hides_on_deactivate());
 
@@ -634,8 +649,117 @@ pub(crate) fn upsert_window_on_main(
     let scale = f64::from(spec.scale_factor.max(100)) / 100.0;
     let phys_w = (video_w * scale).round().max(2.0) as u32;
     let phys_h = (video_h * scale).round().max(2.0) as u32;
-    let layer_ptr = Retained::as_ptr(&metal_layer).cast_mut().cast::<c_void>();
     let stream_id_shared = Arc::new(AtomicU8::new(spec.stream_id));
+
+    let popover = spec
+        .parent_window_id
+        .map(|parent_window_id| PopoverPlacement {
+            parent_window_id,
+            rel_x: f64::from(spec.rel_x),
+            rel_y: f64::from(spec.rel_y),
+            fallback_size: (f64::from(spec.width), f64::from(spec.height)),
+            content_inset: spec.content_inset,
+        });
+
+    // 1. 先注册 `ManagedWindow`（未启动管线前如遇重入/重复 ID 可零泄漏清理返回）。
+    let win_to_show = window.clone();
+    let view_to_focus = view.clone();
+    let (inserted, should_send_first_shown) = {
+        let mut mgr = manager.borrow_mut();
+        if mgr.cleaned_up || mgr.windows.contains_key(&spec.window_id) {
+            (false, false)
+        } else {
+            let send_first = is_normal && !mgr.sent_first_window_shown;
+            if send_first {
+                mgr.sent_first_window_shown = true;
+            }
+            let mut resize_guard = ResizeGuardState::new(video_w, video_h);
+            if initial_clamp_resize.is_some() {
+                resize_guard.arm_initial_rebound_guard(now_ms());
+            }
+            mgr.windows.insert(
+                spec.window_id,
+                ManagedWindow {
+                    window_id: spec.window_id,
+                    stream_id: Arc::clone(&stream_id_shared),
+                    window,
+                    container,
+                    view,
+                    _delegate: delegate,
+                    level_kind,
+                    is_native_menu,
+                    last_applied_inset: spec.content_inset,
+                    resizable: spec.resizable,
+                    z_order: spec.z_order,
+                    popover,
+                    resize_guard,
+                    closing_programmatically: false,
+                    has_auto_sized: false,
+                    last_remote_minimized: spec.minimized,
+                },
+            );
+            (true, send_first)
+        }
+    };
+
+    if !inserted {
+        win_to_show.setDelegate(None);
+        win_to_show.close();
+        return;
+    }
+
+    // 2. 先定位并显窗，确保 `CAMetalLayer` backing store 已在屏就绪，消除菜单 `(180, 180)` 闪现与冷启动 `nextDrawable == None`。
+    if is_normal {
+        if spec.minimized {
+            win_to_show.orderFront(None);
+            win_to_show.miniaturize(None);
+        } else {
+            let app = NSApplication::sharedApplication(mtm);
+            if app.isActive() {
+                win_to_show.makeKeyAndOrderFront(None);
+                let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
+            } else {
+                win_to_show.orderFront(None);
+                let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
+            }
+        }
+        if let Some((target_w, target_h)) = initial_clamp_resize {
+            ipc.send_control(&ProxyToParentControl::ResizeWindow {
+                window_id: spec.window_id,
+                width: target_w,
+                height: target_h,
+            });
+        }
+        if should_send_first_shown {
+            ipc.send_control(&ProxyToParentControl::FirstWindowShown {
+                window_id: spec.window_id,
+            });
+        }
+        if let Some(pid) = spec.parent_window_id {
+            sync_child_popovers_for_parent(manager, pid);
+        }
+    } else {
+        if let Some(pid) = spec.parent_window_id {
+            sync_child_popovers_for_parent(manager, pid);
+        }
+        let app = NSApplication::sharedApplication(mtm);
+        if app.isActive() {
+            win_to_show.orderFrontRegardless();
+        } else {
+            win_to_show.orderFront(None);
+        }
+    }
+
+    // 3. 复核窗口未在 `orderFront` 期间被重入关闭后再启动视频管线并按序排空 `early_video`。
+    let still_alive = {
+        let mgr = manager.borrow();
+        !mgr.cleaned_up && mgr.windows.contains_key(&spec.window_id)
+    };
+    if !still_alive {
+        return;
+    }
+
+    let layer_ptr = Retained::as_ptr(&metal_layer).cast_mut().cast::<c_void>();
     let ipc_idr = Arc::clone(&ipc);
     let sid_idr = Arc::clone(&stream_id_shared);
     let ipc_req_idr = Arc::clone(&ipc);
@@ -710,97 +834,6 @@ pub(crate) fn upsert_window_on_main(
         routes
             .pipelines
             .insert(spec.window_id, Arc::clone(&pipe_slot));
-    }
-
-    let popover = spec
-        .parent_window_id
-        .map(|parent_window_id| PopoverPlacement {
-            parent_window_id,
-            rel_x: f64::from(spec.rel_x),
-            rel_y: f64::from(spec.rel_y),
-            fallback_size: (f64::from(spec.width), f64::from(spec.height)),
-            content_inset: spec.content_inset,
-        });
-
-    let win_to_show = window.clone();
-    let view_to_focus = view.clone();
-    let (inserted, should_send_first_shown) = {
-        let mut mgr = manager.borrow_mut();
-        if mgr.cleaned_up || mgr.windows.contains_key(&spec.window_id) {
-            (false, false)
-        } else {
-            let send_first = is_normal && !mgr.sent_first_window_shown;
-            if send_first {
-                mgr.sent_first_window_shown = true;
-            }
-            let mut resize_guard = ResizeGuardState::new(video_w, video_h);
-            if initial_clamp_resize.is_some() {
-                resize_guard.arm_initial_rebound_guard(now_ms());
-            }
-            mgr.windows.insert(
-                spec.window_id,
-                ManagedWindow {
-                    window_id: spec.window_id,
-                    stream_id: stream_id_shared,
-                    window,
-                    container,
-                    view,
-                    _delegate: delegate,
-                    level_kind,
-                    is_native_menu,
-                    last_applied_inset: spec.content_inset,
-                    resizable: spec.resizable,
-                    z_order: spec.z_order,
-                    popover,
-                    resize_guard,
-                    closing_programmatically: false,
-                    has_auto_sized: false,
-                    last_remote_minimized: spec.minimized,
-                },
-            );
-            (true, send_first)
-        }
-    };
-
-    if !inserted {
-        drop_window_pipeline(pipelines_map, spec.window_id);
-        win_to_show.setDelegate(None);
-        win_to_show.close();
-        return;
-    }
-
-    if is_normal {
-        if spec.minimized {
-            win_to_show.orderFront(None);
-            win_to_show.miniaturize(None);
-        } else {
-            let app = NSApplication::sharedApplication(mtm);
-            if app.isActive() {
-                win_to_show.makeKeyAndOrderFront(None);
-                let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
-            } else {
-                win_to_show.orderFront(None);
-                let _ = win_to_show.makeFirstResponder(Some(&view_to_focus));
-            }
-        }
-        if let Some((target_w, target_h)) = initial_clamp_resize {
-            ipc.send_control(&ProxyToParentControl::ResizeWindow {
-                window_id: spec.window_id,
-                width: target_w,
-                height: target_h,
-            });
-        }
-        if should_send_first_shown {
-            ipc.send_control(&ProxyToParentControl::FirstWindowShown {
-                window_id: spec.window_id,
-            });
-        }
-    } else {
-        win_to_show.orderFront(None);
-    }
-
-    if let Some(pid) = spec.parent_window_id {
-        sync_child_popovers_for_parent(manager, pid);
     }
 }
 

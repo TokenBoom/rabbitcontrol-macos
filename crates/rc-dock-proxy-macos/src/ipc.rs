@@ -8,7 +8,7 @@
 //! - [`DockProxyIpcServer::forward_video_packet_fast`] 仅持短锁将编码帧推入子进程独立写线程，零主线程跳转。
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -22,6 +22,14 @@ use rc_session::WindowEncodedFrame;
 
 pub use crate::ipc_client::{
     ClientTxQueue, DockProxyIpcClient, IpcClientCallbacks, HIGH_PRIORITY_QUEUE_CAP,
+};
+pub use crate::ipc_framing::{configure_ipc_socket_fd, fd_has_cloexec, set_fd_cloexec};
+pub(crate) use crate::ipc_framing::{read_next_frame, write_all_framed};
+use crate::ipc_pre_route::{
+    flush_pre_route_to_channel, flush_pre_route_to_pending, PreRouteBufferTable, PreRoutePacket,
+};
+pub use crate::ipc_pre_route::{
+    PRE_ROUTE_MAX_BYTES, PRE_ROUTE_MAX_FRAMES, PRE_ROUTE_MAX_STREAMS, PRE_ROUTE_TTL,
 };
 pub use crate::ipc_proto::{
     codec_from_wire, codec_to_wire, decode_control_payload, decode_video_payload,
@@ -53,133 +61,6 @@ pub const PRE_HELLO_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 父进程 `spawn` 与子进程快速 `Hello` 之间等待 `confirm_expected_child_pid` 的有界上限。
 const EXPECTED_PID_BIND_WAIT: Duration = Duration::from_millis(500);
-
-/// 强制为套接字 fd 设置 `FD_CLOEXEC`、`SO_NOSIGPIPE = 1`（macOS）及 `2 MiB` 收发缓冲区。
-pub fn configure_ipc_socket_fd(fd: RawFd) -> io::Result<()> {
-    set_fd_cloexec(fd)?;
-    set_socket_buffers_and_nosigpipe(fd);
-    Ok(())
-}
-
-/// 为文件描述符强制置位 `FD_CLOEXEC`（红队 M-P0-1：杜绝子进程 #2 继承子进程 #1 的 UDS fd）。
-pub fn set_fd_cloexec(fd: RawFd) -> io::Result<()> {
-    // SAFETY: `fd` 为调用方传入的合法打开文件描述符，`F_GETFD`/`F_SETFD` 仅修改该 fd 的标志位。
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: 同上，为已查询标志位追加 `FD_CLOEXEC`。
-    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// 查询指定文件描述符是否已设置 `FD_CLOEXEC`（供外部集成测试断言）。
-pub fn fd_has_cloexec(fd: RawFd) -> io::Result<bool> {
-    // SAFETY: `fd` 为调用方持有的有效文件描述符，`F_GETFD` 为只读查询。
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((flags & libc::FD_CLOEXEC) != 0)
-}
-
-fn set_socket_buffers_and_nosigpipe(fd: RawFd) {
-    #[cfg(target_os = "macos")]
-    {
-        let one: libc::c_int = 1;
-        // SAFETY: `fd` 为合法套接字，`&one` 指向有效的 `c_int`，长度匹配。
-        let _ = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&raw const one).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-    }
-    let buf_sz: libc::c_int = SOCKET_BUF_BYTES;
-    // SAFETY: `fd` 为合法套接字，`&buf_sz` 指向有效的 `c_int`，设置内核发送缓冲区大小。
-    let _ = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&raw const buf_sz).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    // SAFETY: 同上，设置内核接收缓冲区大小。
-    let _ = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&raw const buf_sz).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-}
-
-pub(crate) fn write_all_framed(stream: &mut UnixStream, data: &[u8]) -> io::Result<()> {
-    let mut written = 0usize;
-    while written < data.len() {
-        match stream.write(&data[written..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "UDS socket closed while writing",
-                ));
-            }
-            Ok(n) => written += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn read_exact_framed(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<()> {
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        match stream.read(&mut buf[offset..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "UDS socket EOF",
-                ));
-            }
-            Ok(n) => offset += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn read_next_frame(
-    stream: &mut UnixStream,
-    max_payload: usize,
-) -> io::Result<(u8, Vec<u8>)> {
-    let mut header = [0u8; IPC_FRAME_HEADER_LEN];
-    read_exact_framed(stream, &mut header)?;
-    let kind = header[0];
-    let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > max_payload {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("UDS frame length {len} exceeds limit {max_payload}"),
-        ));
-    }
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        read_exact_framed(stream, &mut payload)?;
-    }
-    Ok((kind, payload))
-}
 
 /// 子进程完成 `Hello` 握手后的连接回调类型。
 pub type ChildConnectedCb = Arc<dyn Fn(&str, u32) + Send + Sync>;
@@ -246,6 +127,8 @@ struct ServerRoutingState {
     route_by_window: HashMap<(u64, u32), String>,
     /// `(session_id, stream_id) -> (proxy_key, window_id, (width, height))` 视频快路径路由表。
     route_by_stream: HashMap<(u64, u8), StreamRouteTarget>,
+    /// 有界预路由视频流首帧缓存：吸收 `rc-ui-poller` 0–20ms 空窗期内早到的首帧 IDR。
+    pre_route_by_stream: PreRouteBufferTable,
     /// 按 `session_id` 隔离的观看只读原子门禁表（rx 热路径持 `Arc<AtomicBool>` 零锁检查，消除输入/视频锁竞争）。
     watch_only_by_session: HashMap<u64, Arc<AtomicBool>>,
     /// `(app_key, generation) -> ExpectedChildAuth` 预登记子进程令牌与预期内核 PID。
@@ -421,6 +304,7 @@ impl DockProxyIpcServer {
         if let Some(flag) = st.watch_only_by_session.remove(&session_id) {
             flag.store(true, Ordering::Release);
         }
+        st.pre_route_by_stream.remove_session(session_id);
     }
 
     /// 绑定窗口路由与视频流路由（默认单会话兼容入口）。
@@ -434,7 +318,8 @@ impl DockProxyIpcServer {
         self.bind_window_route_for_session(DEFAULT_SESSION_ID, window_id, stream_id, app_key, dims);
     }
 
-    /// 绑定指定会话的窗口路由与视频流路由（同时清除该窗口旧流路由，防最小化或换流后残留路由串帧）。
+    /// 绑定指定会话的窗口路由与视频流路由（同时原子冲刷该流预路由首帧缓存）；
+    /// 若预路由期间发生参考链断裂需请求 IDR，则在释放内部锁后触发断链回调。
     pub fn bind_window_route_for_session(
         &self,
         session_id: u64,
@@ -443,18 +328,64 @@ impl DockProxyIpcServer {
         app_key: &str,
         dims: (u16, u16),
     ) {
+        let need_idr = self
+            .bind_window_route_for_session_no_cb(session_id, window_id, stream_id, app_key, dims);
+        if need_idr && stream_id > 0 {
+            if let Some(cb) = &self.shared.callbacks.on_session_video_chain_broken {
+                cb(session_id, window_id, stream_id);
+            } else if let Some(cb) = &self.shared.callbacks.on_video_chain_broken {
+                cb(window_id, stream_id);
+            }
+        }
+    }
+
+    /// 绑定窗口与流路由的无回调内核（供持外层 `Coordinator::inner` 锁的调用方使用，彻底杜绝同线程自死锁）。
+    ///
+    /// 返回 `true` 表示预路由期间参考链断裂，调用方应在释放外层锁后发送 `WindowRequestIdr { reason: 0 }`。
+    pub(crate) fn bind_window_route_for_session_no_cb(
+        &self,
+        session_id: u64,
+        window_id: u32,
+        stream_id: u8,
+        app_key: &str,
+        dims: (u16, u16),
+    ) -> bool {
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         st.route_by_window
             .insert((session_id, window_id), app_key.to_string());
+        let mut replaced_sids: Vec<u8> = Vec::new();
         st.route_by_stream.retain(|&(sid, s), (_, wid, _)| {
-            !(sid == session_id && *wid == window_id && s != stream_id)
+            let drop_old = sid == session_id && *wid == window_id && s != stream_id;
+            if drop_old {
+                replaced_sids.push(s);
+            }
+            !drop_old
         });
+        for old_sid in replaced_sids {
+            st.pre_route_by_stream.remove(session_id, old_sid);
+        }
+
+        // 先于向 `route_by_stream` 暴露该流，在单向叶锁序 (`shared.state -> ChildChannel::queue`) 内
+        // 原子冲刷预路由首帧缓存，数学上杜绝与并发实时 P 帧发生乱序。
+        let mut need_idr = false;
         if stream_id > 0 {
+            if let Some(pre_buf) =
+                st.pre_route_by_stream
+                    .take_fresh_at(session_id, stream_id, Instant::now())
+            {
+                if let Some(ch) = st.channels_by_app.get(app_key).cloned() {
+                    need_idr = flush_pre_route_to_channel(pre_buf, &ch, window_id, dims);
+                } else {
+                    let pending = st.pending_by_app.entry(app_key.to_string()).or_default();
+                    need_idr = flush_pre_route_to_pending(pre_buf, pending, window_id, dims);
+                }
+            }
             st.route_by_stream.insert(
                 (session_id, stream_id),
                 (app_key.to_string(), window_id, dims),
             );
         }
+        need_idr
     }
 
     /// 解除默认单会话指定窗口及其流路由（单会话兼容入口）。
@@ -474,8 +405,17 @@ impl DockProxyIpcServer {
             } else {
                 None
             };
-            st.route_by_stream
-                .retain(|&(sid, _), (_, wid, _)| !(sid == session_id && *wid == window_id));
+            let mut removed_sids: Vec<u8> = Vec::new();
+            st.route_by_stream.retain(|&(sid, s), (_, wid, _)| {
+                let drop_it = sid == session_id && *wid == window_id;
+                if drop_it {
+                    removed_sids.push(s);
+                }
+                !drop_it
+            });
+            for s in removed_sids {
+                st.pre_route_by_stream.remove(session_id, s);
+            }
             ch
         };
         if let Some(ch) = channel_to_clean {
@@ -489,7 +429,17 @@ impl DockProxyIpcServer {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pending_by_app.remove(app_key);
             st.route_by_window.retain(|_, k| k != app_key);
-            st.route_by_stream.retain(|_, (k, _, _)| k != app_key);
+            let mut removed_stream_keys: Vec<(u64, u8)> = Vec::new();
+            st.route_by_stream.retain(|&key, (k, _, _)| {
+                let keep = k != app_key;
+                if !keep {
+                    removed_stream_keys.push(key);
+                }
+                keep
+            });
+            for (sid, s) in removed_stream_keys {
+                st.pre_route_by_stream.remove(sid, s);
+            }
             st.expected_children.retain(|(k, _), _| k != app_key);
             st.channels_by_app.remove(app_key)
         };
@@ -532,7 +482,17 @@ impl DockProxyIpcServer {
             if !has_newer_channel && !has_newer_expected {
                 st.pending_by_app.remove(app_key);
                 st.route_by_window.retain(|_, k| k != app_key);
-                st.route_by_stream.retain(|_, (k, _, _)| k != app_key);
+                let mut removed_stream_keys: Vec<(u64, u8)> = Vec::new();
+                st.route_by_stream.retain(|&key, (k, _, _)| {
+                    let keep = k != app_key;
+                    if !keep {
+                        removed_stream_keys.push(key);
+                    }
+                    keep
+                });
+                for (sid, s) in removed_stream_keys {
+                    st.pre_route_by_stream.remove(sid, s);
+                }
             }
             matched_ch
         };
@@ -553,7 +513,17 @@ impl DockProxyIpcServer {
         }
         st.pending_by_app.remove(app_key);
         st.route_by_window.retain(|_, k| k != app_key);
-        st.route_by_stream.retain(|_, (k, _, _)| k != app_key);
+        let mut removed_stream_keys: Vec<(u64, u8)> = Vec::new();
+        st.route_by_stream.retain(|&key, (k, _, _)| {
+            let keep = k != app_key;
+            if !keep {
+                removed_stream_keys.push(key);
+            }
+            keep
+        });
+        for (sid, s) in removed_stream_keys {
+            st.pre_route_by_stream.remove(sid, s);
+        }
     }
 
     /// 查询某应用当前是否存在冷启动待发缓冲（供回归单测校验无 `pending_by_app` 泄漏）。
@@ -667,14 +637,32 @@ impl DockProxyIpcServer {
             let (app_key, window_id, dims, resolved_stream_id) =
                 match (stream_lookup, explicit_window_id) {
                     (Some(stream_id), None) => {
-                        let Some((key, wid, route_dims)) =
-                            st.route_by_stream.get(&(session_id, stream_id)).cloned()
-                        else {
+                        let route_hit = st
+                            .route_by_stream
+                            .get(&(session_id, stream_id))
+                            .filter(|(_, wid, _)| {
+                                st.route_by_window.contains_key(&(session_id, *wid))
+                            })
+                            .cloned();
+                        let Some((key, wid, route_dims)) = route_hit else {
+                            // 暂存至有界预路由首帧缓存，消除 `rc-ui-poller` 0–20ms 轮询空窗期丢失唯一首帧 IDR，
+                            // 同时保持返回 `NoRoute` 兼容既有契约与单测。
+                            if stream_id > 0 {
+                                st.pre_route_by_stream.push_at(
+                                    session_id,
+                                    stream_id,
+                                    PreRoutePacket {
+                                        codec,
+                                        flags,
+                                        explicit_dims,
+                                        timestamp_us,
+                                        data: data.to_vec(),
+                                    },
+                                    Instant::now(),
+                                );
+                            }
                             return VideoForwardOutcome::NoRoute;
                         };
-                        if !st.route_by_window.contains_key(&(session_id, wid)) {
-                            return VideoForwardOutcome::NoRoute;
-                        }
                         (
                             key,
                             wid,
@@ -831,6 +819,7 @@ impl DockProxyIpcServer {
             st.pending_by_app.clear();
             st.route_by_window.clear();
             st.route_by_stream.clear();
+            st.pre_route_by_stream.clear();
             st.watch_only_by_session.clear();
             st.expected_children.clear();
             st.channels_by_app.drain().map(|(_, ch)| ch).collect()
