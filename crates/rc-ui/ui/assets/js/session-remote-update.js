@@ -185,6 +185,7 @@
           dom.remoteUpdateConfirmBtn.textContent = remoteUpdateState.lastError ? '重试升级' : '确认升级';
         }
         if (dom.remoteUpdateCancelBtn) {
+          dom.remoteUpdateCancelBtn.hidden = false;
           dom.remoteUpdateCancelBtn.disabled = false;
           dom.remoteUpdateCancelBtn.textContent = remoteUpdateState.lastError ? '关闭' : '取消';
         }
@@ -227,28 +228,43 @@
         remoteUpdateState.lastError = '';
         if (dom.remoteUpdateError) dom.remoteUpdateError.hidden = true;
         if (dom.remoteUpdateConfirmBtn) {
+          dom.remoteUpdateConfirmBtn.hidden = false;
           dom.remoteUpdateConfirmBtn.disabled = true;
           dom.remoteUpdateConfirmBtn.textContent = st === 'relaying' ? '中转推送中…' : '升级中…';
         }
         if (dom.remoteUpdateCancelBtn) {
+          dom.remoteUpdateCancelBtn.hidden = false;
           dom.remoteUpdateCancelBtn.disabled = false;
           dom.remoteUpdateCancelBtn.textContent = '取消升级';
         }
-      } else if (st === 'installing' || st === 'restarting') {
+      } else if (st === 'installing') {
         remoteUpdateState.inProgress = true;
         remoteUpdateState.lastError = '';
         if (dom.remoteUpdateError) dom.remoteUpdateError.hidden = true;
         if (dom.remoteUpdateConfirmBtn) {
+          dom.remoteUpdateConfirmBtn.hidden = false;
           dom.remoteUpdateConfirmBtn.disabled = true;
-          dom.remoteUpdateConfirmBtn.textContent = st === 'restarting' ? '等待重连…' : '安装中…';
+          dom.remoteUpdateConfirmBtn.textContent = '安装中…';
         }
         if (dom.remoteUpdateCancelBtn) {
-          dom.remoteUpdateCancelBtn.disabled = st === 'installing';
-          dom.remoteUpdateCancelBtn.textContent = st === 'restarting' ? '隐藏窗口' : '安装中…';
+          dom.remoteUpdateCancelBtn.hidden = true;
+          dom.remoteUpdateCancelBtn.disabled = true;
         }
-        if (st === 'restarting') {
-          toast('被控端已完成安装，正在重启并自动重连…');
+      } else if (st === 'restarting') {
+        remoteUpdateState.inProgress = true;
+        remoteUpdateState.lastError = '';
+        if (dom.remoteUpdateError) dom.remoteUpdateError.hidden = true;
+        if (dom.remoteUpdateConfirmBtn) {
+          dom.remoteUpdateConfirmBtn.hidden = false;
+          dom.remoteUpdateConfirmBtn.disabled = true;
+          dom.remoteUpdateConfirmBtn.textContent = '等待重连…';
         }
+        if (dom.remoteUpdateCancelBtn) {
+          dom.remoteUpdateCancelBtn.hidden = false;
+          dom.remoteUpdateCancelBtn.disabled = false;
+          dom.remoteUpdateCancelBtn.textContent = '隐藏窗口';
+        }
+        toast('被控端已完成安装，正在重启并自动重连…');
       } else if (st === 'failed') {
         var errMsg = String(data.error || data.message || '被控端升级失败');
         remoteUpdateState.inProgress = false;
@@ -266,6 +282,7 @@
           dom.remoteUpdateConfirmBtn.textContent = '重试升级';
         }
         if (dom.remoteUpdateCancelBtn) {
+          dom.remoteUpdateCancelBtn.hidden = false;
           dom.remoteUpdateCancelBtn.disabled = false;
           dom.remoteUpdateCancelBtn.textContent = '关闭';
         }
@@ -412,9 +429,14 @@
         if (dom.remoteUpdateBarFill) dom.remoteUpdateBarFill.style.width = '0%';
         if (dom.remoteUpdateStage) dom.remoteUpdateStage.textContent = '正在下发升级指令至被控端…';
         if (dom.remoteUpdateBytes) dom.remoteUpdateBytes.textContent = '';
+        dom.remoteUpdateConfirmBtn.hidden = false;
         dom.remoteUpdateConfirmBtn.disabled = true;
         dom.remoteUpdateConfirmBtn.textContent = '升级中…';
-        if (dom.remoteUpdateCancelBtn) dom.remoteUpdateCancelBtn.textContent = '取消升级';
+        if (dom.remoteUpdateCancelBtn) {
+          dom.remoteUpdateCancelBtn.hidden = false;
+          dom.remoteUpdateCancelBtn.disabled = false;
+          dom.remoteUpdateCancelBtn.textContent = '取消升级';
+        }
         syncRemoteUpdateUi();
 
         Bridge.triggerRemoteUpdate(targetVer).catch(function (err) {

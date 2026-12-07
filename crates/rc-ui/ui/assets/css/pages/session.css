@@ -1315,6 +1315,11 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   white-space: nowrap;
 }
 
+.sn-btn-ghost[hidden],
+.sn-btn-primary[hidden] {
+  display: none;
+}
+
 .sn-btn-ghost {
   border: 1px solid var(--stroke);
   background: var(--bg-window);

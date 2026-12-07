@@ -267,6 +267,7 @@
       okBtn.hidden = false;
       okBtn.disabled = false;
       okBtn.textContent = "重试";
+      cancelBtn.hidden = false;
       cancelBtn.disabled = false;
       cancelBtn.textContent = "关闭";
     }
@@ -377,8 +378,11 @@
       fill.style.width = "0%";
       stageEl.textContent = "正在静默建立加密控制通道…";
       bytesEl.textContent = "";
+      okBtn.hidden = false;
       okBtn.disabled = true;
       okBtn.textContent = "升级中…";
+      cancelBtn.hidden = false;
+      cancelBtn.disabled = false;
       cancelBtn.textContent = "取消升级";
 
       var targetVer = String(resolvedRelease.version);
@@ -432,6 +436,7 @@
           stageEl.textContent = "升级完成，设备已上线（v" + cleanVer + "）";
           bytesEl.textContent = "100%";
           okBtn.hidden = true;
+          cancelBtn.hidden = false;
           cancelBtn.disabled = false;
           cancelBtn.textContent = "完成";
           cleanupMainRemoteUpdate(ctx, true);
@@ -517,6 +522,7 @@
             }
             updCtx.stage = "restarting_timeout";
             stageEl.textContent = "等待被控端恢复在线超时，若目标已重启可点击「刷新状态」或关闭弹窗";
+            cancelBtn.hidden = false;
             cancelBtn.disabled = false;
             cancelBtn.textContent = "关闭";
             okBtn.hidden = false;
@@ -557,6 +563,8 @@
           stageEl.textContent = "目标设备已是最新版本（v" + hv.version + "）";
           fill.style.width = "100%";
           okBtn.hidden = true;
+          cancelBtn.hidden = false;
+          cancelBtn.disabled = false;
           cancelBtn.textContent = "关闭";
           return;
         }
@@ -629,12 +637,27 @@
           } else if (pct > 0) {
             bytesEl.textContent = pct + "%";
           }
-          if (st === "installing" || st === "restarting") {
-            cancelBtn.textContent = st === "restarting" ? "后台等待" : "安装中…";
-            cancelBtn.disabled = st === "installing";
-            if (st === "restarting") {
-              startRestartPolling();
-            }
+          if (st === "downloading" || st === "relaying" || st === "verifying") {
+            cancelBtn.hidden = false;
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "取消升级";
+            okBtn.hidden = false;
+            okBtn.disabled = true;
+            okBtn.textContent = st === "relaying" ? "中转推送中…" : "升级中…";
+          } else if (st === "installing") {
+            cancelBtn.hidden = true;
+            cancelBtn.disabled = true;
+            okBtn.hidden = false;
+            okBtn.disabled = true;
+            okBtn.textContent = "安装中…";
+          } else if (st === "restarting") {
+            cancelBtn.hidden = false;
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "后台等待";
+            okBtn.hidden = false;
+            okBtn.disabled = true;
+            okBtn.textContent = "等待重连…";
+            startRestartPolling();
           } else if (st === "succeeded") {
             updCtx.complete(data.targetVersion || updCtx.targetVersion);
           } else if (st === "failed") {
