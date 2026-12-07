@@ -437,7 +437,7 @@
       return;
     }
     var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
-    var activeSession = list[0] || ctx.state.activeSession;
+    var activeSession = list[0] || null;
     if (!dom.p2SessionBar) return;
     var active = Boolean(activeSession && activeSession.active);
     dom.p2SessionBar.hidden = !active;
@@ -553,7 +553,7 @@
     if (dom.p2FocusSession) {
       dom.p2FocusSession.addEventListener("click", function () {
         var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
-        var primary = list[0] || ctx.state.activeSession;
+        var primary = list[0] || null;
         ns.focusSessionWindow(ctx, primary && primary.sessionId ? primary.sessionId : null);
       });
     }
@@ -561,7 +561,7 @@
     if (dom.p2DisconnectSession) {
       dom.p2DisconnectSession.addEventListener("click", function () {
         var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
-        var primary = list[0] || ctx.state.activeSession;
+        var primary = list[0] || null;
         ns.disconnectActiveSession(ctx, {
           sessionId: primary && primary.sessionId ? primary.sessionId : null
         });
@@ -572,7 +572,7 @@
       dom.p2OpenAppWindows.addEventListener("click", function () {
         if (typeof ns.openAppWindowPicker === "function") {
           var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
-          var primary = list[0] || ctx.state.activeSession;
+          var primary = list[0] || null;
           ns.openAppWindowPicker(ctx, null, {
             sessionId: primary && primary.sessionId ? primary.sessionId : null,
             useActiveSession: true,
@@ -584,21 +584,21 @@
     if (dom.p2OpenTransfer) {
       dom.p2OpenTransfer.addEventListener("click", function () {
         var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
-        var primary = list[0] || ctx.state.activeSession;
+        var primary = list[0] || null;
         ns.openWindow(ctx, "transfer", primary && primary.sessionId ? primary.sessionId : null);
       });
     }
     if (dom.p2OpenTerminal) {
       dom.p2OpenTerminal.addEventListener("click", function () {
         var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
-        var primary = list[0] || ctx.state.activeSession;
+        var primary = list[0] || null;
         ns.openWindow(ctx, "terminal", primary && primary.sessionId ? primary.sessionId : null);
       });
     }
     if (dom.p2OpenPortmap) {
       dom.p2OpenPortmap.addEventListener("click", function () {
         var list = typeof ns.getActiveSessions === "function" ? ns.getActiveSessions(ctx) : [];
-        var primary = list[0] || ctx.state.activeSession;
+        var primary = list[0] || null;
         ns.openWindow(ctx, "portmap", primary && primary.sessionId ? primary.sessionId : null);
       });
     }

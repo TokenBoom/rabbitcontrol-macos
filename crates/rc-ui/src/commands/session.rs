@@ -146,6 +146,9 @@ fn disconnect_session_inner(
         }
     };
     let Some(entry) = removed_entry else {
+        if expected.is_none() {
+            emit_router::emit_active_sessions_snapshot(app, &state, Some(sid));
+        }
         return 0;
     };
     let (old, new_epoch) = {

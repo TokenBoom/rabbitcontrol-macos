@@ -114,19 +114,9 @@
           return list[i];
         }
       }
-      if (
-        ctx.state.activeSession &&
-        ctx.state.activeSession.active &&
-        sessionMatchesDevice(ctx.state.activeSession, device)
-      ) {
-        return ctx.state.activeSession;
-      }
       return null;
     }
-    if (list.length > 0) return list[0];
-    return ctx.state.activeSession && ctx.state.activeSession.active
-      ? ctx.state.activeSession
-      : null;
+    return list.length > 0 ? list[0] : null;
   }
 
   function syncPrimaryActiveSession(ctx) {

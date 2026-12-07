@@ -90,13 +90,43 @@
     return n === WINDOW_SESSION_ID;
   }
 
+  function getCurrentWindowLabel() {
+    try {
+      if (
+        root.__TAURI__ &&
+        root.__TAURI__.webviewWindow &&
+        typeof root.__TAURI__.webviewWindow.getCurrentWebviewWindow === "function"
+      ) {
+        var win = root.__TAURI__.webviewWindow.getCurrentWebviewWindow();
+        if (win && typeof win.label === "string" && win.label) return win.label;
+      }
+      if (
+        root.__TAURI_INTERNALS__ &&
+        root.__TAURI_INTERNALS__.metadata &&
+        root.__TAURI_INTERNALS__.metadata.currentWebview &&
+        root.__TAURI_INTERNALS__.metadata.currentWebview.label
+      ) {
+        return String(root.__TAURI_INTERNALS__.metadata.currentWebview.label);
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return null;
+  }
+
   function listenScoped(eventName, cb, unwrapFn) {
-    return listen(eventName, function (ev) {
-      if (typeof cb !== "function") return;
-      var payload = ev && ev.payload !== undefined ? ev.payload : ev;
-      if (!payloadMatchesWindowScope(payload)) return;
-      cb(typeof unwrapFn === "function" ? unwrapFn(payload) : payload);
-    });
+    var label = getCurrentWindowLabel();
+    var opts = label ? { target: label } : null;
+    return listen(
+      eventName,
+      function (ev) {
+        if (typeof cb !== "function") return;
+        var payload = ev && ev.payload !== undefined ? ev.payload : ev;
+        if (!payloadMatchesWindowScope(payload)) return;
+        cb(typeof unwrapFn === "function" ? unwrapFn(payload) : payload);
+      },
+      opts
+    );
   }
 
   function normalizeInvokeError(err) {
@@ -143,13 +173,13 @@
     });
   }
 
-  function listen(eventName, handler) {
+  function listen(eventName, handler, opts) {
     var fn = getListen();
     if (!fn) {
       return Promise.resolve(function () {});
     }
     try {
-      return Promise.resolve(fn(eventName, handler));
+      return Promise.resolve(opts ? fn(eventName, handler, opts) : fn(eventName, handler));
     } catch (err) {
       return Promise.reject(err);
     }

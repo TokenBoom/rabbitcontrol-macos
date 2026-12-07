@@ -251,13 +251,13 @@
   function closeAppWindowPicker(ctx, opts) {
     if (pickerState.open) {
       closePicker(ctx, opts);
-    } else {
-      syncExternalBadges(ctx);
     }
+    clearSessionSnapshotFields();
     pickerState.targetDeviceId = null;
     pickerState.targetDeviceKey = "";
     pickerState.targetDevice = null;
     pickerState.sessionId = null;
+    syncExternalBadges(ctx);
   }
 
   function clearSessionSnapshotFields() {
@@ -394,7 +394,35 @@
           typeof ctx.Bridge.windowModeListApps === "function" &&
           !(pickerState.capabilitiesReceived && !pickerState.capabilities.supports_window_mode)
         ) {
-          return ctx.Bridge.windowModeListApps(resolveCurrentPickerSid(ctx) || sid).catch(function () {});
+          return ctx.Bridge.windowModeListApps(resolveCurrentPickerSid(ctx) || sid).catch(function (err) {
+            if (gen !== pickerGen || seq !== refreshSeq) return;
+            var rawErr =
+              typeof err === "string"
+                ? err
+                : err && typeof err === "object" && typeof err.message === "string"
+                  ? err.message
+                  : String(err || "");
+            var lowerErr = rawErr.toLowerCase();
+            var isNoSession =
+              lowerErr.indexOf("no active session") !== -1 ||
+              lowerErr.indexOf("session closed") !== -1 ||
+              lowerErr.indexOf("not connected") !== -1 ||
+              rawErr.indexOf("当前无活动远控会话") !== -1;
+            if (!isNoSession) return;
+            clearAwaitingAppsTimer();
+            pickerState.lastError = localizeWindowModeError(rawErr || "当前无活动远控会话");
+            pickerState.loading = false;
+            if (typeof ctx.Bridge.listActiveSessions === "function") {
+              ctx.Bridge.listActiveSessions()
+                .then(function (list) {
+                  if (gen !== pickerGen || seq !== refreshSeq) return;
+                  if (typeof ns.applyActiveSessionsList === "function") {
+                    ns.applyActiveSessionsList(ctx, list);
+                  }
+                })
+                .catch(function () {});
+            }
+          });
         }
       })
       .catch(function (err) {
@@ -818,7 +846,9 @@
     var switchingSession = Boolean(
       (pickerState.sessionId && nextSid && Number(pickerState.sessionId) !== Number(nextSid)) ||
         (pickerState.sessionId && !nextSid) ||
-        (pickerState.targetDeviceKey && nextDeviceKey && !sameDeviceKey(pickerState.targetDeviceKey, nextDeviceKey))
+        (!pickerState.sessionId && nextSid) ||
+        (pickerState.targetDeviceKey && nextDeviceKey && !sameDeviceKey(pickerState.targetDeviceKey, nextDeviceKey)) ||
+        (pickerState.activeDeviceKey && nextDeviceKey && !sameDeviceKey(pickerState.activeDeviceKey, nextDeviceKey))
     );
     if (switchingSession) {
       clearSessionSnapshotFields();
@@ -910,7 +940,11 @@
       ? ctx.state.activeSessions
       : [];
     if (!pickerState.open) {
-      if (allActive.length === 0) {
+      var boundSid = multi().parsePositiveSid(pickerState.sessionId);
+      if (
+        allActive.length === 0 ||
+        (boundSid && (!ns.findActiveSessionById || !ns.findActiveSessionById(ctx, boundSid)))
+      ) {
         clearSessionSnapshotFields();
       }
       syncExternalBadges(ctx);
