@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.62"
+version = "0.2.63"
 edition = "2021"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
@@ -39,7 +39,7 @@ rc-net = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v
 rc-session = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.71" }
 rc-tools = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.71" }
 rc-client-core = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.71" }
-rc-decode-vt = { git = "https://github.com/TokenBoom/rabbitcontrol-apple-media.git", tag = "v0.2.64" }
+rc-decode-vt = { git = "https://github.com/TokenBoom/rabbitcontrol-apple-media.git", tag = "v0.2.65" }
 
 [profile.dev]
 opt-level = 0

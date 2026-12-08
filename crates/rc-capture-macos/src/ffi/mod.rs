@@ -15,6 +15,7 @@
 // 见模块文档：本模块是 crate 内唯一允许 unsafe 的地方。
 #![allow(unsafe_code)]
 
+mod color_config;
 mod cursor_probe;
 mod dirty_rects;
 mod display_power;
@@ -25,6 +26,8 @@ pub(crate) mod system_auth;
 pub(crate) mod window_bgra;
 pub(crate) mod window_stream;
 
+pub(crate) use color_config::inspect_sck_color_config_snapshots;
+pub use color_config::{SckColorConfigSnapshot, SckColorConfigSnapshots};
 pub(crate) use cursor_probe::poll_host_cursor_shape;
 #[cfg(test)]
 use cursor_probe::{
@@ -120,6 +123,7 @@ mod raw {
     extern "C" {
         pub static kCGDisplayShowDuplicateLowResolutionModes: Option<&'static CFString>;
         pub static kCGDisplayStreamYCbCrMatrix_ITU_R_709_2: Option<&'static CFString>;
+        pub static kCGColorSpaceSRGB: Option<&'static CFString>;
 
         pub fn CGPreflightScreenCaptureAccess() -> bool;
         pub fn CGRequestScreenCaptureAccess() -> bool;
@@ -519,16 +523,11 @@ fn make_configuration(
 ) -> Retained<SCStreamConfiguration> {
     // SAFETY: new 是无参构造。
     let config = unsafe { SCStreamConfiguration::new() };
-    // M5：'420v'（NV12 video range）—— VideoToolbox 的原生输入，零拷贝直达
-    // 编码器，无需 CPU 色彩转换；显式指定 BT.709 矩阵，与渲染端 Metal shader
-    // (`fs_nv12_video` BT.709) 及 VideoToolbox BT.709 VUI 严格对齐，消除默认 BT.601 色偏与发灰。
-    // SAFETY: 纯属性 setter，kCGDisplayStreamYCbCrMatrix_ITU_R_709_2 为 CoreGraphics 静态 CFString 常量。
-    unsafe {
-        config.setPixelFormat(PIXEL_FORMAT_420V);
-        if let Some(bt709) = raw::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2 {
-            config.setColorMatrix(bt709);
-        }
-    }
+    // M5：'420v' + sRGB + BT.709，与单窗采集、静帧 QOI 补帧、VT VUI 及 Metal `kCGColorSpaceSRGB` 严格对齐。
+    // SAFETY: 纯属性 setter。
+    unsafe { config.setPixelFormat(PIXEL_FORMAT_420V) };
+    color_config::configure_bt709_ycbcr_matrix(&config);
+    color_config::configure_srgb_colorspace(&config);
     // M7：默认关闭光标（远端由输入层单独绘制光标）；当控制端选择「使用被控端鼠标」时开启。
     // SAFETY: 纯属性 setter。
     unsafe { config.setShowsCursor(shows_cursor) };
@@ -791,5 +790,7 @@ pub(crate) fn read_pixel_buffer_y_region(
     Ok((w, h, out))
 }
 
+#[cfg(test)]
+mod color_config_tests;
 #[cfg(test)]
 mod tests;

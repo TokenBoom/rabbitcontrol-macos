@@ -134,7 +134,7 @@ mod imp {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2::{msg_send, sel, AnyThread};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::{CFString, CGPoint, CGRect, CGSize};
     use objc2_foundation::NSError;
     use objc2_screen_capture_kit::{
         SCContentFilter, SCShareableContent, SCStreamConfiguration, SCWindow,
@@ -208,9 +208,11 @@ mod imp {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
+        static kCGColorSpaceSRGB: Option<&'static CFString>;
         fn CGImageGetWidth(image: *const c_void) -> usize;
         fn CGImageGetHeight(image: *const c_void) -> usize;
         fn CGImageRelease(image: *const c_void);
+        fn CGColorSpaceCreateWithName(name: &CFString) -> *mut c_void;
         fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
         fn CGColorSpaceRelease(space: *mut c_void);
         fn CGBitmapContextCreate(
@@ -524,6 +526,9 @@ mod imp {
             cfg.setScalesToFit(true);
             cfg.setShowsCursor(false);
             cfg.setCapturesAudio(false);
+            if let Some(srgb) = kCGColorSpaceSRGB {
+                cfg.setColorSpaceName(srgb);
+            }
             let cfg_obj: &AnyObject = &*Retained::as_ptr(&cfg).cast::<AnyObject>();
             let has_ignore_shadow: Bool =
                 msg_send![cfg_obj, respondsToSelector: sel!(setIgnoreShadowsSingleWindow:)];
@@ -573,8 +578,17 @@ mod imp {
         if w < 24 || h < 24 {
             return None;
         }
-        // SAFETY: 临时色彩空间，结束释放。
-        let space = unsafe { CGColorSpaceCreateDeviceRGB() };
+        // SAFETY: 优先创建 `kCGColorSpaceSRGB` 色彩空间（失败时回退 `DeviceRGB`），均按 Create Rule 返回 +1 引用并在下方成对释放。
+        let space = unsafe {
+            let srgb = kCGColorSpaceSRGB
+                .map(|name| CGColorSpaceCreateWithName(name))
+                .unwrap_or(std::ptr::null_mut());
+            if !srgb.is_null() {
+                srgb
+            } else {
+                CGColorSpaceCreateDeviceRGB()
+            }
+        };
         if space.is_null() {
             return None;
         }

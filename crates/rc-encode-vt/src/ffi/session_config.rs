@@ -662,7 +662,7 @@ impl CompressionSession {
         let profile = profile_key.get()?;
         s.set_value(VtKey::ProfileLevel, profile, " (ProfileLevel)")?;
 
-        // 显式写入 BT.709 VUI 色彩元数据，与 SCK BT.709 采集及 Metal shader 严格对齐（Optional，失败容忍）。
+        // 显式写入 BT.709 VUI 色彩元数据，与 SCK sRGB + BT.709 采集及 Metal shader 严格对齐（Optional，失败容忍但记录异常状态）。
         // SAFETY: 读取 CoreVideo 只读静态 CFString 常量。
         let (cp709, tf709, ym709) = unsafe {
             (
@@ -671,9 +671,24 @@ impl CompressionSession {
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2,
             )
         };
-        let _ = s.set_value_status(VtKey::ColorPrimaries, cp709);
-        let _ = s.set_value_status(VtKey::TransferFunction, tf709);
-        let _ = s.set_value_status(VtKey::YCbCrMatrix, ym709);
+        for (key, val) in [
+            (VtKey::ColorPrimaries, cp709),
+            (VtKey::TransferFunction, tf709),
+            (VtKey::YCbCrMatrix, ym709),
+        ] {
+            match s.set_value_status(key, val) {
+                Ok(0) | Ok(K_VT_PROPERTY_NOT_SUPPORTED_ERR) => {}
+                Ok(status) => {
+                    eprintln!(
+                        "[rc-encode-vt] {} BT.709 VUI failed: OSStatus {status}",
+                        key.name()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[rc-encode-vt] {} BT.709 VUI key error: {err}", key.name());
+                }
+            }
+        }
 
         // 预设微调（速度 vs 画质倾向）：不是延迟红线（RealTime 已经保证延迟），
         // 显式写入 true 或 false，避免 `!speed_over_quality` 时依赖 VT 默认值。

@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_void, CStr};
 use base64::Engine as _;
 use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFString, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 use rc_client_core::display_ctrl::{
     RemoteAppIcon, MAX_APP_ICONS_PER_REQUEST, MAX_APP_ICONS_RESPONSE_BYTES,
@@ -26,6 +26,8 @@ use crate::window_mode::main_thread::run_on_main_thread_default;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    static kCGColorSpaceSRGB: Option<&'static CFString>;
+    fn CGColorSpaceCreateWithName(name: &CFString) -> *mut c_void;
     fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
     fn CGColorSpaceRelease(space: *mut c_void);
     fn CGBitmapContextCreate(
@@ -82,8 +84,17 @@ unsafe fn ns_image_to_straight_rgba(ns_image: *mut AnyObject, target_size: u32) 
     if cg_img.is_null() {
         return None;
     }
-    // SAFETY: 创建临时 DeviceRGB 色彩空间，随后成对释放。
-    let color_space = unsafe { CGColorSpaceCreateDeviceRGB() };
+    // SAFETY: 优先创建 `kCGColorSpaceSRGB` 色彩空间（失败时回退 `DeviceRGB`），均按 Create Rule 返回 +1 引用并随后成对释放。
+    let color_space = unsafe {
+        let srgb = kCGColorSpaceSRGB
+            .map(|name| CGColorSpaceCreateWithName(name))
+            .unwrap_or(std::ptr::null_mut());
+        if !srgb.is_null() {
+            srgb
+        } else {
+            CGColorSpaceCreateDeviceRGB()
+        }
+    };
     if color_space.is_null() {
         return None;
     }

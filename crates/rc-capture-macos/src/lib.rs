@@ -738,5 +738,19 @@ pub fn read_pixel_buffer_y_region(
     }
 }
 
+/// 采集端统一输出的色彩空间名称（与渲染端 `CAMetalLayer` 的 `kCGColorSpaceSRGB` 严格同源）。
+pub const CAPTURE_COLOR_SPACE_NAME: &str = "kCGColorSpaceSRGB";
+
+#[cfg(target_os = "macos")]
+pub use ffi::{SckColorConfigSnapshot, SckColorConfigSnapshots};
+
+/// 读取全屏与单窗 `SCStreamConfiguration` 的只读色彩配置快照（供跨 crate 诊断与契约校验）。
+///
+/// 仅构造配置对象并读回属性，不启动采集流、不触发 macOS 屏幕录制权限弹窗。
+#[cfg(target_os = "macos")]
+pub fn inspect_sck_color_config_snapshots() -> SckColorConfigSnapshots {
+    ffi::inspect_sck_color_config_snapshots()
+}
+
 #[cfg(test)]
 mod tests;

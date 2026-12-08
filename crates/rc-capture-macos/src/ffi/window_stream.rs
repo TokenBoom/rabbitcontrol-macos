@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
-use objc2_core_foundation::{CFString, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
-use objc2_core_video::{kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelFormatType_32BGRA};
+use objc2_core_video::kCVPixelFormatType_32BGRA;
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCFrameStatus, SCPresenterOverlayAlertSetting,
@@ -27,6 +27,10 @@ use crate::window_sck::shadow_crop::{
     should_accept_window_frame, WindowCaptureKind, WindowDispatchQos,
 };
 
+use super::color_config::{
+    clear_color_matrix, configure_bt709_ycbcr_matrix, configure_srgb_colorspace,
+    read_raw_color_matrix, restore_raw_color_matrix,
+};
 use super::stream_handler::{
     frame_status_from_dict, host_time_us, image_buffer, minimum_frame_interval_us, nserror_message,
     pts_us, with_sample_attachment_dict,
@@ -37,16 +41,7 @@ pub(crate) use super::window_bgra::{
     crop_bgra_pixel_buffer_with_pool, inspect_bgra_pixel_buffer, query_cg_window_info,
     set_current_thread_window_qos, BgraCropPool, BgraInspectResult,
 };
-use super::{fetch_shareable_content, raw, PixelBufferHandle, PIXEL_FORMAT_420V};
-
-mod cg_colorspace_raw {
-    use super::CFString;
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        pub static kCGColorSpaceSRGB: Option<&'static CFString>;
-    }
-}
+use super::{fetch_shareable_content, PixelBufferHandle, PIXEL_FORMAT_420V};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 代际门控（红队 M-P1-1：Resize 期间零残余失配帧进入管线）
@@ -477,6 +472,9 @@ impl WindowStreamHandles {
                 }
             }
         }
+        if reset_bgra_probe {
+            clear_color_matrix(&self.config);
+        }
         self.apply_updated_configuration()
     }
 
@@ -488,6 +486,7 @@ impl WindowStreamHandles {
         &self,
         gpu_crop: Option<(RectF, Resolution)>,
     ) -> Result<bool, String> {
+        let prev_color_matrix = read_raw_color_matrix(&self.config);
         // SAFETY: 读取只读 getter 与 macOS 静态常量；所有可选选择器先用 `respondsToSelector:` 校验。
         let (prev_w, prev_h, prev_fmt, prev_opaque, prev_rect, has_source_rect, has_opaque) = unsafe {
             let has_sr: bool = msg_send![&*self.config, respondsToSelector: sel!(setSourceRect:)];
@@ -529,18 +528,17 @@ impl WindowStreamHandles {
                 CGPoint::new(f64::from(inset.x.max(0.0)), f64::from(inset.y.max(0.0))),
                 CGSize::new(f64::from(inset.width), f64::from(inset.height)),
             );
-            // SAFETY: 已校验 `setSourceRect:` 与 `setShouldBeOpaque:` 选择器存在；常量为只读静态 CFString。
+            // SAFETY: 已校验 `setSourceRect:` 与 `setShouldBeOpaque:` 选择器存在。
             unsafe {
                 self.config.setSourceRect(rect);
                 self.config.setWidth(dst_res.width as usize);
                 self.config.setHeight(dst_res.height as usize);
                 self.config.setPixelFormat(PIXEL_FORMAT_420V);
-                self.config
-                    .setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
                 if has_opaque {
                     self.config.setShouldBeOpaque(true);
                 }
             }
+            configure_bt709_ycbcr_matrix(&self.config);
             match self.apply_updated_configuration() {
                 Ok(()) => Ok(true),
                 Err(err) => {
@@ -555,22 +553,22 @@ impl WindowStreamHandles {
                             self.config.setShouldBeOpaque(prev_opaque);
                         }
                     }
+                    restore_raw_color_matrix(&self.config, prev_color_matrix);
                     Err(err)
                 }
             }
         } else {
-            // SAFETY: 已校验可选选择器存在；`kCVImageBufferYCbCrMatrix_ITU_R_709_2` 为只读静态 CFString。
+            // SAFETY: 已校验可选选择器存在。
             unsafe {
                 if has_source_rect {
                     self.config.setSourceRect(CGRect::ZERO);
                 }
                 self.config.setPixelFormat(PIXEL_FORMAT_420V);
-                self.config
-                    .setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
                 if has_opaque {
                     self.config.setShouldBeOpaque(true);
                 }
             }
+            configure_bt709_ycbcr_matrix(&self.config);
             match self.apply_updated_configuration() {
                 Ok(()) => Ok(true),
                 Err(err) => {
@@ -585,6 +583,7 @@ impl WindowStreamHandles {
                             self.config.setShouldBeOpaque(prev_opaque);
                         }
                     }
+                    restore_raw_color_matrix(&self.config, prev_color_matrix);
                     Err(err)
                 }
             }
@@ -686,7 +685,7 @@ fn create_window_callback_queue(
     dispatch2::DispatchQueue::new(&label, Some(&attr))
 }
 
-fn make_window_configuration(
+pub(super) fn make_window_configuration(
     capture_res: Resolution,
     fps: u32,
     kind: WindowCaptureKind,
@@ -694,7 +693,7 @@ fn make_window_configuration(
     // SAFETY: 无参标准构造。
     let config = unsafe { SCStreamConfiguration::new() };
     let use_bgra = kind.uses_bgra_alpha_probe();
-    // SAFETY: 纯属性 setter；常量均为 CoreGraphics 静态只读 CFString。
+    // SAFETY: 纯属性 setter。
     unsafe {
         config.setWidth(capture_res.width as usize);
         config.setHeight(capture_res.height as usize);
@@ -706,14 +705,12 @@ fn make_window_configuration(
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
         } else {
             config.setPixelFormat(PIXEL_FORMAT_420V);
-            if let Some(bt709) = raw::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2 {
-                config.setColorMatrix(bt709);
-            }
-        }
-        if let Some(srgb) = cg_colorspace_raw::kCGColorSpaceSRGB {
-            config.setColorSpaceName(srgb);
         }
     }
+    if !use_bgra {
+        configure_bt709_ycbcr_matrix(&config);
+    }
+    configure_srgb_colorspace(&config);
 
     let interval_us = minimum_frame_interval_us(fps);
     let min_interval = if interval_us == 0 {

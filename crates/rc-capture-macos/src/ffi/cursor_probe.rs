@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use objc2::encode::{Encoding, RefEncode};
 use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFString, CGPoint, CGRect, CGSize};
 
 use crate::HostCursorInfo;
 
@@ -59,6 +59,7 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGCursorIsVisible() -> u8;
+    fn CGColorSpaceCreateWithName(name: &CFString) -> *mut c_void;
     fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
     fn CGColorSpaceRelease(space: *mut c_void);
     fn CGImageGetWidth(image: *const CGImageOpaque) -> usize;
@@ -81,9 +82,26 @@ struct ColorSpaceGuard(NonNull<c_void>);
 
 impl Drop for ColorSpaceGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` 由 `CGColorSpaceCreateDeviceRGB` 返回 +1 所有权引用，此处配对释放。
+        // SAFETY: `self.0` 由 `CGColorSpaceCreateWithName` / `CGColorSpaceCreateDeviceRGB` 返回 +1 所有权引用，此处配对释放。
         unsafe { CGColorSpaceRelease(self.0.as_ptr()) };
     }
+}
+
+/// 优先构造 `kCGColorSpaceSRGB` 色彩空间，极端失败时回退 `DeviceRGB`（返回 +1 所有权交由 [`ColorSpaceGuard`] 托管）。
+fn create_srgb_color_space() -> Option<ColorSpaceGuard> {
+    // SAFETY: `super::raw::kCGColorSpaceSRGB` 为 CoreGraphics 只读静态 CFString 常量；
+    // `CGColorSpaceCreateWithName` 与 `CGColorSpaceCreateDeviceRGB` 均按 Create Rule 返回 +1 引用并由 `ColorSpaceGuard::drop` 配对释放。
+    let ptr = unsafe {
+        let srgb = super::raw::kCGColorSpaceSRGB
+            .map(|name| CGColorSpaceCreateWithName(name))
+            .unwrap_or(std::ptr::null_mut());
+        if !srgb.is_null() {
+            srgb
+        } else {
+            CGColorSpaceCreateDeviceRGB()
+        }
+    };
+    NonNull::new(ptr).map(ColorSpaceGuard)
 }
 
 struct BitmapContextGuard(NonNull<c_void>);
@@ -424,10 +442,9 @@ fn sample_cursor_on_main_thread() -> Option<HostCursorInfo> {
         let total_bytes = bytes_per_row.checked_mul(h_usize)?;
         let mut bgra = vec![0u8; total_bytes];
 
-        // SAFETY: `CGColorSpaceCreateDeviceRGB` 无参构造，返回 +1 所有权交由 `ColorSpaceGuard`。
-        let color_space = ColorSpaceGuard(NonNull::new(unsafe { CGColorSpaceCreateDeviceRGB() })?);
+        let color_space = create_srgb_color_space()?;
         // SAFETY: `bgra` 缓冲区长度 `total_bytes == bytes_per_row * h_usize` 且在 `ctx` 生命周期内固定不变，
-        // `color_space` 为有效的设备 RGB 色彩空间，`BITMAP_INFO_BGRA8_PREMUL` 为 CoreGraphics 支持的 32 位 BGRA 布局。
+        // `color_space` 为有效的 sRGB/RGB 色彩空间，`BITMAP_INFO_BGRA8_PREMUL` 为 CoreGraphics 支持的 32 位 BGRA 布局。
         let ctx_ptr = unsafe {
             CGBitmapContextCreate(
                 bgra.as_mut_ptr().cast::<c_void>(),

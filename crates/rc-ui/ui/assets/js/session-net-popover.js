@@ -201,13 +201,31 @@
     return 'good';
   }
 
+  function isRelayTransport(transport) {
+    var raw = String(transport || '').trim();
+    if (!raw) return false;
+    var lower = ns.formatTransportBadge(raw).toLowerCase();
+    return (
+      lower === 'mtls relay' ||
+      lower === 'tcp relay' ||
+      lower === 'relay' ||
+      lower === 'tcp_relay' ||
+      lower === 'tcp-relay' ||
+      lower === 'mtls_relay' ||
+      lower === 'mtls-relay' ||
+      lower === 'mtls 中继' ||
+      lower === 'tcp 中继' ||
+      lower === '中继'
+    );
+  }
+
   function formatEncryptedChannel(transport, mtlsActive) {
     var raw = String(transport || '').trim();
     if (!raw) return '--';
     var badge = ns.formatTransportBadge(raw);
     var lower = badge.toLowerCase();
     var suffix = mtlsActive === false ? ' (未加密)' : '';
-    if (lower === 'mtls relay' || lower === 'tcp relay' || lower === 'relay') {
+    if (isRelayTransport(raw)) {
       return 'mTLS 中继';
     }
     if (lower === 'udp lan') {
@@ -358,11 +376,18 @@
           nd.mtlsActive
         );
       }
+      var hidePeerIps = isRelayTransport(nd.transport);
+      if (dom.netDetailRemoteIpRowEl) {
+        dom.netDetailRemoteIpRowEl.hidden = hidePeerIps;
+      }
+      if (dom.netDetailLocalIpRowEl) {
+        dom.netDetailLocalIpRowEl.hidden = hidePeerIps;
+      }
       if (dom.netDetailRemoteIpEl) {
-        dom.netDetailRemoteIpEl.textContent = nd.remoteIp || '--';
+        dom.netDetailRemoteIpEl.textContent = hidePeerIps ? '--' : nd.remoteIp || '--';
       }
       if (dom.netDetailLocalIpEl) {
-        dom.netDetailLocalIpEl.textContent = nd.localIp || '--';
+        dom.netDetailLocalIpEl.textContent = hidePeerIps ? '--' : nd.localIp || '--';
       }
       if (dom.netDetailSelfNatEl) {
         dom.netDetailSelfNatEl.textContent = nd.selfNat || '--';
@@ -412,10 +437,16 @@
       if (typeof data.backend === 'string' && data.backend.trim()) {
         nd.backend = data.backend.trim();
       }
-      nd.localIp =
-        typeof data.local_ip === 'string' && data.local_ip.trim() ? data.local_ip.trim() : '';
-      nd.remoteIp =
-        typeof data.remote_ip === 'string' && data.remote_ip.trim() ? data.remote_ip.trim() : '';
+      if (isRelayTransport(nd.transport)) {
+        // 中继路径严禁缓存中继服务器 IP 或本机私网/TUN IP，防止后续乱序直连 Hud 先于新 Negotiated 到达时泄漏旧值
+        nd.localIp = '';
+        nd.remoteIp = '';
+      } else {
+        nd.localIp =
+          typeof data.local_ip === 'string' && data.local_ip.trim() ? data.local_ip.trim() : '';
+        nd.remoteIp =
+          typeof data.remote_ip === 'string' && data.remote_ip.trim() ? data.remote_ip.trim() : '';
+      }
       syncSignalIcon();
       renderNetDetailPopover();
     }
@@ -450,6 +481,10 @@
         snap.loss_pct != null && isFinite(snap.loss_pct) ? Number(snap.loss_pct) : null;
       if (typeof snap.transport === 'string' && snap.transport.trim()) {
         nd.transport = snap.transport.trim();
+        if (isRelayTransport(nd.transport)) {
+          nd.localIp = '';
+          nd.remoteIp = '';
+        }
       }
       syncSignalIcon();
       renderNetDetailPopover();
@@ -539,6 +574,7 @@
   }
 
   ns.computeSignalLevel = computeSignalLevel;
+  ns.isRelayTransport = isRelayTransport;
   ns.formatEncryptedChannel = formatEncryptedChannel;
   ns.inferDecoderHardware = inferDecoderHardware;
   ns.formatHwCodecLabel = formatHwCodecLabel;

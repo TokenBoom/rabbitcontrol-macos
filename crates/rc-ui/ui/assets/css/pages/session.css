@@ -1769,6 +1769,10 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   min-height: 20px;
 }
 
+.sn-net-pop__row[hidden] {
+  display: none;
+}
+
 .sn-net-pop__label {
   flex: none;
   color: var(--text-secondary);

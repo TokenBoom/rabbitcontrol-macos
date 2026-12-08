@@ -26,7 +26,9 @@ fn session_html_and_css_contain_net_popover_and_9th_hud_row() {
         "id=\"net-detail-bitrate\"",
         "id=\"net-detail-loss\"",
         "id=\"net-detail-channel\"",
+        "id=\"net-detail-remote-ip-row\"",
         "id=\"net-detail-remote-ip\"",
+        "id=\"net-detail-local-ip-row\"",
         "id=\"net-detail-local-ip\"",
         "id=\"net-detail-self-nat\"",
         "id=\"net-detail-peer-nat\"",
@@ -59,6 +61,7 @@ fn session_html_and_css_contain_net_popover_and_9th_hud_row() {
         ".is-poor",
         ".is-offline",
         ".sn-net-popover",
+        ".sn-net-pop__row[hidden]",
         "var(--hud-overlay-bg)",
         ".sn-hud-wrap *",
     ] {
@@ -154,7 +157,8 @@ class MockEl {{
     this.attrs = new Map();
     this.children = [];
     this.parentNode = null;
-    this.hidden = false;
+    this._hidden = false;
+    this.hiddenWrites = 0;
     this.disabled = false;
     this.checked = false;
     this.value = "";
@@ -163,6 +167,11 @@ class MockEl {{
     this.listeners = new Map();
     this._textContent = "";
     this.textWrites = 0;
+  }}
+  get hidden() {{ return this._hidden; }}
+  set hidden(v) {{
+    this._hidden = Boolean(v);
+    this.hiddenWrites += 1;
   }}
   get textContent() {{ return this._textContent; }}
   set textContent(v) {{
@@ -248,7 +257,9 @@ const netDetailFps = reg("net-detail-fps", "span"); netDetailFps._textContent = 
 const netDetailBitrate = reg("net-detail-bitrate", "span"); netDetailBitrate._textContent = "--";
 const netDetailLoss = reg("net-detail-loss", "span"); netDetailLoss._textContent = "--";
 const netDetailChannel = reg("net-detail-channel", "span"); netDetailChannel._textContent = "--";
+const netDetailRemoteIpRow = reg("net-detail-remote-ip-row", "div", "sn-net-pop__row");
 const netDetailRemoteIp = reg("net-detail-remote-ip", "span"); netDetailRemoteIp._textContent = "--";
+const netDetailLocalIpRow = reg("net-detail-local-ip-row", "div", "sn-net-pop__row");
 const netDetailLocalIp = reg("net-detail-local-ip", "span"); netDetailLocalIp._textContent = "--";
 const netDetailSelfNat = reg("net-detail-self-nat", "span"); netDetailSelfNat._textContent = "--";
 const netDetailPeerNat = reg("net-detail-peer-nat", "span"); netDetailPeerNat._textContent = "--";
@@ -525,8 +536,10 @@ async function flush() {{
     }},
   }});
   assert.strictEqual(netDetailChannel.textContent, "mTLS 中继");
-  assert.strictEqual(netDetailRemoteIp.textContent, "203.0.113.8");
-  assert.strictEqual(netDetailLocalIp.textContent, "10.0.0.5");
+  assert.strictEqual(netDetailRemoteIpRow.hidden, true, "relay mode must hide remote IP row");
+  assert.strictEqual(netDetailLocalIpRow.hidden, true, "relay mode must hide local IP row");
+  assert.strictEqual(netDetailRemoteIp.textContent, "--", "relay mode must not display misleading relay IP as remote IP");
+  assert.strictEqual(netDetailLocalIp.textContent, "--", "relay mode must not display local TUN/LAN IP as controller IP");
   assert.strictEqual(netDetailHwCodec.textContent, "软编/软解");
   assert.strictEqual(netDetailCodec.textContent, "H264");
   assert.strictEqual(netDetailCapture.textContent, "Fake");
@@ -629,16 +642,152 @@ async function flush() {{
   );
   assert.strictEqual(longDiag.title, longReason);
 
-  // 4c) reconnecting 事件必须清空 3 个诊断字段回 "--" 并移除 title
+  // 4c) reconnecting 事件必须清空 3 个诊断字段回 "--" 并移除 title，同时恢复 IP 行可见
   sessionUpdateCb({{
     kind: "reconnecting",
     data: {{ attempt: 1, max_attempts: 8, reason: "网络中断" }},
   }});
+  assert.strictEqual(netDetailRemoteIpRow.hidden, false, "reconnecting must restore remote IP row visibility");
+  assert.strictEqual(netDetailLocalIpRow.hidden, false, "reconnecting must restore local IP row visibility");
   assert.strictEqual(netDetailSelfNat.textContent, "--");
   assert.strictEqual(netDetailPeerNat.textContent, "--");
   assert.strictEqual(netDetailDirectDiag.textContent, "--");
   assert.strictEqual(netDetailDirectDiag.title, "");
   assert.strictEqual(netDetailDirectDiag.getAttribute("title"), null);
+
+  // 4d) isRelayTransport 全量中继变体与直连通道区分验证
+  const isRelay = sandbox.__rcSession.isRelayTransport;
+  for (const relayName of [
+    "TCP Relay",
+    "tcp relay",
+    "mTLS Relay",
+    "mtls_relay",
+    "mtls-relay",
+    "Relay",
+    "tcp_relay",
+    "tcp-relay",
+    "mTLS 中继",
+    "TCP 中继",
+    "中继",
+  ]) {{
+    assert.strictEqual(isRelay(relayName), true, "expected relay transport: " + relayName);
+    assert.strictEqual(
+      sandbox.__rcSession.formatEncryptedChannel(relayName, false),
+      "mTLS 中继",
+      "relay channel must normalize without unencrypted suffix: " + relayName
+    );
+  }}
+  for (const directName of ["UDP LAN", "UDP P2P", "TCP P2P", ""]) {{
+    assert.strictEqual(isRelay(directName), false, "expected non-relay transport: " + directName);
+  }}
+
+  // 4e) 乱序与热切回归：Relay 阶段绝不缓存旧 IP，后续直连 Hud 先于新 Negotiated 到达不泄漏中继/TUN IP；
+  //     活跃态 Relay -> UDP P2P 直接热切恢复两行显示并更新为新直连 IP；仅 Hud 切回 Relay 同步隐藏两行
+  sessionUpdateCb({{
+    kind: "negotiated",
+    data: {{
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrate_bps: 8000000,
+      backend: "videotoolbox+metal",
+      watch_only: false,
+      transport: "TCP Relay",
+      mtls_active: true,
+      local_ip: "172.19.0.1",
+      remote_ip: "203.0.113.99",
+    }},
+  }});
+  assert.strictEqual(netDetailRemoteIpRow.hidden, true);
+  assert.strictEqual(netDetailLocalIpRow.hidden, true);
+  sessionUpdateCb({{
+    kind: "hud",
+    data: {{
+      elapsed: "00:00:10",
+      transport: "UDP P2P",
+      fps: 60,
+      bitrate_kbps: 10000,
+      rtt_ms: 20.0,
+      frame_ms: 8.0,
+      loss_pct: 0.0,
+      resolution: "1920x1080",
+    }},
+  }});
+  assert.strictEqual(netDetailRemoteIpRow.hidden, false, "direct HUD transport must show remote IP row");
+  assert.strictEqual(netDetailLocalIpRow.hidden, false, "direct HUD transport must show local IP row");
+  assert.strictEqual(netDetailRemoteIp.textContent, "--", "out-of-order direct HUD must NOT leak cached relay IP");
+  assert.strictEqual(netDetailLocalIp.textContent, "--", "out-of-order direct HUD must NOT leak cached TUN IP");
+  sessionUpdateCb({{
+    kind: "negotiated",
+    data: {{
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrate_bps: 12000000,
+      backend: "videotoolbox+metal",
+      watch_only: false,
+      transport: "UDP P2P",
+      mtls_active: true,
+      local_ip: "198.51.100.10",
+      remote_ip: "203.0.113.55",
+    }},
+  }});
+  assert.strictEqual(netDetailRemoteIpRow.hidden, false);
+  assert.strictEqual(netDetailLocalIpRow.hidden, false);
+  assert.strictEqual(netDetailRemoteIp.textContent, "203.0.113.55");
+  assert.strictEqual(netDetailLocalIp.textContent, "198.51.100.10");
+  sessionUpdateCb({{
+    kind: "hud",
+    data: {{
+      elapsed: "00:00:12",
+      transport: "TCP Relay",
+      fps: 60,
+      bitrate_kbps: 8000,
+      rtt_ms: 45.0,
+      frame_ms: 10.0,
+      loss_pct: 0.0,
+      resolution: "1920x1080",
+    }},
+  }});
+  assert.strictEqual(netDetailRemoteIpRow.hidden, true, "HUD relay downgrade must hide remote IP row");
+  assert.strictEqual(netDetailLocalIpRow.hidden, true, "HUD relay downgrade must hide local IP row");
+  assert.strictEqual(netDetailRemoteIp.textContent, "--");
+  assert.strictEqual(netDetailLocalIp.textContent, "--");
+
+  // 4f) 浮层隐藏态切入 Relay 零内部 DOM 写入（包含 hidden 写入），再次点击展开时呈隐藏态
+  netSignalBtn.dispatchEvent({{ type: "click" }});
+  assert.strictEqual(netDetailPopover.hidden, true, "toggle click must close net popover");
+  const hiddenWritesBefore = netDetailRemoteIpRow.hiddenWrites + netDetailLocalIpRow.hiddenWrites;
+  const textWritesBefore = netDetailRemoteIp.textWrites + netDetailLocalIp.textWrites;
+  sessionUpdateCb({{
+    kind: "negotiated",
+    data: {{
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      bitrate_bps: 8000000,
+      backend: "fake(降级)",
+      watch_only: false,
+      transport: "mTLS 中继",
+      mtls_active: true,
+      local_ip: "172.19.0.1",
+      remote_ip: "203.0.113.8",
+    }},
+  }});
+  assert.strictEqual(
+    netDetailRemoteIpRow.hiddenWrites + netDetailLocalIpRow.hiddenWrites,
+    hiddenWritesBefore,
+    "hidden popover must perform zero row.hidden DOM writes on Relay negotiated"
+  );
+  assert.strictEqual(
+    netDetailRemoteIp.textWrites + netDetailLocalIp.textWrites,
+    textWritesBefore,
+    "hidden popover must perform zero IP textContent DOM writes on Relay negotiated"
+  );
+  netSignalBtn.dispatchEvent({{ type: "click" }});
+  assert.strictEqual(netDetailPopover.hidden, false);
+  assert.strictEqual(netDetailRemoteIpRow.hidden, true);
+  assert.strictEqual(netDetailLocalIpRow.hidden, true);
 
   // 恢复已连接态以继续后续互斥与断连回归
   sessionUpdateCb({{
@@ -683,6 +832,8 @@ async function flush() {{
   }});
   assert(netSignalBtn.classList.contains("is-poor"), "disconnected after connected must be is-poor");
   netSignalBtn.dispatchEvent({{ type: "click" }});
+  assert.strictEqual(netDetailRemoteIpRow.hidden, false, "ended state must restore remote IP row visibility");
+  assert.strictEqual(netDetailLocalIpRow.hidden, false, "ended state must restore local IP row visibility");
   assert.strictEqual(netDetailRemoteIp.textContent, "--");
   assert.strictEqual(netDetailLocalIp.textContent, "--");
   assert.strictEqual(netDetailSelfNat.textContent, "--");
@@ -711,9 +862,15 @@ async function flush() {{
     }},
   }});
   assert(netSignalBtn.classList.contains("is-good"), "re-established session must be is-good");
+  assert.strictEqual(netDetailRemoteIpRow.hidden, false, "direct LAN session must show remote IP row");
+  assert.strictEqual(netDetailLocalIpRow.hidden, false, "direct LAN session must show local IP row");
+  assert.strictEqual(netDetailRemoteIp.textContent, "192.168.10.3");
+  assert.strictEqual(netDetailLocalIp.textContent, "192.168.10.2");
   connModeRelayBtn.dispatchEvent({{ type: "click" }});
   assert(netSignalBtn.classList.contains("is-offline"), "switchConnectionMode connecting must reset signal to is-offline");
   netSignalBtn.dispatchEvent({{ type: "click" }});
+  assert.strictEqual(netDetailRemoteIpRow.hidden, false, "switchConnectionMode connecting must keep remote IP row visible");
+  assert.strictEqual(netDetailLocalIpRow.hidden, false, "switchConnectionMode connecting must keep local IP row visible");
   assert.strictEqual(netDetailRemoteIp.textContent, "--", "switchConnectionMode connecting must clear stale remoteIp");
   assert.strictEqual(netDetailLocalIp.textContent, "--", "switchConnectionMode connecting must clear stale localIp");
   rejectSwitchConnMode("precheck failed");

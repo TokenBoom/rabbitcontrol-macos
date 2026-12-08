@@ -210,7 +210,18 @@
     var text = String(raw || '').trim();
     if (!text) return 'UDP LAN';
     var lower = text.toLowerCase();
-    if (text === 'TCP Relay' || text === 'Relay' || lower === 'tcp_relay' || lower === 'mtls relay') {
+    if (
+      lower === 'tcp relay' ||
+      lower === 'relay' ||
+      lower === 'tcp_relay' ||
+      lower === 'tcp-relay' ||
+      lower === 'mtls relay' ||
+      lower === 'mtls_relay' ||
+      lower === 'mtls-relay' ||
+      lower === 'mtls 中继' ||
+      lower === 'tcp 中继' ||
+      lower === '中继'
+    ) {
       return 'mTLS Relay';
     }
     if (lower === 'tcp p2p' || lower === 'tcp_p2p' || lower === 'tcp-p2p') {
@@ -343,7 +354,9 @@
       netDetailBitrateEl: document.getElementById('net-detail-bitrate'),
       netDetailLossEl: document.getElementById('net-detail-loss'),
       netDetailChannelEl: document.getElementById('net-detail-channel'),
+      netDetailRemoteIpRowEl: document.getElementById('net-detail-remote-ip-row'),
       netDetailRemoteIpEl: document.getElementById('net-detail-remote-ip'),
+      netDetailLocalIpRowEl: document.getElementById('net-detail-local-ip-row'),
       netDetailLocalIpEl: document.getElementById('net-detail-local-ip'),
       netDetailSelfNatEl: document.getElementById('net-detail-self-nat'),
       netDetailPeerNatEl: document.getElementById('net-detail-peer-nat'),
