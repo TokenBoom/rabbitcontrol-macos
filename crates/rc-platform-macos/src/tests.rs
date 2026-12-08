@@ -693,6 +693,204 @@ fn macos_mdns_provider_registers_and_discovers_via_system_bonjour() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn mdns_worker_same_batch_remove_refresh_add_never_replays_stale_peers_or_double_browses() {
+    use std::net::SocketAddr;
+    use std::sync::{mpsc, Mutex};
+
+    use mdns_macos::{WorkerCmd, WorkerState};
+    use rc_client_core::lan_discovery::MdnsEvent;
+
+    let make_cb = || -> (
+        Arc<Mutex<Vec<MdnsEvent>>>,
+        rc_client_core::lan_discovery::MdnsEventCallback,
+    ) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = Arc::clone(&log);
+        let cb = Arc::new(move |ev: MdnsEvent| {
+            log_clone.lock().unwrap().push(ev);
+        });
+        (log, cb)
+    };
+
+    let make_upsert = |instance_id: u64, ip: &str, did: &str| MdnsEvent::Upsert {
+        instance_id,
+        name: format!("Peer-{instance_id:x}"),
+        addrs: vec![ip.parse::<SocketAddr>().unwrap()],
+        requires_password: true,
+        device_id: Some(did.to_string()),
+    };
+
+    // 1. 多订阅者场景：sub 1 持续存活，sub 2 在同批依次入队 RemoveSubscriber -> Refresh -> AddSubscriber(sub 3)。
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let mut state = WorkerState::new_for_test(cmd_rx);
+
+    let (keep_log, keep_cb) = make_cb();
+    let (old_log, old_cb) = make_cb();
+    cmd_tx
+        .send(WorkerCmd::AddSubscriber {
+            sub_id: 1,
+            cb: keep_cb,
+        })
+        .unwrap();
+    cmd_tx
+        .send(WorkerCmd::AddSubscriber {
+            sub_id: 2,
+            cb: old_cb,
+        })
+        .unwrap();
+    assert!(state.handle_commands());
+    assert_eq!(state.subscribers.len(), 2);
+    assert_eq!(
+        state.browse_start_attempts, 1,
+        "同批注册多个初始订阅者应仅建立一次 DNSServiceBrowse"
+    );
+
+    let old_peer = make_upsert(0x1111, "192.168.10.11:9901", "100000001");
+    state.emit_event(old_peer.clone());
+    assert_eq!(
+        keep_log.lock().unwrap().as_slice(),
+        std::slice::from_ref(&old_peer)
+    );
+    assert_eq!(
+        old_log.lock().unwrap().as_slice(),
+        std::slice::from_ref(&old_peer)
+    );
+    assert_eq!(state.known_peers.len(), 1);
+    keep_log.lock().unwrap().clear();
+    old_log.lock().unwrap().clear();
+
+    let epoch_before = state.browse_epoch;
+    let attempts_before = state.browse_start_attempts;
+    let (new_log, new_cb) = make_cb();
+    cmd_tx
+        .send(WorkerCmd::RemoveSubscriber { sub_id: 2 })
+        .unwrap();
+    cmd_tx.send(WorkerCmd::Refresh).unwrap();
+    cmd_tx
+        .send(WorkerCmd::AddSubscriber {
+            sub_id: 3,
+            cb: new_cb,
+        })
+        .unwrap();
+    assert!(state.handle_commands());
+
+    assert!(
+        new_log.lock().unwrap().is_empty(),
+        "多订阅者同批 RemoveSubscriber -> Refresh -> AddSubscriber 时新订阅者绝不得收到刷新前旧 known_peers 回放"
+    );
+    assert!(
+        state.known_peers.is_empty(),
+        "Refresh 后 known_peers 必须保持已清空状态"
+    );
+    assert!(
+        state.browse_epoch > epoch_before,
+        "Refresh 必须推进 browse_epoch（before={epoch_before}, after={}）",
+        state.browse_epoch
+    );
+    assert_eq!(
+        state.browse_start_attempts - attempts_before,
+        1,
+        "同批 Refresh + AddSubscriber 应仅重建一次 DNSServiceBrowse"
+    );
+    assert!(state.subscribers.contains_key(&1));
+    assert!(!state.subscribers.contains_key(&2));
+    assert!(state.subscribers.contains_key(&3));
+
+    // 刷新后新发现的节点应正常投递给存活订阅者（sub 1 与 sub 3），已移除的 sub 2 不再收到事件。
+    let new_peer = make_upsert(0x2222, "192.168.20.22:9901", "200000002");
+    state.emit_event(new_peer.clone());
+    assert_eq!(
+        new_log.lock().unwrap().as_slice(),
+        std::slice::from_ref(&new_peer)
+    );
+    assert_eq!(
+        keep_log.lock().unwrap().as_slice(),
+        std::slice::from_ref(&new_peer)
+    );
+    assert!(old_log.lock().unwrap().is_empty());
+    assert_eq!(state.known_peers.len(), 1);
+    assert!(state.known_peers.contains_key(&0x2222));
+
+    // 未伴随 Refresh 的常规新订阅者仍应收到当前有效缓存回放。
+    let (warm_log, warm_cb) = make_cb();
+    cmd_tx
+        .send(WorkerCmd::AddSubscriber {
+            sub_id: 4,
+            cb: warm_cb,
+        })
+        .unwrap();
+    assert!(state.handle_commands());
+    assert_eq!(warm_log.lock().unwrap().as_slice(), &[new_peer]);
+
+    // 2. 单订阅者同批 RemoveSubscriber -> Refresh -> AddSubscriber 与连续 Refresh 合并：
+    // 绝不出现先由 AddSubscriber 建浏览又在循环末因 do_refresh 销毁重建的双倍抖动。
+    let (single_tx, single_rx) = mpsc::channel();
+    let mut single_state = WorkerState::new_for_test(single_rx);
+    let (_s1_log, s1_cb) = make_cb();
+    single_tx
+        .send(WorkerCmd::AddSubscriber {
+            sub_id: 10,
+            cb: s1_cb,
+        })
+        .unwrap();
+    assert!(single_state.handle_commands());
+    single_state.emit_event(make_upsert(0x3333, "10.0.0.3:9901", "300000003"));
+
+    let single_attempts_before = single_state.browse_start_attempts;
+    let (s2_log, s2_cb) = make_cb();
+    single_tx
+        .send(WorkerCmd::RemoveSubscriber { sub_id: 10 })
+        .unwrap();
+    single_tx.send(WorkerCmd::Refresh).unwrap();
+    single_tx
+        .send(WorkerCmd::AddSubscriber {
+            sub_id: 11,
+            cb: s2_cb,
+        })
+        .unwrap();
+    assert!(single_state.handle_commands());
+    assert!(s2_log.lock().unwrap().is_empty());
+    assert_eq!(
+        single_state.browse_start_attempts - single_attempts_before,
+        1,
+        "单订阅者同批 Remove -> Refresh -> Add 不得双次重建 DNSServiceBrowse"
+    );
+
+    // 连续多次 Refresh 紧跟 AddSubscriber 同样应合并为单次重建且不回放旧节点。
+    single_state.emit_event(make_upsert(0x4444, "10.0.0.4:9901", "400000004"));
+    s2_log.lock().unwrap().clear();
+    let coal_attempts_before = single_state.browse_start_attempts;
+    let (s3_log, s3_cb) = make_cb();
+    single_tx.send(WorkerCmd::Refresh).unwrap();
+    single_tx.send(WorkerCmd::Refresh).unwrap();
+    single_tx
+        .send(WorkerCmd::AddSubscriber {
+            sub_id: 12,
+            cb: s3_cb,
+        })
+        .unwrap();
+    assert!(single_state.handle_commands());
+    assert!(s3_log.lock().unwrap().is_empty());
+    assert_eq!(
+        single_state.browse_start_attempts - coal_attempts_before,
+        1,
+        "同批连续 Refresh 应合并为单次 DNSServiceBrowse 重建"
+    );
+
+    let fresh_peer = make_upsert(0x5555, "10.0.0.5:9901", "500000005");
+    single_state.emit_event(fresh_peer.clone());
+    assert_eq!(
+        s2_log.lock().unwrap().as_slice(),
+        std::slice::from_ref(&fresh_peer)
+    );
+    assert_eq!(
+        s3_log.lock().unwrap().as_slice(),
+        std::slice::from_ref(&fresh_peer)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn unix_stream_peer_uid_matches_current_effective_uid() {
     use std::os::unix::net::UnixStream;
 

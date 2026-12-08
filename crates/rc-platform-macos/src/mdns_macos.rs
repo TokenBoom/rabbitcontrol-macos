@@ -108,7 +108,7 @@ mod imp {
         updated_at: Option<Instant>,
     }
 
-    enum WorkerCmd {
+    pub(crate) enum WorkerCmd {
         SetAdvertising {
             owner_id: u64,
             record: Option<MdnsServiceRecord>,
@@ -153,26 +153,57 @@ mod imp {
         grace_deadline: Option<Instant>,
     }
 
-    struct WorkerState {
+    pub(crate) struct WorkerState {
         cmd_rx: Receiver<WorkerCmd>,
         cb_tx: Sender<CallbackMsg>,
         cb_rx: Receiver<CallbackMsg>,
         wake_read: FdGuard,
         registrations: HashMap<u64, ActiveRegistration>,
         desired_registrations: HashMap<u64, MdnsServiceRecord>,
-        subscribers: BTreeMap<u64, MdnsEventCallback>,
+        pub(crate) subscribers: BTreeMap<u64, MdnsEventCallback>,
         browse: Option<ActiveBrowse>,
-        browse_epoch: u64,
+        pub(crate) browse_epoch: u64,
         live_services: HashMap<ServiceKey, LiveInterfacePeer>,
         resolves: HashMap<ServiceKey, ActiveResolve>,
         addr_queries: HashMap<u64, ActiveAddrQuery>,
-        known_peers: HashMap<u64, MdnsEvent>,
+        pub(crate) known_peers: HashMap<u64, MdnsEvent>,
         next_query_id: u64,
         reconnect_backoff: Duration,
         next_retry_at: Option<Instant>,
+        #[cfg(test)]
+        pub(crate) browse_start_attempts: usize,
     }
 
     impl WorkerState {
+        fn new(cmd_rx: Receiver<WorkerCmd>, wake_read: FdGuard) -> Self {
+            let (cb_tx, cb_rx) = mpsc::channel();
+            Self {
+                cmd_rx,
+                cb_tx,
+                cb_rx,
+                wake_read,
+                registrations: HashMap::new(),
+                desired_registrations: HashMap::new(),
+                subscribers: BTreeMap::new(),
+                browse: None,
+                browse_epoch: 1,
+                live_services: HashMap::new(),
+                resolves: HashMap::new(),
+                addr_queries: HashMap::new(),
+                known_peers: HashMap::new(),
+                next_query_id: 1,
+                reconnect_backoff: INITIAL_RECONNECT_BACKOFF,
+                next_retry_at: None,
+                #[cfg(test)]
+                browse_start_attempts: 0,
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn new_for_test(cmd_rx: Receiver<WorkerCmd>) -> Self {
+            Self::new(cmd_rx, FdGuard(-1))
+        }
+
         fn reset_browsing_state(&mut self) {
             self.browse_epoch = self.browse_epoch.wrapping_add(1);
             self.browse = None;
@@ -183,7 +214,7 @@ mod imp {
             while self.cb_rx.try_recv().is_ok() {}
         }
 
-        fn emit_event(&mut self, event: MdnsEvent) {
+        pub(crate) fn emit_event(&mut self, event: MdnsEvent) {
             match &event {
                 MdnsEvent::Upsert { instance_id, .. } => {
                     if !self.known_peers.contains_key(instance_id)
@@ -307,6 +338,10 @@ mod imp {
             }
             if self.browse.is_some() {
                 return true;
+            }
+            #[cfg(test)]
+            {
+                self.browse_start_attempts += 1;
             }
             let Ok(regtype_c) = CString::new(MDNS_SERVICE_TYPE) else {
                 return false;
@@ -474,9 +509,10 @@ mod imp {
         }
 
         /// 处理命令队列；通道断开返回 `false` 触发工作线程干净退出。
-        fn handle_commands(&mut self) -> bool {
+        pub(crate) fn handle_commands(&mut self) -> bool {
             let mut pending_adv: HashMap<u64, Option<MdnsServiceRecord>> = HashMap::new();
             let mut do_refresh = false;
+            let mut subscribers_changed = false;
             loop {
                 match self.cmd_rx.try_recv() {
                     Ok(WorkerCmd::SetAdvertising { owner_id, record }) => {
@@ -487,16 +523,24 @@ mod imp {
                             cb(existing.clone());
                         }
                         self.subscribers.insert(sub_id, cb);
-                        if !self.ensure_browse() {
-                            self.schedule_reconnect();
-                        }
+                        subscribers_changed = true;
                     }
                     Ok(WorkerCmd::RemoveSubscriber { sub_id }) => {
-                        self.subscribers.remove(&sub_id);
-                        self.ensure_browse();
+                        if self.subscribers.remove(&sub_id).is_some() {
+                            if self.subscribers.is_empty() {
+                                self.reset_browsing_state();
+                            }
+                            subscribers_changed = true;
+                        }
                     }
                     Ok(WorkerCmd::Refresh) => {
-                        do_refresh = true;
+                        // 严格按 FIFO 语义立即清空浏览缓存与旧浏览态并递增 epoch，
+                        // 确保同批排在 Refresh 之后的 AddSubscriber 绝不回放旧 known_peers，
+                        // 同时合并同批连续 Refresh 并在循环末统一重建一次 DNSServiceBrowse。
+                        if !do_refresh {
+                            self.reset_browsing_state();
+                            do_refresh = true;
+                        }
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return false,
@@ -520,10 +564,9 @@ mod imp {
             }
 
             if do_refresh {
-                self.reset_browsing_state();
                 self.reconnect_backoff = INITIAL_RECONNECT_BACKOFF;
                 self.next_retry_at = None;
-                if !self.ensure_browse() {
+                if !self.subscribers.is_empty() && !self.ensure_browse() {
                     self.schedule_reconnect();
                 }
                 let desired: Vec<(u64, MdnsServiceRecord)> = self
@@ -537,6 +580,8 @@ mod imp {
                         self.schedule_reconnect();
                     }
                 }
+            } else if subscribers_changed && !self.subscribers.is_empty() && !self.ensure_browse() {
+                self.schedule_reconnect();
             }
             true
         }
@@ -927,26 +972,7 @@ mod imp {
                     let spawned = thread::Builder::new()
                         .name("rc-macos-mdns".to_string())
                         .spawn(move || {
-                            let (cb_tx, cb_rx) = mpsc::channel();
-                            let state = WorkerState {
-                                cmd_rx,
-                                cb_tx,
-                                cb_rx,
-                                wake_read,
-                                registrations: HashMap::new(),
-                                desired_registrations: HashMap::new(),
-                                subscribers: BTreeMap::new(),
-                                browse: None,
-                                browse_epoch: 1,
-                                live_services: HashMap::new(),
-                                resolves: HashMap::new(),
-                                addr_queries: HashMap::new(),
-                                known_peers: HashMap::new(),
-                                next_query_id: 1,
-                                reconnect_backoff: INITIAL_RECONNECT_BACKOFF,
-                                next_retry_at: None,
-                            };
-                            state.run();
+                            WorkerState::new(cmd_rx, wake_read).run();
                         });
                     if spawned.is_err() {
                         return None;
@@ -995,6 +1021,9 @@ mod imp {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use imp::{WorkerCmd, WorkerState};
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "mdns_macos_tests.rs"]
