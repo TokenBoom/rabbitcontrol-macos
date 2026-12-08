@@ -7,13 +7,14 @@ use std::sync::Arc;
 use rc_ui::app_prefs::{self, ConnectionMode, StreamPrefsPatch};
 use rc_ui::model::{self, ConnectTarget};
 use rc_ui::session_bridge::{SessionUpdate, UiSessionConfig};
+use rc_ui::ui_error::{self, codes, ErrorPlatform};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::main_app::emit_router;
 use crate::state::{self, ActiveSessionInfo, AppState, SessionEntry};
 use crate::window::labels::{resolve_command_session_id, WindowLabel};
 
-use super::error::session_ended_with_error;
+use super::error::{session_ended_with_error, UiCommandError};
 use super::host::{local_controller_identity, persist_prefs_mutation};
 use super::server_prefs::save_stream_prefs_to_path;
 use super::service_lifecycle::notify_background_services_reload;
@@ -28,24 +29,25 @@ use super::session_routing::{
 };
 use super::tools_portmap::restore_saved_portmaps_for_session;
 
-/// 会话模式/加密重建失败时统一收口：清零本槽位协商代次、记录终态错误并在阻塞池清理代理后推送不可恢复 `Ended`。
-async fn handle_terminal_rebuild_failure(
+/// 会话模式/加密重建失败时统一收口：清零本槽位协商代次、保留精确结构化 `UiError` 并推送不可恢复 `Ended`。
+async fn handle_terminal_rebuild_failure_with_ended(
     app: &AppHandle,
     state: &AppState,
     entry: &Arc<SessionEntry>,
     my_epoch: u64,
-    err: &str,
+    ended: SessionUpdate,
 ) {
     let sid = entry.sid;
     let claim_seq = entry.claim_seq.load(Ordering::Acquire);
     entry.clear_connecting_epoch(my_epoch);
     if entry.open_epoch.load(Ordering::Acquire) == my_epoch {
-        let ended = session_ended_with_error(err.to_string(), false);
-        let ui_err = match &ended {
-            SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
-            _ => None,
+        let (reason, ui_err) = match &ended {
+            SessionUpdate::Ended {
+                reason, ui_error, ..
+            } => (reason.clone(), ui_error.clone()),
+            _ => (String::new(), None),
         };
-        entry.record_terminal_error_with_ui_if_epoch(my_epoch, err.to_string(), ui_err);
+        entry.record_terminal_error_with_ui_if_epoch(my_epoch, reason, ui_err);
         let app_wm = app.clone();
         let entry_wm = Arc::clone(entry);
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -62,6 +64,28 @@ async fn handle_terminal_rebuild_failure(
         emit_router::emit_active_sessions_snapshot(app, state, Some(sid));
         emit_router::emit_session_update(app, sid, &ended, None);
     }
+}
+
+async fn handle_terminal_rebuild_failure(
+    app: &AppHandle,
+    state: &AppState,
+    entry: &Arc<SessionEntry>,
+    my_epoch: u64,
+    err: &str,
+) {
+    let ended = session_ended_with_error(err.to_string(), false);
+    handle_terminal_rebuild_failure_with_ended(app, state, entry, my_epoch, ended).await;
+}
+
+async fn handle_terminal_rebuild_failure_cmd_error(
+    app: &AppHandle,
+    state: &AppState,
+    entry: &Arc<SessionEntry>,
+    my_epoch: u64,
+    cmd_err: &UiCommandError,
+) {
+    let ended = super::error::session_ended_with_cmd_error(cmd_err, false);
+    handle_terminal_rebuild_failure_with_ended(app, state, entry, my_epoch, ended).await;
 }
 
 /// IPC 命令：切换指定 `sid` 会话的连接路由模式（`"auto"` / `"p2p_only"` / `"tcp_relay"`），持久化偏好并立即按新模式重连。
@@ -187,7 +211,8 @@ pub async fn set_session_connection_mode(
 
     let relay_target_for_sec = meta.relay_target_id.clone();
     let grant_for_sec = relay_grant.clone();
-    let encrypt_conn = meta.encrypt_connection;
+    let encrypt_conn = true;
+    meta.encrypt_connection = true;
     let app_sec = app.clone();
     let sec_res = tauri::async_runtime::spawn_blocking(move || {
         let st_sec = app_sec.state::<AppState>();
@@ -200,13 +225,14 @@ pub async fn set_session_connection_mode(
         )
     })
     .await
-    .map_err(|e| format!("准备会话安全配置异常：{e}"))
+    .map_err(|e| UiCommandError::from_session_or_signal_error(format!("准备会话安全配置异常：{e}")))
     .and_then(|res| res);
     let security = match sec_res {
         Ok(sec) => sec,
-        Err(err) => {
-            handle_terminal_rebuild_failure(&app, &state, &entry, my_epoch, &err).await;
-            return Err(err);
+        Err(cmd_err) => {
+            handle_terminal_rebuild_failure_cmd_error(&app, &state, &entry, my_epoch, &cmd_err)
+                .await;
+            return Err(cmd_err.message);
         }
     };
 
@@ -467,7 +493,7 @@ pub async fn set_session_watch_only(
     Ok(info)
 }
 
-/// IPC 命令：在指定 `sid` 会话中动态切换「加密连接 (mTLS)」模式并触发安全握手重建该路会话。
+/// IPC 命令：保留历史签名以兼容 Tauri ACL；mTLS 1.3 已全局强制开启，传入 `enabled = false` 直接返回结构化校验错误。
 #[tauri::command]
 pub async fn set_session_mtls_mode(
     enabled: bool,
@@ -475,25 +501,50 @@ pub async fn set_session_mtls_mode(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
-) -> Result<ActiveSessionInfo, String> {
-    state.require_unlocked()?;
-    state.require_authenticated()?;
-    let sid = resolve_command_session_id(&window, session_id)?;
+) -> Result<ActiveSessionInfo, UiCommandError> {
+    state
+        .require_unlocked()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    state
+        .require_authenticated()
+        .map_err(UiCommandError::from_auth_gate_error)?;
+    if !enabled {
+        return Err(UiCommandError::from_validation_error(
+            "mTLS 1.3 加密连接已全局强制开启，不支持关闭",
+        ));
+    }
+    let sid = resolve_command_session_id(&window, session_id)
+        .map_err(UiCommandError::from_validation_error)?;
     let Some(entry) = state.get_session_entry(sid) else {
-        return Err("当前无活动远控会话".to_string());
+        return Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+            codes::SESSION_NOT_FOUND,
+            ErrorPlatform::Macos,
+            &[],
+            None,
+            Some("当前无活动远控会话".to_string()),
+        )));
     };
     let (watch_only, mut meta) = {
         let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) else {
-            return Err("当前无活动远控会话".to_string());
+            return Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+                codes::SESSION_NOT_FOUND,
+                ErrorPlatform::Macos,
+                &[],
+                None,
+                Some("当前无活动远控会话".to_string()),
+            )));
         };
         (active.watch_only, active.meta.clone())
     };
     if meta.target.trim().is_empty() {
-        return Err("当前会话缺少连接目标，无法切换加密连接模式".to_string());
+        return Err(UiCommandError::from_validation_error(
+            "当前会话缺少连接目标，无法重建加密连接",
+        ));
     }
 
-    let parsed = model::parse_connect_input(&meta.target)?;
+    let parsed =
+        model::parse_connect_input(&meta.target).map_err(UiCommandError::from_validation_error)?;
     if meta.relay_target_id.is_none() {
         let (_, _, found_relay_id) =
             resolve_session_target_meta(&state, &meta.target, &parsed, Some(&meta.device_name));
@@ -505,30 +556,41 @@ pub async fn set_session_mtls_mode(
             (ConnectTarget::DeviceId(_), _) => parsed,
             (ConnectTarget::Direct(_), Some(id)) => ConnectTarget::DeviceId(id.clone()),
             (ConnectTarget::Direct(_), None) => {
-                return Err("当前直连会话未绑定 9 位设备码，无法在强制中转模式下重建".to_string());
+                return Err(UiCommandError::from_validation_error(
+                    "当前直连会话未绑定 9 位设备码，无法在强制中转模式下重建",
+                ));
             }
         }
     } else {
         parsed
     };
 
-    if enabled {
-        if meta.relay_target_id.is_none() {
-            return Err("直连 IP 模式未知对端设备码，无法校验 mTLS 证书身份".to_string());
-        }
-        let app_mtls = app.clone();
-        let relay_target_for_check = meta.relay_target_id.clone();
-        let has_mtls = tauri::async_runtime::spawn_blocking(move || {
-            let st_mtls = app_mtls.state::<AppState>();
-            build_session_mtls_bundle(&st_mtls, relay_target_for_check, None).is_some()
-        })
-        .await
-        .map_err(|e| format!("校验设备证书任务异常：{e}"))?;
-        if !has_mtls {
-            return Err(
-                "已开启加密连接 (mTLS)，但本机设备证书或服务器 Root CA 未就绪，请先在「设置 → 安全」续签设备证书".to_string(),
-            );
-        }
+    if meta.relay_target_id.is_none() {
+        return Err(UiCommandError::from_validation_error(
+            "仅支持通过 9 位设备码建立 mTLS 加密连接",
+        ));
+    }
+    let app_mtls = app.clone();
+    let relay_target_for_check = meta.relay_target_id.clone();
+    let has_mtls = tauri::async_runtime::spawn_blocking(move || {
+        let st_mtls = app_mtls.state::<AppState>();
+        build_session_mtls_bundle(&st_mtls, relay_target_for_check, None).is_some()
+    })
+    .await
+    .map_err(|e| {
+        UiCommandError::from_session_or_signal_error(format!("校验设备证书任务异常：{e}"))
+    })?;
+    if !has_mtls {
+        return Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+            codes::PKI_CERT_MISSING,
+            ErrorPlatform::Macos,
+            &[],
+            None,
+            Some(
+                "本机设备证书或服务器 Root CA 未就绪，请先在「设置 → 安全」续签设备证书"
+                    .to_string(),
+            ),
+        )));
     }
 
     let my_epoch = entry.open_epoch.fetch_add(1, Ordering::AcqRel) + 1;
@@ -541,7 +603,7 @@ pub async fn set_session_mtls_mode(
         .clone();
     meta.fps = prefs_snap.fps.max(1);
     meta.bitrate_bps = resolve_session_initial_bitrate_bps(None, &prefs_snap);
-    meta.encrypt_connection = enabled;
+    meta.encrypt_connection = true;
     meta.phase = "connecting".to_string();
     meta.mtls_active = false;
     meta.peer_cert_fingerprint = None;
@@ -587,11 +649,17 @@ pub async fn set_session_mtls_mode(
         Ok(res) => res,
         Err(err) => {
             handle_terminal_rebuild_failure(&app, &state, &entry, my_epoch, &err).await;
-            return Err(err);
+            return Err(UiCommandError::from_session_or_signal_error(err));
         }
     };
     if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
-        return Err("会话状态已变更，请重试".to_string());
+        return Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+            codes::SESSION_CANCELLED,
+            ErrorPlatform::Macos,
+            &[],
+            None,
+            Some("会话状态已变更，请重试".to_string()),
+        )));
     }
 
     let relay_target_for_sec = meta.relay_target_id.clone();
@@ -605,17 +673,18 @@ pub async fn set_session_mtls_mode(
             relay_target_for_sec.as_deref(),
             grant_for_sec.as_ref(),
             force_relay_for_sec,
-            enabled,
+            true,
         )
     })
     .await
-    .map_err(|e| format!("准备会话安全配置异常：{e}"))
+    .map_err(|e| UiCommandError::from_session_or_signal_error(format!("准备会话安全配置异常：{e}")))
     .and_then(|res| res);
     let security = match sec_res {
         Ok(sec) => sec,
-        Err(err) => {
-            handle_terminal_rebuild_failure(&app, &state, &entry, my_epoch, &err).await;
-            return Err(err);
+        Err(cmd_err) => {
+            handle_terminal_rebuild_failure_cmd_error(&app, &state, &entry, my_epoch, &cmd_err)
+                .await;
+            return Err(cmd_err);
         }
     };
 
@@ -661,7 +730,7 @@ pub async fn set_session_mtls_mode(
         force_relay: meta.force_relay,
         connection_mode: meta.connection_mode,
         tools_only: meta.tools_only,
-        encrypt_connection: enabled,
+        encrypt_connection: true,
         mtls_config: security.mtls_config,
         owner_grant: security.owner_grant,
         owner_signer: security.owner_signer,
@@ -680,7 +749,7 @@ pub async fn set_session_mtls_mode(
     .await
     {
         handle_terminal_rebuild_failure(&app, &state, &entry, my_epoch, &err).await;
-        return Err(err);
+        return Err(UiCommandError::from_session_or_signal_error(err));
     }
     Ok(state.session_info_for_sid(sid))
 }

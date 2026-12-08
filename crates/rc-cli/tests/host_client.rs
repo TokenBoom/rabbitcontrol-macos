@@ -6,6 +6,8 @@ use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod common;
+
 /// rc-cli 二进制路径（集成测试注入）。
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_rc-cli")
@@ -27,11 +29,28 @@ fn pair_serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// spawn 一个子进程（stderr 落临时文件供断言）。
+/// spawn 一个子进程（stderr 落临时文件供断言）；未显式指定证书时自动注入运行时临时测试证书。
 fn spawn(args: &[&str], stderr_path: &str) -> Child {
     let stderr = std::fs::File::create(stderr_path).expect("create stderr file");
+    let mut full_args: Vec<&str> = args.to_vec();
+    match args.first().copied() {
+        Some("host") if !args.contains(&"--cert") && !args.contains(&"--key") => {
+            let tls = common::test_tls();
+            full_args.extend_from_slice(&[
+                "--cert",
+                tls.server_cert_path.as_str(),
+                "--key",
+                tls.server_key_path.as_str(),
+            ]);
+        }
+        Some("client") if !args.contains(&"--server-cert") => {
+            let tls = common::test_tls();
+            full_args.extend_from_slice(&["--server-cert", tls.ca_cert_path.as_str()]);
+        }
+        _ => {}
+    }
     Command::new(bin())
-        .args(args)
+        .args(&full_args)
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr))
         .spawn()

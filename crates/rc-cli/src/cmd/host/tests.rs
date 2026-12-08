@@ -1,8 +1,10 @@
+#[cfg(feature = "dev-cert")]
+use super::dev_cert_warning;
 use super::{
-    build_host_session, dev_cert_warning, drive_tray_session, fake_stack, make_session_clock,
-    reanchor_pending_clock, ApprovalMode, BackendMode, ClipboardMode, ClockOrigin, HostArgs,
-    InjectMode, WallCapture,
+    build_host_session, drive_tray_session, fake_stack, make_session_clock, reanchor_pending_clock,
+    ApprovalMode, BackendMode, ClipboardMode, ClockOrigin, HostArgs, InjectMode, WallCapture,
 };
+use crate::ephemeral_cert::{ephemeral_tls, EPHEMERAL_SERVER_NAME};
 use rc_capture::CaptureBackend as _;
 use rc_pipeline::host::datagram_header;
 use rc_pipeline::{DiffMode, PipelineConfig};
@@ -11,6 +13,7 @@ use rc_session::proto::{ByeReason, SessionParams};
 use rc_session::testkit::ScriptedCapture;
 use rc_session::{AutoApprover, ClientSession, ClientSessionConfig, StopReason};
 use std::net::SocketAddr;
+#[cfg(feature = "dev-cert")]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -73,15 +76,9 @@ fn build_test_client(peer_addr: SocketAddr) -> ClientSession {
     let t0 = Instant::now();
     let clock: rc_session::SessionClock =
         Arc::new(move || u32::try_from(t0.elapsed().as_micros()).unwrap_or(u32::MAX));
-    ClientSession::new(
-        cfg,
-        rc_session::dev_cert::DEV_CERT_PEM,
-        rc_session::dev_cert::DEV_KEY_PEM,
-        rc_session::dev_cert::DEV_CERT_PEM,
-        rc_session::dev_cert::DEV_SERVER_NAME,
-        clock,
-    )
-    .expect("测试 ClientSession 构造")
+    let tls = ephemeral_tls();
+    ClientSession::new_client_only(cfg, &tls.ca_cert_pem, EPHEMERAL_SERVER_NAME, clock)
+        .expect("测试 ClientSession 构造")
 }
 
 /// fake 栈的最小配置（64×64 @ 60fps 单包帧；字段照 run() 的模板）。
@@ -104,6 +101,7 @@ fn tiny_pcfg() -> PipelineConfig {
 /// 必须给出醒目警告（点明「不构成安全边界」）；环回地址（v4/v6）
 /// 或成对提供了自有证书时不警告；只提供一半仍警告（另一半回退
 /// 开发证书）。
+#[cfg(feature = "dev-cert")]
 #[test]
 fn dev_cert_warning_only_for_non_loopback_without_own_cert() {
     // 环回（v4 / v6）+ 开发证书：本机调试场景，不警告。
@@ -227,11 +225,12 @@ fn pending_session_clock_advances_and_reanchors() {
 #[test]
 fn build_host_session_approval_timeout_sends_welcome_rejected() {
     let args = tiny_host_args(Duration::from_millis(250));
+    let tls = ephemeral_tls();
     let mut built = build_host_session(
         &args,
         args.listen,
-        rc_session::dev_cert::DEV_CERT_PEM,
-        rc_session::dev_cert::DEV_KEY_PEM,
+        &tls.server_cert_pem,
+        &tls.server_key_pem,
         Box::new(NeverApprover),
     )
     .expect("host 会话构造");
@@ -269,11 +268,12 @@ fn build_host_session_approval_timeout_sends_welcome_rejected() {
 #[test]
 fn accepted_session_with_immediate_stop_sends_bye_normal() {
     let args = tiny_host_args(Duration::from_secs(5));
+    let tls = ephemeral_tls();
     let mut built = build_host_session(
         &args,
         args.listen,
-        rc_session::dev_cert::DEV_CERT_PEM,
-        rc_session::dev_cert::DEV_KEY_PEM,
+        &tls.server_cert_pem,
+        &tls.server_key_pem,
         Box::new(AutoApprover),
     )
     .expect("host 会话构造");
@@ -351,11 +351,12 @@ fn reanchor_pending_clock_clears_saturated_idle_clock() {
 #[test]
 fn drive_tray_session_breaks_on_torn_down_and_accepts_next_client() {
     let args = tiny_host_args(Duration::from_secs(5));
+    let tls = ephemeral_tls();
     let mut built1 = build_host_session(
         &args,
         args.listen,
-        rc_session::dev_cert::DEV_CERT_PEM,
-        rc_session::dev_cert::DEV_KEY_PEM,
+        &tls.server_cert_pem,
+        &tls.server_key_pem,
         Box::new(AutoApprover),
     )
     .expect("首轮 host 会话构造");
@@ -401,8 +402,8 @@ fn drive_tray_session_breaks_on_torn_down_and_accepts_next_client() {
     let mut built2 = build_host_session(
         &args,
         args.listen,
-        rc_session::dev_cert::DEV_CERT_PEM,
-        rc_session::dev_cert::DEV_KEY_PEM,
+        &tls.server_cert_pem,
+        &tls.server_key_pem,
         Box::new(AutoApprover),
     )
     .expect("次轮 host 会话构造");

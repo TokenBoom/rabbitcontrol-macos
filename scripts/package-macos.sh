@@ -178,6 +178,59 @@ AGENT_BIN="$BIN_DIR/rc-host-agent"
 [[ -x "$DAEMON_BIN" ]] || die "构建产物不存在: $DAEMON_BIN"
 [[ -x "$AGENT_BIN" ]] || die "构建产物不存在: $AGENT_BIN"
 
+echo "==> 校验构建产物零仓库开发私钥残留"
+python3 - "$REPO_ROOT" "$SRC_BIN" "$DAEMON_BIN" "$AGENT_BIN" <<'PY' || die "构建产物私钥扫描失败"
+import json
+import pathlib
+import subprocess
+import sys
+
+repo_root = pathlib.Path(sys.argv[1])
+bins = [pathlib.Path(p) for p in sys.argv[2:]]
+
+meta = json.loads(
+    subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(repo_root / "Cargo.toml")],
+        text=True,
+    )
+)
+rc_session_pkg = next(
+    (p for p in meta.get("packages", []) if p.get("name") == "rc-session"),
+    None,
+)
+if rc_session_pkg is None:
+    sys.exit("ERROR: rc-session package not found in cargo metadata")
+
+key_pem = pathlib.Path(rc_session_pkg["manifest_path"]).parent / "certs/dev-key.pem"
+if not key_pem.is_file():
+    sys.exit(f"ERROR: missing dev-key.pem at {key_pem}")
+
+lines = []
+in_pem = False
+for raw in key_pem.read_text(encoding="utf-8").splitlines():
+    s = raw.strip()
+    if s == "-----BEGIN PRIVATE KEY-----":
+        in_pem = True
+        continue
+    if s == "-----END PRIVATE KEY-----":
+        break
+    if in_pem and len(s) >= 32:
+        lines.append(s.encode("ascii"))
+if not lines:
+    sys.exit("ERROR: failed to extract PEM body lines from dev-key.pem")
+
+hits = []
+for b in bins:
+    blob = b.read_bytes()
+    for needle in lines:
+        if needle in blob:
+            hits.append(str(b))
+            break
+if hits:
+    sys.exit(f"ERROR: dev private key bytes found in packaged binary(ies): {hits}")
+print(f"OK: scanned {len(bins)} macOS binaries against {len(lines)} dev-key.pem line(s); zero hits.")
+PY
+
 mkdir -p "$OUT_DIR"
 APP_BUNDLE="$OUT_DIR/${PRODUCT_NAME}.app"
 echo "==> 组装应用包: $APP_BUNDLE"

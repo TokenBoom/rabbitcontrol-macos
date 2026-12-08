@@ -547,7 +547,7 @@
   function wireP2(ctx) {
     var dom = ctx.dom;
     if (dom.p2PeerInput) {
-      dom.p2PeerInput.placeholder = "请输入 9 位设备码或 IP:端口";
+      dom.p2PeerInput.placeholder = "请输入 9 位设备码";
     }
 
     if (dom.p2FocusSession) {

@@ -301,7 +301,7 @@ impl AgentInner {
 
         self.degraded_permissions = false;
         let mtls_bundle = self.build_mtls_bundle();
-        let accept_mtls_lan = self.prefs.default_encrypt_connection;
+        let accept_mtls_lan = true;
         let file_transfer_dir = Some(self.prefs.resolved_file_transfer_dir());
 
         if let Some(ref host) = self.host {

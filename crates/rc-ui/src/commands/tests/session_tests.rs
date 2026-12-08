@@ -1098,14 +1098,17 @@ fn still_refinement_live_sync_and_command_dispatch() {
     insert_active_session_for_test(&state, tools_active);
     assert!(!sync_live_still_refinement(&state, false));
 
-    // 桌面活动会话同步成功，并允许 via session_command 热切。
-    let desktop_handle = SessionHandle::spawn(UiSessionConfig {
-        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+    // 桌面活动会话同步成功，并允许 via session_command 热切（黑洞地址 + 临时 mTLS 避免 10µs fail-closed 竞态）。
+    let desktop_handle = std::sync::Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([192, 0, 2, 1], 9901)),
         tools_only: true,
         still_refinement_enabled: false,
+        mtls_config: Some(
+            crate::state::multi_session_tests::ephemeral_test_mtls_bundle("402000001"),
+        ),
         ..Default::default()
-    });
-    let mut desktop_active = ActiveSession::new(402, std::sync::Arc::new(desktop_handle), false);
+    }));
+    let mut desktop_active = ActiveSession::new(402, desktop_handle, false);
     desktop_active.meta.tools_only = false;
     let desktop_entry = insert_active_session_for_test(&state, desktop_active);
 
@@ -1126,4 +1129,27 @@ fn still_refinement_live_sync_and_command_dispatch() {
         .unwrap()
         .disconnecting = true;
     assert!(!sync_live_still_refinement(&state, true));
+}
+
+#[test]
+fn prepare_session_security_enforces_device_id_and_mtls_with_spec_codes() {
+    use crate::commands::session_routing::prepare_session_security;
+    use rc_ui::ui_error::codes;
+
+    let state = AppState::new_for_test();
+
+    // 1) 无 9 位设备码（裸 IP）即使传 encrypt_connection=false 也必须返回 VALIDATION_INVALID_INPUT。
+    let err_no_did = match prepare_session_security(&state, None, None, false, false) {
+        Ok(_) => panic!("missing relay_target_id must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err_no_did.ui_error.code, codes::VALIDATION_INVALID_INPUT);
+
+    // 2) 有 9 位设备码但本机设备证书 / CA 未就绪，即使传 encrypt_connection=false 也必须返回 PKI_CERT_MISSING。
+    let err_no_cert = match prepare_session_security(&state, Some("604928235"), None, false, false)
+    {
+        Ok(_) => panic!("missing mTLS cert bundle must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err_no_cert.ui_error.code, codes::PKI_CERT_MISSING);
 }

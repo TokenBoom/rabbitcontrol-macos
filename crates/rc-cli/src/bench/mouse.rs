@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::ephemeral_cert::{ephemeral_tls, EPHEMERAL_SERVER_NAME};
 use rc_client_core::input_bridge::{fit_video_rect, normalize_pointer_in_video};
 use rc_input::channel::{inject_message, send_events};
 use rc_input::{InputBatcher, InputEvent as WireInputEvent};
@@ -21,7 +22,6 @@ use rc_input_macos::{Injector, InputBridge, InputEvent, PointerButtonKind};
 use rc_net::quic::{Identity, QuicEndpoint, QuicTransport};
 use rc_net::{NetConfig, NetEvent, Role, Transport};
 use rc_render_macos::media_time_us;
-use rc_session::dev_cert::{dev_identity, DEV_CERT_PEM, DEV_SERVER_NAME};
 use rc_types::Resolution;
 
 use super::runner::{interpolate_track, BenchSuite, PresentedObservation, StepEvent};
@@ -137,9 +137,11 @@ impl QuicInputLoop {
         // 先验证辅助功能权限并创建宿主机主屏 InputBridge，再在子线程持桥接器消费。
         let mut bridge = InputBridge::for_main_display()
             .map_err(|e| format!("初始化主屏 InputBridge 失败（需辅助功能权限）：{e}"))?;
-        let identity = dev_identity().map_err(|e| format!("加载开发 QUIC 证书失败：{e}"))?;
-        let certs =
-            Identity::certs_from_pem(DEV_CERT_PEM).map_err(|e| format!("解析信任证书失败：{e}"))?;
+        let tls = ephemeral_tls();
+        let identity = Identity::from_pem(&tls.server_cert_pem, &tls.server_key_pem)
+            .map_err(|e| format!("加载临时 QUIC 证书失败：{e}"))?;
+        let certs = Identity::certs_from_pem(&tls.ca_cert_pem)
+            .map_err(|e| format!("解析信任证书失败：{e}"))?;
 
         let host_net = NetConfig::new(
             Role::Host,
@@ -156,14 +158,19 @@ impl QuicInputLoop {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         );
         cli_net.peer_addr = Some(peer_addr);
-        let cli_ep = QuicEndpoint::new(&cli_net, &identity)
+        let cli_ep = QuicEndpoint::new_client(&cli_net)
             .map_err(|e| format!("建 QUIC Client 端点失败：{e}"))?;
 
         let (tx_cli, rx_cli) =
             std::sync::mpsc::channel::<(QuicEndpoint, Result<QuicTransport, String>)>();
         std::thread::spawn(move || {
             let res = cli_ep
-                .connect(peer_addr, &certs, DEV_SERVER_NAME, Duration::from_secs(5))
+                .connect(
+                    peer_addr,
+                    &certs,
+                    EPHEMERAL_SERVER_NAME,
+                    Duration::from_secs(5),
+                )
                 .map_err(|e| format!("QUIC connect 失败：{e}"));
             let _ = tx_cli.send((cli_ep, res));
         });

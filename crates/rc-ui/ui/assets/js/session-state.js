@@ -437,7 +437,6 @@
       shortcutsResetBtn: document.getElementById('btn-shortcuts-reset'),
       shortcutsCancelBtn: document.getElementById('btn-shortcuts-cancel'),
       shortcutsSaveBtn: document.getElementById('btn-shortcuts-save'),
-      mtlsSwitchEl: document.getElementById('opt-mtls'),
       secTransportModeEl: document.getElementById('sec-transport-mode'),
       secMtlsStatusEl: document.getElementById('sec-mtls-status'),
       secPeerFpEl: document.getElementById('sec-peer-fp'),

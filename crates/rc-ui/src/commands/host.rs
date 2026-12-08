@@ -105,17 +105,16 @@ pub(crate) fn start_host_service_with_policy(
             other => Err(format!("后台服务返回异常响应: {other:?}")),
         };
     }
-    let (default_encrypt, allow_assist_file_transfer, file_transfer_dir) = {
+    let (allow_assist_file_transfer, file_transfer_dir) = {
         let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
         (
-            prefs.default_encrypt_connection,
             prefs.allow_assist_file_transfer,
             prefs.resolved_file_transfer_dir(),
         )
     };
     let owner_verifier = build_owner_verifier(state);
     let mtls_config = build_session_mtls_bundle(state, None, None);
-    let accept_mtls_lan = default_encrypt;
+    let accept_mtls_lan = true;
     let signal_client = state
         .server
         .lock()

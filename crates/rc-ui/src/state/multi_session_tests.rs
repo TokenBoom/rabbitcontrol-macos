@@ -252,20 +252,193 @@ fn per_session_handle_gen_blocks_stale_reconnect_poller_and_input_cleanup_aba() 
     assert!(!state.input_targets.read().unwrap().contains_key(&10));
 }
 
+pub(crate) fn ephemeral_test_mtls_bundle(
+    expected_peer_device_id: &str,
+) -> rc_ui::host_bridge::SessionMtlsBundle {
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<(String, String, String)> = OnceLock::new();
+    let (ca_pem, cert_pem, key_pem) = CACHED.get_or_init(|| {
+        const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+        const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+        const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+        const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
+
+        fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 4);
+            out.push(tag);
+            if body.len() < 128 {
+                out.push(body.len() as u8);
+            } else if body.len() <= 0xFF {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x82);
+                out.push((body.len() >> 8) as u8);
+                out.push((body.len() & 0xFF) as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        fn der_seq(body: &[u8]) -> Vec<u8> {
+            der_tlv(0x30, body)
+        }
+        fn der_oid(oid: &[u8]) -> Vec<u8> {
+            der_tlv(0x06, oid)
+        }
+        fn der_bits(bytes: &[u8]) -> Vec<u8> {
+            let mut body = Vec::with_capacity(bytes.len() + 1);
+            body.push(0x00);
+            body.extend_from_slice(bytes);
+            der_tlv(0x03, &body)
+        }
+        fn encode_pem(label: &str, der: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+            for c in der.chunks(3) {
+                let b0 = u32::from(c[0]);
+                let b1 = if c.len() > 1 { u32::from(c[1]) } else { 0 };
+                let b2 = if c.len() > 2 { u32::from(c[2]) } else { 0 };
+                let t = (b0 << 16) | (b1 << 8) | b2;
+                b64.push(TABLE[((t >> 18) & 0x3F) as usize] as char);
+                b64.push(TABLE[((t >> 12) & 0x3F) as usize] as char);
+                b64.push(if c.len() > 1 {
+                    TABLE[((t >> 6) & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+                b64.push(if c.len() > 2 {
+                    TABLE[(t & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            let mut pem = format!("-----BEGIN {label}-----\n");
+            for chunk in b64.as_bytes().chunks(64) {
+                pem.push_str(std::str::from_utf8(chunk).unwrap());
+                pem.push('\n');
+            }
+            pem.push_str(&format!("-----END {label}-----\n"));
+            pem
+        }
+        fn spki(pub_key: &[u8]) -> Vec<u8> {
+            der_seq(
+                &[
+                    der_seq(&[der_oid(OID_EC_PUBLIC_KEY), der_oid(OID_PRIME256V1)].concat()),
+                    der_bits(pub_key),
+                ]
+                .concat(),
+            )
+        }
+        fn cn_dn(cn: &str) -> Vec<u8> {
+            der_seq(&der_tlv(
+                0x31,
+                &der_seq(&[der_oid(OID_COMMON_NAME), der_tlv(0x0C, cn.as_bytes())].concat()),
+            ))
+        }
+
+        let rng = SystemRandom::new();
+        let ca_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let ca_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pkcs8.as_ref(), &rng)
+                .unwrap();
+        let ca_dn = cn_dn("rc-ui-test-ca");
+        let ca_bc = der_seq(
+            &[
+                der_oid(OID_BASIC_CONSTRAINTS),
+                vec![0x01, 0x01, 0xFF],
+                der_tlv(0x04, &der_seq(&[0x01, 0x01, 0xFF])),
+            ]
+            .concat(),
+        );
+        let sign = |serial: u8, sub: &[u8], pub_spki: &[u8], exts: &[u8]| -> Vec<u8> {
+            let sig_alg = der_seq(&der_oid(OID_ECDSA_WITH_SHA256));
+            let val = der_seq(
+                &[
+                    der_tlv(0x17, b"250101000000Z"),
+                    der_tlv(0x17, b"350101000000Z"),
+                ]
+                .concat(),
+            );
+            let tbs = der_seq(
+                &[
+                    der_tlv(0xA0, &der_tlv(0x02, &[0x02])),
+                    der_tlv(0x02, &[serial]),
+                    sig_alg.clone(),
+                    ca_dn.clone(),
+                    val,
+                    sub.to_vec(),
+                    pub_spki.to_vec(),
+                    exts.to_vec(),
+                ]
+                .concat(),
+            );
+            let sig = ca_kp.sign(&rng, &tbs).unwrap();
+            der_seq(&[tbs, sig_alg, der_bits(sig.as_ref())].concat())
+        };
+        let ca_der = sign(
+            1,
+            &ca_dn,
+            &spki(ca_kp.public_key().as_ref()),
+            &der_tlv(0xA3, &der_seq(&ca_bc)),
+        );
+        let leaf_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let leaf_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, leaf_pkcs8.as_ref(), &rng)
+                .unwrap();
+        let leaf_bc = der_seq(
+            &[
+                der_oid(OID_BASIC_CONSTRAINTS),
+                vec![0x01, 0x01, 0xFF],
+                der_tlv(0x04, &der_seq(&[])),
+            ]
+            .concat(),
+        );
+        let leaf_der = sign(
+            2,
+            &cn_dn("rc-ui-test-client"),
+            &spki(leaf_kp.public_key().as_ref()),
+            &der_tlv(0xA3, &der_seq(&leaf_bc)),
+        );
+        (
+            encode_pem("CERTIFICATE", &ca_der),
+            encode_pem("CERTIFICATE", &leaf_der),
+            encode_pem("PRIVATE KEY", leaf_pkcs8.as_ref()),
+        )
+    });
+
+    rc_ui::host_bridge::SessionMtlsBundle {
+        ca_cert_pem: ca_pem.clone(),
+        cert_pem: cert_pem.clone(),
+        key_pem: key_pem.clone(),
+        local_user_id: "usr-test-macos".to_string(),
+        expected_peer_device_id: Some(expected_peer_device_id.to_string()),
+        expected_peer_user_id: None,
+    }
+}
+
 #[test]
 fn multi_session_input_targets_and_release_session_inputs_are_isolated() {
     let state = AppState::new_for_test();
     state.client_locked.store(false, Ordering::Release);
     state.input_gate_ok.store(true, Ordering::Release);
 
+    // 使用黑洞地址 + 临时 mTLS 证书束，避免无证 10µs fail-closed 导致发送输入竞态失败。
     let h1 = Arc::new(SessionHandle::spawn(UiSessionConfig {
-        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        connect_addr: SocketAddr::from(([192, 0, 2, 1], 9901)),
         tools_only: true,
+        mtls_config: Some(ephemeral_test_mtls_bundle("100000001")),
         ..Default::default()
     }));
     let h2 = Arc::new(SessionHandle::spawn(UiSessionConfig {
-        connect_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+        connect_addr: SocketAddr::from(([192, 0, 2, 1], 9901)),
         tools_only: true,
+        mtls_config: Some(ephemeral_test_mtls_bundle("100000002")),
         ..Default::default()
     }));
     insert_active_session_for_test(&state, ActiveSession::new(1, h1, false));

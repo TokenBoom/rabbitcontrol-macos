@@ -180,7 +180,11 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                     let mut host = st.host.lock().unwrap_or_else(|e| e.into_inner());
                     prev_controllers_empty = host.active_controllers.is_empty();
                     let mut host_stopped = false;
+                    let mut host_listening_updated = false;
                     while let Some(upd) = host.handle.as_ref().and_then(|h| h.try_recv_update()) {
+                        if matches!(upd, HostUpdate::Listening { .. }) {
+                            host_listening_updated = true;
+                        }
                         if !host.allow_remote_assist {
                             if let HostUpdate::ApprovalRequested(ref prompt) = upd {
                                 if let Some(ref handle) = host.handle {
@@ -204,6 +208,8 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                             latest_controllers_update,
                         );
                         stopped_host_handle = host.handle.take();
+                        commands::sync_lan_advertising_locked(&st, &host);
+                    } else if host_listening_updated {
                         commands::sync_lan_advertising_locked(&st, &host);
                     }
                 }

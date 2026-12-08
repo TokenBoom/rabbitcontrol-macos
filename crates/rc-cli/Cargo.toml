@@ -9,8 +9,11 @@ build = "build.rs"
 
 [features]
 default = []
+# 允许未显式传 --cert/--key/--server-cert 时回退仓库内开发证书（仅限本地调试，默认/Release 禁用）。
+dev-cert = ["rc-session/dev-cert"]
 # 编译期基准命令开关：默认关闭，生产构建零额外代码与依赖。
 bench-metrics = [
+    "dep:ring",
     "dep:serde",
     "dep:serde_json",
     "dep:rc-net",
@@ -31,6 +34,7 @@ bench-metrics = [
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 rc-net = { workspace = true, optional = true }
@@ -67,3 +71,4 @@ rc-host-macos = { path = "../rc-host-macos" }
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+ring = "0.17"

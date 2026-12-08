@@ -196,3 +196,14 @@ pub(super) fn session_ended_with_error(
         ui_error: Some(ui_error),
     }
 }
+
+pub(super) fn session_ended_with_cmd_error(
+    err: &UiCommandError,
+    recoverable: bool,
+) -> SessionUpdate {
+    SessionUpdate::Ended {
+        reason: err.message.clone(),
+        recoverable,
+        ui_error: Some((*err.ui_error).clone()),
+    }
+}

@@ -122,10 +122,8 @@
       if (!extra.headless && device && existingDevSess && !existingDevSess.mediaActive) {
         var hotTarget =
           (device.isMine && device.deviceId) ||
-          (device.isLan && device.addr) ||
-          existingDevSess.target ||
           device.deviceId ||
-          device.addr ||
+          existingDevSess.target ||
           "";
         if (hotTarget) {
           return launchSessionWithTarget(
@@ -142,11 +140,31 @@
       }
       if (device && device.isMine) {
         if (device.isLocal) {
-          ns.toast(ctx, "当前为本机设备，请选择其他在线设备连接");
+          var localMsg = "当前为本机设备，请选择其他在线设备连接";
+          if (
+            extra.openToolKind === "app-windows" &&
+            typeof ns.isAppWindowPickerOpen === "function" &&
+            ns.isAppWindowPickerOpen(extra.pickerGen) &&
+            typeof ns.onAppWindowSessionFailed === "function"
+          ) {
+            ns.onAppWindowSessionFailed(ctx, localMsg, extra.pickerGen);
+          }
+          ns.toast(ctx, localMsg);
+          invokeFlowSettled(extra.onFlowSettled);
           return;
         }
         if (!device.online) {
-          ns.toast(ctx, "设备「" + device.name + "」当前离线");
+          var offlineMsg = "设备「" + device.name + "」当前离线";
+          if (
+            extra.openToolKind === "app-windows" &&
+            typeof ns.isAppWindowPickerOpen === "function" &&
+            ns.isAppWindowPickerOpen(extra.pickerGen) &&
+            typeof ns.onAppWindowSessionFailed === "function"
+          ) {
+            ns.onAppWindowSessionFailed(ctx, offlineMsg, extra.pickerGen);
+          }
+          ns.toast(ctx, offlineMsg);
+          invokeFlowSettled(extra.onFlowSettled);
           return;
         }
         return connectToTarget(ctx, device.deviceId, {
@@ -160,8 +178,8 @@
           onFlowSettled: extra.onFlowSettled
         });
       }
-      if (device && device.isLan && device.addr) {
-        return connectToTarget(ctx, device.addr, {
+      if (device && device.isLan && device.deviceId) {
+        return connectToTarget(ctx, device.deviceId, {
           watchOnly: Boolean(watchOnly),
           promptPassword: Boolean(device.requiresPassword && !ns.hasActiveSessionForDevice(ctx, device)),
           displayName: device.name,
@@ -174,10 +192,21 @@
       }
       if (!extra.headless && !watchOnly && device && ns.hasActiveSessionForDevice(ctx, device)) {
         ns.focusSessionWindow(ctx, device);
+        invokeFlowSettled(extra.onFlowSettled);
         return;
       }
-      ns.toast(ctx, "请先选择在线设备或在「远程协助」输入 9 位设备码连接");
+      var fallbackMsg = "请先选择在线设备或在「远程协助」输入 9 位设备码连接";
+      if (
+        extra.openToolKind === "app-windows" &&
+        typeof ns.isAppWindowPickerOpen === "function" &&
+        ns.isAppWindowPickerOpen(extra.pickerGen) &&
+        typeof ns.onAppWindowSessionFailed === "function"
+      ) {
+        ns.onAppWindowSessionFailed(ctx, fallbackMsg, extra.pickerGen);
+      }
+      ns.toast(ctx, fallbackMsg);
       ns.go(ctx, "p2", "assist");
+      invokeFlowSettled(extra.onFlowSettled);
       return;
     }
     var params = [];
@@ -477,7 +506,17 @@
     }
     var trimmed = String(rawTarget || "").trim();
     if (!trimmed) {
-      ns.toast(ctx, "请输入 9 位设备码或 IP:端口");
+      var emptyMsg = "请输入 9 位设备码（如 604 928 235）";
+      if (
+        options.openToolKind === "app-windows" &&
+        typeof ns.isAppWindowPickerOpen === "function" &&
+        ns.isAppWindowPickerOpen(targetGen) &&
+        typeof ns.onAppWindowSessionFailed === "function"
+      ) {
+        ns.onAppWindowSessionFailed(ctx, emptyMsg, targetGen);
+      }
+      ns.toast(ctx, emptyMsg);
+      invokeFlowSettled(options.onFlowSettled);
       return;
     }
     var deviceId = ns.parseDeviceIdInput(trimmed);
@@ -491,7 +530,17 @@
       var existingDidSess = ns.findActiveSessionForDevice(ctx, targetProbe);
       if (!options.headless && existingDidSess && !existingDidSess.mediaActive) {
         if (ownDev && !ownDev.allowRemoteControl) {
-          ns.toast(ctx, "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启");
+          var noCtrlHotMsg = "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启";
+          if (
+            options.openToolKind === "app-windows" &&
+            typeof ns.isAppWindowPickerOpen === "function" &&
+            ns.isAppWindowPickerOpen(targetGen) &&
+            typeof ns.onAppWindowSessionFailed === "function"
+          ) {
+            ns.onAppWindowSessionFailed(ctx, noCtrlHotMsg, targetGen);
+          }
+          ns.toast(ctx, noCtrlHotMsg);
+          invokeFlowSettled(options.onFlowSettled);
           return;
         }
         return launchSessionWithTarget(
@@ -511,15 +560,36 @@
           ns.onAppWindowSessionFailed(ctx, noSrvMsg, targetGen);
         }
         ns.toast(ctx, noSrvMsg);
+        invokeFlowSettled(options.onFlowSettled);
         return;
       }
       if (ownDev) {
         if (ownDev.isLocal) {
-          ns.toast(ctx, "当前为本机设备，请选择其他在线设备连接");
+          var ownLocalMsg = "当前为本机设备，请选择其他在线设备连接";
+          if (
+            options.openToolKind === "app-windows" &&
+            typeof ns.isAppWindowPickerOpen === "function" &&
+            ns.isAppWindowPickerOpen(targetGen) &&
+            typeof ns.onAppWindowSessionFailed === "function"
+          ) {
+            ns.onAppWindowSessionFailed(ctx, ownLocalMsg, targetGen);
+          }
+          ns.toast(ctx, ownLocalMsg);
+          invokeFlowSettled(options.onFlowSettled);
           return;
         }
         if (!ownDev.allowRemoteControl) {
-          ns.toast(ctx, "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启");
+          var noCtrlMsg = "设备「" + ownDev.name + "」未开启允许远程控制，请先在设备端开启";
+          if (
+            options.openToolKind === "app-windows" &&
+            typeof ns.isAppWindowPickerOpen === "function" &&
+            ns.isAppWindowPickerOpen(targetGen) &&
+            typeof ns.onAppWindowSessionFailed === "function"
+          ) {
+            ns.onAppWindowSessionFailed(ctx, noCtrlMsg, targetGen);
+          }
+          ns.toast(ctx, noCtrlMsg);
+          invokeFlowSettled(options.onFlowSettled);
           return;
         }
         if (shouldPromptTakeoverForDevice(ctx, ownDev, options)) {
@@ -566,49 +636,17 @@
       }
       return promptAndLaunchSession(ctx, deviceId, ns.formatDeviceId(deviceId), "目标设备码", options);
     }
-    return ctx.Bridge.parseConnectTarget(trimmed)
-      .then(function (addr) {
-        if (
-          options.openToolKind === "app-windows" &&
-          typeof ns.isAppWindowPickerOpen === "function" &&
-          !ns.isAppWindowPickerOpen(targetGen)
-        ) {
-          return;
-        }
-        var existingDirectSess = ns.findActiveSessionForDevice(ctx, {
-          addr: addr,
-          deviceId: addr,
-          name: options.displayName || ""
-        });
-        if (!options.headless && existingDirectSess && !existingDirectSess.mediaActive) {
-          return launchSessionWithTarget(
-            ctx,
-            addr,
-            Boolean(options.watchOnly),
-            null,
-            options.displayName || existingDirectSess.deviceName || null,
-            false,
-            false,
-            options.onFlowSettled ? { onFlowSettled: options.onFlowSettled } : null
-          );
-        }
-        return promptAndLaunchSession(ctx, addr, addr, "目标地址", options);
-      })
-      .catch(function (err) {
-        var msg = String(err || "");
-        if (!msg || msg.indexOf("暂仅支持 IP:端口直连") !== -1) {
-          msg = "请输入 9 位设备码（如 604 928 235）或 IP:端口（如 192.168.1.20:9901）";
-        }
-        if (
-          options.openToolKind === "app-windows" &&
-          typeof ns.isAppWindowPickerOpen === "function" &&
-          ns.isAppWindowPickerOpen(targetGen) &&
-          typeof ns.onAppWindowSessionFailed === "function"
-        ) {
-          ns.onAppWindowSessionFailed(ctx, msg, targetGen);
-        }
-        ns.toast(ctx, msg);
-      });
+    var invalidMsg = "请输入 9 位设备码（如 604 928 235）";
+    if (
+      options.openToolKind === "app-windows" &&
+      typeof ns.isAppWindowPickerOpen === "function" &&
+      ns.isAppWindowPickerOpen(targetGen) &&
+      typeof ns.onAppWindowSessionFailed === "function"
+    ) {
+      ns.onAppWindowSessionFailed(ctx, invalidMsg, targetGen);
+    }
+    ns.toast(ctx, invalidMsg);
+    invokeFlowSettled(options.onFlowSettled);
   }
 
   ns.isTargetInSessionError = isTargetInSessionError;

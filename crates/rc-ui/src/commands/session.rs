@@ -99,8 +99,9 @@ pub struct OpenSessionRequest {
     /// 后台静默工具会话模式（`true` 时仅建立底层传输会话，不弹出 S1 远程桌面窗口，供 W2/W3/W4 工具按需静默建连）。
     #[serde(default)]
     pub headless: bool,
-    /// 本次会话是否开启端到端 mTLS 加密握手（未传时读取 `AppPrefs.default_encrypt_connection`）。
+    /// 历史兼容字段（全路径强制 mTLS 1.3，反序列化容忍旧版前端传入）。
     #[serde(default)]
+    #[allow(dead_code)]
     pub encrypt_connection: Option<bool>,
     /// 是否显式接管正在控制目标设备的同账号其他控制端会话（默认 `false`）。
     #[serde(default)]
@@ -878,17 +879,20 @@ pub async fn open_session(
         relay_target_id.as_deref(),
     );
     let force_relay = connection_mode == ConnectionMode::TcpRelay;
-    let effective_target =
-        match effective_target_for_mode(parsed, relay_target_id.as_deref(), connection_mode) {
-            Ok(t) => t,
-            Err(err) => {
-                if !was_existing {
-                    drop(created_guard.take());
-                    cleanup_empty_slot_if_unused(&app, &state, &entry, 1, my_claim_seq);
-                }
-                return Err(UiCommandError::from_validation_error(err));
+    let effective_target = match relay_target_id
+        .as_deref()
+        .ok_or_else(|| "仅支持通过 9 位设备码建立 mTLS 加密连接".to_string())
+        .and_then(|did| effective_target_for_mode(parsed, Some(did), connection_mode))
+    {
+        Ok(t) => t,
+        Err(err) => {
+            if !was_existing {
+                drop(created_guard.take());
+                cleanup_empty_slot_if_unused(&app, &state, &entry, 1, my_claim_seq);
             }
-        };
+            return Err(UiCommandError::from_validation_error(err));
+        }
+    };
 
     let (req_width, req_height) = match (cfg.width, cfg.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
@@ -897,9 +901,7 @@ pub async fn open_session(
     let req_fps = cfg.fps.unwrap_or(prefs_snap.fps).max(1);
     let req_bitrate_bps = resolve_session_initial_bitrate_bps(cfg.bitrate_bps, &prefs_snap);
     let password = cfg.password.filter(|p| !p.is_empty());
-    let encrypt_connection = cfg
-        .encrypt_connection
-        .unwrap_or(prefs_snap.default_encrypt_connection);
+    let encrypt_connection = true;
 
     let mut meta = ActiveSessionMeta {
         target: cfg.target.trim().to_string(),
@@ -1079,24 +1081,24 @@ pub async fn open_session(
         )
     })
     .await
-    .map_err(|e| format!("准备会话安全配置异常：{e}"))
+    .map_err(|e| UiCommandError::from_session_or_signal_error(format!("准备会话安全配置异常：{e}")))
     .and_then(|res| res);
     let security = match sec_res {
         Ok(sec) => sec,
-        Err(err) => {
+        Err(cmd_err) => {
             entry.clear_connecting_epoch(my_epoch);
             if entry.open_epoch.load(Ordering::Acquire) == my_epoch {
-                let ended = session_ended_with_error(err.clone(), false);
-                let ui_err = match &ended {
-                    SessionUpdate::Ended { ui_error, .. } => ui_error.clone(),
-                    _ => None,
-                };
-                entry.record_terminal_error_with_ui_if_epoch(my_epoch, err.clone(), ui_err);
+                let ended = super::error::session_ended_with_cmd_error(&cmd_err, false);
+                entry.record_terminal_error_with_ui_if_epoch(
+                    my_epoch,
+                    cmd_err.message.clone(),
+                    Some((*cmd_err.ui_error).clone()),
+                );
                 emit_router::emit_session_update(&app, sid, &ended, None);
                 cleanup_empty_slot_if_unused(&app, &state, &entry, my_epoch, my_claim_seq);
                 emit_router::emit_active_sessions_snapshot(&app, &state, Some(sid));
             }
-            return Err(UiCommandError::from_session_or_signal_error(err));
+            return Err(cmd_err);
         }
     };
 

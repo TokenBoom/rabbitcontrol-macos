@@ -973,10 +973,6 @@
             state.preferredResolution = { width: rw, height: rh };
             ctx.fn.maybeAutoApplySavedResolution();
           }
-          if (!state.hasActiveSessionSecurity && typeof prefs.defaultEncryptConnection === 'boolean') {
-            linkSecurityState.encryptConnection = prefs.defaultEncryptConnection;
-            ctx.fn.syncLinkSecurityUi();
-          }
           state.startupAutoApplyRollbacks = {
             privacy: {
               mode: privacyState.mode,
@@ -1038,18 +1034,6 @@
           if (typeof dataUrl === 'string' && dataUrl.indexOf('data:image/') === 0) {
             privacyState.customDataUrl = dataUrl;
             ctx.fn.syncPrivacyModalUi();
-          }
-        })
-        .catch(function () {});
-    }
-
-    if (IS_TAURI && typeof Bridge.getSecurityPrefs === 'function') {
-      Bridge.getSecurityPrefs()
-        .then(function (sec) {
-          if (!sec || typeof sec !== 'object') return;
-          if (!state.hasActiveSessionSecurity && typeof sec.defaultEncryptConnection === 'boolean') {
-            linkSecurityState.encryptConnection = sec.defaultEncryptConnection;
-            ctx.fn.syncLinkSecurityUi();
           }
         })
         .catch(function () {});

@@ -94,12 +94,21 @@ fn drop_drain_frames(frames: &mut Vec<FrameObservation>, window_end_us: u32) -> 
 /// stderr 摘要 + 报告落盘。Gate 通过 SUCCESS，未通过 FAILURE
 /// （loopback.rs 的模式）。
 pub fn run(args: &ClientArgs) -> CliResult<ExitCode> {
-    // ── 证书（S3：默认内嵌开发证书，--server-cert/--server-name 可覆盖）──
+    // ── 证书（默认构建必须显式传入 --server-cert；仅 --features dev-cert 允许回退开发证书）──
+    #[cfg(feature = "dev-cert")]
     let server_cert = match &args.server_cert {
         Some(p) => {
             fs::read_to_string(p).map_err(|e| format!("无法读服务端证书 {}: {e}", p.display()))?
         }
         None => rc_session::dev_cert::dev_server_cert_pem().to_string(),
+    };
+    #[cfg(not(feature = "dev-cert"))]
+    let server_cert = {
+        let cert_path = args.server_cert.as_deref().ok_or_else(|| {
+            "未启用 dev-cert 特性，请显式传入 --server-cert 指定服务端信任证书（或本地调试时使用 --features dev-cert 编译）".to_string()
+        })?;
+        fs::read_to_string(cert_path)
+            .map_err(|e| format!("无法读服务端证书 {}: {e}", cert_path.display()))?
     };
 
     // ── 输入捕获（scripted 默认；real 仅 macOS）──
@@ -212,16 +221,9 @@ pub fn run(args: &ClientArgs) -> CliResult<ExitCode> {
         )
     };
 
-    // ── 组装会话（本端端点身份也用开发证书：对端不校验客户端证书）──
-    let mut client = ClientSession::new(
-        cfg,
-        rc_session::dev_cert::DEV_CERT_PEM,
-        rc_session::dev_cert::DEV_KEY_PEM,
-        &server_cert,
-        &args.server_name,
-        clock,
-    )
-    .map_err(|e| format!("client 会话构造失败: {e}"))?;
+    // ── 组装客户端会话（纯客户端模式，不加载任何服务端/开发私钥）──
+    let mut client = ClientSession::new_client_only(cfg, &server_cert, &args.server_name, clock)
+        .map_err(|e| format!("client 会话构造失败: {e}"))?;
     client.set_pipeline_factory_for(factory);
 
     eprintln!(

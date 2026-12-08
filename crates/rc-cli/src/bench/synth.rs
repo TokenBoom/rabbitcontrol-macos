@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::ephemeral_cert::{ephemeral_tls, EPHEMERAL_SERVER_NAME};
 use rc_capture::{CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason};
 use rc_decode_vt::{VtDecoder, VtDecoderConfig};
 use rc_encode::Codec;
@@ -22,7 +23,6 @@ use rc_net::quic::{Identity, QuicEndpoint};
 use rc_net::{NetConfig, NetEvent, Role, Transport};
 use rc_pipeline::{ControllerPipeline, DiffMode, HostPipeline, PipelineConfig};
 use rc_render_macos::MetalOffscreenSink;
-use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM, DEV_SERVER_NAME};
 use rc_trace::{Mark, Outcome};
 use rc_types::{CaptureSeq, DisplayId, Resolution, Result as RcResult, Timestamp};
 
@@ -592,10 +592,11 @@ fn run_single_scenario(
             .join()
             .map_err(|_| "inproc ctrl thread panicked".to_string())?;
     } else {
-        let ident =
-            Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).map_err(|e| format!("dev cert: {e}"))?;
-        let certs =
-            Identity::certs_from_pem(DEV_CERT_PEM).map_err(|e| format!("dev certs: {e}"))?;
+        let tls = ephemeral_tls();
+        let ident = Identity::from_pem(&tls.server_cert_pem, &tls.server_key_pem)
+            .map_err(|e| format!("ephemeral cert: {e}"))?;
+        let certs = Identity::certs_from_pem(&tls.ca_cert_pem)
+            .map_err(|e| format!("ephemeral ca certs: {e}"))?;
         let loop_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
         let host_ep = QuicEndpoint::new(&NetConfig::new(Role::Host, loop_addr), &ident)
             .map_err(|e| format!("host ep: {e}"))?;
@@ -608,7 +609,7 @@ fn run_single_scenario(
             None
         };
         let connect_addr = _delay_proxy.as_ref().map_or(host_addr, |p| p.client_addr);
-        let client_ep = QuicEndpoint::new(&NetConfig::new(Role::Controller, loop_addr), &ident)
+        let client_ep = QuicEndpoint::new_client(&NetConfig::new(Role::Controller, loop_addr))
             .map_err(|e| format!("client ep: {e}"))?;
 
         let accepter = thread::spawn(move || host_ep.accept(Duration::from_secs(5)));
@@ -616,7 +617,7 @@ fn run_single_scenario(
             .connect(
                 connect_addr,
                 &certs,
-                DEV_SERVER_NAME,
+                EPHEMERAL_SERVER_NAME,
                 Duration::from_secs(5),
             )
             .map_err(|e| format!("quic connect: {e}"))?;

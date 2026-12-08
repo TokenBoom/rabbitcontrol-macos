@@ -15,6 +15,7 @@ use rc_ui::model::ConnectTarget;
 use rc_ui::server_config::{self, ServerConnectionState};
 use rc_ui::service_ipc::{ServiceRequest, ServiceResponse};
 use rc_ui::signal_client::SignalClientOptions;
+use rc_ui::ui_error::{self, codes, ErrorPlatform};
 use tauri::{AppHandle, Manager};
 
 #[cfg(test)]
@@ -22,6 +23,7 @@ use crate::state::{ActiveSession, ActiveSessionMeta};
 use crate::state::{AppState, SessionEntry};
 
 use super::auth::{format_auth_error, with_valid_token_in_app};
+use super::error::UiCommandError;
 use super::host::{sync_lan_advertising_locked, sync_prefs_from_disk_if_proxy};
 use super::service_lifecycle::call_agent_ipc;
 
@@ -319,17 +321,13 @@ pub(crate) fn apply_local_device_status_policy(
 
 /// 将最新的 `allow_remote_assist` / `allow_assist_file_transfer` / `allow_owner_control` / `OwnerTicketVerifier` / `mTLS` 策略热同步至正在运行的被控端监听服务。
 pub(crate) fn refresh_host_security_runtime(state: &AppState) {
-    let (allow_remote_assist, allow_assist_file_transfer, default_encrypt) = {
+    let (allow_remote_assist, allow_assist_file_transfer) = {
         let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            prefs.allow_remote_assist,
-            prefs.allow_assist_file_transfer,
-            prefs.default_encrypt_connection,
-        )
+        (prefs.allow_remote_assist, prefs.allow_assist_file_transfer)
     };
     let owner_verifier = build_owner_verifier(state);
     let mtls_bundle = build_session_mtls_bundle(state, None, None);
-    let accept_mtls_lan = default_encrypt;
+    let accept_mtls_lan = true;
     let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
     host.allow_remote_assist = allow_remote_assist;
     if let Some(handle) = host.handle.as_ref() {
@@ -376,8 +374,8 @@ pub(super) fn prepare_session_security(
     relay_target_id: Option<&str>,
     relay_grant: Option<&rc_ui::signal_client::ConnectGrant>,
     force_relay: bool,
-    encrypt_connection: bool,
-) -> Result<PreparedSessionSecurity, String> {
+    _encrypt_connection: bool,
+) -> Result<PreparedSessionSecurity, UiCommandError> {
     let lan_direct_addrs = if !force_relay {
         relay_target_id
             .map(|did| {
@@ -399,15 +397,23 @@ pub(super) fn prepare_session_security(
                 .auth
                 .cert_manager()
                 .create_owner_ticket_signer(grant.clone())
-                .map_err(|e| format!("构造本人自控签名器失败：{e}"))?,
+                .map_err(|e| {
+                    UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+                        codes::PKI_ERROR,
+                        ErrorPlatform::Macos,
+                        &[],
+                        None,
+                        Some(format!("构造本人自控签名器失败：{e}")),
+                    ))
+                })?,
         ) as Arc<dyn OwnerTicketSigner>),
         None => None,
     };
 
-    if encrypt_connection && relay_target_id.is_none() {
-        return Err(
-            "直连 IP 模式未知对端设备码，无法校验 mTLS 证书身份；请改用 9 位设备码连接，或关闭此会话的加密连接开关".to_string(),
-        );
+    if relay_target_id.is_none() {
+        return Err(UiCommandError::from_validation_error(
+            "仅支持通过 9 位设备码建立 mTLS 加密连接",
+        ));
     }
 
     let expected_peer_user_id = if owner_grant.is_some() {
@@ -421,10 +427,17 @@ pub(super) fn prepare_session_security(
         expected_peer_user_id,
     );
 
-    if encrypt_connection && mtls_config.is_none() {
-        return Err(
-            "已开启加密连接 (mTLS)，但本机设备证书或服务器 Root CA 未就绪，请先在「设置 → 安全」续签设备证书".to_string(),
-        );
+    if mtls_config.is_none() {
+        return Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
+            codes::PKI_CERT_MISSING,
+            ErrorPlatform::Macos,
+            &[],
+            None,
+            Some(
+                "本机设备证书或服务器 Root CA 未就绪，请先在「设置 → 安全」续签设备证书"
+                    .to_string(),
+            ),
+        )));
     }
 
     Ok(PreparedSessionSecurity {

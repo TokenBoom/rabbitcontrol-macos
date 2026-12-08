@@ -491,7 +491,8 @@ async fn reconnect_with_saved_params(
 
     let relay_target_for_sec = meta.relay_target_id.clone();
     let grant_for_sec = relay_grant.clone();
-    let encrypt_conn = meta.encrypt_connection;
+    let encrypt_conn = true;
+    meta.encrypt_connection = true;
     let app_sec = app.clone();
     let security = tauri::async_runtime::spawn_blocking(move || {
         let st_sec = app_sec.state::<AppState>();
@@ -502,6 +503,7 @@ async fn reconnect_with_saved_params(
             force_relay,
             encrypt_conn,
         )
+        .map_err(|e| e.message)
     })
     .await
     .map_err(|e| format!("准备重连安全配置异常：{e}"))??;
@@ -553,7 +555,7 @@ async fn reconnect_with_saved_params(
         force_relay,
         connection_mode: meta.connection_mode,
         tools_only: meta.tools_only,
-        encrypt_connection: meta.encrypt_connection,
+        encrypt_connection: true,
         mtls_config: security.mtls_config,
         owner_grant: security.owner_grant,
         owner_signer: security.owner_signer,

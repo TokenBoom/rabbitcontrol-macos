@@ -233,7 +233,10 @@ fn save_security_prefs_and_my_device_entry_mapping_work() {
         &prefs_path,
     )
     .expect("save_security_prefs_to_path must succeed");
-    assert!(!updated.default_encrypt_connection);
+    assert!(
+        updated.default_encrypt_connection,
+        "default_encrypt_connection must stay forced true even when patch passes Some(false)"
+    );
     assert!(updated.allow_remote_assist);
     let snap_json = serde_json::to_value(&updated).expect("serialize SecurityPrefsSnapshot");
     assert!(
@@ -248,7 +251,10 @@ fn save_security_prefs_and_my_device_entry_mapping_work() {
     )
     .expect("write legacy prefs json");
     let legacy_loaded = app_prefs::load_from_path(&legacy_path);
-    assert!(!legacy_loaded.default_encrypt_connection);
+    assert!(
+        legacy_loaded.default_encrypt_connection,
+        "legacy prefs.json with defaultEncryptConnection=false must upgrade to true"
+    );
 
     let entry = map_my_device_entry(
         MyDeviceInfo {

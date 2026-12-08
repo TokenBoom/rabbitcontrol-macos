@@ -15,6 +15,9 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rc_types::Resolution;
 
+/// 默认 TLS 服务端证书校验 SAN 名（不依赖 `rc-session/dev-cert` 特性）。
+pub const DEFAULT_SERVER_NAME: &str = "rabbitcontrol";
+
 /// 子命令执行结果：`Err` 的消息由 `main` 打印后 exit 1。
 pub type CliResult<T> = Result<T, String>;
 
@@ -225,11 +228,11 @@ pub struct ClientArgs {
     /// 到点主动断开传输层，触发自动退避重连（重连演练，T17 机制）。
     #[arg(long, value_parser = parse_duration)]
     pub reconnect_at: Option<Duration>,
-    /// 固定信任的服务端证书 PEM；默认内嵌开发证书公钥。
+    /// 固定信任的服务端证书 PEM（未启用 `dev-cert` 特性时必传）。
     #[arg(long)]
     pub server_cert: Option<PathBuf>,
     /// 证书 SAN 名（须与证书匹配）。
-    #[arg(long, default_value = rc_session::dev_cert::DEV_SERVER_NAME)]
+    #[arg(long, default_value = DEFAULT_SERVER_NAME)]
     pub server_name: String,
     /// 共享密码（启用后以 PBKDF2 挑战应答向 host 鉴权；省略则无密码握手，T19）。
     #[arg(long)]

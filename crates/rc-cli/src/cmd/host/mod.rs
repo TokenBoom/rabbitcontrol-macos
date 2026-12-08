@@ -90,22 +90,42 @@ pub fn run(args: &HostArgs) -> CliResult<ExitCode> {
             .exit();
     }
 
-    // ── 证书（S3：默认内嵌开发证书，--cert/--key 可覆盖）──
-    let cert_pem = match &args.cert {
-        Some(p) => fs::read_to_string(p).map_err(|e| format!("无法读证书 {}: {e}", p.display()))?,
-        None => rc_session::dev_cert::DEV_CERT_PEM.to_string(),
+    // ── 证书（默认构建禁止内嵌开发私钥，必须显式传入 --cert 与 --key；仅 --features dev-cert 允许回退）──
+    #[cfg(feature = "dev-cert")]
+    let (cert_pem, key_pem) = {
+        let cert_pem = match &args.cert {
+            Some(p) => {
+                fs::read_to_string(p).map_err(|e| format!("无法读证书 {}: {e}", p.display()))?
+            }
+            None => rc_session::dev_cert::DEV_CERT_PEM.to_string(),
+        };
+        let key_pem = match &args.key {
+            Some(p) => {
+                fs::read_to_string(p).map_err(|e| format!("无法读私钥 {}: {e}", p.display()))?
+            }
+            None => rc_session::dev_cert::DEV_KEY_PEM.to_string(),
+        };
+        if let Some(warn) =
+            dev_cert_warning(&args.listen, args.cert.as_deref(), args.key.as_deref())
+        {
+            eprintln!("{warn}");
+        }
+        (cert_pem, key_pem)
     };
-    let key_pem = match &args.key {
-        Some(p) => fs::read_to_string(p).map_err(|e| format!("无法读私钥 {}: {e}", p.display()))?,
-        None => rc_session::dev_cert::DEV_KEY_PEM.to_string(),
+    #[cfg(not(feature = "dev-cert"))]
+    let (cert_pem, key_pem) = {
+        let cert_path = args.cert.as_deref().ok_or_else(|| {
+            "未启用 dev-cert 特性，请显式传入 --cert 与 --key 指定 TLS 证书和私钥（或本地调试时使用 --features dev-cert 编译）".to_string()
+        })?;
+        let key_path = args.key.as_deref().ok_or_else(|| {
+            "未启用 dev-cert 特性，请显式传入 --cert 与 --key 指定 TLS 证书和私钥（或本地调试时使用 --features dev-cert 编译）".to_string()
+        })?;
+        let cert_pem = fs::read_to_string(cert_path)
+            .map_err(|e| format!("无法读证书 {}: {e}", cert_path.display()))?;
+        let key_pem = fs::read_to_string(key_path)
+            .map_err(|e| format!("无法读私钥 {}: {e}", key_path.display()))?;
+        (cert_pem, key_pem)
     };
-    // ── 开发证书非环回警告（修复卡D-3）：内嵌开发证书的私钥随源码
-    //    公开，不构成安全边界；非环回监听还在用它，任何能路由到本机
-    //    的人都能解密/冒充会话。打醒目警告但不阻止（0.0.0.0 快速联调
-    //    是合法的开发场景）。──
-    if let Some(warn) = dev_cert_warning(&args.listen, args.cert.as_deref(), args.key.as_deref()) {
-        eprintln!("{warn}");
-    }
 
     if args.tray {
         return run_tray(args, cert_pem, key_pem);
@@ -798,6 +818,7 @@ fn escape(s: &str) -> String {
 /// 拆成纯函数锁定判定口径，供单测断言：仅当「`--cert` / `--key` 未成对
 /// 提供（仍在用内嵌开发证书——只给一半时另一半也回退开发证书，私钥
 /// 同样公开）」且「监听地址非环回」时警告。
+#[cfg(feature = "dev-cert")]
 fn dev_cert_warning(
     listen: &std::net::SocketAddr,
     cert: Option<&Path>,

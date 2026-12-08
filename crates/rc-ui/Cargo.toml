@@ -51,3 +51,6 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
 
 [build-dependencies]
 tauri-build = "2"
+
+[dev-dependencies]
+ring = "0.17"

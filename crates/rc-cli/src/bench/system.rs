@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::ephemeral_cert::{ephemeral_tls, EPHEMERAL_SERVER_NAME};
 use rc_audio::{
     create_audio_player, create_system_audio_capture, decode_ima_adpcm, encode_ima_adpcm,
     AudioCapture as _, FakeAudioCapture, PcmFrame, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE,
@@ -30,7 +31,6 @@ use rc_render_macos::barcode::{
     decode_barcode_y, BARCODE_HEIGHT, BARCODE_OFFSET_X, BARCODE_OFFSET_Y, BARCODE_WIDTH,
 };
 use rc_render_macos::{media_time_us, MetalRenderer, PresentTimingSample};
-use rc_session::dev_cert::{dev_identity, DEV_CERT_PEM, DEV_SERVER_NAME};
 use rc_session::ClipboardBackend;
 use rc_types::{Resolution, Timestamp};
 
@@ -41,9 +41,11 @@ use super::stats::{DistStats, ScenarioReport, SystemMetrics};
 
 /// 建立一对基于 localhost TLS 1.3 的真实 `QuicTransport` 双向通道。
 fn open_quic_pair() -> Result<(QuicEndpoint, QuicEndpoint, QuicTransport, QuicTransport), String> {
-    let identity = dev_identity().map_err(|e| format!("加载开发 QUIC 证书失败：{e}"))?;
+    let tls = ephemeral_tls();
+    let identity = Identity::from_pem(&tls.server_cert_pem, &tls.server_key_pem)
+        .map_err(|e| format!("加载临时 QUIC 证书失败：{e}"))?;
     let certs =
-        Identity::certs_from_pem(DEV_CERT_PEM).map_err(|e| format!("解析信任证书失败：{e}"))?;
+        Identity::certs_from_pem(&tls.ca_cert_pem).map_err(|e| format!("解析信任证书失败：{e}"))?;
 
     let host_net = NetConfig::new(
         Role::Host,
@@ -60,13 +62,18 @@ fn open_quic_pair() -> Result<(QuicEndpoint, QuicEndpoint, QuicTransport, QuicTr
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
     );
     cli_net.peer_addr = Some(peer_addr);
-    let cli_ep = QuicEndpoint::new(&cli_net, &identity)
-        .map_err(|e| format!("建 QUIC Client 端点失败：{e}"))?;
+    let cli_ep =
+        QuicEndpoint::new_client(&cli_net).map_err(|e| format!("建 QUIC Client 端点失败：{e}"))?;
 
     let (tx, rx) = std::sync::mpsc::channel::<(QuicEndpoint, Result<QuicTransport, String>)>();
     std::thread::spawn(move || {
         let res = cli_ep
-            .connect(peer_addr, &certs, DEV_SERVER_NAME, Duration::from_secs(5))
+            .connect(
+                peer_addr,
+                &certs,
+                EPHEMERAL_SERVER_NAME,
+                Duration::from_secs(5),
+            )
             .map_err(|e| format!("QUIC connect 失败：{e}"));
         let _ = tx.send((cli_ep, res));
     });

@@ -1,4 +1,4 @@
-/* settings-security.js —— 安全设置（mTLS 默认开关、远程协助文件互传门控与设备证书状态） */
+/* settings-security.js —— 安全设置（远程协助文件互传门控与设备证书状态；mTLS 1.3 全局强制开启） */
 (function () {
   "use strict";
 
@@ -7,9 +7,8 @@
   var IS_TAURI = ns.IS_TAURI;
   var toast = ns.toast;
 
-  /* ── 安全设置：mTLS 默认开关、远程协助文件互传门控与设备证书状态 ────── */
+  /* ── 安全设置：远程协助文件互传门控与设备证书状态 ────── */
   var SEC_STORE_KEY = "rc.settings.security.v1";
-  var optDefaultMtls = document.getElementById("opt-default-mtls");
   var optAssistFileTransfer = document.getElementById("opt-assist-file-transfer");
   var certStatusBadge = document.getElementById("cert-status-badge");
   var certStatusText = document.getElementById("cert-status-text");
@@ -56,9 +55,6 @@
 
   function applySecurityPrefs(snap) {
     if (!snap) return;
-    if (optDefaultMtls && typeof snap.defaultEncryptConnection === "boolean") {
-      optDefaultMtls.checked = snap.defaultEncryptConnection;
-    }
     if (optAssistFileTransfer) {
       if (typeof snap.allowAssistFileTransfer === "boolean") {
         optAssistFileTransfer.checked = snap.allowAssistFileTransfer;
@@ -77,8 +73,6 @@
       saved = null;
     }
     applySecurityPrefs({
-      defaultEncryptConnection: saved && typeof saved.defaultEncryptConnection === "boolean"
-        ? saved.defaultEncryptConnection : true,
       allowAssistFileTransfer: saved && typeof saved.allowAssistFileTransfer === "boolean"
         ? saved.allowAssistFileTransfer : true,
       certStatus: { issued: false }
@@ -89,7 +83,6 @@
     if (!IS_TAURI || typeof Bridge.saveSecurityPrefs !== "function") {
       try {
         window.localStorage.setItem(SEC_STORE_KEY, JSON.stringify({
-          defaultEncryptConnection: Boolean(optDefaultMtls && optDefaultMtls.checked),
           allowAssistFileTransfer: Boolean(optAssistFileTransfer && optAssistFileTransfer.checked)
         }));
       } catch (err) { /* ignore */ }
@@ -102,9 +95,6 @@
         toast("已保存安全设置");
       })
       .catch(function (err) {
-        if (optDefaultMtls && typeof patch.defaultEncryptConnection === "boolean") {
-          optDefaultMtls.checked = !patch.defaultEncryptConnection;
-        }
         if (optAssistFileTransfer && typeof patch.allowAssistFileTransfer === "boolean") {
           optAssistFileTransfer.checked = !patch.allowAssistFileTransfer;
         }
@@ -130,11 +120,6 @@
     loadLocalSecurityPrefs();
   }
 
-  if (optDefaultMtls) {
-    optDefaultMtls.addEventListener("change", function () {
-      saveSecurityPatch({ defaultEncryptConnection: Boolean(optDefaultMtls.checked) });
-    });
-  }
   if (optAssistFileTransfer) {
     optAssistFileTransfer.addEventListener("change", function () {
       saveSecurityPatch({ allowAssistFileTransfer: Boolean(optAssistFileTransfer.checked) });

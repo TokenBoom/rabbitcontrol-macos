@@ -9,6 +9,8 @@
 #[cfg(feature = "bench-metrics")]
 mod bench;
 mod cmd;
+#[cfg(any(test, feature = "bench-metrics"))]
+mod ephemeral_cert;
 
 use std::process::ExitCode;
 

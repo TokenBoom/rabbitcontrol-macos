@@ -586,38 +586,6 @@
       });
     }
 
-    if (dom.mtlsSwitchEl) {
-      dom.mtlsSwitchEl.addEventListener('change', function () {
-        var enabled = Boolean(dom.mtlsSwitchEl.checked);
-        var previewMsg = enabled
-          ? '已开启 mTLS 双向加密握手'
-          : '已关闭端到端 mTLS 加密（中转外层仍受 mTLS 保护）';
-        if (!IS_TAURI || typeof Bridge.setSessionMtlsMode !== 'function') {
-          state.linkSecurityState.encryptConnection = enabled;
-          ctx.fn.syncLinkSecurityUi();
-          toast(previewMsg);
-          return;
-        }
-        dom.mtlsSwitchEl.disabled = true;
-        Bridge.setSessionMtlsMode(enabled)
-          .then(function () {
-            state.linkSecurityState.encryptConnection = enabled;
-            toast(
-              enabled
-                ? '正在重新协商 mTLS 加密连接…'
-                : '正在切换为标准连接（中转外层仍受 mTLS 保护）…'
-            );
-          })
-          .catch(function (err) {
-            dom.mtlsSwitchEl.checked = !enabled;
-            toast('切换 mTLS 模式失败：' + String(err || '未知错误'));
-          })
-          .then(function () {
-            dom.mtlsSwitchEl.disabled = false;
-          });
-      });
-    }
-
     ctx.fn.syncSecurityState = syncSecurityState;
     ctx.fn.syncPrivacyAndHostAudioUi = syncPrivacyAndHostAudioUi;
     ctx.fn.applyPrivacyMode = applyPrivacyMode;

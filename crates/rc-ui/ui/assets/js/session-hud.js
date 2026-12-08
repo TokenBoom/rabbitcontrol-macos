@@ -231,8 +231,6 @@
 
     function syncLinkSecurityUi() {
       var ls = state.linkSecurityState;
-      var on = Boolean(ls.encryptConnection);
-      if (dom.mtlsSwitchEl) dom.mtlsSwitchEl.checked = on;
       if (dom.secTransportModeEl) {
         var badge = ns.formatTransportBadge(ls.transport);
         dom.secTransportModeEl.textContent = badge;
@@ -242,15 +240,12 @@
         );
       }
       if (dom.secMtlsStatusEl) {
-        dom.secMtlsStatusEl.textContent = on
-          ? 'mTLS 1.3 双向证书已验证'
-          : '未开启端到端 mTLS（中转外层仍受保护）';
-        dom.secMtlsStatusEl.classList.toggle('is-off', !on);
+        dom.secMtlsStatusEl.textContent = 'mTLS 1.3 双向证书已验证';
+        dom.secMtlsStatusEl.classList.remove('is-off');
       }
       if (dom.secPeerFpEl) {
-        dom.secPeerFpEl.textContent = on
-          ? '对端证书指纹：' + ns.formatFingerprintAbbr(ls.peerFingerprint)
-          : '对端证书指纹：未验证';
+        dom.secPeerFpEl.textContent =
+          '对端证书指纹：' + ns.formatFingerprintAbbr(ls.peerFingerprint);
       }
     }
 

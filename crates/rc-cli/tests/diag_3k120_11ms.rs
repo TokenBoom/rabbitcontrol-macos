@@ -19,7 +19,6 @@ use rc_net::{NetConfig, NetEvent, NetStats, Role, Transport};
 use rc_pipeline::{DiffMode, PipelineConfig};
 use rc_proto::MediaHeader;
 use rc_render_macos::MetalOffscreenSink;
-use rc_session::dev_cert::{DEV_CERT_PEM, DEV_KEY_PEM, DEV_SERVER_NAME};
 use rc_session::proto::{ByeReason, ControlMessage, SessionParams};
 use rc_session::{
     AutoApprover, ClientAuthConfig, ClientSession, ClientSessionConfig, HostAuthConfig,
@@ -27,6 +26,8 @@ use rc_session::{
 };
 use rc_trace::{Mark, Outcome};
 use rc_types::{CaptureSeq, DisplayId, Resolution, Result as RcResult, Timestamp};
+
+mod common;
 
 mod ufo_pool {
     #![allow(unsafe_code)]
@@ -804,8 +805,10 @@ fn run_part1_isolated_encoder(bitrate_bps: u32) {
 }
 
 fn run_part2_scenario(label: &str, session_id: u64, bitrate_bps: u32, proxy_cfg: ProxyConfig) {
-    let ident = Identity::from_pem(DEV_CERT_PEM, DEV_KEY_PEM).expect("dev cert");
-    let certs = Identity::certs_from_pem(DEV_CERT_PEM).expect("dev certs");
+    let tls = common::test_tls();
+    let ident =
+        Identity::from_pem(&tls.server_cert_pem, &tls.server_key_pem).expect("ephemeral test cert");
+    let certs = Identity::certs_from_pem(&tls.ca_cert_pem).expect("ephemeral test ca certs");
 
     let host_ep = QuicEndpoint::new(
         &NetConfig::new(Role::Host, "127.0.0.1:0".parse().unwrap()),
@@ -815,10 +818,10 @@ fn run_part2_scenario(label: &str, session_id: u64, bitrate_bps: u32, proxy_cfg:
     let host_addr = host_ep.local_addr().expect("host addr");
     let proxy = UdpNetProxy::spawn(host_addr, proxy_cfg);
 
-    let client_ep = QuicEndpoint::new(
-        &NetConfig::new(Role::Controller, "127.0.0.1:0".parse().unwrap()),
-        &ident,
-    )
+    let client_ep = QuicEndpoint::new_client(&NetConfig::new(
+        Role::Controller,
+        "127.0.0.1:0".parse().unwrap(),
+    ))
     .expect("client ep");
 
     let accepter = thread::spawn(move || host_ep.accept(Duration::from_secs(5)).expect("accept"));
@@ -826,7 +829,7 @@ fn run_part2_scenario(label: &str, session_id: u64, bitrate_bps: u32, proxy_cfg:
         .connect(
             proxy.client_facing_addr,
             &certs,
-            DEV_SERVER_NAME,
+            common::TEST_SERVER_NAME,
             Duration::from_secs(5),
         )
         .expect("connect");
