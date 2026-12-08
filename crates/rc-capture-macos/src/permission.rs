@@ -63,6 +63,11 @@ impl PermissionStatus {
         }
     }
 
+    /// 单项检测屏幕录制权限（`CGPreflightScreenCaptureAccess`，纯查询不弹窗）。
+    pub fn check_screen_recording() -> bool {
+        crate::ffi::preflight_screen_capture_access()
+    }
+
     /// 三项全部具备。
     pub fn all_granted(&self) -> bool {
         self.screen_recording && self.accessibility && self.input_monitoring

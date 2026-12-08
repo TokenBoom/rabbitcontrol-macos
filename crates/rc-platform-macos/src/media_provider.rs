@@ -48,6 +48,19 @@ impl PlatformMediaProvider for MacosMediaProvider {
                 fps: cfg.fps,
                 resolution: Some(cfg.resolution.to_even()),
                 origin_us: cfg.clock_origin_us,
+            })
+            .map_err(|err| {
+                if matches!(err, rc_types::Error::Capture { .. })
+                    && !rc_capture_macos::is_login_window_session()
+                    && !rc_capture_macos::PermissionStatus::check_screen_recording()
+                {
+                    rc_types::Error::Capture {
+                        recoverable: false,
+                        msg: format!("缺少 macOS 屏幕录制权限 (TCC): {err}"),
+                    }
+                } else {
+                    err
+                }
             })?;
             Ok((Box::new(sck), "sck"))
         }
@@ -83,6 +96,11 @@ impl PlatformMediaProvider for MacosMediaProvider {
         #[cfg(target_os = "macos")]
         {
             match cfg.codec {
+                Codec::Hevc if !rc_encode_vt::supports_hardware_hevc_encode() => {
+                    Err(rc_types::Error::Encoder(
+                        "当前 macOS 设备不支持 VideoToolbox HEVC 硬件编码".into(),
+                    ))
+                }
                 Codec::H264 | Codec::Hevc => {
                     let enc_cfg = rc_pipeline::default_encoder_config(cfg);
                     let enc = rc_encode_vt::VtEncoder::new(enc_cfg)?;
@@ -109,6 +127,11 @@ impl PlatformMediaProvider for MacosMediaProvider {
         #[cfg(target_os = "macos")]
         {
             match cfg.codec {
+                Codec::Hevc if !rc_encode_vt::supports_hardware_hevc_encode() => {
+                    Err(rc_types::Error::Encoder(
+                        "当前 macOS 设备不支持 VideoToolbox HEVC 硬件编码".into(),
+                    ))
+                }
                 Codec::H264 | Codec::Hevc => {
                     let enc_cfg = rc_pipeline::default_encoder_config(cfg);
                     let enc = rc_encode_vt::new_window_encoder(enc_cfg)?;
@@ -163,15 +186,23 @@ impl PlatformMediaProvider for MacosMediaProvider {
     }
 
     fn supports_hevc(&self) -> bool {
-        cfg!(target_os = "macos")
+        #[cfg(target_os = "macos")]
+        {
+            rc_encode_vt::supports_hardware_hevc_encode()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn encode_capabilities(&self) -> Vec<CodecCapability> {
         #[cfg(target_os = "macos")]
         {
-            // Apple VideoToolbox 仅支持 HEVC 与 H.264 硬件编码，绝不虚报 AV1 硬编。
-            vec![
-                CodecCapability {
+            // Apple VideoToolbox 仅在真机探针确认支持 HEVC 硬编时才上报 HEVC；绝不虚报 AV1 或不支持设备的 HEVC。
+            let mut caps = Vec::with_capacity(2);
+            if rc_encode_vt::supports_hardware_hevc_encode() {
+                caps.push(CodecCapability {
                     codec: Codec::Hevc,
                     hardware: true,
                     max_width: 5120,
@@ -180,18 +211,19 @@ impl PlatformMediaProvider for MacosMediaProvider {
                     screen_content_tools: false,
                     chroma: ChromaSubsampling::Yuv420,
                     latency_tier: LatencyTier::UltraLow,
-                },
-                CodecCapability {
-                    codec: Codec::H264,
-                    hardware: true,
-                    max_width: 4096,
-                    max_height: 2304,
-                    max_pixel_rate: 280_000_000,
-                    screen_content_tools: false,
-                    chroma: ChromaSubsampling::Yuv420,
-                    latency_tier: LatencyTier::UltraLow,
-                },
-            ]
+                });
+            }
+            caps.push(CodecCapability {
+                codec: Codec::H264,
+                hardware: true,
+                max_width: 4096,
+                max_height: 2304,
+                max_pixel_rate: 280_000_000,
+                screen_content_tools: false,
+                chroma: ChromaSubsampling::Yuv420,
+                latency_tier: LatencyTier::UltraLow,
+            });
+            caps
         }
         #[cfg(not(target_os = "macos"))]
         {

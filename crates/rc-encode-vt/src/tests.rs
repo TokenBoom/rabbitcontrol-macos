@@ -1059,3 +1059,12 @@ mod e6_cache_tests {
         assert_eq!(motion.active_offset(), 3);
     }
 }
+
+#[test]
+fn supports_hardware_hevc_encode_is_idempotent_across_calls() {
+    let first = crate::supports_hardware_hevc_encode();
+    let second = crate::supports_hardware_hevc_encode();
+    assert_eq!(first, second);
+    #[cfg(not(target_os = "macos"))]
+    assert!(!first);
+}

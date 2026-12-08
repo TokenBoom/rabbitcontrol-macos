@@ -67,9 +67,9 @@ pub(crate) use raw::{optional_min_allowed_frame_qp_key, optional_spatial_adaptiv
 #[allow(unused_imports)]
 pub(crate) use session_config::{
     boost_refresh_frame_limit, data_rate_limits_bytes_per_sec, min_allowed_frame_qp_for_ceiling,
-    min_allowed_frame_qp_for_stream, pipelined_in_flight_limit, use_low_latency_rate_control,
-    vt_keyframe_interval_params, MonotonicVfrPts, SessionParams, VtKeyframeInterval,
-    LLRC_MAX_PIXELS, MAX_PTS_DT_LLRC_US, MIN_PTS_DT_US, PTS_TIMESCALE_US,
+    min_allowed_frame_qp_for_stream, pipelined_in_flight_limit, probe_hardware_hevc_encode_raw,
+    use_low_latency_rate_control, vt_keyframe_interval_params, MonotonicVfrPts, SessionParams,
+    VtKeyframeInterval, LLRC_MAX_PIXELS, MAX_PTS_DT_LLRC_US, MIN_PTS_DT_US, PTS_TIMESCALE_US,
     VT_AVE_BOOST_EXPECTED_FPS_LADDER,
 };
 

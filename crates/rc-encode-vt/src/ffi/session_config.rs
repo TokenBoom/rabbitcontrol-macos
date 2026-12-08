@@ -929,3 +929,90 @@ impl CompressionSession {
         Ok(())
     }
 }
+
+/// 轻量只读真机探针：检测当前 macOS 设备是否支持与真实全屏管线一致的 VideoToolbox HEVC 硬件编码。
+///
+/// 使用 `1920×1080@60` + `RequireHardwareAcceleratedVideoEncoder = true` +
+/// `EnableLowLatencyRateControl = true` + `RealTime = true` + `AllowFrameReordering = false` +
+/// `HEVC_Main_AutoLevel` + `VTCompressionSessionPrepareToEncodeFrames` 一次性验证：
+/// - 从未调用 `VTCompressionSessionEncodeFrame`，零帧在途，绝无回调/死锁风险；
+/// - 经 RAII 守卫直接同步 `VTCompressionSessionInvalidate` + `CFRelease`，**不触碰**
+///   `global_vt_teardown_pool()`（零常驻销毁线程副作用）；
+/// - 零 ScreenCaptureKit 依赖、零 TCC 权限弹窗，可安全在 `LoginWindow` / CLI / CI 运行。
+pub(crate) fn probe_hardware_hevc_encode_raw() -> bool {
+    struct ProbeSessionGuard(NonNull<c_void>);
+
+    impl Drop for ProbeSessionGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` 为 `VTCompressionSessionCreate` 成功返回的 +1 拥有型会话句柄，
+            // 从未提交任何编码帧且未注册回调，同步 Invalidate + CFRelease 安全无重入风险。
+            unsafe {
+                raw::VTCompressionSessionInvalidate(self.0.as_ptr());
+                raw::CFRelease(self.0.as_ptr() as *const c_void);
+            }
+        }
+    }
+
+    let Ok(encoder_spec) = encoder_specification_dictionary(true) else {
+        return false;
+    };
+    let mut session_out: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `encoder_spec` 指向本栈帧存活的 CFDictionary，其余可空参数传 null/None，
+    // `session_out` 为合法栈帧出参。
+    let status = unsafe {
+        raw::VTCompressionSessionCreate(
+            std::ptr::null(),
+            1920,
+            1080,
+            K_CM_VIDEO_CODEC_TYPE_HEVC,
+            &*encoder_spec as *const CFDictionary as *const c_void,
+            std::ptr::null(),
+            std::ptr::null(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::addr_of_mut!(session_out),
+        )
+    };
+    if status != 0 {
+        return false;
+    }
+    let Some(session_ptr) = NonNull::new(session_out) else {
+        return false;
+    };
+    let guard = ProbeSessionGuard(session_ptr);
+
+    let set_prop = |key: VtKey, val: *const c_void| -> bool {
+        let Ok(cf_key) = key.get() else {
+            return false;
+        };
+        // SAFETY: `guard.0` 在函数返回前持续存活，`cf_key` 为静态 SDK CFString，`val` 指向存活 CF 对象。
+        unsafe { raw::VTSessionSetProperty(guard.0.as_ptr(), cf_key, val) == 0 }
+    };
+
+    if !set_prop(
+        VtKey::RealTime,
+        CFBoolean::new(true) as *const CFBoolean as *const c_void,
+    ) {
+        return false;
+    }
+    if !set_prop(
+        VtKey::AllowFrameReordering,
+        CFBoolean::new(false) as *const CFBoolean as *const c_void,
+    ) {
+        return false;
+    }
+    let Ok(profile) = VtKey::ProfileLevelHevcMainAutoLevel.get() else {
+        return false;
+    };
+    if !set_prop(
+        VtKey::ProfileLevel,
+        profile as *const CFString as *const c_void,
+    ) {
+        return false;
+    }
+
+    // SAFETY: `guard.0` 为刚完成关键属性配置的合法会话句柄，同步预热检验硬件编码器真正可用。
+    let prepare_status =
+        unsafe { raw::VTCompressionSessionPrepareToEncodeFrames(guard.0.as_ptr()) };
+    prepare_status == 0
+}

@@ -26,14 +26,25 @@ fn asymmetric_capabilities_match_platform_hardware_support() {
 
     #[cfg(target_os = "macos")]
     {
-        let enc_hevc = enc_caps
-            .iter()
-            .find(|c| c.codec == Codec::Hevc)
-            .expect("macOS 编码能力必须包含 HEVC");
-        assert!(enc_hevc.hardware);
-        assert_eq!(enc_hevc.max_pixel_rate, 750_000_000);
-        assert_eq!(enc_hevc.max_width, 5120);
-        assert_eq!(enc_hevc.max_height, 2880);
+        let hw_hevc_enc = rc_encode_vt::supports_hardware_hevc_encode();
+        assert_eq!(
+            provider.supports_hevc(),
+            hw_hevc_enc,
+            "supports_hevc() 必须与 VideoToolbox HEVC 硬编真机探针严格一致"
+        );
+        let enc_hevc = enc_caps.iter().find(|c| c.codec == Codec::Hevc);
+        if hw_hevc_enc {
+            let cap = enc_hevc.expect("本机支持 HEVC 硬编时 encode_capabilities 必须包含 HEVC");
+            assert!(cap.hardware);
+            assert_eq!(cap.max_pixel_rate, 750_000_000);
+            assert_eq!(cap.max_width, 5120);
+            assert_eq!(cap.max_height, 2880);
+        } else {
+            assert!(
+                enc_hevc.is_none(),
+                "本机不支持 HEVC 硬编时 encode_capabilities 不得虚报 HEVC"
+            );
+        }
 
         let enc_h264 = enc_caps
             .iter()
@@ -92,6 +103,25 @@ fn encoder_rejects_av1_and_decoder_follows_hardware_av1_probe() {
 
     #[cfg(target_os = "macos")]
     {
+        if !rc_encode_vt::supports_hardware_hevc_encode() {
+            let enc_hevc = provider.create_encoder(&PipelineConfig {
+                codec: Codec::Hevc,
+                ..PipelineConfig::default()
+            });
+            assert!(
+                matches!(enc_hevc, Err(rc_types::Error::Encoder(_))),
+                "不支持 HEVC 硬编的设备 create_encoder(Hevc) 必须返回 Error::Encoder"
+            );
+            let win_hevc = provider.create_window_encoder(&PipelineConfig {
+                codec: Codec::Hevc,
+                ..PipelineConfig::default()
+            });
+            assert!(
+                matches!(win_hevc, Err(rc_types::Error::Encoder(_))),
+                "不支持 HEVC 硬编的设备 create_window_encoder(Hevc) 必须返回 Error::Encoder"
+            );
+        }
+
         let h264_dec = provider.create_decoder(&PipelineConfig {
             codec: Codec::H264,
             ..PipelineConfig::default()
