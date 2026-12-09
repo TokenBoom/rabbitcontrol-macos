@@ -21,7 +21,7 @@ use rc_session::report::{FrameObservation, SessionConfigSnapshot, SessionReport}
 use rc_session::testkit::{ScriptedCapture, ScriptedClipboard};
 use rc_session::{
     ClientSession, ClientSessionConfig, ClipboardBackend, ReconnectOutcome, SessionClock,
-    SessionState,
+    SessionClock64, SessionState,
 };
 
 use super::{BackendMode, CliResult, ClientArgs, ClipboardMode, InputMode};
@@ -42,19 +42,31 @@ impl rc_input::InputCapture for IdleCapture {
     }
 }
 
-/// 可重锚的会话钟（修复卡 C-1）：从锚点 `origin` 起算的 µs 读数；重锚 =
-/// 往返回的锚点句柄写入新 [`Instant`]（新会话纪元归零，读数从 ≈0 重新
-/// 起算）。读数饱和到 u32::MAX 而非回绕（与 host 侧 ClockOrigin 同款式）。
+/// 可重锚的 32-bit 媒体域会话钟（修复卡 C-1 + 三域时钟无饱和）：从锚点 `origin` 起算的 µs 读数，
+/// 按模 2^32 回绕而不饱和在 `u32::MAX`；控制面/超时由单调 64-bit `SessionClock64` 承担。
 fn reanchorable_clock(origin: Instant) -> (SessionClock, Arc<Mutex<Instant>>) {
     let anchor = Arc::new(Mutex::new(origin));
     let clock: SessionClock = {
         let anchor = Arc::clone(&anchor);
         Arc::new(move || {
             let a = *anchor.lock().expect("会话钟锚点锁");
-            u32::try_from(a.elapsed().as_micros()).unwrap_or(u32::MAX)
+            (a.elapsed().as_micros() as u64) as u32
         })
     };
     (clock, anchor)
+}
+
+/// 单调永不饱和的 64-bit 控制面时钟（看门狗、断线退避、探针节拍专用，不受重锚影响）。
+fn make_monotonic_clock64(origin: Instant) -> SessionClock64 {
+    Arc::new(move || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX))
+}
+
+/// 与会话纪元共享锚点的 64-bit 探针域时钟（跨端探针时标专用）。
+fn reanchorable_probe_clock64(anchor: Arc<Mutex<Instant>>) -> SessionClock64 {
+    Arc::new(move || {
+        let a = *anchor.lock().expect("会话钟锚点锁");
+        u64::try_from(a.elapsed().as_micros()).unwrap_or(u64::MAX)
+    })
 }
 
 /// fps 分母（修复卡 C-3）：首帧时刻 → 窗口收口时刻的实际测量窗长（µs）。
@@ -147,7 +159,7 @@ pub fn run(args: &ClientArgs) -> CliResult<ExitCode> {
         max_packet_payload: rc_pipeline::MAX_PAYLOAD,
         ..PipelineConfig::default()
     };
-    let session_id = derive_session_id();
+    let session_id = rc_session::generate_session_id();
     let cfg = ClientSessionConfig {
         peer_addr: args.connect,
         mtu: rc_session::DEFAULT_SESSION_MTU,
@@ -186,6 +198,8 @@ pub fn run(args: &ClientArgs) -> CliResult<ExitCode> {
     // 爬到 u32::MAX（约 71.6 分钟）后冻结，看门狗/探测/退避全部停摆。
     let (clock, clock_anchor) = reanchorable_clock(t0);
     let clock_reader = Arc::clone(&clock);
+    let clock64 = make_monotonic_clock64(t0);
+    let probe_clock64 = reanchorable_probe_clock64(Arc::clone(&clock_anchor));
 
     // ── 管线工厂：fake / real（VT 解码 + Metal 呈现）/ auto 降级 ──
     let backend_label: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -224,6 +238,12 @@ pub fn run(args: &ClientArgs) -> CliResult<ExitCode> {
     // ── 组装客户端会话（纯客户端模式，不加载任何服务端/开发私钥）──
     let mut client = ClientSession::new_client_only(cfg, &server_cert, &args.server_name, clock)
         .map_err(|e| format!("client 会话构造失败: {e}"))?;
+    client.set_clock64(Arc::clone(&clock64));
+    client.set_probe_clock64(probe_clock64);
+    let _ = client.set_reconnect(rc_session::ReconnectConfig {
+        backoff_jitter_seed: rc_session::generate_session_id(),
+        ..rc_session::ReconnectConfig::default()
+    });
     client.set_pipeline_factory_for(factory);
 
     eprintln!(
@@ -276,7 +296,7 @@ pub fn run(args: &ClientArgs) -> CliResult<ExitCode> {
     while client.state() != SessionState::Closed && t0.elapsed() < duration {
         match client.state() {
             SessionState::Streaming => {
-                let now_us = u64::from((clock_reader)());
+                let now_us = (clock64)();
                 client
                     .pump_probes(now_us)
                     .map_err(|e| format!("client 探测泵失败: {e}"))?;
@@ -309,13 +329,13 @@ pub fn run(args: &ClientArgs) -> CliResult<ExitCode> {
                             "client 重连演练：{} 到点主动断开（T17 自动退避重连）",
                             hum(&at)
                         );
-                        client.on_disconnected(u64::from((clock_reader)()));
+                        client.on_disconnected((clock64)());
                     }
                 }
             }
             SessionState::Reconnecting => {
                 let outcome = client
-                    .tick_reconnect(u64::from((clock_reader)()))
+                    .tick_reconnect((clock64)())
                     .map_err(|e| format!("client 重连驱动失败: {e}"))?;
                 match outcome {
                     ReconnectOutcome::Waiting { next_attempt_in_ms } => {
@@ -447,14 +467,6 @@ fn real_controller_stack(
     let pipeline =
         rc_pipeline::ControllerPipeline::with_backends(hw_cfg.clone(), decoder, renderer)?;
     Ok((pipeline, format!("{dl}+{rl}")))
-}
-
-/// 会话号：pid 与单调计数合成（client 生成，调用方负责——此处即调用方）。
-fn derive_session_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    (u64::from(std::process::id()) << 20) | (n & 0xF_FFFF) | 0x100_000
 }
 
 /// 构造真实平台剪贴板后端（仅在已注册平台提供者如 macOS 时可用）。

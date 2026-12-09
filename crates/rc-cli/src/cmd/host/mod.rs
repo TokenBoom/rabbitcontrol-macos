@@ -19,7 +19,7 @@ use rc_session::proto::SessionParams;
 use rc_session::testkit::{RecordingInjector, ScriptedClipboard};
 use rc_session::{
     AutoApprover, ClipboardBackend, ConnectionApprover, DenyApprover, HostRunSummary, HostSession,
-    HostSessionConfig, SessionClock,
+    HostSessionConfig, SessionClock, SessionClock64,
 };
 
 use super::{ApprovalMode, BackendMode, Cli, CliResult, ClipboardMode, HostArgs, InjectMode};
@@ -60,17 +60,36 @@ fn reanchor_pending_clock(origin: &Arc<Mutex<ClockOrigin>>) {
     }
 }
 
-/// 根据共享的 [`ClockOrigin`] 构造会话钟闭包（握手期 `Pending` 推进，管线构造后重锚）。
+/// 根据共享的 [`ClockOrigin`] 构造 32-bit 媒体域回绕会话钟（握手期 `Pending` 推进，管线构造后重锚，永不饱和）。
 fn make_session_clock(origin: Arc<Mutex<ClockOrigin>>) -> SessionClock {
     Arc::new(move || {
         let guard = origin.lock().expect("origin lock");
         match *guard {
             ClockOrigin::Pending(i) | ClockOrigin::Fake(i) => {
-                u32::try_from(i.elapsed().as_micros()).unwrap_or(u32::MAX)
+                (i.elapsed().as_micros() as u64) as u32
             }
             ClockOrigin::HostClock(o) => {
-                u32::try_from(rc_pipeline::host_clock_us().unwrap_or(o).saturating_sub(o))
-                    .unwrap_or(u32::MAX)
+                rc_pipeline::host_clock_us().unwrap_or(o).wrapping_sub(o) as u32
+            }
+        }
+    })
+}
+
+/// 单调永不饱和的 64-bit 控制面时钟（看门狗、审批超时、Detached TTL 专用）。
+fn make_monotonic_clock64(origin: Instant) -> SessionClock64 {
+    Arc::new(move || u64::try_from(origin.elapsed().as_micros()).unwrap_or(u64::MAX))
+}
+
+/// 与 [`ClockOrigin`] 同域的 64-bit 探针域时钟。
+fn make_probe_clock64(origin: Arc<Mutex<ClockOrigin>>) -> SessionClock64 {
+    Arc::new(move || {
+        let guard = origin.lock().expect("origin lock");
+        match *guard {
+            ClockOrigin::Pending(i) | ClockOrigin::Fake(i) => {
+                u64::try_from(i.elapsed().as_micros()).unwrap_or(u64::MAX)
+            }
+            ClockOrigin::HostClock(o) => {
+                rc_pipeline::host_clock_us().unwrap_or(o).saturating_sub(o)
             }
         }
     })
@@ -204,8 +223,6 @@ struct BuiltHostSession {
     prebuilt_clipboard: Option<Box<dyn ClipboardBackend>>,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     clock_origin: Arc<Mutex<ClockOrigin>>,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    clock: SessionClock,
 }
 
 /// 构造一轮 `HostSession`（注入器、剪贴板预检、鉴权/审批配置、会话钟与管线工厂）。
@@ -262,6 +279,7 @@ fn build_host_session(
         ..PipelineConfig::default()
     };
     let approval_timeout_us = u64::try_from(args.approval_timeout.as_micros()).unwrap_or(u64::MAX);
+    let allow_passwordless_resume = !approver.requires_user_approval();
     let cfg = HostSessionConfig {
         listen_addr,
         mtu: rc_session::DEFAULT_SESSION_MTU,
@@ -278,16 +296,19 @@ fn build_host_session(
         auth: rc_session::HostAuthConfig {
             password: args.password.clone(),
             approval_timeout_us,
+            allow_passwordless_resume,
             ..rc_session::HostAuthConfig::default()
         },
         approver,
         tool_permissions: rc_session::ToolPermissions::all_allowed(),
     };
 
-    // ── 会话钟（握手/审批期以当前墙钟推进，管线工厂构造后端时重锚，见 ClockOrigin 文档）──
+    // ── 三域会话钟（媒体域 32-bit 回绕 + 控制面 64-bit 单调 + 探针域 64-bit）──
     let origin: Arc<Mutex<ClockOrigin>> =
         Arc::new(Mutex::new(ClockOrigin::Pending(Instant::now())));
     let clock: SessionClock = make_session_clock(Arc::clone(&origin));
+    let clock64: SessionClock64 = make_monotonic_clock64(Instant::now());
+    let probe_clock64: SessionClock64 = make_probe_clock64(Arc::clone(&origin));
 
     // ── 后端标签（工厂填充，stderr 与报告用）──
     let backend_label: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -335,13 +356,14 @@ fn build_host_session(
 
     let mut host = HostSession::new(cfg, cert_pem, key_pem, Arc::clone(&clock))
         .map_err(|e| format!("host 会话构造失败: {e}"))?;
+    host.set_clock64(clock64);
+    host.set_probe_clock64(probe_clock64);
     host.set_pipeline_factory_for(factory);
     Ok(BuiltHostSession {
         host,
         backend_label,
         prebuilt_clipboard,
         clock_origin: origin,
-        clock,
     })
 }
 
@@ -439,7 +461,6 @@ fn format_and_log_summary(
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn drive_tray_session(
     host: &mut HostSession,
-    clock: &SessionClock,
     mut should_stop: impl FnMut() -> bool,
     mut on_peer_changed: impl FnMut(SocketAddr),
 ) -> rc_types::Result<HostRunSummary> {
@@ -455,7 +476,7 @@ fn drive_tray_session(
                 }
             }
             rc_session::SessionState::Detached => {
-                let now_us = u64::from(clock());
+                let now_us = host.monotonic_now_us();
                 match host.tick_detached(now_us)? {
                     rc_session::DetachOutcome::TornDown => break,
                     rc_session::DetachOutcome::Resumed | rc_session::DetachOutcome::Replaced => {
@@ -490,119 +511,126 @@ fn run_tray(args: &HostArgs, cert_pem: String, key_pem: String) -> CliResult<Exi
     let worker_args = args.clone();
     let worker_disconnect = Arc::clone(&disconnect);
     let worker_quit = Arc::clone(&quit);
-    let worker = std::thread::spawn(move || {
-        let mut listen_addr = worker_args.listen;
-        while !worker_quit.load(Ordering::Acquire) {
-            let approver: Box<dyn ConnectionApprover> =
-                match worker_args.approval.unwrap_or(ApprovalMode::Prompt) {
-                    ApprovalMode::Prompt => Box::new(tray_approver.clone()),
-                    ApprovalMode::Auto => Box::new(AutoApprover),
-                    ApprovalMode::Deny => Box::new(DenyApprover),
-                };
-            let BuiltHostSession {
-                mut host,
-                backend_label,
-                mut prebuilt_clipboard,
-                clock_origin,
-                clock,
-            } = match build_host_session(&worker_args, listen_addr, &cert_pem, &key_pem, approver) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("host 托盘会话构造失败：{e}");
-                    break;
-                }
-            };
-            if let Ok(actual) = host.local_addr() {
-                listen_addr = actual;
-            }
-            let _activity = if matches!(worker_args.backend, super::BackendMode::Real) {
-                rc_capture_macos::promote_current_thread_qos();
-                Some(rc_capture_macos::LatencyCriticalActivity::begin(
-                    "RabbitControl host tray",
-                    true,
-                ))
-            } else {
-                None
-            };
-            state_handle.set_state(rc_host_macos::TrayState::WaitingForConnection(listen_addr));
-            eprintln!(
-                "host 托盘等待连接：listen={listen_addr}（{}x{} @ {}fps，注入={}）",
-                worker_args.resolution.width,
-                worker_args.resolution.height,
-                worker_args.fps,
-                inject_label(worker_args.inject_mode),
-            );
-
-            let accepted = loop {
-                if worker_quit.load(Ordering::Acquire) {
-                    break false;
-                }
-                // M6：每轮 accept 分片前重锚 Pending 时钟，避免空等 >71.6min 后审批超时饱和。
-                reanchor_pending_clock(&clock_origin);
-                match host.accept_and_handshake(TRAY_ACCEPT_SLICE) {
-                    Ok(_) => break true,
-                    Err(rc_types::Error::Timeout(_))
-                        if host.state() == rc_session::SessionState::Init =>
-                    {
-                        continue;
-                    }
+    let worker = std::thread::Builder::new()
+        .name("rc-cli-tray-host".into())
+        .spawn(move || {
+            let mut listen_addr = worker_args.listen;
+            while !worker_quit.load(Ordering::Acquire) {
+                let approver: Box<dyn ConnectionApprover> =
+                    match worker_args.approval.unwrap_or(ApprovalMode::Prompt) {
+                        ApprovalMode::Prompt => Box::new(tray_approver.clone()),
+                        ApprovalMode::Auto => Box::new(AutoApprover),
+                        ApprovalMode::Deny => Box::new(DenyApprover),
+                    };
+                let BuiltHostSession {
+                    mut host,
+                    backend_label,
+                    mut prebuilt_clipboard,
+                    clock_origin,
+                } = match build_host_session(
+                    &worker_args,
+                    listen_addr,
+                    &cert_pem,
+                    &key_pem,
+                    approver,
+                ) {
+                    Ok(v) => v,
                     Err(e) => {
-                        eprintln!("host 托盘 accept/握手结束：{e}");
+                        eprintln!("host 托盘会话构造失败：{e}");
+                        break;
+                    }
+                };
+                if let Ok(actual) = host.local_addr() {
+                    listen_addr = actual;
+                }
+                let _activity = if matches!(worker_args.backend, super::BackendMode::Real) {
+                    rc_capture_macos::promote_current_thread_qos();
+                    Some(rc_capture_macos::LatencyCriticalActivity::begin(
+                        "RabbitControl host tray",
+                        true,
+                    ))
+                } else {
+                    None
+                };
+                state_handle.set_state(rc_host_macos::TrayState::WaitingForConnection(listen_addr));
+                eprintln!(
+                    "host 托盘等待连接：listen={listen_addr}（{}x{} @ {}fps，注入={}）",
+                    worker_args.resolution.width,
+                    worker_args.resolution.height,
+                    worker_args.fps,
+                    inject_label(worker_args.inject_mode),
+                );
+
+                let accepted = loop {
+                    if worker_quit.load(Ordering::Acquire) {
                         break false;
                     }
-                }
-            };
-            // 仅在未接受连接时直接丢弃；若已进入 Streaming 且此时收到退出信号，
-            // 必须进入驱动循环让 close() 立即触发 U7 优雅停机（Bye(Normal) → 停采 → 排空 → 停编）。
-            if !accepted {
-                drop(host);
-                continue;
-            }
-
-            worker_disconnect.store(false, Ordering::Release);
-            state_handle.set_state(rc_host_macos::TrayState::InSession(host.peer_addr()));
-            enable_host_clipboard(&mut host, worker_args.clipboard, &mut prebuilt_clipboard);
-
-            let connected = Instant::now();
-            let duration = worker_args.duration;
-            let run_res = drive_tray_session(
-                &mut host,
-                &clock,
-                || {
-                    worker_quit.load(Ordering::Acquire)
-                        || worker_disconnect.load(Ordering::Acquire)
-                        || duration.is_some_and(|d| !d.is_zero() && connected.elapsed() >= d)
-                },
-                |peer| {
-                    state_handle.set_state(rc_host_macos::TrayState::InSession(peer));
-                },
-            );
-            let connected_ms = connected.elapsed().as_millis();
-            match run_res {
-                Ok(summary) => {
-                    let backend = backend_label.lock().expect("label lock").clone();
-                    let report = format_and_log_summary(
-                        &worker_args,
-                        &host,
-                        &summary,
-                        &backend,
-                        listen_addr,
-                        duration.unwrap_or(Duration::ZERO),
-                        connected_ms,
-                    );
-                    if worker_args.report.is_some() {
-                        if let Err(e) = write_report(&worker_args, &report) {
-                            eprintln!("host 托盘报告写入失败：{e}");
+                    // M6：每轮 accept 分片前重锚 Pending 时钟，避免空等 >71.6min 后审批超时饱和。
+                    reanchor_pending_clock(&clock_origin);
+                    match host.accept_and_handshake(TRAY_ACCEPT_SLICE) {
+                        Ok(_) => break true,
+                        Err(rc_types::Error::Timeout(_))
+                            if host.state() == rc_session::SessionState::Init =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("host 托盘 accept/握手结束：{e}");
+                            break false;
                         }
                     }
+                };
+                // 仅在未接受连接时直接丢弃；若已进入 Streaming 且此时收到退出信号，
+                // 必须进入驱动循环让 close() 立即触发 U7 优雅停机（Bye(Normal) → 停采 → 排空 → 停编）。
+                if !accepted {
+                    drop(host);
+                    continue;
                 }
-                Err(e) => eprintln!("host 托盘会话运行失败：{e}"),
+
+                worker_disconnect.store(false, Ordering::Release);
+                state_handle.set_state(rc_host_macos::TrayState::InSession(host.peer_addr()));
+                enable_host_clipboard(&mut host, worker_args.clipboard, &mut prebuilt_clipboard);
+
+                let connected = Instant::now();
+                let duration = worker_args.duration;
+                let run_res = drive_tray_session(
+                    &mut host,
+                    || {
+                        worker_quit.load(Ordering::Acquire)
+                            || worker_disconnect.load(Ordering::Acquire)
+                            || duration.is_some_and(|d| !d.is_zero() && connected.elapsed() >= d)
+                    },
+                    |peer| {
+                        state_handle.set_state(rc_host_macos::TrayState::InSession(peer));
+                    },
+                );
+                let connected_ms = connected.elapsed().as_millis();
+                match run_res {
+                    Ok(summary) => {
+                        let backend = backend_label.lock().expect("label lock").clone();
+                        let report = format_and_log_summary(
+                            &worker_args,
+                            &host,
+                            &summary,
+                            &backend,
+                            listen_addr,
+                            duration.unwrap_or(Duration::ZERO),
+                            connected_ms,
+                        );
+                        if worker_args.report.is_some() {
+                            if let Err(e) = write_report(&worker_args, &report) {
+                                eprintln!("host 托盘报告写入失败：{e}");
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("host 托盘会话运行失败：{e}"),
+                }
+                worker_disconnect.store(false, Ordering::Release);
+                state_handle.set_state(rc_host_macos::TrayState::WaitingForConnection(listen_addr));
+                drop(host);
             }
-            worker_disconnect.store(false, Ordering::Release);
-            state_handle.set_state(rc_host_macos::TrayState::WaitingForConnection(listen_addr));
-            drop(host);
-        }
-    });
+        })
+        .map_err(|e| format!("启动托盘被控端工作线程失败: {e}"))?;
 
     let run_res = tray.run(|ev| match ev {
         rc_host_macos::TrayEvent::DisconnectRequested => {

@@ -314,18 +314,24 @@ fn accepted_session_with_immediate_stop_sends_bye_normal() {
     );
 }
 
-/// M6 回归：托盘空等超过 71.6 分钟（`u32::MAX` µs）时 `Pending` 会话钟会饱和到 `u32::MAX`；
-/// 每轮 accept 分片前调用 `reanchor_pending_clock` 必须将其重锚回 ≈0，且不覆盖已锚定的 `Fake`/`HostClock`。
+/// M6 回归：托盘空等超过 71.6 分钟（`u32::MAX` µs）时 `Pending` 32-bit 媒体域时钟按模 2^32 回绕
+/// 而不再饱和卡死在 `u32::MAX`；每轮 accept 分片前调用 `reanchor_pending_clock` 仍会将其重锚回 ≈0，
+/// 且不覆盖已锚定的 `Fake`/`HostClock`。
 #[test]
 fn reanchor_pending_clock_clears_saturated_idle_clock() {
     let origin = Arc::new(Mutex::new(ClockOrigin::Pending(
         Instant::now() - Duration::from_secs(5_000),
     )));
     let clock = make_session_clock(Arc::clone(&origin));
-    assert_eq!(
-        clock(),
+    let wrapped = clock();
+    assert_ne!(
+        wrapped,
         u32::MAX,
-        "空等 5000s (>71.6min) 的 Pending 时钟应饱和到 u32::MAX"
+        "空等 5000s (>71.6min) 的 Pending 32-bit 时钟应回绕而非饱和到 u32::MAX"
+    );
+    assert!(
+        wrapped >= 500_000_000,
+        "回绕后的读数应落于 5000s mod 2^32 附近（实测 {wrapped}µs）"
     );
 
     reanchor_pending_clock(&origin);
@@ -383,11 +389,12 @@ fn drive_tray_session_breaks_on_torn_down_and_accepts_next_client() {
     client1.join().expect("client1 线程不 panic");
 
     // 触发 Detached，验证 drive_tray_session 在 resume_ttl 过期后因 TornDown 立刻返回。
-    built1.host.on_disconnected(u64::from((built1.clock)()));
+    let detached_at = built1.host.monotonic_now_us();
+    built1.host.on_disconnected(detached_at);
     assert_eq!(built1.host.state(), rc_session::SessionState::Detached);
 
     let started = Instant::now();
-    let summary1 = drive_tray_session(&mut built1.host, &built1.clock, || false, |_| {})
+    let summary1 = drive_tray_session(&mut built1.host, || false, |_| {})
         .expect("drive_tray_session 应在 TornDown 后正常收尾");
     assert!(
         started.elapsed() < Duration::from_secs(3),
@@ -417,8 +424,8 @@ fn drive_tray_session_breaks_on_torn_down_and_accepts_next_client() {
         .host
         .accept_and_handshake(Duration::from_secs(5))
         .expect("host2 应正常接收下一位客户端");
-    let summary2 = drive_tray_session(&mut built2.host, &built2.clock, || false, |_| {})
-        .expect("host2 收到 Bye 后正常退出");
+    let summary2 =
+        drive_tray_session(&mut built2.host, || false, |_| {}).expect("host2 收到 Bye 后正常退出");
     assert_eq!(
         summary2.stop_reason,
         StopReason::ByeReceived(ByeReason::Normal)

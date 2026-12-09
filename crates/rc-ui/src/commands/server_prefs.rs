@@ -89,9 +89,14 @@ pub(super) fn collect_local_lan_addrs(state: &AppState) -> Vec<String> {
 pub(super) fn reap_signal_client_async(old: Option<Arc<SignalClientHandle>>) {
     if let Some(arc) = old {
         arc.request_stop();
-        std::thread::spawn(move || {
-            drop(arc);
-        });
+        if let Err(err) = std::thread::Builder::new()
+            .name("rc-reap-signal".into())
+            .spawn(move || {
+                drop(arc);
+            })
+        {
+            eprintln!("[rc-ui] spawn rc-reap-signal thread failed ({err}); dropping inline");
+        }
     }
 }
 

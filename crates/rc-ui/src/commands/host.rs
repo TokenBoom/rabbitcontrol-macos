@@ -193,10 +193,13 @@ pub(crate) fn stop_host_service_with_cancelled(
     if let Some(mut handle) = old_handle {
         if blocking {
             handle.stop();
-        } else {
-            std::thread::spawn(move || {
+        } else if let Err(err) = std::thread::Builder::new()
+            .name("rc-stop-host".into())
+            .spawn(move || {
                 handle.stop();
-            });
+            })
+        {
+            eprintln!("[rc-ui] spawn rc-stop-host thread failed ({err}); stopping inline");
         }
     }
 

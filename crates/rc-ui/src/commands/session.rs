@@ -462,16 +462,23 @@ pub(super) async fn activate_session_with_cfg(
         {
             return Ok(());
         }
+        // 先以可失败接口启动会话工作线程；若 OS 线程创建失败则完全保留 slot 原状并清理 connecting 状态，绝不 panic。
+        let handle = match SessionHandle::try_spawn_with_surface(
+            ui_cfg,
+            preallocated_layer.map(metal_attach::MainThreadMetalLayer::into_render_surface),
+        ) {
+            Ok(h) => Arc::new(h),
+            Err(err) => {
+                entry.clear_connecting_epoch(my_epoch);
+                return Err(format!("启动会话工作线程失败: {err}"));
+            }
+        };
         slot.target_identity = SessionTargetIdentity::from_meta(&meta);
         slot.last_session_params = Some((watch_only, meta.clone()));
         let old = slot.active.take();
         slot.last_session_update = None;
         slot.host_version = None;
         slot.pending_portmap_conflicts.clear();
-        let handle = Arc::new(SessionHandle::spawn_with_surface(
-            ui_cfg,
-            preallocated_layer.map(metal_attach::MainThreadMetalLayer::into_render_surface),
-        ));
         if let Some(cmd) = still_refine_cmd {
             handle.send(cmd);
         }

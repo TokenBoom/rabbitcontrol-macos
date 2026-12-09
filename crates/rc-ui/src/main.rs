@@ -512,7 +512,14 @@ fn main() {
                                 if let Some(lease) = detach_lease {
                                     let _ = ah.run_on_main_thread(move || {
                                         metal_attach::detach_leased_layer(&lease);
-                                        std::thread::spawn(move || drop(lease));
+                                        if let Err(err) = std::thread::Builder::new()
+                                            .name("rc-drop-lease".into())
+                                            .spawn(move || drop(lease))
+                                        {
+                                            eprintln!(
+                                                "[rc-ui] spawn rc-drop-lease thread failed ({err}); dropping inline"
+                                            );
+                                        }
                                     });
                                 }
                             } else {

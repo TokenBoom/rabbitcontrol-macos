@@ -27,13 +27,23 @@ pub(crate) fn teardown_session(app: &AppHandle, mut old: ActiveSession) {
     if let Some(lease) = old.layer_state.take_lease() {
         let _ = app.run_on_main_thread(move || {
             metal_attach::detach_leased_layer(&lease);
-            std::thread::spawn(move || {
-                drop(lease);
-                drop(old);
-            });
+            if let Err(err) = std::thread::Builder::new()
+                .name("rc-teardown-session".into())
+                .spawn(move || {
+                    drop(lease);
+                    drop(old);
+                })
+            {
+                eprintln!(
+                    "[rc-ui] spawn rc-teardown-session thread failed ({err}); dropping inline"
+                );
+            }
         });
-    } else {
-        std::thread::spawn(move || drop(old));
+    } else if let Err(err) = std::thread::Builder::new()
+        .name("rc-teardown-session".into())
+        .spawn(move || drop(old))
+    {
+        eprintln!("[rc-ui] spawn rc-teardown-session thread failed ({err}); dropping inline");
     }
 }
 
