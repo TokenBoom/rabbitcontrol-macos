@@ -315,6 +315,7 @@ fn cross_process_udp_port_lease_guard_acquires_renews_releases_and_cleans_up_on_
             }
         }
     });
+    let (ca_pem, _, tls_cfg) = super::test_loopback_tls();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock signal tcp");
     let tcp_port = listener.local_addr().unwrap().port();
     let srv_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -323,9 +324,12 @@ fn cross_process_udp_port_lease_guard_acquires_renews_releases_and_cleans_up_on_
         let _ = listener.set_nonblocking(true);
         while !srv_stop_c.load(Ordering::Acquire) {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                Ok((tcp, _)) => {
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                    let conn = rustls::ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+                    let mut stream = rustls::StreamOwned::new(conn, tcp);
                     let mut len_buf = [0u8; 4];
                     if stream.read_exact(&mut len_buf).is_ok() {
                         let len = u32::from_be_bytes(len_buf) as usize;
@@ -363,7 +367,8 @@ fn cross_process_udp_port_lease_guard_acquires_renews_releases_and_cleans_up_on_
             server_host: "127.0.0.1".to_string(),
             signal_port: tcp_port,
             relay_port: 21117,
-            use_https: false,
+            use_https: true,
+            ca_cert_pem: Some(ca_pem),
             ..ServerConfig::default()
         },
         "commands-lease-test".into(),

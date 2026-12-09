@@ -286,7 +286,7 @@ pub(super) fn save_server_config_to_path(
             signal_port: effective_signal_port,
             relay_port: req.relay_port,
             api_port: rt.config.api_port,
-            use_https: rt.config.use_https,
+            use_https: true,
             ca_fingerprint_sha256: if same_endpoint {
                 rt.config.ca_fingerprint_sha256.clone()
             } else {

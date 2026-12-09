@@ -381,7 +381,7 @@ impl AgentInner {
             server_host: self.server_cfg.server_host.clone(),
             signal_port: self.server_cfg.signal_port,
             relay_port: self.server_cfg.relay_port,
-            use_https: self.server_cfg.use_https,
+            use_https: true,
             ca_cert_pem: self.server_cfg.ca_cert_pem.clone(),
             ca_fingerprint_sha256: self.server_cfg.ca_fingerprint_sha256.clone(),
             device_key: self.server_cfg.device_key.clone(),

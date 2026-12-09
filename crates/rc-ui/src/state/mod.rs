@@ -940,7 +940,7 @@ impl AppState {
             api_port: cfg.api_port,
             signal_port: cfg.signal_port,
             relay_port: cfg.relay_port,
-            use_https: cfg.use_https,
+            use_https: true,
             ca_fingerprint_sha256: cfg.ca_fingerprint_sha256,
             allow_registration,
             user,

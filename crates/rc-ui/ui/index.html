@@ -581,9 +581,9 @@
           <button type="button" class="gate-link-btn" id="gateAdvToggle" aria-expanded="false">
             高级端口与 HTTPS 设置
           </button>
-          <label class="gate-https-check">
-            <input type="checkbox" id="gateUseHttps" checked />
-            <span>启用 HTTPS (TLS)</span>
+          <label class="gate-https-check" title="安全策略已强制启用 HTTPS (TLS 1.3)，禁止明文 HTTP">
+            <input type="checkbox" id="gateUseHttps" checked disabled />
+            <span>已强制启用 HTTPS (TLS 1.3)</span>
           </label>
         </div>
 

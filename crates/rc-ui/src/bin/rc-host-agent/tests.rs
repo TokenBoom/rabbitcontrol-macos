@@ -112,6 +112,171 @@ fn resolve_request_connect_timeout_defaults_and_passes_through() {
     );
 }
 
+fn test_loopback_tls() -> (String, Arc<rustls::ServerConfig>) {
+    use std::sync::OnceLock;
+
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    static CACHE: OnceLock<(String, Arc<rustls::ServerConfig>)> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            const OID_EC_PUB: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+            const OID_P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+            const OID_ECDSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+            const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+
+            fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+                let mut out = Vec::with_capacity(body.len() + 4);
+                out.push(tag);
+                if body.len() < 128 {
+                    out.push(body.len() as u8);
+                } else if body.len() <= 0xFF {
+                    out.push(0x81);
+                    out.push(body.len() as u8);
+                } else {
+                    out.push(0x82);
+                    out.push((body.len() >> 8) as u8);
+                    out.push((body.len() & 0xFF) as u8);
+                }
+                out.extend_from_slice(body);
+                out
+            }
+            let seq = |b: &[u8]| tlv(0x30, b);
+            let oid = |o: &[u8]| tlv(0x06, o);
+            let bit_str = |b: &[u8]| {
+                let mut v = Vec::with_capacity(b.len() + 1);
+                v.push(0x00);
+                v.extend_from_slice(b);
+                tlv(0x03, &v)
+            };
+            let spki = |pub_bytes: &[u8]| {
+                let alg = [oid(OID_EC_PUB), oid(OID_P256)].concat();
+                seq(&[seq(&alg), bit_str(pub_bytes)].concat())
+            };
+            let cn_dn = |cn: &str| {
+                let atv = [oid(OID_CN), tlv(0x0C, cn.as_bytes())].concat();
+                seq(&tlv(0x31, &seq(&atv)))
+            };
+            let sign_cert = |ca_kp: &EcdsaKeyPair,
+                             serial: u8,
+                             issuer: &[u8],
+                             subject: &[u8],
+                             key: &[u8],
+                             exts: &[u8]|
+             -> Vec<u8> {
+                let sig_alg = seq(&oid(OID_ECDSA_SHA256));
+                let validity =
+                    seq(&[tlv(0x17, b"250101000000Z"), tlv(0x17, b"350101000000Z")].concat());
+                let mut tbs_body = Vec::new();
+                tbs_body.extend_from_slice(&tlv(0xA0, &tlv(0x02, &[0x02])));
+                tbs_body.extend_from_slice(&tlv(0x02, &[serial]));
+                tbs_body.extend_from_slice(&sig_alg);
+                tbs_body.extend_from_slice(issuer);
+                tbs_body.extend_from_slice(&validity);
+                tbs_body.extend_from_slice(subject);
+                tbs_body.extend_from_slice(key);
+                tbs_body.extend_from_slice(exts);
+                let tbs = seq(&tbs_body);
+                let sig = ca_kp.sign(&SystemRandom::new(), &tbs).unwrap();
+                seq(&[tbs, sig_alg, bit_str(sig.as_ref())].concat())
+            };
+
+            let rng = SystemRandom::new();
+            let ca_pk8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let ca_kp =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ca_pk8.as_ref(), &rng)
+                    .unwrap();
+            let ca_dn = cn_dn("rc-agent-test-ca");
+            let ca_bc = [
+                oid(&[0x55, 0x1D, 0x13]),
+                tlv(0x01, &[0xFF]),
+                tlv(0x04, &seq(&tlv(0x01, &[0xFF]))),
+            ]
+            .concat();
+            let ca_ku = [
+                oid(&[0x55, 0x1D, 0x0F]),
+                tlv(0x01, &[0xFF]),
+                tlv(0x04, &tlv(0x03, &[0x01, 0x86])),
+            ]
+            .concat();
+            let ca_exts = tlv(0xA3, &seq(&[seq(&ca_bc), seq(&ca_ku)].concat()));
+            let ca_der = sign_cert(
+                &ca_kp,
+                1,
+                &ca_dn,
+                &ca_dn,
+                &spki(ca_kp.public_key().as_ref()),
+                &ca_exts,
+            );
+
+            let srv_pk8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let srv_kp =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, srv_pk8.as_ref(), &rng)
+                    .unwrap();
+            let srv_dn = cn_dn("127.0.0.1");
+            let srv_bc = [oid(&[0x55, 0x1D, 0x13]), tlv(0x04, &seq(&[]))].concat();
+            let srv_ku = [
+                oid(&[0x55, 0x1D, 0x0F]),
+                tlv(0x01, &[0xFF]),
+                tlv(0x04, &tlv(0x03, &[0x05, 0xA0])),
+            ]
+            .concat();
+            let srv_eku = [
+                oid(&[0x55, 0x1D, 0x25]),
+                tlv(
+                    0x04,
+                    &seq(&oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])),
+                ),
+            ]
+            .concat();
+            let srv_san = [
+                oid(&[0x55, 0x1D, 0x11]),
+                tlv(0x04, &seq(&tlv(0x87, &[127, 0, 0, 1]))),
+            ]
+            .concat();
+            let srv_exts = tlv(
+                0xA3,
+                &seq(&[seq(&srv_bc), seq(&srv_ku), seq(&srv_eku), seq(&srv_san)].concat()),
+            );
+            let srv_der = sign_cert(
+                &ca_kp,
+                2,
+                &ca_dn,
+                &srv_dn,
+                &spki(srv_kp.public_key().as_ref()),
+                &srv_exts,
+            );
+
+            let b64 = B64.encode(&ca_der);
+            let mut ca_pem = String::from("-----BEGIN CERTIFICATE-----\n");
+            for chunk in b64.as_bytes().chunks(64) {
+                ca_pem.push_str(std::str::from_utf8(chunk).unwrap());
+                ca_pem.push('\n');
+            }
+            ca_pem.push_str("-----END CERTIFICATE-----\n");
+
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(srv_der)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_pk8.as_ref().to_vec())),
+                )
+                .unwrap();
+            (ca_pem, Arc::new(tls_cfg))
+        })
+        .clone()
+}
+
 #[test]
 fn start_signal_syncs_live_host_signal_client_on_start_replace_and_clear() {
     let base = std::env::temp_dir().join(format!(
@@ -126,12 +291,14 @@ fn start_signal_syncs_live_host_signal_client_on_start_replace_and_clear() {
     let auth_path = base.join("auth.json");
     std::fs::create_dir_all(&certs_dir).unwrap();
 
+    let (ca_pem, _) = test_loopback_tls();
     let server_cfg = ServerConfig {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: 1,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(ca_pem),
         ..ServerConfig::default()
     };
     let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).unwrap());
@@ -244,7 +411,8 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
     let auth_path = base.join("auth.json");
     std::fs::create_dir_all(&certs_dir).unwrap();
 
-    // 启动本地明文 TCP/UDP 模拟信令服，使 SignalClientHandle 注册真实 UdpProbeSlot 并秒完成初始探测。
+    // 启动本地 TLS 1.3 TCP/UDP 模拟信令服，使 SignalClientHandle 注册真实 UdpProbeSlot 并秒完成初始探测。
+    let (ca_pem, tls_cfg) = test_loopback_tls();
     let udp_sink = UdpSocket::bind("127.0.0.1:0").expect("bind mock udp probe");
     let udp_probe_port = udp_sink.local_addr().unwrap().port();
     let udp_stop = Arc::new(AtomicBool::new(false));
@@ -275,9 +443,12 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
         let _ = listener.set_nonblocking(true);
         while !srv_stop_c.load(Ordering::Acquire) {
             match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                Ok((tcp, _)) => {
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                    let conn = rustls::ServerConnection::new(Arc::clone(&tls_cfg)).unwrap();
+                    let mut stream = rustls::StreamOwned::new(conn, tcp);
                     let mut len_buf = [0u8; 4];
                     if stream.read_exact(&mut len_buf).is_ok() {
                         let len = u32::from_be_bytes(len_buf) as usize;
@@ -314,7 +485,8 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
         server_host: "127.0.0.1".to_string(),
         signal_port: tcp_port,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(ca_pem),
         ..ServerConfig::default()
     };
     let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).unwrap());
@@ -464,12 +636,14 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
     let auth_path = base.join("auth.json");
     std::fs::create_dir_all(&certs_dir).unwrap();
 
+    let (ca_pem, _) = test_loopback_tls();
     let server_cfg = ServerConfig {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: 21116,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(ca_pem),
         ..ServerConfig::default()
     };
     let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).unwrap());

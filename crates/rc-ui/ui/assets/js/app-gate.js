@@ -215,8 +215,9 @@
       if (dom.gateApiPort && snap.apiPort) dom.gateApiPort.value = String(snap.apiPort);
       if (dom.gateSignalPort && snap.signalPort) dom.gateSignalPort.value = String(snap.signalPort);
       if (dom.gateRelayPort && snap.relayPort) dom.gateRelayPort.value = String(snap.relayPort);
-      if (dom.gateUseHttps && typeof snap.useHttps === "boolean") {
-        dom.gateUseHttps.checked = snap.useHttps;
+      if (dom.gateUseHttps) {
+        dom.gateUseHttps.checked = true;
+        dom.gateUseHttps.disabled = true;
       }
       if (dom.gateBackToLoginBtn) {
         dom.gateBackToLoginBtn.hidden = !snap.serverConfigured;
@@ -233,7 +234,7 @@
 
     // Unauthenticated
     if (dom.gateServerSummary) {
-      var scheme = snap.useHttps ? "https://" : "http://";
+      var scheme = "https://";
       var rawHost = String(snap.serverHost || "").trim();
       var displayHost = rawHost
         ? (rawHost.indexOf(":") !== -1 && rawHost.charAt(0) !== "[" ? "[" + rawHost + "]" : rawHost)
@@ -315,7 +316,7 @@
       }
       if (dom.gateCaFingerprint) {
         dom.gateCaFingerprint.textContent =
-          res.caFingerprintSha256 || res.tlsLeafFingerprintSha256 || "未启用 TLS（明文 HTTP）";
+          res.caFingerprintSha256 || res.tlsLeafFingerprintSha256 || "未提供证书指纹";
       }
       if (dom.gateProbeReg) {
         dom.gateProbeReg.textContent = res.allowRegistration
@@ -324,7 +325,7 @@
       }
     }
 
-    [dom.gateServerHost, dom.gateApiPort, dom.gateSignalPort, dom.gateRelayPort, dom.gateUseHttps].forEach(
+    [dom.gateServerHost, dom.gateApiPort, dom.gateSignalPort, dom.gateRelayPort].forEach(
       function (inp) {
         if (!inp) return;
         inp.addEventListener("input", invalidateProbe);
@@ -360,7 +361,7 @@
         apiPort: apiPort,
         signalPort: signalPort,
         relayPort: relayPort,
-        useHttps: Boolean(dom.gateUseHttps && dom.gateUseHttps.checked)
+        useHttps: true
       };
     }
 

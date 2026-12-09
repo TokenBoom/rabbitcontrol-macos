@@ -413,12 +413,14 @@ fn standalone_signal_client_lifecycle_syncs_running_host_handle() {
     let server_path = base.join("server.json");
     std::fs::create_dir_all(&certs_dir).expect("create temp dirs");
 
+    let (ca_pem, _, _) = super::test_loopback_tls();
     let configured = ServerConfig {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: 1,
         relay_port: 21117,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(ca_pem),
         ..ServerConfig::default()
     };
     let future_exp = std::time::SystemTime::now()
@@ -606,6 +608,7 @@ fn force_disconnect_remote_device_validates_auth_and_device_id() {
     assert!(unauth.is_err());
 
     // 设为已认证未锁定，但传入空设备 ID 应触发参数校验错误。
+    let (ca_pem, _, _) = super::test_loopback_tls();
     {
         let mut srv = state.server.lock().unwrap();
         srv.config = ServerConfig {
@@ -614,7 +617,8 @@ fn force_disconnect_remote_device_validates_auth_and_device_id() {
             signal_port: 21116,
             relay_port: 21117,
             api_port: 21118,
-            use_https: false,
+            use_https: true,
+            ca_cert_pem: Some(ca_pem),
             ..ServerConfig::default()
         };
         state.auth.update_server_config(srv.config.clone());

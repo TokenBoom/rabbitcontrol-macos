@@ -530,7 +530,7 @@ fn probe_and_save_server_to_path_ui(
             let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
             let same_endpoint = rt.config.server_host == clean_host
                 && rt.config.api_port == effective_api_port
-                && rt.config.use_https == req.use_https
+                && rt.config.use_https
                 && rt.config.ca_fingerprint_sha256 == ca_fp;
             let old_did = rt
                 .current_status()
@@ -542,7 +542,7 @@ fn probe_and_save_server_to_path_ui(
                 signal_port,
                 relay_port,
                 api_port: effective_api_port,
-                use_https: req.use_https,
+                use_https: true,
                 ca_fingerprint_sha256: ca_fp.clone(),
                 ca_cert_pem: probe.ca_bundle.as_ref().map(|b| b.ca_cert_pem.clone()),
                 server_auth_pubkey_hex: probe.ca_bundle.as_ref().map(|b| b.auth_pubkey_hex.clone()),
@@ -604,7 +604,7 @@ fn probe_and_save_server_to_path_ui(
         api_port: effective_api_port,
         signal_port,
         relay_port,
-        use_https: req.use_https,
+        use_https: true,
         status: probe.health.status,
         version: probe.health.version,
         latency_ms: probe.latency_ms,

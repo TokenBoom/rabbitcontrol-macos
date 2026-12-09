@@ -51,13 +51,15 @@ fn gate_state_transitions_and_require_authenticated_enforces_stages() {
         .contains("请先配置"));
 
     // 2) Configured -> Unauthenticated
+    let (ca_pem, _, _) = super::test_loopback_tls();
     let configured = ServerConfig {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: 21116,
         relay_port: 21117,
         api_port: 21118,
-        use_https: false,
+        use_https: true,
+        ca_cert_pem: Some(ca_pem),
         ..ServerConfig::default()
     };
     {
@@ -133,36 +135,57 @@ fn gate_state_transitions_and_require_authenticated_enforces_stages() {
 }
 
 #[test]
-fn probe_and_save_server_to_path_probes_mock_http_and_advances_gate() {
+fn probe_and_save_server_to_path_probes_mock_https_and_advances_gate() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::time::Duration;
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+    let (ca_pem, ca_fp, tls_cfg) = super::test_loopback_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock https");
     let port = listener.local_addr().unwrap().port();
+    let ca_pem_srv = ca_pem.clone();
+    let ca_fp_srv = ca_fp.clone();
     let server_thread = std::thread::spawn(move || {
         for _ in 0..3 {
-            let (mut stream, _) = listener.accept().unwrap();
+            let (tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(std::sync::Arc::clone(&tls_cfg)).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
             let mut buf = [0u8; 2048];
             let n = stream.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
             let (status, body) = if req.starts_with("GET /api/v1/pki/ca") {
                 (
-                    "404 Not Found",
-                    r#"{"error":"not_found","message":"no ca"}"#,
+                    "200 OK",
+                    serde_json::json!({
+                        "ca_cert_pem": ca_pem_srv,
+                        "ca_fingerprint_sha256": ca_fp_srv,
+                        "auth_pubkey_hex": "00".repeat(32),
+                    })
+                    .to_string(),
                 )
             } else if req.starts_with("GET /api/v1/health") {
                 (
                     "200 OK",
-                    r#"{"status":"ok","version":"0.1.0","tls_enabled":false,"allow_registration":false}"#,
+                    serde_json::json!({
+                        "status": "ok",
+                        "version": "0.1.0",
+                        "tls_enabled": true,
+                        "allow_registration": false,
+                        "ca_fingerprint_sha256": ca_fp_srv,
+                    })
+                    .to_string(),
                 )
             } else {
-                ("200 OK", r#"{"allow_registration":false}"#)
+                ("200 OK", r#"{"allow_registration":false}"#.to_string())
             };
             let resp = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
         }
     });
 
@@ -180,7 +203,7 @@ fn probe_and_save_server_to_path_probes_mock_http_and_advances_gate() {
     let state = AppState::new_for_test();
     assert_eq!(state.gate_state(), AppGateState::Unconfigured);
 
-    let res = probe_and_save_server_to_path(
+    let rejected = probe_and_save_server_to_path(
         &state,
         ProbeAndSaveServerRequest {
             server_host: "127.0.0.1".to_string(),
@@ -189,6 +212,24 @@ fn probe_and_save_server_to_path_probes_mock_http_and_advances_gate() {
             relay_port: Some(21117),
             use_https: false,
             expected_ca_fingerprint_sha256: None,
+            save: false,
+        },
+        &cfg_path,
+    );
+    assert!(
+        rejected.is_err(),
+        "use_https=false must fail closed before TCP dial"
+    );
+
+    let res = probe_and_save_server_to_path(
+        &state,
+        ProbeAndSaveServerRequest {
+            server_host: "127.0.0.1".to_string(),
+            api_port: Some(port),
+            signal_port: Some(21116),
+            relay_port: Some(21117),
+            use_https: true,
+            expected_ca_fingerprint_sha256: None,
             save: true,
         },
         &cfg_path,
@@ -196,6 +237,7 @@ fn probe_and_save_server_to_path_probes_mock_http_and_advances_gate() {
     .expect("probe_and_save_server_to_path must succeed");
 
     assert!(res.saved);
+    assert!(res.use_https);
     assert!(!res.allow_registration);
     assert_eq!(res.gate_status.gate, AppGateState::Unauthenticated);
     assert_eq!(state.gate_state(), AppGateState::Unauthenticated);
