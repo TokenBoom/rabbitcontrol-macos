@@ -70,16 +70,20 @@ fn pixel_scroll_event_sets_continuous_and_point_deltas() {
         5
     );
 
-    let mut poster = CgPoster::new().expect("Private CGEventSource 无需辅助功能权限");
+    let mut poster =
+        CgPoster::with_caps_lock_backend(Box::new(caps_lock::FakeCapsLockBackend::new(false)))
+            .expect("Private CGEventSource 无需辅助功能权限");
     poster
         .build_cg_event(&PlannedEvent::Key {
             keycode: 55, // LeftCommand down
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("modifier event");
     let built = poster
         .build_cg_event(&PlannedEvent::PixelScroll { dx: -4, dy: 9 })
-        .unwrap();
+        .unwrap()
+        .expect("pixel scroll event");
     assert_eq!(
         built.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
         1
@@ -242,7 +246,9 @@ fn modifier_tracker_handles_left_right_same_family_and_option_shift_chords() {
 
 #[test]
 fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
-    let mut poster = CgPoster::new().expect("Private CGEventSource 无需辅助功能权限");
+    let mut poster =
+        CgPoster::with_caps_lock_backend(Box::new(caps_lock::FakeCapsLockBackend::new(false)))
+            .expect("Private CGEventSource 无需辅助功能权限");
     let lopt = CGEventFlags::CGEventFlagAlternate.bits() | NX_DEVICELALTKEYMASK;
     let lshift = CGEventFlags::CGEventFlagShift.bits() | NX_DEVICELSHIFTKEYMASK;
     let chord = lopt | lshift;
@@ -253,9 +259,10 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 0x00,
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("KeyA event");
     assert_eq!(plain_a.get_type() as u32, CGEventType::KeyDown as u32);
-    assert_eq!(plain_a.get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
+    assert_eq!(plain_a.get_flags().bits() & MANAGED_FLAGS_MASK, 0);
 
     // 2. Option + Shift 按下：产生 FlagsChanged 且累积掩码准确
     let opt_down = poster
@@ -263,7 +270,8 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 58,
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("opt down");
     assert_eq!(opt_down.get_type() as u32, CGEventType::FlagsChanged as u32);
     assert_eq!(
         opt_down.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
@@ -276,7 +284,8 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 56,
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("shift down");
     assert_eq!(
         shift_down.get_type() as u32,
         CGEventType::FlagsChanged as u32
@@ -290,7 +299,8 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 0x00,
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("chord A");
     assert_eq!(chord_a.get_type() as u32, CGEventType::KeyDown as u32);
     assert_eq!(chord_a.get_flags().bits() & TRACKED_MODIFIER_MASK, chord);
 
@@ -299,7 +309,8 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 0x7E,
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("chord Up");
     assert_eq!(chord_up.get_flags().bits() & TRACKED_MODIFIER_MASK, chord);
     assert!(chord_up
         .get_flags()
@@ -311,7 +322,8 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 56,
             pressed: false,
         })
-        .unwrap();
+        .unwrap()
+        .expect("shift up");
     assert_eq!(shift_up.get_type() as u32, CGEventType::FlagsChanged as u32);
     assert_eq!(shift_up.get_flags().bits() & TRACKED_MODIFIER_MASK, lopt);
 
@@ -320,7 +332,8 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 58,
             pressed: false,
         })
-        .unwrap();
+        .unwrap()
+        .expect("opt up");
     assert_eq!(opt_up.get_type() as u32, CGEventType::FlagsChanged as u32);
     assert_eq!(opt_up.get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
 
@@ -329,14 +342,17 @@ fn cg_poster_builds_flags_changed_chords_and_resets_to_zero() {
             keycode: 0x00,
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("after A");
     assert_eq!(after_a.get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
     assert!(poster.modifiers.is_empty());
 }
 
 #[test]
 fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
-    let mut poster = CgPoster::new().expect("Private CGEventSource 无需辅助功能权限");
+    let mut poster =
+        CgPoster::with_caps_lock_backend(Box::new(caps_lock::FakeCapsLockBackend::new(false)))
+            .expect("Private CGEventSource 无需辅助功能权限");
     let lcmd = CGEventFlags::CGEventFlagCommand.bits() | NX_DEVICELCMDKEYMASK;
 
     poster
@@ -344,7 +360,8 @@ fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
             keycode: 55, // LeftCommand down
             pressed: true,
         })
-        .unwrap();
+        .unwrap()
+        .expect("cmd down");
 
     let mv = poster
         .build_cg_event(&PlannedEvent::Mouse {
@@ -353,7 +370,8 @@ fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
             x: 100.0,
             y: 200.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("move");
     assert_eq!(mv.get_flags().bits() & TRACKED_MODIFIER_MASK, lcmd);
 
     let down = poster
@@ -363,7 +381,8 @@ fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
             x: 100.0,
             y: 200.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("down");
     assert_eq!(down.get_flags().bits() & TRACKED_MODIFIER_MASK, lcmd);
 
     let drag = poster
@@ -373,7 +392,8 @@ fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
             x: 120.0,
             y: 220.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("drag");
     assert_eq!(drag.get_type() as u32, CGEventType::LeftMouseDragged as u32);
     assert_eq!(drag.get_flags().bits() & TRACKED_MODIFIER_MASK, lcmd);
 
@@ -384,12 +404,14 @@ fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
             x: 120.0,
             y: 220.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("up");
     assert_eq!(up.get_flags().bits() & TRACKED_MODIFIER_MASK, lcmd);
 
     let scroll = poster
         .build_cg_event(&PlannedEvent::Scroll { dx: 0, dy: 2 })
-        .unwrap();
+        .unwrap()
+        .expect("scroll");
     assert_eq!(scroll.get_flags().bits() & TRACKED_MODIFIER_MASK, lcmd);
 
     // 释放 Command 后鼠标事件不再携带修饰位
@@ -398,7 +420,8 @@ fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
             keycode: 55,
             pressed: false,
         })
-        .unwrap();
+        .unwrap()
+        .expect("cmd up");
     let plain_move = poster
         .build_cg_event(&PlannedEvent::Mouse {
             kind: PlannedMouseKind::Moved,
@@ -406,14 +429,17 @@ fn cg_poster_carries_modifiers_on_mouse_and_scroll_events() {
             x: 130.0,
             y: 230.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("plain move");
     assert_eq!(plain_move.get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
     assert!(poster.modifiers.is_empty());
 }
 
 #[test]
 fn cg_poster_drop_release_events_clears_held_modifiers() {
-    let mut poster = CgPoster::new().expect("Private CGEventSource 无需辅助功能权限");
+    let mut poster =
+        CgPoster::with_caps_lock_backend(Box::new(caps_lock::FakeCapsLockBackend::new(false)))
+            .expect("Private CGEventSource 无需辅助功能权限");
     // 模拟未配对释放即断开连接：LeftShift + LeftOption + RightCommand 仍按住
     for kc in [56u16, 58, 54] {
         poster
@@ -421,7 +447,8 @@ fn cg_poster_drop_release_events_clears_held_modifiers() {
                 keycode: kc,
                 pressed: true,
             })
-            .unwrap();
+            .unwrap()
+            .expect("mod down");
     }
     assert!(!poster.modifiers.is_empty());
 
@@ -455,7 +482,9 @@ fn cg_poster_drop_release_events_clears_held_modifiers() {
 #[test]
 fn cg_poster_drag_sets_delta_event_number_and_click_state() {
     use foreign_types::ForeignType;
-    let mut poster = CgPoster::new().expect("Private CGEventSource 无需辅助功能权限");
+    let mut poster =
+        CgPoster::with_caps_lock_backend(Box::new(caps_lock::FakeCapsLockBackend::new(false)))
+            .expect("Private CGEventSource 无需辅助功能权限");
     // SAFETY: `poster.source` 存活且有效，只读查询抑制间隔。
     let suppression = unsafe {
         raw::CGEventSourceGetLocalEventsSuppressionInterval(poster.source.as_ptr().cast())
@@ -472,7 +501,8 @@ fn cg_poster_drag_sets_delta_event_number_and_click_state() {
             x: 100.0,
             y: 200.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("mv0");
     assert_eq!(
         mv0.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X),
         0
@@ -489,7 +519,8 @@ fn cg_poster_drag_sets_delta_event_number_and_click_state() {
             x: 100.0,
             y: 200.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("down1");
     let num1 = down1.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER);
     assert!(num1 > 0);
     let up1 = poster
@@ -499,7 +530,8 @@ fn cg_poster_drag_sets_delta_event_number_and_click_state() {
             x: 100.0,
             y: 200.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("up1");
     assert_eq!(
         up1.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER),
         num1
@@ -512,7 +544,8 @@ fn cg_poster_drag_sets_delta_event_number_and_click_state() {
             x: 101.0,
             y: 201.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("down2");
     let num2 = down2.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER);
     assert_eq!(num2, num1 + 1);
     assert_eq!(
@@ -527,7 +560,8 @@ fn cg_poster_drag_sets_delta_event_number_and_click_state() {
             x: 126.0,
             y: 215.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("drag");
     assert_eq!(drag.get_type() as u32, CGEventType::LeftMouseDragged as u32);
     assert_eq!(
         drag.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER),
@@ -553,7 +587,8 @@ fn cg_poster_drag_sets_delta_event_number_and_click_state() {
             x: 126.0,
             y: 215.0,
         })
-        .unwrap();
+        .unwrap()
+        .expect("up2");
     assert_eq!(
         up2.get_integer_value_field(EventField::MOUSE_EVENT_NUMBER),
         num2
@@ -573,11 +608,120 @@ fn cg_poster_drag_sets_delta_event_number_and_click_state() {
                 x: 126.0 + (step as f64) * 0.35,
                 y: 215.0,
             })
-            .unwrap();
+            .unwrap()
+            .expect("step move");
         sum_dx += ev.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X);
     }
     assert_eq!(
         sum_dx, 4,
         "sub-pixel slow drag deltas must accumulate without drift"
     );
+}
+
+#[test]
+fn cg_poster_caps_lock_edge_toggle_alpha_shift_sync_fallback_and_forced_off() {
+    let alpha = CGEventFlags::CGEventFlagAlphaShift.bits();
+    let backend = caps_lock::FakeCapsLockBackend::new(false);
+    let mut poster = CgPoster::with_caps_lock_backend(Box::new(backend.clone())).expect("poster");
+
+    // 1) 初始关闭：KeyA 不带 AlphaShift
+    let a0 = poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 0x00,
+            pressed: true,
+        })
+        .unwrap()
+        .expect("a0");
+    assert_eq!(a0.get_flags().bits() & alpha, 0);
+
+    // 2) CapsLock(0x39) pressed=false 必须幂等 no-op，绝不写硬件
+    assert!(poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: KVK_CAPS_LOCK,
+            pressed: false,
+        })
+        .unwrap()
+        .is_none());
+    assert!(backend.set_calls().is_empty());
+
+    // 3) CapsLock(0x39) pressed=true 翻转 false -> true，IOKit 成功返回 Ok(None)，后续 KeyA 立即带 AlphaShift
+    assert!(poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: KVK_CAPS_LOCK,
+            pressed: true,
+        })
+        .unwrap()
+        .is_none());
+    assert_eq!(backend.set_calls(), vec![true]);
+    let a1 = poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 0x00,
+            pressed: true,
+        })
+        .unwrap()
+        .expect("a1");
+    assert_eq!(a1.get_flags().bits() & alpha, alpha);
+
+    // 4) 50ms 稳定窗内即使外部 HID 仍滞后报告 false，KeyA 仍保持 authoritatively ON（抗 1-5ms 内核滞后）
+    backend.set_external(false);
+    let a_settled = poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 0x00,
+            pressed: true,
+        })
+        .unwrap()
+        .expect("a_settled");
+    assert_eq!(a_settled.get_flags().bits() & alpha, alpha);
+
+    // 5) 幂等 sync_caps_lock_state：目标等于当前态时不重复写硬件；目标不同时精确写一次
+    assert!(poster.sync_caps_lock_state(Some(true)).unwrap());
+    assert_eq!(backend.set_calls(), vec![true]);
+    assert!(!poster.sync_caps_lock_state(Some(false)).unwrap());
+    assert_eq!(backend.set_calls(), vec![true, false]);
+
+    // 6) Drop 释放瞬时修饰键时绝不重置 CapsLock
+    assert!(poster.sync_caps_lock_state(Some(true)).unwrap());
+    poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 56, // LeftShift
+            pressed: true,
+        })
+        .unwrap()
+        .expect("shift");
+    let releases = poster.drain_drop_release_events().unwrap();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
+    assert_eq!(releases[0].get_flags().bits() & alpha, alpha);
+    assert!(backend.state());
+
+    // 7) IOKit 写失败时降级发出 FlagsChanged(0x39) 并更新软件 AlphaShift，不崩溃
+    let fail_backend = caps_lock::FakeCapsLockBackend::failing(false);
+    let mut fail_poster =
+        CgPoster::with_caps_lock_backend(Box::new(fail_backend.clone())).expect("fail poster");
+    let fb_ev = fail_poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: KVK_CAPS_LOCK,
+            pressed: true,
+        })
+        .unwrap()
+        .expect("fallback FlagsChanged(0x39)");
+    assert_eq!(fb_ev.get_type() as u32, CGEventType::FlagsChanged as u32);
+    assert_eq!(
+        fb_ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+        i64::from(KVK_CAPS_LOCK)
+    );
+    assert_eq!(fb_ev.get_flags().bits() & alpha, alpha);
+
+    // 8) 锁屏解锁模式 force_alpha_shift_off=true：即使外部硬件为 true，KeyA 恒为 AlphaShift = 0
+    let locked_backend = caps_lock::FakeCapsLockBackend::new(true);
+    let mut unlock_poster = CgPoster::with_caps_lock_backend_inner(Box::new(locked_backend), true)
+        .expect("unlock poster");
+    let pw_a = unlock_poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 0x00,
+            pressed: true,
+        })
+        .unwrap()
+        .expect("pw_a");
+    assert_eq!(pw_a.get_flags().bits() & alpha, 0);
 }

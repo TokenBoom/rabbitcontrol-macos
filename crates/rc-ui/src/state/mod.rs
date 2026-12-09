@@ -776,6 +776,41 @@ impl AppState {
         }
     }
 
+    /// 将本机 macOS 当前 CapsLock 锁定态对齐至指定可控会话（非阻塞、严守锁序、自动遵守锁定与只读门控）。
+    ///
+    /// - 当 `require_media_or_proxies == true`（如建连/重连恢复或退出只读模式）时，
+    ///   纯工具无头会话（`tools_only && !has_active_proxies`）不发送 `SetLockState`，
+    ///   避免终端/文件传输会话干扰被控端键盘态；
+    /// - 先在锁外完成 `dock_proxies` 探测与 `current_caps_lock_state()`（~50ns 内存读），
+    ///   再短持 `entry.state` 校验可控性并写入 `SessionHandle` 无锁原子槽。
+    #[cfg(target_os = "macos")]
+    pub fn sync_local_caps_lock_to_session(
+        &self,
+        sid: u64,
+        require_media_or_proxies: bool,
+    ) -> Option<bool> {
+        if sid == 0 || self.is_client_locked() {
+            return None;
+        }
+        let has_active_proxies = if require_media_or_proxies {
+            self.dock_proxies.has_active_proxies_for_session(sid)
+        } else {
+            true
+        };
+        let caps_on = rc_input_macos::current_caps_lock_state();
+        let entry = self.get_session_entry(sid)?;
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active = slot
+            .active
+            .as_ref()
+            .filter(|a| !a.disconnecting && !a.watch_only && a.meta.connected)?;
+        if require_media_or_proxies && active.meta.tools_only && !has_active_proxies {
+            return None;
+        }
+        active.handle.sync_lock_state(Some(caps_on), None, None);
+        Some(caps_on)
+    }
+
     /// 同步刷新无锁输入门禁镜像原子位（从状态切换边界与后台同步线程调用，绝不在鼠标热路径调用）。
     pub fn sync_input_gates(&self) {
         let locked = self

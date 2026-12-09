@@ -873,6 +873,8 @@ pub(crate) fn handle_parent_control_on_main(
                 view.update_status_banner(reconnecting, locked, security.can_desktop_unlock);
                 if watch_only {
                     view.release_all_pressed_inputs();
+                } else {
+                    view.sync_caps_lock_baseline_from_os();
                 }
             }
         }
@@ -915,6 +917,8 @@ pub(crate) fn handle_parent_control_on_main(
                 view.update_status_banner(reconnecting, locked, can_unlock);
                 if watch_only {
                     view.release_all_pressed_inputs();
+                } else {
+                    view.sync_caps_lock_baseline_from_os();
                 }
             }
         }

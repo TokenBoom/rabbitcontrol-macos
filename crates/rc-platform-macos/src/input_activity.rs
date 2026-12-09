@@ -13,16 +13,20 @@ enum AsyncInjectOp {
     Event(rc_input::InputEvent),
     SetScreenSize(u32, u32),
     SetScreenBounds(f64, f64, u32, u32),
+    SyncLockState(Option<bool>, Option<bool>, Option<bool>),
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) struct AsyncInjectState {
     queue: std::collections::VecDeque<AsyncInjectOp>,
     closed: bool,
+    last_caps_shadow: Option<(bool, std::time::Instant)>,
 }
 
 #[cfg(target_os = "macos")]
 const MAX_ASYNC_INPUT_QUEUE: usize = 4096;
+#[cfg(target_os = "macos")]
+const ASYNC_CAPS_SHADOW_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// 非阻塞输入注入包装：将真机 `CGEventPost` WindowServer Mach IPC 卸载到专用
 /// `QOS_CLASS_USER_INTERACTIVE` 后台线程，防止窗口拖拽期间 `CGEventPost` 同步阻塞
@@ -46,6 +50,7 @@ impl<I: InputInjector + Send + 'static> InputActivityInjector<I> {
             std::sync::Mutex::new(AsyncInjectState {
                 queue: std::collections::VecDeque::with_capacity(64),
                 closed: false,
+                last_caps_shadow: None,
             }),
             std::sync::Condvar::new(),
         ));
@@ -105,6 +110,13 @@ impl<I: InputInjector + Send + 'static> InputActivityInjector<I> {
                                 }
                                 bridge.set_screen_bounds(ox, oy, w, h);
                             }
+                            AsyncInjectOp::SyncLockState(caps, num, scroll) => {
+                                if !event_batch.is_empty() {
+                                    let _ = bridge.inject(&event_batch);
+                                    event_batch.clear();
+                                }
+                                let _ = bridge.sync_lock_state(caps, num, scroll);
+                            }
                         }
                     }
                     if !event_batch.is_empty() {
@@ -158,6 +170,16 @@ impl<I: InputInjector + Send + 'static> InputInjector for InputActivityInjector<
                 let (lock, cv) = &**state;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 for ev in events {
+                    if matches!(
+                        ev,
+                        rc_input::InputEvent::Key {
+                            scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                            pressed: true,
+                            ..
+                        }
+                    ) {
+                        guard.last_caps_shadow = None;
+                    }
                     let is_move = matches!(ev, rc_input::InputEvent::MouseMove { .. });
                     let is_release = matches!(
                         ev,
@@ -251,6 +273,63 @@ impl<I: InputInjector + Send + 'static> InputInjector for InputActivityInjector<
                 cv.notify_one();
             }
             Self::Sync(bridge) => bridge.set_screen_bounds(origin_x, origin_y, w, h),
+        }
+    }
+
+    fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+    ) -> Result<Option<rc_input::KeyboardLockState>> {
+        match self {
+            Self::Async { state, .. } => {
+                let (lock, cv) = &**state;
+                let shadow_caps = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let merged_caps = if let Some(AsyncInjectOp::SyncLockState(
+                        prev_caps,
+                        prev_num,
+                        prev_scroll,
+                    )) = guard.queue.back_mut()
+                    {
+                        if let Some(v) = caps_lock {
+                            *prev_caps = Some(v);
+                        }
+                        if let Some(v) = num_lock {
+                            *prev_num = Some(v);
+                        }
+                        if let Some(v) = scroll_lock {
+                            *prev_scroll = Some(v);
+                        }
+                        *prev_caps
+                    } else {
+                        guard.queue.push_back(AsyncInjectOp::SyncLockState(
+                            caps_lock,
+                            num_lock,
+                            scroll_lock,
+                        ));
+                        caps_lock
+                    };
+                    if let Some(v) = merged_caps {
+                        guard.last_caps_shadow = Some((v, std::time::Instant::now()));
+                    }
+                    merged_caps.or_else(|| {
+                        guard.last_caps_shadow.and_then(|(v, at)| {
+                            (at.elapsed() < ASYNC_CAPS_SHADOW_WINDOW).then_some(v)
+                        })
+                    })
+                };
+                cv.notify_one();
+                let effective_caps =
+                    shadow_caps.unwrap_or_else(rc_input_macos::current_caps_lock_state);
+                Ok(Some(rc_input::KeyboardLockState {
+                    caps_lock: effective_caps,
+                    num_lock: false,
+                    scroll_lock: false,
+                }))
+            }
+            Self::Sync(bridge) => bridge.sync_lock_state(caps_lock, num_lock, scroll_lock),
         }
     }
 }

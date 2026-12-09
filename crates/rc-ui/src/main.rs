@@ -444,6 +444,16 @@ fn main() {
                                 .is_some_and(|a| !a.disconnecting && !a.watch_only)
                         });
                         commands::notify_session_window_focus(&st, controllable);
+                        #[cfg(target_os = "macos")]
+                        if controllable {
+                            if let Some(caps_on) = st.sync_local_caps_lock_to_session(sid, false) {
+                                crate::main_app::emit_router::emit_caps_lock_baseline(
+                                    win.app_handle(),
+                                    sid,
+                                    caps_on,
+                                );
+                            }
+                        }
                     } else {
                         let cleared = st.clear_focused_session_if_sid(sid);
                         st.release_session_inputs(sid);

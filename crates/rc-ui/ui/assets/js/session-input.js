@@ -353,7 +353,62 @@
     var swallowNextScreenKeyup = false;
     /** 仅追踪已转发过 pressed:true 且尚未转发 pressed:false 的瞬时键（排除锁存键 CapsLock）。 */
     var forwardedPressedKeys = new Map();
+    /** 最近一次在当前窗口观测到的本机 CapsLock 锁定态（null 表示尚未建立基线，失焦/切只读后重置）。 */
+    var lastObservedCapsLock = null;
     var releasePointerButtonsFn = null;
+
+    function observeCapsLockState(e) {
+      if (e && typeof e.getModifierState === 'function') {
+        lastObservedCapsLock = Boolean(e.getModifierState('CapsLock'));
+      }
+    }
+
+    function seedCapsLockState(on) {
+      if (typeof on === 'boolean') {
+        lastObservedCapsLock = on;
+      }
+    }
+
+    function sendCapsLockPulse(e) {
+      ctx.fn.flushStagePointerMove();
+      ctx.fn.flushStageWheel();
+      var base = {
+        kind: 'key',
+        code: 'CapsLock',
+        ctrl: Boolean(e.ctrlKey),
+        shift: Boolean(e.shiftKey),
+        alt: Boolean(e.altKey),
+        meta: Boolean(e.metaKey)
+      };
+      Bridge.sendInputEvent(Object.assign({}, base, { pressed: true })).catch(function () {});
+      Bridge.sendInputEvent(Object.assign({}, base, { pressed: false })).catch(function () {});
+    }
+
+    function handleCapsLockEvent(e, isKeyDown) {
+      if (e.repeat) return;
+      var nextState =
+        typeof e.getModifierState === 'function' ? Boolean(e.getModifierState('CapsLock')) : null;
+      if (nextState !== null) {
+        if (lastObservedCapsLock !== null) {
+          if (nextState === lastObservedCapsLock) {
+            return;
+          }
+          lastObservedCapsLock = nextState;
+          sendCapsLockPulse(e);
+          return;
+        }
+        lastObservedCapsLock = nextState;
+        /* 尚未收到 OS 基线（如非 macOS 预览/未触发焦点事件）：macOS WKWebView 开启大写发 keydown(true)、
+         * 关闭发 keyup(false)；真实获焦/建连/退出只读时均由后端 session://caps-lock-baseline 提前播种。 */
+        if ((isKeyDown && nextState === true) || (!isKeyDown && nextState === false)) {
+          sendCapsLockPulse(e);
+        }
+        return;
+      }
+      if (isKeyDown) {
+        sendCapsLockPulse(e);
+      }
+    }
 
     function isTypingTarget(target) {
       return Boolean(
@@ -391,6 +446,7 @@
     }
 
     function releaseForwardedKeys(sendEvents) {
+      lastObservedCapsLock = null;
       swallowEscapeKeyup = false;
       swallowNextScreenKeyup = false;
       if (forwardedPressedKeys.size === 0) {
@@ -533,7 +589,12 @@
         var code = e.code || '';
         if (!code) return;
         e.preventDefault();
-        if (code !== 'CapsLock' && !forwardedPressedKeys.has(code)) {
+        if (code === 'CapsLock') {
+          handleCapsLockEvent(e, true);
+          return;
+        }
+        observeCapsLockState(e);
+        if (!forwardedPressedKeys.has(code)) {
           forwardedPressedKeys.set(code, {
             pressedUnderMeta: Boolean(e.metaKey) && !isModifierKeyCode(code)
           });
@@ -553,9 +614,25 @@
     });
 
     if (IS_TAURI) {
+      if (typeof Bridge.onCapsLockBaseline === 'function') {
+        Bridge.onCapsLockBaseline(seedCapsLockState);
+      }
+      document.addEventListener(
+        'pointerup',
+        function (e) {
+          if (!document.hidden && state.realSessionActive && !state.watchMode) {
+            observeCapsLockState(e);
+          }
+        },
+        true
+      );
       document.addEventListener('keyup', function (e) {
         var code = e.code || '';
         var typing = isTypingTarget(e.target);
+
+        if (code !== 'CapsLock' && state.realSessionActive && !state.watchMode) {
+          observeCapsLockState(e);
+        }
 
         /* 只要该物理键此前已向被控端转发过 pressed:true，无论当前是否切入观看模式、
          * 打开浮层/弹窗或聚焦输入框，都必须成对补发 pressed:false，绝不卡键。 */
@@ -618,7 +695,7 @@
           return;
         }
         /* CapsLock 在 macOS WKWebView 为电平事件（关闭大写时仅发 keyup 无前置 keydown），
-         * 在可控制态下透传。 */
+         * 统一经 handleCapsLockEvent 去重并归一化为 [down, up] 边沿脉冲。 */
         if (
           code === 'CapsLock' &&
           state.realSessionActive &&
@@ -628,17 +705,7 @@
           !typing
         ) {
           e.preventDefault();
-          ctx.fn.flushStagePointerMove();
-          ctx.fn.flushStageWheel();
-          Bridge.sendInputEvent({
-            kind: 'key',
-            code: code,
-            pressed: false,
-            ctrl: e.ctrlKey,
-            shift: e.shiftKey,
-            alt: e.altKey,
-            meta: e.metaKey
-          }).catch(function () {});
+          handleCapsLockEvent(e, false);
         }
       });
 
@@ -913,6 +980,7 @@
         if (!state.realSessionActive || state.watchMode || (!isCaptured && !isStageInputTarget(e.target))) {
           return;
         }
+        observeCapsLockState(e);
         enqueueStagePointerMove(e);
       });
 
@@ -921,6 +989,7 @@
           e.preventDefault();
         }
         if (!state.realSessionActive || state.watchMode || !isStageInputTarget(e.target)) return;
+        observeCapsLockState(e);
         if (e.button === 0 || e.button === 1) {
           e.preventDefault();
         }
@@ -1048,6 +1117,7 @@
     ctx.fn.sendKeyCombo = sendKeyCombo;
     ctx.fn.releaseForwardedKeys = releaseForwardedKeys;
     ctx.fn.releaseActiveInputs = releaseActiveInputs;
+    ctx.fn.seedCapsLockState = seedCapsLockState;
   }
 
   ns.initInput = initInput;

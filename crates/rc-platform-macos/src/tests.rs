@@ -937,3 +937,105 @@ fn sck_cache_policy_epoch_rejects_stale_writeback_and_invalidate_is_nonblocking_
         "P1-1: FETCH_SERIAL_LOCK 持锁（在途 2.5s XPC）期间 invalidate 必须无阻塞且递增代次",
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn input_activity_injector_sync_lock_state_preserves_fifo_order_and_returns_lock_state() {
+    use crate::input_activity::InputActivityInjector;
+    use rc_input::{InputEvent, InputInjector, KeyboardLockState};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Op {
+        Key(u16, bool),
+        Sync(Option<bool>, Option<bool>, Option<bool>),
+    }
+
+    struct RecordingInjector {
+        ops: Arc<Mutex<Vec<Op>>>,
+    }
+
+    impl InputInjector for RecordingInjector {
+        fn inject(&mut self, events: &[InputEvent]) -> rc_types::Result<()> {
+            let mut g = self.ops.lock().unwrap();
+            for ev in events {
+                if let InputEvent::Key {
+                    scancode, pressed, ..
+                } = *ev
+                {
+                    g.push(Op::Key(scancode, pressed));
+                }
+            }
+            Ok(())
+        }
+
+        fn set_screen_size(&mut self, _w: u32, _h: u32) {}
+
+        fn sync_lock_state(
+            &mut self,
+            caps_lock: Option<bool>,
+            num_lock: Option<bool>,
+            scroll_lock: Option<bool>,
+        ) -> rc_types::Result<Option<KeyboardLockState>> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(Op::Sync(caps_lock, num_lock, scroll_lock));
+            Ok(Some(KeyboardLockState {
+                caps_lock: caps_lock.unwrap_or(false),
+                num_lock: num_lock.unwrap_or(false),
+                scroll_lock: scroll_lock.unwrap_or(false),
+            }))
+        }
+    }
+
+    let ops = Arc::new(Mutex::new(Vec::new()));
+    let mut inj = InputActivityInjector::new(RecordingInjector {
+        ops: Arc::clone(&ops),
+    });
+
+    inj.inject(&[InputEvent::Key {
+        scancode: 0x1E,
+        pressed: true,
+        modifiers: 0,
+    }])
+    .unwrap();
+    let lock = inj.sync_lock_state(Some(true), None, None).unwrap();
+    assert_eq!(
+        lock,
+        Some(KeyboardLockState {
+            caps_lock: true,
+            num_lock: false,
+            scroll_lock: false,
+        })
+    );
+    // 紧随其后的仅 NumLock 同步不得把尚未落位的 CapsLock=true 覆盖为旧 OS 状态
+    let lock_after_num = inj.sync_lock_state(None, Some(true), None).unwrap();
+    assert_eq!(
+        lock_after_num,
+        Some(KeyboardLockState {
+            caps_lock: true,
+            num_lock: false,
+            scroll_lock: false,
+        })
+    );
+    inj.inject(&[InputEvent::Key {
+        scancode: 0x1E,
+        pressed: false,
+        modifiers: 0,
+    }])
+    .unwrap();
+
+    // Drop 优雅排空后台线程队列
+    drop(inj);
+
+    let recorded = ops.lock().unwrap().clone();
+    assert_eq!(recorded.first(), Some(&Op::Key(0x1E, true)));
+    assert_eq!(recorded.last(), Some(&Op::Key(0x1E, false)));
+    assert!(
+        recorded.contains(&Op::Sync(Some(true), Some(true), None))
+            || (recorded.contains(&Op::Sync(Some(true), None, None))
+                && recorded.contains(&Op::Sync(None, Some(true), None))),
+        "recorded ops must preserve both caps_lock=true and num_lock=true in FIFO order: {recorded:?}"
+    );
+}

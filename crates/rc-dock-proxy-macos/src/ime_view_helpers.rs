@@ -12,8 +12,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSColor, NSControlSize, NSCursor, NSDraggingInfo, NSEvent, NSFont, NSPasteboardTypeFileURL,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScreen, NSTextAlignment, NSTextField,
+    NSColor, NSControlSize, NSCursor, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont,
+    NSPasteboardTypeFileURL, NSProgressIndicator, NSProgressIndicatorStyle, NSScreen,
+    NSTextAlignment, NSTextField,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSAttributedString, NSString};
@@ -101,6 +102,10 @@ impl ProxyInteractiveView {
         let status_banner = StatusBannerView::new(mtm, Arc::clone(&ipc));
         let preedit_pill = ImePreEditPillView::new(mtm);
 
+        let mut tracker = PressedInputTracker::new();
+        tracker.set_caps_lock_state(Some(
+            NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock),
+        ));
         let ivars = InteractiveViewIvars {
             ipc,
             metal_layer: metal_layer.clone(),
@@ -120,7 +125,7 @@ impl ProxyInteractiveView {
             pending_hover_norm: Cell::new(None),
             hover_flush_gen: Cell::new(0),
             scheduled_flush_gen: Cell::new(None),
-            tracker: RefCell::new(PressedInputTracker::new()),
+            tracker: RefCell::new(tracker),
             pinch_zoom: RefCell::new(PinchZoomAccumulator::new()),
             is_local_left_down: Cell::new(false),
             did_start_local_drag_out: Cell::new(false),
@@ -287,6 +292,14 @@ impl ProxyInteractiveView {
         unsafe {
             self.ivars().loading_spinner.stopAnimation(None);
         }
+    }
+
+    pub(crate) fn sync_caps_lock_baseline_from_os(&self) {
+        let caps_on = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock);
+        self.ivars()
+            .tracker
+            .borrow_mut()
+            .set_caps_lock_state(Some(caps_on));
     }
 
     pub(crate) fn release_all_pressed_inputs(&self) {

@@ -445,6 +445,7 @@ define_class!(
                 })
             };
             if let Some((ipc, watch_only, window, view, container, level_kind)) = info {
+                view.sync_caps_lock_baseline_from_os();
                 if level_kind == WindowLevelKind::Normal {
                     let _ = window.makeFirstResponder(Some(&view));
                 }

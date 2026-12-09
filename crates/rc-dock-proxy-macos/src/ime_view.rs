@@ -404,6 +404,8 @@ pub struct PressedInputTracker {
     vk_to_scancode: HashMap<u16, u16>,
     pressed_buttons: HashSet<u8>,
     modifiers: u8,
+    /// 当前窗口最近观测到的本机 CapsLock (`AlphaShift`) 电平基线；绝不进入 `pressed_keys`。
+    caps_lock_state: Option<bool>,
 }
 
 impl PressedInputTracker {
@@ -470,6 +472,17 @@ impl PressedInputTracker {
         self.modifiers = modifiers;
     }
 
+    /// 设置当前窗口观测到的本机 CapsLock 锁定态基线（用于 `flagsChanged:` 去重与边沿脉冲归一化）。
+    pub fn set_caps_lock_state(&mut self, state: Option<bool>) {
+        self.caps_lock_state = state;
+    }
+
+    /// 读取当前记录的本机 CapsLock 锁定态基线。
+    #[must_use]
+    pub fn caps_lock_state(&self) -> Option<bool> {
+        self.caps_lock_state
+    }
+
     /// 记录鼠标按键按下或抬起状态。
     pub fn record_mouse_button(&mut self, button: u8, pressed: bool) {
         if pressed {
@@ -521,6 +534,7 @@ impl PressedInputTracker {
         self.cmd_chorded_keys.clear();
         self.vk_to_scancode.clear();
         self.modifiers = 0;
+        self.caps_lock_state = None;
         events
     }
 }
@@ -538,6 +552,10 @@ pub fn resolve_key_up_scancode(
     is_shortcut: bool,
     mods: u8,
 ) -> Option<u16> {
+    // CapsLock (`kVK_CapsLock = 0x39`) 唯一收口于 `flagsChanged:`，绝不经由 `keyUp:` 发出孤立 `0x3A` 抬起。
+    if vk == 0x39 {
+        return None;
+    }
     if let Some(recorded_sc) = tracker.release_vk_up(vk, mods) {
         return Some(recorded_sc);
     }
@@ -731,6 +749,33 @@ pub fn resolve_modifier_flag_change_events(
     raw_flags: usize,
     tracker: &mut PressedInputTracker,
 ) -> Vec<ProxyInputPayload> {
+    const KVK_CAPS_LOCK: u16 = 0x39;
+    const GENERIC_CAPS_LOCK: usize = 1 << 16;
+
+    if vk == KVK_CAPS_LOCK {
+        // CapsLock (`kVK_CapsLock = 0x39`) 在 macOS 上为电平跳变事件：
+        // - 中文输入法短按时 `AlphaShift` 维持 `false`，与基线相同则静默去重；
+        // - 仅当状态真实翻转时展开为跨平台边沿脉冲 `[Key(0x3A, true), Key(0x3A, false)]`，绝不入 `pressed_keys`。
+        let next = (raw_flags & GENERIC_CAPS_LOCK) != 0;
+        if tracker.caps_lock_state() == Some(next) {
+            return Vec::new();
+        }
+        tracker.set_caps_lock_state(Some(next));
+        let modifiers = macos_raw_flags_to_rc_bits(raw_flags);
+        return vec![
+            ProxyInputPayload::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: true,
+                modifiers,
+            },
+            ProxyInputPayload::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: false,
+                modifiers,
+            },
+        ];
+    }
+
     let transition = resolve_modifier_flag_change(vk, raw_flags, tracker);
     let mut events = Vec::new();
 

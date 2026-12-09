@@ -1093,6 +1093,15 @@
         return payload;
       });
     },
+    onCapsLockBaseline: function (cb) {
+      return listenScoped("session://caps-lock-baseline", cb, function (payload) {
+        if (typeof payload === "boolean") return payload;
+        if (payload && typeof payload === "object" && typeof payload.capsLock === "boolean") {
+          return payload.capsLock;
+        }
+        return payload;
+      });
+    },
     onWindowModeDesktopUnlockResult: function (cb) {
       return listen("window-mode://desktop-unlock-result", function (ev) {
         if (typeof cb === "function") {

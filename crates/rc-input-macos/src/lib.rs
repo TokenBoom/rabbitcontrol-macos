@@ -80,7 +80,10 @@ pub use bridge::InputBridge;
 #[cfg(target_os = "macos")]
 pub use capture::CgCapture;
 #[cfg(target_os = "macos")]
-pub use ffi::{normalize_shortcut_id, CgPoster, InterceptedShortcutEvent, SystemShortcutTap};
+pub use ffi::{
+    current_caps_lock_state, normalize_shortcut_id, CgPoster, InterceptedShortcutEvent,
+    SystemShortcutTap,
+};
 #[cfg(target_os = "macos")]
 pub use injector::Injector;
 #[cfg(target_os = "macos")]

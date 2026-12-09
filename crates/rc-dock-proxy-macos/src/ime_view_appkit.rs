@@ -506,6 +506,11 @@ define_class!(
             let is_shortcut = flags.contains(NSEventModifierFlags::Command)
                 || flags.contains(NSEventModifierFlags::Control);
             let vk = event.keyCode();
+            // CapsLock (`kVK_CapsLock = 0x39`) 唯一收口于 `flagsChanged:` 边沿脉冲归一化，
+            // 严禁合成/重映射的 `Cmd+CapsLock` `keyDown:` 绕行注入未配对 `0x3A` 或污染 `pressed_keys`。
+            if vk == 0x39 {
+                return;
+            }
             let has_marked = !self.ivars().marked_text.borrow().is_empty();
 
             if should_bypass_ime(vk, is_shortcut, has_marked) {
@@ -548,6 +553,9 @@ define_class!(
             let is_shortcut = flags.contains(NSEventModifierFlags::Command)
                 || flags.contains(NSEventModifierFlags::Control);
             let vk = event.keyCode();
+            if vk == 0x39 {
+                return;
+            }
             let mods = Self::event_mods(event);
             let resolved = {
                 let mut tracker = self.ivars().tracker.borrow_mut();

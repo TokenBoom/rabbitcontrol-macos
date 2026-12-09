@@ -323,8 +323,8 @@ pub fn type_password_into_lock_screen(
     if !crate::ffi::ax_is_process_trusted() {
         return Err("被控端缺少辅助功能权限，无法远程输入密码解锁".to_string());
     }
-    let mut poster =
-        crate::ffi::CgPoster::new().map_err(|e| format!("初始化系统键鼠注入器失败: {e}"))?;
+    let mut poster = crate::ffi::CgPoster::new_with_forced_caps_lock_off()
+        .map_err(|e| format!("初始化系统键鼠注入器失败: {e}"))?;
     type_password_with_poster(
         &mut poster,
         password,

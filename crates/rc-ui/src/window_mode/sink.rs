@@ -571,6 +571,10 @@ impl DockProxyActionSink for UiDockProxyActionSink {
             if focused && !st.is_client_locked() && !st.dock_proxies.is_watch_only_for_session(sid)
             {
                 st.set_proxy_clipboard_focus(sid, Some(window_id));
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = st.sync_local_caps_lock_to_session(sid, false);
+                }
             } else {
                 st.clear_proxy_clipboard_focus_if_match(sid, Some(window_id));
             }

@@ -107,7 +107,7 @@ pub(crate) struct TapCtl {
 }
 
 impl TapCtl {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stop: AtomicBool::new(false),
             tap_port: AtomicUsize::new(0),

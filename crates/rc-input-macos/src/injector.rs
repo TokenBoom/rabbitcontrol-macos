@@ -105,6 +105,11 @@ impl<P: EventPoster> Injector<P> {
         }
         Ok(())
     }
+
+    /// 幂等对齐或查询被控端 CapsLock 状态（透传至底层 [`EventPoster::sync_caps_lock`]）。
+    pub fn sync_caps_lock(&mut self, enabled: Option<bool>) -> Result<Option<bool>, InputError> {
+        self.poster.sync_caps_lock(enabled)
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 //! [onekb/OpenUU](https://github.com/onekb/OpenUU)（`InputInjector.swift`,
 //! `Copyright (c) 2026 onekb`）。
 
+mod ax_ops;
 mod cg_bridge;
 pub mod drag_pasteboard;
 mod geometry;
@@ -56,6 +57,10 @@ pub use geometry::{
 pub use threaded::MacosWindowInputRouter;
 
 const MAX_CACHE_ENTRIES: usize = 128;
+/// IOKit CapsLock 写入后避免读回陈旧 OS 状态的稳定窗口（50ms）。
+const CAPS_LOCK_SETTLE_WINDOW: Duration = Duration::from_millis(50);
+/// `CGEventFlags::CGEventFlagAlphaShift`（`0x0001_0000`）。
+const CG_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 
 /// 未满 `MIN_MOUSE_DOWN_TO_UP`（16ms）的非阻塞延后抬起事件。
 struct DeferredMouseUp {
@@ -68,14 +73,25 @@ struct DeferredMouseUp {
 
 /// 在延后 `mouseUp` 等待窗口期间到达的后续事件，严格按 FIFO 顺序在 `mouseUp` 之后执行。
 enum QueuedFollowup {
-    Input { window_id: u32, event: InputEvent },
-    Unicode { window_id: u32, text: String },
+    Input {
+        window_id: u32,
+        event: InputEvent,
+    },
+    Unicode {
+        window_id: u32,
+        text: String,
+    },
+    SyncLockState {
+        caps_lock: Option<bool>,
+        apply_hardware: bool,
+    },
 }
 
 impl QueuedFollowup {
-    fn window_id(&self) -> u32 {
+    fn window_id(&self) -> Option<u32> {
         match self {
-            Self::Input { window_id, .. } | Self::Unicode { window_id, .. } => *window_id,
+            Self::Input { window_id, .. } | Self::Unicode { window_id, .. } => Some(*window_id),
+            Self::SyncLockState { .. } => None,
         }
     }
 }
@@ -89,6 +105,8 @@ pub(crate) struct RouterCore {
     content_insets: HashMap<u32, WindowContentInset>,
     clicks: WindowClickTracker,
     modifiers: ModifierTracker,
+    caps_lock_on: bool,
+    caps_lock_last_set_at: Option<Instant>,
     origin: Instant,
     /// 按归一化坐标 `(0..=65535)` 记忆各窗口最近指针锚点，窗口移动/缩放后自动按最新 frame 重算（Host P1-8）。
     last_window_norm_pos: HashMap<u32, (u16, u16)>,
@@ -125,6 +143,7 @@ impl RouterCore {
         drag_monitor: Option<MacosDragOutMonitor>,
     ) -> Self {
         let origin = ops.now();
+        let caps_lock_on = ops.get_caps_lock_state();
         Self {
             ops,
             silent_mode: true,
@@ -133,6 +152,8 @@ impl RouterCore {
             content_insets: HashMap::new(),
             clicks: WindowClickTracker::new(),
             modifiers: ModifierTracker::new(),
+            caps_lock_on,
+            caps_lock_last_set_at: None,
             origin,
             last_window_norm_pos: HashMap::new(),
             last_delta_pos: None,
@@ -173,7 +194,7 @@ impl RouterCore {
         self.suppressed_mouse_downs.remove(&window_id);
         self.hover_occlusion_snapshot = None;
         self.deferred_followups
-            .retain(|item| item.window_id() != window_id);
+            .retain(|item| item.window_id() != Some(window_id));
         if self
             .deferred_mouse_up
             .as_ref()
@@ -273,9 +294,81 @@ impl RouterCore {
                 QueuedFollowup::Unicode { window_id, text } => {
                     self.dispatch_window_unicode_now(window_id, &text)?;
                 }
+                QueuedFollowup::SyncLockState {
+                    caps_lock,
+                    apply_hardware,
+                } => {
+                    self.apply_lock_state_now(caps_lock, apply_hardware);
+                }
             }
         }
         Ok(())
+    }
+
+    fn refresh_caps_lock_from_os(&mut self) {
+        let now = self.ops.now();
+        let within_settle = self
+            .caps_lock_last_set_at
+            .is_some_and(|t| now.saturating_duration_since(t) < CAPS_LOCK_SETTLE_WINDOW);
+        if !within_settle {
+            self.caps_lock_on = self.ops.get_caps_lock_state();
+        }
+    }
+
+    fn caps_lock_cg_flag(&self) -> u64 {
+        if self.caps_lock_on {
+            CG_FLAG_ALPHA_SHIFT
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn sync_lock_state(&mut self, caps_lock: Option<bool>, apply_hardware: bool) {
+        let now = self.ops.now();
+        let _ = self.flush_due_delayed_at(now);
+        if self.deferred_mouse_up.is_some() {
+            if let Some(QueuedFollowup::SyncLockState {
+                caps_lock: prev_caps,
+                apply_hardware: prev_hw,
+            }) = self.deferred_followups.back_mut()
+            {
+                if let Some(v) = caps_lock {
+                    *prev_caps = Some(v);
+                }
+                *prev_hw |= apply_hardware;
+            } else {
+                self.deferred_followups
+                    .push_back(QueuedFollowup::SyncLockState {
+                        caps_lock,
+                        apply_hardware,
+                    });
+            }
+            return;
+        }
+        self.apply_lock_state_now(caps_lock, apply_hardware);
+    }
+
+    fn apply_lock_state_now(&mut self, caps_lock: Option<bool>, apply_hardware: bool) {
+        let Some(target) = caps_lock else {
+            return;
+        };
+        if apply_hardware {
+            self.refresh_caps_lock_from_os();
+            if self.caps_lock_on != target {
+                if self.ops.set_caps_lock_state(target).is_err() {
+                    self.caps_lock_on = self.ops.get_caps_lock_state();
+                    self.caps_lock_last_set_at = None;
+                    return;
+                }
+                self.caps_lock_on = target;
+                self.caps_lock_last_set_at = Some(self.ops.now());
+            }
+        } else {
+            // 硬件写由全屏主注入器异步承担：立即对齐本地软件影子并开启 50ms 稳定窗口，
+            // 避免在后台 IOKit 落位前被 `get_caps_lock_state()` 读回旧值覆盖。
+            self.caps_lock_on = target;
+            self.caps_lock_last_set_at = Some(self.ops.now());
+        }
     }
 
     pub(crate) fn flush_due_delayed_at(&mut self, now: Instant) -> Result<(), String> {
@@ -428,7 +521,7 @@ impl RouterCore {
             }
             Some(wid) => {
                 self.deferred_followups
-                    .retain(|item| item.window_id() != wid);
+                    .retain(|item| item.window_id() != Some(wid));
                 self.resolve_cache.remove(&wid);
                 self.suppressed_mouse_downs.remove(&wid);
                 self.hover_occlusion_snapshot = None;
@@ -936,19 +1029,49 @@ impl RouterCore {
         let Some(keycode) = virtual_keycode(key) else {
             return Ok(());
         };
+        if keycode == 0x39 {
+            // CapsLock（0x3A → kVK_CapsLock 0x39）统一为边沿翻转语义：松键为 no-op，绝不进入 `held_keys`；
+            // 按下通过 IOKit 翻转硬件态并在失败时优雅回退 FlagsChanged，确保后续 `CGEventPostToPid` 携带正确 AlphaShift。
+            if !pressed {
+                return Ok(());
+            }
+            self.refresh_caps_lock_from_os();
+            let next = !self.caps_lock_on;
+            if self.ops.set_caps_lock_state(next).is_ok() {
+                self.caps_lock_on = next;
+                self.caps_lock_last_set_at = Some(self.ops.now());
+            } else {
+                let fallback_flags =
+                    self.modifiers.cg_flags() | if next { CG_FLAG_ALPHA_SHIFT } else { 0 };
+                if self
+                    .ops
+                    .post_key(0x39, true, true, fallback_flags, KeyPostTarget::HidTap)
+                    .is_ok()
+                {
+                    self.caps_lock_on = next;
+                    self.caps_lock_last_set_at = Some(self.ops.now());
+                } else {
+                    self.caps_lock_on = self.ops.get_caps_lock_state();
+                    self.caps_lock_last_set_at = None;
+                }
+            }
+            return Ok(());
+        }
         if keycode == 53 {
             self.popover_cache.remove(&target.pid);
         }
 
+        self.refresh_caps_lock_from_os();
+        let alpha_shift_flag = self.caps_lock_cg_flag();
         let is_modifier_opt = self.modifiers.update(keycode, pressed);
         let is_modifier = is_modifier_opt.is_some();
         let tracked_flags = is_modifier_opt.unwrap_or_else(|| self.modifiers.cg_flags());
         // 修饰键松键时仅采信更新后的 `tracked_flags`，防止客户端仍携带旧修饰位导致修饰键卡死；
-        // 其余情形融合事件修饰位快照，确保 Cmd+C/V/A/Z/T、Ctrl+C 等快捷键始终携带精确修饰位（UX-P0-1）。
+        // 其余情形融合事件修饰位快照，并叠加 CapsLock `AlphaShift` 确保 `CGEventPostToPid` 正确输出大小写（UX-P0-1 / #54）。
         let cg_flags = if is_modifier && !pressed {
-            tracked_flags
+            tracked_flags | alpha_shift_flag
         } else {
-            tracked_flags | modifiers_to_cg_flags(event_modifiers)
+            tracked_flags | modifiers_to_cg_flags(event_modifiers) | alpha_shift_flag
         };
 
         // 安全 `Cmd+W`：先激活并聚焦精确目标窗口，仅当目标进程确为前台且目标窗获焦才发 HID `Cmd+W`；

@@ -164,6 +164,12 @@ pub trait EventPoster {
     fn current_cursor_position(&self) -> Option<(f64, f64)> {
         None
     }
+
+    /// 可选幂等对齐或查询 CapsLock 状态（`Some(desired)` 对齐，`None` 仅查询）。
+    /// 默认返回 `Ok(None)`，保持既有离线假投递器零改动兼容。
+    fn sync_caps_lock(&mut self, _enabled: Option<bool>) -> Result<Option<bool>, InputError> {
+        Ok(None)
+    }
 }
 
 /// 翻译一条输入事件（纯函数）。

@@ -951,3 +951,88 @@ fn wheel_line_unit_roundtrip_real_machine() {
         matched
     );
 }
+
+#[test]
+fn raw_to_inputs_caps_lock_dedups_and_expands_to_edge_pulse() {
+    let bounds = ScreenBounds::new(0.0, 0.0, 1920.0, 1080.0);
+    let mut last_caps = Some(false);
+    let mut out = Vec::new();
+
+    // 中文输入法短按 CapsLock：AlphaShift 保持 0，不发事件但返回 true（不计入 dropped_unmapped）
+    let mut short_press = raw(RawKind::FlagsChanged);
+    short_press.keycode = 0x39;
+    short_press.event_flags = 0;
+    short_press.state_flags = 0;
+    assert!(raw_to_inputs(
+        &short_press,
+        bounds,
+        &mut last_caps,
+        &mut out
+    ));
+    assert!(out.is_empty());
+    assert_eq!(last_caps, Some(false));
+
+    // 长按开启 CapsLock：false -> true 展开为 [Key(0x3A, true), Key(0x3A, false)]
+    let mut turn_on = raw(RawKind::FlagsChanged);
+    turn_on.keycode = 0x39;
+    turn_on.event_flags = cg_flags::ALPHA_SHIFT;
+    turn_on.state_flags = cg_flags::ALPHA_SHIFT | cg_flags::SHIFT;
+    assert!(raw_to_inputs(&turn_on, bounds, &mut last_caps, &mut out));
+    assert_eq!(last_caps, Some(true));
+    assert_eq!(
+        out,
+        vec![
+            InputEvent::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: true,
+                modifiers: b::LEFT_SHIFT,
+            },
+            InputEvent::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: false,
+                modifiers: b::LEFT_SHIFT,
+            },
+        ]
+    );
+
+    // 同态重复上报：忽略且返回 true
+    out.clear();
+    assert!(raw_to_inputs(&turn_on, bounds, &mut last_caps, &mut out));
+    assert!(out.is_empty());
+
+    // 再次切换关闭：true -> false 展开为边沿脉冲
+    let mut turn_off = raw(RawKind::FlagsChanged);
+    turn_off.keycode = 0x39;
+    turn_off.event_flags = 0;
+    turn_off.state_flags = 0;
+    assert!(raw_to_inputs(&turn_off, bounds, &mut last_caps, &mut out));
+    assert_eq!(last_caps, Some(false));
+    assert_eq!(
+        out,
+        vec![
+            InputEvent::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: true,
+                modifiers: 0,
+            },
+            InputEvent::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: false,
+                modifiers: 0,
+            },
+        ]
+    );
+
+    // 经 CgCapture::from_parts 验证去重不污染 dropped_unmapped，真实表外键码才计数
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let ctl = Arc::new(ffi::TapCtl::new());
+    let mut cap = CgCapture::from_parts(Arc::new(Mutex::new(rx)), ctl, bounds);
+    tx.send(short_press).unwrap();
+    tx.send(turn_on).unwrap();
+    let mut unmapped = raw(RawKind::KeyDown);
+    unmapped.keycode = 0x69; // F13 无映射
+    tx.send(unmapped).unwrap();
+    let events = cap.next_events(Duration::from_millis(50)).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(cap.dropped_unmapped(), 1);
+}

@@ -213,6 +213,23 @@ impl<P: EventPoster + Send> InputInjector for InputBridge<P> {
             .inject_unicode_text(text)
             .map_err(|e| Error::InvalidConfig(format!("macOS unicode inject failed: {e}")))
     }
+
+    fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        _num_lock: Option<bool>,
+        _scroll_lock: Option<bool>,
+    ) -> Result<Option<rc_input::KeyboardLockState>> {
+        let state = self
+            .injector
+            .sync_caps_lock(caps_lock)
+            .map_err(|e| Error::InvalidConfig(format!("macOS caps_lock sync failed: {e}")))?;
+        Ok(state.map(|caps| rc_input::KeyboardLockState {
+            caps_lock: caps,
+            num_lock: false,
+            scroll_lock: false,
+        }))
+    }
 }
 
 #[cfg(test)]

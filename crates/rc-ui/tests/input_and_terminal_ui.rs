@@ -160,6 +160,10 @@ const windowObj = {{
     getActiveSessionInfo: () => Promise.resolve(null),
     sessionCommand: () => Promise.resolve(),
     isSessionFullscreen: () => Promise.resolve(false),
+    onCapsLockBaseline: (cb) => {{
+      windowObj.__capsBaselineCb = cb;
+      return Promise.resolve(() => {{}});
+    }},
   }},
   RCErrorDisplay: {{
     isModalOpen: () => false,
@@ -302,15 +306,48 @@ assert.strictEqual(sentInputs.length, 6);
 assert.strictEqual(sentInputs[5].code, "KeyW");
 assert.strictEqual(sentInputs[5].pressed, false);
 
-// 6) CapsLock 锁存键：blur 不得补发 CapsLock up，正常控制态下的 CapsLock keyup 必须透传
+// 6) CapsLock 锁存键（#54 OS 基线播种 + 中文输入法短按 keyup(false) 去重 + 边沿脉冲归一化 + repeat 过滤）
 sentInputs.length = 0;
-fireDoc("keydown", {{ code: "CapsLock", key: "CapsLock" }});
-fireWin("blur");
-assert.strictEqual(sentInputs.length, 1, "blur 不得自动释放 CapsLock");
-fireDoc("keyup", {{ code: "CapsLock", key: "CapsLock" }});
-assert.strictEqual(sentInputs.length, 2);
+const withCaps = (on) => ({{ getModifierState: (k) => k === "CapsLock" && Boolean(on) }});
+assert.strictEqual(typeof windowObj.__capsBaselineCb, "function", "必须订阅 onCapsLockBaseline");
+// 6a. 获焦/建连由后端播种 OS 基线 false 后，中文输入法短按触发独立 keyup(false) 或 keydown(false)：绝不误发翻转脉冲
+windowObj.__capsBaselineCb(false);
+fireDoc("keyup", Object.assign({{ code: "CapsLock", key: "CapsLock" }}, withCaps(false)));
+fireDoc("keydown", Object.assign({{ code: "CapsLock", key: "CapsLock", repeat: false }}, withCaps(false)));
+assert.strictEqual(sentInputs.length, 0, "已播种基线 false 时中文输入法短按 keyup/keydown(false) 不得误发翻转脉冲");
+// 6b. 真正开启 CapsLock（keydown 且 CapsLock=true）：产出 [true, false] 完整边沿脉冲；repeat 与同态 keyup 均去重
+fireDoc("keydown", Object.assign({{ code: "CapsLock", key: "CapsLock", repeat: false }}, withCaps(true)));
+assert.strictEqual(sentInputs.length, 2, "CapsLock 翻转开启必须输出 [down, up] 脉冲");
+assert.strictEqual(sentInputs[0].code, "CapsLock");
+assert.strictEqual(sentInputs[0].pressed, true);
 assert.strictEqual(sentInputs[1].code, "CapsLock");
 assert.strictEqual(sentInputs[1].pressed, false);
+fireDoc("keydown", Object.assign({{ code: "CapsLock", key: "CapsLock", repeat: true }}, withCaps(false)));
+assert.strictEqual(sentInputs.length, 2, "repeat:true 的 CapsLock 不得重复触发");
+fireDoc("keyup", Object.assign({{ code: "CapsLock", key: "CapsLock" }}, withCaps(true)));
+assert.strictEqual(sentInputs.length, 2, "同态 keyup(true) 必须去重");
+// 6c. blur 绝不自动补发 CapsLock up，并重置基线；重新获焦由后端播种 true 后按关闭触发独立 keyup(false)
+fireWin("blur");
+assert.strictEqual(sentInputs.length, 2, "blur 不得自动释放 CapsLock");
+windowObj.__capsBaselineCb(true);
+fireDoc("keyup", Object.assign({{ code: "CapsLock", key: "CapsLock" }}, withCaps(false)));
+assert.strictEqual(sentInputs.length, 4, "已播种基线 true 时关闭大写 keyup(false) 必须输出 [down, up] 脉冲");
+assert.strictEqual(sentInputs[2].code, "CapsLock");
+assert.strictEqual(sentInputs[2].pressed, true);
+assert.strictEqual(sentInputs[3].code, "CapsLock");
+assert.strictEqual(sentInputs[3].pressed, false);
+// 6d. 关闭后再次中文输入法短按 keyup(false)：基线已刷新为 false，必须静默去重
+fireDoc("keyup", Object.assign({{ code: "CapsLock", key: "CapsLock" }}, withCaps(false)));
+assert.strictEqual(sentInputs.length, 4, "关闭后再次短按 keyup(false) 必须去重");
+// 6e. 无 getModifierState 回退：仅 keydown 发脉冲，keyup 不重复
+sentInputs.length = 0;
+fireWin("blur");
+fireDoc("keydown", {{ code: "CapsLock", key: "CapsLock" }});
+assert.strictEqual(sentInputs.length, 2);
+assert.strictEqual(sentInputs[0].pressed, true);
+assert.strictEqual(sentInputs[1].pressed, false);
+fireDoc("keyup", {{ code: "CapsLock", key: "CapsLock" }});
+assert.strictEqual(sentInputs.length, 2);
 
 console.log("OK");
 "##

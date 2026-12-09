@@ -305,6 +305,55 @@ pub(crate) fn raw_to_input(raw: &RawCgEvent, bounds: ScreenBounds) -> Option<Inp
     }
 }
 
+/// RawCgEvent → `0..=2` 条 `rc_input::InputEvent`（纯函数；返回 `true` 表示事件已映射或已知去重，
+/// 返回 `false` 表示表外键码 / 未知按钮 / 零滚动，由调用方计入 `dropped_unmapped`）。
+///
+/// 特别处理 `Key::CapsLock` 的 `FlagsChanged`：macOS 原生为电平跳变事件，按 `last_caps_lock`
+/// 去重（中文输入法短按 `AlphaShift == 0` 态未变时输出 0 条且返回 `true` 不误计丢弃）；
+/// 仅在 `AlphaShift` 真实翻转时展开为跨平台统一的边沿脉冲 `[Key(0x3A, true), Key(0x3A, false)]`。
+pub(crate) fn raw_to_inputs(
+    raw: &RawCgEvent,
+    bounds: ScreenBounds,
+    last_caps_lock: &mut Option<bool>,
+    out: &mut Vec<InputEvent>,
+) -> bool {
+    if raw.kind == RawKind::FlagsChanged {
+        let Some(key) = key_from_virtual_keycode(raw.keycode) else {
+            return false;
+        };
+        if key == Key::CapsLock {
+            let Some(next) = flags_changed_pressed(key, raw.event_flags) else {
+                return false;
+            };
+            if *last_caps_lock == Some(next) {
+                return true;
+            }
+            *last_caps_lock = Some(next);
+            let modifiers = modifiers_from_state_flags(raw.state_flags);
+            let Some(scancode) = set1_scancode(key) else {
+                return false;
+            };
+            out.push(InputEvent::Key {
+                scancode,
+                pressed: true,
+                modifiers,
+            });
+            out.push(InputEvent::Key {
+                scancode,
+                pressed: false,
+                modifiers,
+            });
+            return true;
+        }
+    }
+    if let Some(ev) = raw_to_input(raw, bounds) {
+        out.push(ev);
+        true
+    } else {
+        false
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────
 // 捕获器本体
 // ─────────────────────────────────────────────────────────────────
@@ -332,6 +381,8 @@ pub struct CgCapture {
     ctl: Arc<ffi::TapCtl>,
     /// 构造时采样的联合边界（归一化定义域）。
     bounds: ScreenBounds,
+    /// 上一次观测到的 CapsLock `AlphaShift` 电平基线（用于去重与边沿脉冲归一化）。
+    last_caps_lock: Option<bool>,
     /// 无法翻译被丢弃的事件数（表外键码等，诊断用）。
     dropped_unmapped: u64,
 }
@@ -349,11 +400,13 @@ impl CgCapture {
             return Err(InputError::NotTrusted);
         }
         let bounds = ffi::screen_bounds();
+        let last_caps_lock = Some(ffi::current_caps_lock_state());
         let (rx, ctl) = ffi::spawn_tap_thread()?;
         Ok(Self {
             rx,
             ctl,
             bounds,
+            last_caps_lock,
             dropped_unmapped: 0,
         })
     }
@@ -369,6 +422,7 @@ impl CgCapture {
             rx,
             ctl,
             bounds,
+            last_caps_lock: Some(false),
             dropped_unmapped: 0,
         }
     }
@@ -407,15 +461,11 @@ impl CgCapture {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match rx.recv_timeout(timeout) {
             Ok(first) => {
-                if let Some(ev) = raw_to_input(&first, self.bounds) {
-                    out.push(ev);
-                } else {
+                if !raw_to_inputs(&first, self.bounds, &mut self.last_caps_lock, &mut out) {
                     self.dropped_unmapped += 1;
                 }
                 while let Ok(raw) = rx.try_recv() {
-                    if let Some(ev) = raw_to_input(&raw, self.bounds) {
-                        out.push(ev);
-                    } else {
+                    if !raw_to_inputs(&raw, self.bounds, &mut self.last_caps_lock, &mut out) {
                         self.dropped_unmapped += 1;
                     }
                 }

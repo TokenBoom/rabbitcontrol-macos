@@ -29,6 +29,10 @@ pub(crate) enum RouterCmd {
     InjectInput(u32, InputEvent),
     InjectUnicode(u32, String),
     ReleaseHeld(Option<u32>),
+    SyncLockState {
+        caps_lock: Option<bool>,
+        apply_hardware: bool,
+    },
 }
 
 /// 后台有序输入队列最大有界容量（P2-2：防止被控端阻塞时无界积压内存）。
@@ -69,6 +73,23 @@ pub(crate) fn push_coalesced_cmd(cmds: &mut VecDeque<RouterCmd>, cmd: RouterCmd)
                 *last = cmd;
                 return;
             }
+        }
+    }
+    if let RouterCmd::SyncLockState {
+        caps_lock: next_caps,
+        apply_hardware: next_hw,
+    } = cmd
+    {
+        if let Some(RouterCmd::SyncLockState {
+            caps_lock: prev_caps,
+            apply_hardware: prev_hw,
+        }) = cmds.back_mut()
+        {
+            if let Some(v) = next_caps {
+                *prev_caps = Some(v);
+            }
+            *prev_hw |= next_hw;
+            return;
         }
     }
     if cmds.len() >= MAX_THREADED_ROUTER_CMDS {
@@ -166,6 +187,10 @@ impl ThreadedRouter {
                                 let _ = core.inject_window_unicode_text(w, &text);
                             }
                             RouterCmd::ReleaseHeld(w) => core.release_all_held_inputs(w),
+                            RouterCmd::SyncLockState {
+                                caps_lock,
+                                apply_hardware,
+                            } => core.sync_lock_state(caps_lock, apply_hardware),
                         }
                     }
 
@@ -384,6 +409,21 @@ impl MacosWindowInputRouter {
             RouterMode::Threaded(t) => t.send(RouterCmd::ReleaseHeld(window_id)),
             #[cfg(test)]
             RouterMode::Inline(c) => c.release_all_held_inputs(window_id),
+        }
+    }
+
+    /// 将锁定键状态（当前为 CapsLock）同步至单应用静默输入路由器。
+    ///
+    /// 当 `apply_hardware == true` 时同时经 IOKit 同步宿主机硬件态；当 `apply_hardware == false`
+    /// 时（硬件写已由全屏主注入器承担）仅对齐路由器本地影子态，确保 `CGEventPostToPid` 携带正确 `AlphaShift`。
+    pub fn sync_lock_state(&mut self, caps_lock: Option<bool>, apply_hardware: bool) {
+        match &mut self.mode {
+            RouterMode::Threaded(t) => t.send(RouterCmd::SyncLockState {
+                caps_lock,
+                apply_hardware,
+            }),
+            #[cfg(test)]
+            RouterMode::Inline(c) => c.sync_lock_state(caps_lock, apply_hardware),
         }
     }
 

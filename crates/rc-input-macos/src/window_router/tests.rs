@@ -52,6 +52,9 @@ struct FakeWindowState {
     main_display: WindowRect,
     virtual_displays: HashMap<u32, WindowRect>,
     now: Instant,
+    caps_lock: bool,
+    caps_lock_fail_set: bool,
+    caps_lock_set_calls: Vec<bool>,
     actions: Vec<RecordedAction>,
 }
 
@@ -71,6 +74,9 @@ impl FakeWindowOps {
                 main_display: WindowRect::new(0.0, 0.0, 1920.0, 1080.0),
                 virtual_displays: HashMap::new(),
                 now: Instant::now(),
+                caps_lock: false,
+                caps_lock_fail_set: false,
+                caps_lock_set_calls: Vec::new(),
                 actions: Vec::new(),
             })),
         }
@@ -235,6 +241,20 @@ impl WindowSystemOps for FakeWindowOps {
                 utf16: utf16_chunk.to_vec(),
                 target,
             });
+        Ok(())
+    }
+
+    fn get_caps_lock_state(&self) -> bool {
+        self.state.lock().expect("lock").caps_lock
+    }
+
+    fn set_caps_lock_state(&mut self, enabled: bool) -> Result<(), InputError> {
+        let mut st = self.state.lock().expect("lock");
+        st.caps_lock_set_calls.push(enabled);
+        if st.caps_lock_fail_set {
+            return Err(InputError::EventCreateFailed("fake_window_caps_set_failed"));
+        }
+        st.caps_lock = enabled;
         Ok(())
     }
 
@@ -945,4 +965,195 @@ fn cursor_restore_worker_atomically_clears_saved_cursor_and_poll_is_noop() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(warps.lock().unwrap()[1], (420.0, 530.0));
+}
+
+#[test]
+fn window_router_caps_lock_toggle_alpha_shift_sync_fifo_and_coalesce() {
+    use super::threaded::{push_coalesced_cmd, RouterCmd};
+    use std::collections::VecDeque;
+
+    const ALPHA_SHIFT: u64 = 0x0001_0000;
+
+    let ops = FakeWindowOps::new();
+    ops.insert_window(WindowTargetInfo {
+        window_id: 88,
+        pid: 4242,
+        raw_frame: WindowRect::new(100.0, 100.0, 500.0, 400.0),
+        layer: 0,
+    });
+    let mut router = MacosWindowInputRouter::from_ops(Box::new(ops.clone()), None);
+
+    // 1. 收到 CapsLock 边沿脉冲（down + up）：仅按下触发一次 IOKit 翻转，抬起为 no-op，不进 held_keys
+    router
+        .inject_window_input(
+            88,
+            InputEvent::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: true,
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+    router
+        .inject_window_input(
+            88,
+            InputEvent::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: false,
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(ops.state.lock().unwrap().caps_lock_set_calls, vec![true]);
+    assert!(ops.state.lock().unwrap().caps_lock);
+
+    // 2. 紧接着向单应用窗发送普通字母 'a'（Set1 0x1E -> kVK_ANSI_A = 0）：必须携带 AlphaShift 投递至 PID
+    router
+        .inject_window_input(
+            88,
+            InputEvent::Key {
+                scancode: 0x1E,
+                pressed: true,
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+    let actions = ops.actions();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        actions[0],
+        RecordedAction::Key {
+            keycode: 0,
+            pressed: true,
+            is_modifier: false,
+            flags: ALPHA_SHIFT,
+            target: KeyPostTarget::Pid(4242),
+        }
+    );
+
+    // 3. release_all_held_inputs 不得误发 CapsLock(0x39) 松键，只释放 'a'
+    router.release_all_held_inputs(Some(88));
+    let actions_after_release = ops.actions();
+    assert!(actions_after_release
+        .iter()
+        .all(|a| !matches!(a, RecordedAction::Key { keycode: 0x39, .. })));
+
+    // 4. sync_lock_state(Some(false), apply_hardware = false)：不调用 IOKit，仅对齐本地影子态并在 50ms 内屏蔽旧 OS 状态
+    router.sync_lock_state(Some(false), false);
+    assert_eq!(ops.state.lock().unwrap().caps_lock_set_calls, vec![true]);
+    // 此时 OS 假桩仍为 true（模拟全屏异步注入线程尚未落盘），但窗口路由器的下一键应按影子态 false 不带 AlphaShift
+    router
+        .inject_window_input(
+            88,
+            InputEvent::Key {
+                scancode: 0x1E,
+                pressed: true,
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ops.actions().last(),
+        Some(RecordedAction::Key {
+            keycode: 0,
+            pressed: true,
+            flags: 0,
+            ..
+        })
+    ));
+
+    // 5. 超过 50ms 稳定窗口后调用 sync_lock_state(Some(false), apply_hardware = true)：会读取 OS=true 并写入 IOKit=false
+    ops.advance(Duration::from_millis(60));
+    router.sync_lock_state(Some(false), true);
+    assert_eq!(
+        ops.state.lock().unwrap().caps_lock_set_calls,
+        vec![true, false]
+    );
+    assert!(!ops.state.lock().unwrap().caps_lock);
+
+    // 6. deferred_mouse_up 期间到达的 sync_lock_state 进入 QueuedFollowup，且跨 remove_window_state(其他窗) 保留并按 FIFO 执行
+    router
+        .inject_window_input(
+            88,
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        )
+        .unwrap();
+    router
+        .inject_window_input(
+            88,
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+        )
+        .unwrap();
+    assert!(router.next_delayed_due_at().is_some());
+    router.sync_lock_state(Some(true), true);
+    // 尚未到 16ms mouseUp，不应抢跑执行
+    assert_eq!(
+        ops.state.lock().unwrap().caps_lock_set_calls,
+        vec![true, false]
+    );
+    // 移除无关窗口 999 不得误删全局 SyncLockState
+    router.remove_window_state(999);
+    let due = ops.advance(MIN_MOUSE_DOWN_TO_UP + Duration::from_millis(1));
+    router.flush_due_delayed_at(due).unwrap();
+    assert_eq!(
+        ops.state.lock().unwrap().caps_lock_set_calls,
+        vec![true, false, true]
+    );
+
+    // 7. IOKit set 失败时优雅回退 FlagsChanged，不抛错中断会话
+    ops.state.lock().unwrap().caps_lock_fail_set = true;
+    router
+        .inject_window_input(
+            88,
+            InputEvent::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: true,
+                modifiers: 0,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ops.actions().last(),
+        Some(RecordedAction::Key {
+            keycode: 0x39,
+            pressed: true,
+            is_modifier: true,
+            flags: 0,
+            target: KeyPostTarget::HidTap,
+        })
+    ));
+
+    // 8. push_coalesced_cmd 对相邻 SyncLockState 按字段合并（None 不擦除 Some，apply_hardware 按 OR 保留 true）
+    let mut q = VecDeque::new();
+    push_coalesced_cmd(
+        &mut q,
+        RouterCmd::SyncLockState {
+            caps_lock: Some(true),
+            apply_hardware: true,
+        },
+    );
+    push_coalesced_cmd(
+        &mut q,
+        RouterCmd::SyncLockState {
+            caps_lock: None,
+            apply_hardware: false,
+        },
+    );
+    assert_eq!(q.len(), 1);
+    match q.pop_front().unwrap() {
+        RouterCmd::SyncLockState {
+            caps_lock,
+            apply_hardware,
+        } => {
+            assert_eq!(caps_lock, Some(true));
+            assert!(apply_hardware);
+        }
+        _ => panic!("expected SyncLockState"),
+    }
 }

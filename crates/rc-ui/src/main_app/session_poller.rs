@@ -815,6 +815,16 @@ pub(super) fn dispatch_polled_session_batch(
                     SessionUpdate::Negotiated { .. } => {
                         st.dock_proxies
                             .set_reconnecting_for_session(sid, false, 0, 0);
+                        #[cfg(target_os = "macos")]
+                        if let Some(caps_on) = st.sync_local_caps_lock_to_session(sid, true) {
+                            emit_router::emit_caps_lock_baseline(app, sid, caps_on);
+                        }
+                    }
+                    SessionUpdate::MediaResumed { .. } => {
+                        #[cfg(target_os = "macos")]
+                        if let Some(caps_on) = st.sync_local_caps_lock_to_session(sid, true) {
+                            emit_router::emit_caps_lock_baseline(app, sid, caps_on);
+                        }
                     }
                     _ => {}
                 }

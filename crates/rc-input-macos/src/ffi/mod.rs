@@ -18,13 +18,17 @@
 // 见模块文档：本模块是 crate 内唯一允许 unsafe 的地方。
 #![allow(unsafe_code)]
 
+pub(crate) mod caps_lock;
 pub(crate) mod shortcut_tap;
 pub(crate) mod tap;
 
+pub use caps_lock::current_caps_lock_state;
 pub use shortcut_tap::{normalize_shortcut_id, InterceptedShortcutEvent, SystemShortcutTap};
 pub(crate) use tap::{spawn_tap_thread, TapCtl};
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub(crate) use caps_lock::{CapsLockBackend, IokitCapsLockBackend};
 
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -245,10 +249,9 @@ const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;
 const NX_DEVICERALTKEYMASK: u64 = 0x0000_0040;
 const NX_DEVICERCTLKEYMASK: u64 = 0x0000_2000;
 
-/// 受 [`ModifierTracker`] 管理的全部修饰键标志位（4 个设备无关位 + 8 个左右设备位）。
+/// 受 [`ModifierTracker`] 管理的全部瞬时修饰键标志位（4 个设备无关位 + 8 个左右设备位）。
 ///
-/// 写入 `CGEvent` 时只替换这一组位，保留 `NumericPad` / `SecondaryFn` /
-/// `AlphaShift` 等非追踪键位（例如 `Shift + ArrowUp` 仍保留方向键的 `NumericPad | SecondaryFn`）。
+/// 保持仅包含 8 个瞬时修饰键（不含 `AlphaShift`），便于校验瞬时修饰键归零语义。
 const TRACKED_MODIFIER_MASK: u64 = CGEventFlags::CGEventFlagShift.bits()
     | CGEventFlags::CGEventFlagControl.bits()
     | CGEventFlags::CGEventFlagAlternate.bits()
@@ -261,6 +264,16 @@ const TRACKED_MODIFIER_MASK: u64 = CGEventFlags::CGEventFlagShift.bits()
     | NX_DEVICELALTKEYMASK
     | NX_DEVICERALTKEYMASK
     | NX_DEVICERCTLKEYMASK;
+
+/// `apply_modifier_flags` 统一接管的全部标志位（8 个瞬时修饰键 + `AlphaShift`），
+/// 保留 `NumericPad` / `SecondaryFn` 等非追踪键位。
+const MANAGED_FLAGS_MASK: u64 = TRACKED_MODIFIER_MASK | CGEventFlags::CGEventFlagAlphaShift.bits();
+
+/// macOS `kVK_CapsLock` 虚拟键码。
+const KVK_CAPS_LOCK: u16 = 0x39;
+
+/// IOKit 写入 CapsLock 后避开内核→WindowServer 1–5ms 异步同步滞后的稳定窗口。
+const CAPS_LOCK_SETTLE_WINDOW: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy)]
 struct ModifierSpec {
@@ -376,10 +389,18 @@ impl ModifierTracker {
     }
 }
 
-/// 将 `tracked_flags` 写入 `CGEvent`，同时保留 `NumericPad` / `SecondaryFn` 等非追踪位。
-fn apply_modifier_flags(event: &CGEvent, tracked_flags: u64) {
-    let preserved = event.get_flags().bits() & !TRACKED_MODIFIER_MASK;
-    event.set_flags(CGEventFlags::from_bits_retain(preserved | tracked_flags));
+/// 将 `tracked_flags` 与 `caps_lock_on` (`AlphaShift`) 写入 `CGEvent`，
+/// 同时保留 `NumericPad` / `SecondaryFn` 等非追踪位。
+fn apply_modifier_flags(event: &CGEvent, tracked_flags: u64, caps_lock_on: bool) {
+    let preserved = event.get_flags().bits() & !MANAGED_FLAGS_MASK;
+    let alpha = if caps_lock_on {
+        CGEventFlags::CGEventFlagAlphaShift.bits()
+    } else {
+        0
+    };
+    event.set_flags(CGEventFlags::from_bits_retain(
+        preserved | tracked_flags | alpha,
+    ));
 }
 
 fn new_flags_changed_event(
@@ -387,11 +408,12 @@ fn new_flags_changed_event(
     keycode: u16,
     pressed: bool,
     tracked_flags: u64,
+    caps_lock_on: bool,
 ) -> Result<CGEvent, InputError> {
     let event = CGEvent::new_keyboard_event(source, keycode, pressed)
         .map_err(|_| InputError::EventCreateFailed("keyboard"))?;
     event.set_type(CGEventType::FlagsChanged);
-    apply_modifier_flags(&event, tracked_flags);
+    apply_modifier_flags(&event, tracked_flags, caps_lock_on);
     Ok(event)
 }
 
@@ -405,6 +427,10 @@ pub struct CgPoster {
     source: CGEventSource,
     clicks: ClickTracker,
     modifiers: ModifierTracker,
+    caps_lock_backend: Box<dyn CapsLockBackend>,
+    caps_lock_on: bool,
+    caps_lock_last_set_at: Option<Instant>,
+    force_alpha_shift_off: bool,
     origin: Instant,
     /// 最近一次鼠标事件的整点量化坐标（用于计算 `MOUSE_EVENT_DELTA_X/Y`，避免亚像素慢速拖拽连续四舍五入归零）。
     last_delta_pos: Option<(i64, i64)>,
@@ -429,6 +455,28 @@ impl CgPoster {
     /// - 将 `local_events_suppression_interval` 置为 `0.0`，消除 macOS 默认 250ms 合成事件抑制卡顿；
     /// - 投递目标仍为 `CGEventTapLocation::HID`，HID / Session `CGEventTap` 与应用窗口均可见。
     pub fn new() -> Result<Self, InputError> {
+        Self::with_caps_lock_backend_inner(Box::new(IokitCapsLockBackend::new()), false)
+    }
+
+    /// 供锁屏密码解锁使用：尽力关闭硬件 CapsLock 并强制所有 `Private` 事件 `AlphaShift = 0`，
+    /// 防止宿主机锁屏前亮着大写灯导致 ASCII 密码大小写反转。
+    pub(crate) fn new_with_forced_caps_lock_off() -> Result<Self, InputError> {
+        let mut backend = IokitCapsLockBackend::new();
+        let _ = backend.set_caps_lock(false);
+        Self::with_caps_lock_backend_inner(Box::new(backend), true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_caps_lock_backend(
+        backend: Box<dyn CapsLockBackend>,
+    ) -> Result<Self, InputError> {
+        Self::with_caps_lock_backend_inner(backend, false)
+    }
+
+    fn with_caps_lock_backend_inner(
+        caps_lock_backend: Box<dyn CapsLockBackend>,
+        force_alpha_shift_off: bool,
+    ) -> Result<Self, InputError> {
         use foreign_types::ForeignType;
         let source = CGEventSource::new(CGEventSourceStateID::Private)
             .map_err(|_| InputError::SourceCreateFailed)?;
@@ -436,13 +484,59 @@ impl CgPoster {
         unsafe {
             raw::CGEventSourceSetLocalEventsSuppressionInterval(source.as_ptr().cast(), 0.0);
         }
+        let caps_lock_on = if force_alpha_shift_off {
+            false
+        } else {
+            caps_lock_backend.get_caps_lock().unwrap_or(false)
+        };
         Ok(Self {
             source,
             clicks: ClickTracker::new(),
             modifiers: ModifierTracker::new(),
+            caps_lock_backend,
+            caps_lock_on,
+            caps_lock_last_set_at: force_alpha_shift_off.then(Instant::now),
+            force_alpha_shift_off,
             origin: Instant::now(),
             last_delta_pos: None,
         })
+    }
+
+    fn refresh_caps_lock_if_settled(&mut self) -> bool {
+        if self.force_alpha_shift_off {
+            return false;
+        }
+        if self
+            .caps_lock_last_set_at
+            .is_none_or(|t| t.elapsed() >= CAPS_LOCK_SETTLE_WINDOW)
+        {
+            if let Some(live) = self.caps_lock_backend.get_caps_lock() {
+                self.caps_lock_on = live;
+            }
+        }
+        self.caps_lock_on
+    }
+
+    /// 幂等对齐或查询 CapsLock 状态（供 `EventPoster::sync_caps_lock` 与测试使用）。
+    pub(crate) fn sync_caps_lock_state(
+        &mut self,
+        desired: Option<bool>,
+    ) -> Result<bool, InputError> {
+        if self.force_alpha_shift_off {
+            return Ok(false);
+        }
+        let current = self.refresh_caps_lock_if_settled();
+        match desired {
+            None => Ok(current),
+            Some(target) => {
+                if target != current {
+                    self.caps_lock_backend.set_caps_lock(target)?;
+                }
+                self.caps_lock_on = target;
+                self.caps_lock_last_set_at = Some(Instant::now());
+                Ok(target)
+            }
+        }
     }
 
     #[inline]
@@ -450,8 +544,15 @@ impl CgPoster {
         u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
-    /// 根据 [`PlannedEvent`] 构造待投递的 `CGEvent` 并同步合成修饰键掩码（不执行 `post`）。
-    pub(crate) fn build_cg_event(&mut self, planned: &PlannedEvent) -> Result<CGEvent, InputError> {
+    /// 根据 [`PlannedEvent`] 构造待投递的 `CGEvent` 并同步合成修饰键与 `AlphaShift` 掩码（不执行 `post`）。
+    ///
+    /// - `CapsLock (0x39)` `pressed == false`：幂等忽略，返回 `Ok(None)`；
+    /// - `CapsLock (0x39)` `pressed == true`：通过 IOKit 翻转硬件态并立即更新 `caps_lock_on`，
+    ///   IOKit 成功时返回 `Ok(None)`（内核已系统级广播），受限失败时降级返回 `FlagsChanged(0x39)`。
+    pub(crate) fn build_cg_event(
+        &mut self,
+        planned: &PlannedEvent,
+    ) -> Result<Option<CGEvent>, InputError> {
         match planned {
             PlannedEvent::Mouse { kind, button, x, y } => {
                 let qx = x.round() as i64;
@@ -566,38 +667,72 @@ impl CgPoster {
                     event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, delta_x);
                     event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, delta_y);
                 }
-                apply_modifier_flags(&event, self.modifiers.cg_flags());
-                Ok(event)
+                let caps_on = self.refresh_caps_lock_if_settled();
+                apply_modifier_flags(&event, self.modifiers.cg_flags(), caps_on);
+                Ok(Some(event))
             }
             PlannedEvent::Scroll { dx, dy } => {
                 let event = new_line_scroll_event(self.source.clone(), *dx, *dy)
                     .map_err(|_| InputError::EventCreateFailed("scroll"))?;
-                apply_modifier_flags(&event, self.modifiers.cg_flags());
-                Ok(event)
+                let caps_on = self.refresh_caps_lock_if_settled();
+                apply_modifier_flags(&event, self.modifiers.cg_flags(), caps_on);
+                Ok(Some(event))
             }
             PlannedEvent::PixelScroll { dx, dy } => {
                 let event =
                     new_pixel_scroll_event(self.source.clone(), i32::from(*dy), i32::from(*dx))
                         .map_err(|_| InputError::EventCreateFailed("pixel_scroll"))?;
-                apply_modifier_flags(&event, self.modifiers.cg_flags());
-                Ok(event)
+                let caps_on = self.refresh_caps_lock_if_settled();
+                apply_modifier_flags(&event, self.modifiers.cg_flags(), caps_on);
+                Ok(Some(event))
             }
             PlannedEvent::Key { keycode, pressed } => {
+                if *keycode == KVK_CAPS_LOCK {
+                    if !*pressed || self.force_alpha_shift_off {
+                        return Ok(None);
+                    }
+                    let current = self.refresh_caps_lock_if_settled();
+                    let next = !current;
+                    self.caps_lock_on = next;
+                    self.caps_lock_last_set_at = Some(Instant::now());
+                    return match self.caps_lock_backend.set_caps_lock(next) {
+                        Ok(()) => Ok(None),
+                        Err(_) => {
+                            let ev = new_flags_changed_event(
+                                self.source.clone(),
+                                KVK_CAPS_LOCK,
+                                next,
+                                self.modifiers.cg_flags(),
+                                next,
+                            )?;
+                            Ok(Some(ev))
+                        }
+                    };
+                }
+                let caps_on = self.refresh_caps_lock_if_settled();
                 if let Some(tracked_flags) = self.modifiers.update(*keycode, *pressed) {
-                    new_flags_changed_event(self.source.clone(), *keycode, *pressed, tracked_flags)
+                    new_flags_changed_event(
+                        self.source.clone(),
+                        *keycode,
+                        *pressed,
+                        tracked_flags,
+                        caps_on,
+                    )
+                    .map(Some)
                 } else {
                     let event =
                         CGEvent::new_keyboard_event(self.source.clone(), *keycode, *pressed)
                             .map_err(|_| InputError::EventCreateFailed("keyboard"))?;
-                    apply_modifier_flags(&event, self.modifiers.cg_flags());
-                    Ok(event)
+                    apply_modifier_flags(&event, self.modifiers.cg_flags(), caps_on);
+                    Ok(Some(event))
                 }
             }
         }
     }
 
-    /// 排空仍处于按住状态的修饰键，依次生成 `FlagsChanged` 释放事件（末条掩码必为 `0`）。
+    /// 排空仍处于按住状态的瞬时修饰键，依次生成 `FlagsChanged` 释放事件（绝不重置 `CapsLock`）。
     pub(crate) fn drain_drop_release_events(&mut self) -> Result<Vec<CGEvent>, InputError> {
+        let caps_on = self.caps_lock_on;
         let mut events = Vec::new();
         while let Some((keycode, remaining_flags)) = self.modifiers.pop_held() {
             events.push(new_flags_changed_event(
@@ -605,6 +740,7 @@ impl CgPoster {
                 keycode,
                 false,
                 remaining_flags,
+                caps_on,
             )?);
         }
         Ok(events)
@@ -626,9 +762,14 @@ impl Drop for CgPoster {
 
 impl EventPoster for CgPoster {
     fn post(&mut self, planned: &PlannedEvent) -> Result<(), InputError> {
-        let event = self.build_cg_event(planned)?;
-        event.post(CGEventTapLocation::HID);
+        if let Some(event) = self.build_cg_event(planned)? {
+            event.post(CGEventTapLocation::HID);
+        }
         Ok(())
+    }
+
+    fn sync_caps_lock(&mut self, enabled: Option<bool>) -> Result<Option<bool>, InputError> {
+        self.sync_caps_lock_state(enabled).map(Some)
     }
 
     fn post_unicode_utf16_chunk(&mut self, utf16_chunk: &[u16]) -> Result<(), InputError> {

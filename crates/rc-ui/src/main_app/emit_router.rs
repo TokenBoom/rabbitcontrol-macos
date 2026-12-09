@@ -25,6 +25,22 @@ pub(crate) fn inject_session_id_json(mut value: serde_json::Value, sid: u64) -> 
     value
 }
 
+/// 向指定会话的 S1 桌面窗下发本机 OS CapsLock 基线（供前端精准区分中文输入法短按与真实关闭）。
+#[cfg(target_os = "macos")]
+pub(crate) fn emit_caps_lock_baseline(app: &AppHandle, sid: u64, caps_lock: bool) {
+    let session_label = WindowLabel::Session(sid).to_label_string();
+    if app.get_webview_window(&session_label).is_some() {
+        let _ = app.emit_to(
+            &session_label,
+            "session://caps-lock-baseline",
+            serde_json::json!({
+                "sessionId": sid,
+                "capsLock": caps_lock,
+            }),
+        );
+    }
+}
+
 /// 序列化 [`SessionUpdate`] 为面向前端的 JSON（含 `DisplayConfig` AV1 硬件能力注入与顶层 `"sessionId"`）。
 pub(crate) fn serialize_scoped_session_update(
     upd: &SessionUpdate,

@@ -425,7 +425,7 @@ pub async fn set_session_watch_only(
         }
         sid
     };
-    let (info, tools_to_detach, restore_req) = {
+    let (info, was_watch_only, tools_to_detach, restore_req) = {
         let state = app.state::<AppState>();
         let Some(entry) = state.get_session_entry(sid) else {
             return Err("当前无活动远控会话".to_string());
@@ -434,6 +434,7 @@ pub async fn set_session_watch_only(
         let Some(active) = slot.active.as_mut().filter(|a| !a.disconnecting) else {
             return Err("当前无活动远控会话".to_string());
         };
+        let was_watch_only = active.watch_only;
         active.watch_only = enabled;
         active.handle.set_watch_only(enabled);
         let tools_to_detach = enabled.then(|| active.handle.tools());
@@ -451,7 +452,7 @@ pub async fn set_session_watch_only(
         let active_info = active.info();
         let meta_clone = active.meta.clone();
         slot.last_session_params = Some((enabled, meta_clone));
-        (active_info, tools_to_detach, restore_req)
+        (active_info, was_watch_only, tools_to_detach, restore_req)
     };
     {
         let state = app.state::<AppState>();
@@ -459,6 +460,11 @@ pub async fn set_session_watch_only(
         state.dock_proxies.set_watch_only_for_session(sid, enabled);
         if enabled {
             state.clear_proxy_clipboard_focus_if_sid(sid);
+        } else if was_watch_only {
+            #[cfg(target_os = "macos")]
+            if let Some(caps_on) = state.sync_local_caps_lock_to_session(sid, true) {
+                emit_router::emit_caps_lock_baseline(&app, sid, caps_on);
+            }
         }
     }
     if let Some(tools) = tools_to_detach {

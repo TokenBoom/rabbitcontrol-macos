@@ -420,3 +420,106 @@ fn pressed_input_tracker_releases_cmd_keypad_by_raw_vk_when_cmd_released_first()
     assert!(!tracker.is_key_pressed(0x0D));
     assert!(!tracker.has_any_pressed());
 }
+
+#[test]
+fn dock_proxy_caps_lock_flags_changed_dedups_emits_edge_pulse_and_never_sticks() {
+    use rc_dock_proxy_macos::ime_view::{resolve_modifier_flag_change_events, PressedInputTracker};
+    use rc_dock_proxy_macos::ipc::ProxyInputPayload;
+
+    const KVK_CAPS_LOCK: u16 = 0x39;
+    const GENERIC_CAPS_LOCK: usize = 1 << 16;
+    const GENERIC_SHIFT: usize = 1 << 17;
+
+    let mut tracker = PressedInputTracker::new();
+    // 窗口获焦时从 OS 播种 CapsLock = false
+    tracker.set_caps_lock_state(Some(false));
+
+    // 1. 中文输入法短按 CapsLock：AlphaShift 维持 0 -> 去重返回空列表，不误发给远端
+    assert!(resolve_modifier_flag_change_events(KVK_CAPS_LOCK, 0, &mut tracker).is_empty());
+    assert_eq!(tracker.caps_lock_state(), Some(false));
+    assert!(!tracker.is_key_pressed(rc_input::KEY_SCANCODE_CAPS_LOCK));
+
+    // 2. 长按开启 CapsLock：false -> true 展开为 [Key(0x3A, true), Key(0x3A, false)]
+    let on_events = resolve_modifier_flag_change_events(
+        KVK_CAPS_LOCK,
+        GENERIC_CAPS_LOCK | GENERIC_SHIFT,
+        &mut tracker,
+    );
+    assert_eq!(
+        on_events,
+        vec![
+            ProxyInputPayload::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: true,
+                modifiers: rc_input::batch::modifier_bits::LEFT_SHIFT,
+            },
+            ProxyInputPayload::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: false,
+                modifiers: rc_input::batch::modifier_bits::LEFT_SHIFT,
+            },
+        ]
+    );
+    assert_eq!(tracker.caps_lock_state(), Some(true));
+    // CapsLock 绝不进入 pressed_keys / has_any_pressed
+    assert!(!tracker.is_key_pressed(rc_input::KEY_SCANCODE_CAPS_LOCK));
+    assert!(!tracker.has_any_pressed());
+
+    // 3. 重复同态 true 事件 -> 去重
+    assert!(
+        resolve_modifier_flag_change_events(KVK_CAPS_LOCK, GENERIC_CAPS_LOCK, &mut tracker)
+            .is_empty()
+    );
+
+    // 4. 关闭 CapsLock：true -> false 再次展开为边沿脉冲
+    let off_events = resolve_modifier_flag_change_events(KVK_CAPS_LOCK, 0, &mut tracker);
+    assert_eq!(
+        off_events,
+        vec![
+            ProxyInputPayload::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: true,
+                modifiers: 0,
+            },
+            ProxyInputPayload::Key {
+                scancode: rc_input::KEY_SCANCODE_CAPS_LOCK,
+                pressed: false,
+                modifiers: 0,
+            },
+        ]
+    );
+    assert_eq!(tracker.caps_lock_state(), Some(false));
+
+    // 5. 失焦 / watch_only 触发 release_all()：同时按住普通键 0x1E 与 CapsLock=true 时，
+    //    仅释放普通键 0x1E、绝不补发 0x3A 抬起，并重置 caps_lock_state = None
+    tracker.set_caps_lock_state(Some(true));
+    tracker.record_key(0x1E, true, 0);
+    let released = tracker.release_all();
+    assert_eq!(
+        released,
+        vec![ProxyInputPayload::Key {
+            scancode: 0x1E,
+            pressed: false,
+            modifiers: 0,
+        }]
+    );
+    assert_eq!(tracker.caps_lock_state(), None);
+
+    // 6. 未播种（None）态下收到 CapsLock 翻转：建立基线并产出单次边沿脉冲，不卡键
+    let unseeded_events =
+        resolve_modifier_flag_change_events(KVK_CAPS_LOCK, GENERIC_CAPS_LOCK, &mut tracker);
+    assert_eq!(unseeded_events.len(), 2);
+    assert_eq!(tracker.caps_lock_state(), Some(true));
+    assert!(!tracker.is_key_pressed(rc_input::KEY_SCANCODE_CAPS_LOCK));
+
+    // 7. 即使合成/快捷键路径调用 resolve_key_up_scancode(0x39, is_shortcut=true)，绝不产生 0x3A
+    assert_eq!(
+        rc_dock_proxy_macos::ime_view::resolve_key_up_scancode(
+            &mut tracker,
+            KVK_CAPS_LOCK,
+            true,
+            rc_input::batch::modifier_bits::LEFT_GUI,
+        ),
+        None
+    );
+}

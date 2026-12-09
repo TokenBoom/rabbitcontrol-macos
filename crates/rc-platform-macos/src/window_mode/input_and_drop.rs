@@ -301,6 +301,17 @@ impl WindowSilentInputRouter for MacosSilentInputRouterAdapter {
     fn set_watched_windows(&mut self, window_ids: &[u32]) {
         self.inner.set_watched_windows(window_ids);
     }
+
+    fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        _num_lock: Option<bool>,
+        _scroll_lock: Option<bool>,
+        apply_hardware: bool,
+    ) -> Result<(), String> {
+        self.inner.sync_lock_state(caps_lock, apply_hardware);
+        Ok(())
+    }
 }
 
 /// 构造 macOS 默认窗口静默输入路由器（接入 `rc-input-macos`）。
