@@ -338,20 +338,7 @@ pub fn parse_connect_target(target: String) -> Result<String, String> {
     model::parse_connect_target(&target).map(|addr| addr.to_string())
 }
 
-pub(crate) fn preallocate_metal_layer_for_session(
-    app: &AppHandle,
-    prefer_hardware: bool,
-) -> Option<metal_attach::MainThreadMetalLayer> {
-    if cfg!(target_os = "macos") && prefer_hardware {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let _ = app.run_on_main_thread(move || {
-            let _ = tx.send(metal_attach::new_metal_layer_on_main_thread().ok());
-        });
-        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
-    } else {
-        None
-    }
-}
+pub(crate) use super::session_teardown::preallocate_metal_layer_for_session;
 
 /// 根据 `AppPrefs.still_refinement_enabled` 计算开启/升级桌面会话时是否需要下发关闭补帧指令。
 pub(crate) fn still_refinement_command_for_desktop_open(

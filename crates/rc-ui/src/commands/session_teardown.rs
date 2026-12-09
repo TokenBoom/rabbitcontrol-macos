@@ -11,6 +11,22 @@ use crate::state::{ActiveSession, AppState};
 
 use super::session_controls::sync_shortcut_tap_runtime;
 
+/// 在主线程预分配硬件渲染用 `CAMetalLayer`，避免子线程创建 CALayer 触发 AppKit 竞态。
+pub(crate) fn preallocate_metal_layer_for_session(
+    app: &AppHandle,
+    prefer_hardware: bool,
+) -> Option<metal_attach::MainThreadMetalLayer> {
+    if cfg!(target_os = "macos") && prefer_hardware {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = app.run_on_main_thread(move || {
+            let _ = tx.send(metal_attach::new_metal_layer_on_main_thread().ok());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    } else {
+        None
+    }
+}
+
 /// 异步刷新系统快捷键拦截器（单路会话断开时绝不盲停仍在工作的其他 S1 窗口的拦截器，且不阻塞主线程）。
 pub(crate) fn spawn_sync_shortcut_tap(app: &AppHandle) {
     let app_tap = app.clone();
