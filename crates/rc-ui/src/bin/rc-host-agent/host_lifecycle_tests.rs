@@ -460,3 +460,86 @@ fn socket_watchdog_self_heals_deleted_socket_and_stops_promptly() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn handle_set_password_rejects_weak_and_resolve_mode_fails_closed() {
+    use crate::ipc_and_signal::resolve_host_password_mode;
+
+    let base = make_temp_dir("pw-validate");
+    let inner = build_authenticated_inner(&base);
+    let coord = Arc::new(AgentCoordinator::new(
+        inner,
+        Arc::new(AtomicBool::new(false)),
+    ));
+
+    for weak in [
+        "1",
+        "1234567",
+        "   ",
+        "abcd 1234",
+        "abcd\n1234",
+        "中文密码1234",
+        &"A".repeat(65),
+    ] {
+        let resp = coord.handle_set_password(Some(weak.to_string()));
+        match resp {
+            ServiceResponse::Error { message } => {
+                assert!(!message.is_empty());
+                assert!(!message.contains(weak));
+            }
+            other => panic!("expected Error for weak password {weak:?}, got {other:?}"),
+        }
+    }
+
+    // Aqua 会话：历史弱口令回退为 8 位随机临时码（若当前已是临时码则保留）
+    let (pw_keep, custom_keep) = resolve_host_password_mode(
+        ServiceSessionType::Aqua,
+        Some("1234".to_string()),
+        false,
+        "TEMP9999",
+    );
+    assert!(!custom_keep);
+    assert_eq!(pw_keep, "TEMP9999");
+
+    let (pw_gen, custom_gen) = resolve_host_password_mode(
+        ServiceSessionType::Aqua,
+        Some("   ".to_string()),
+        true,
+        "OldPass1",
+    );
+    assert!(!custom_gen);
+    assert_eq!(pw_gen.chars().count(), 8);
+    assert_ne!(pw_gen, "OldPass1");
+
+    // LoginWindow 会话：历史弱口令 fail-closed 为空非自定义（禁止外部弱口令协助）
+    let (pw_lw, custom_lw) = resolve_host_password_mode(
+        ServiceSessionType::LoginWindow,
+        Some("1234".to_string()),
+        false,
+        "",
+    );
+    assert!(!custom_lw);
+    assert!(pw_lw.is_empty());
+
+    // 显式空串为无密码模式；合规 8 位密码放行
+    assert_eq!(
+        resolve_host_password_mode(
+            ServiceSessionType::Aqua,
+            Some(String::new()),
+            false,
+            "TEMP9999"
+        ),
+        (String::new(), true)
+    );
+    assert_eq!(
+        resolve_host_password_mode(
+            ServiceSessionType::LoginWindow,
+            Some("Valid#99".to_string()),
+            false,
+            ""
+        ),
+        ("Valid#99".to_string(), true)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

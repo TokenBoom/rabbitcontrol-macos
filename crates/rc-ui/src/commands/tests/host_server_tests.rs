@@ -290,10 +290,20 @@ fn persist_custom_host_password_roundtrips_and_clears_in_temp_dir() {
     let prefs_path = dir.join("prefs.json");
 
     let state = AppState::new_for_test();
-    persist_custom_host_password_to_path(&state, Some("ABC123".to_string()), &prefs_path)
+    persist_custom_host_password_to_path(&state, Some("ABC12345".to_string()), &prefs_path)
         .expect("持久化自定义密码应成功");
     let loaded = app_prefs::load_from_path(&prefs_path);
-    assert_eq!(loaded.custom_host_password.as_deref(), Some("ABC123"));
+    assert_eq!(loaded.custom_host_password.as_deref(), Some("ABC12345"));
+
+    // 弱口令/非法字符在持久化入口也必须被拦截，且不得覆盖磁盘已有合法配置
+    let err = persist_custom_host_password_to_path(&state, Some("1234".to_string()), &prefs_path)
+        .unwrap_err();
+    assert!(err.contains("至少为 8"));
+    let still_valid = app_prefs::load_from_path(&prefs_path);
+    assert_eq!(
+        still_valid.custom_host_password.as_deref(),
+        Some("ABC12345")
+    );
 
     persist_custom_host_password_to_path(&state, Some(String::new()), &prefs_path)
         .expect("持久化无密码自定义模式应成功");
@@ -306,6 +316,66 @@ fn persist_custom_host_password_roundtrips_and_clears_in_temp_dir() {
     assert_eq!(cleared.custom_host_password, None);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_host_password_inner_and_security_patch_enforce_strength_policy() {
+    let state = AppState::new_for_test();
+    let initial = state.host.lock().unwrap().snapshot();
+
+    for weak in [
+        "1",
+        "1234567",
+        "   ",
+        "abcd 1234",
+        "abcd\n1234",
+        "中文密码1234",
+        &"A".repeat(65),
+    ] {
+        let err = set_host_password_inner(&state, Some(weak.to_string()), false).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!err.contains(weak), "error must not leak password: {err}");
+        let unchanged = state.host.lock().unwrap().snapshot();
+        assert_eq!(unchanged.password, initial.password);
+        assert_eq!(unchanged.custom_password, initial.custom_password);
+    }
+
+    // regenerate=true 即使携带历史弱参数也应直接轮换为 8 位随机临时码
+    let rotated = set_host_password_inner(&state, Some("1".to_string()), true)
+        .expect("regenerate should bypass custom password validation");
+    assert!(!rotated.custom_password);
+    assert_eq!(rotated.password.chars().count(), 8);
+
+    // UiSecurityPrefsPatch 写路径校验
+    let mut prefs = rc_ui::app_prefs::AppPrefs::default();
+    let weak_patch = super::super::devices_security::UiSecurityPrefsPatch {
+        custom_host_password: Some("short77".to_string()),
+        ..Default::default()
+    };
+    assert!(weak_patch.apply_to(&mut prefs).is_err());
+    assert_eq!(prefs.custom_host_password, None);
+
+    let valid_patch = super::super::devices_security::UiSecurityPrefsPatch {
+        custom_host_password: Some("Strong#8".to_string()),
+        ..Default::default()
+    };
+    valid_patch.apply_to(&mut prefs).unwrap();
+    assert_eq!(prefs.custom_host_password.as_deref(), Some("Strong#8"));
+
+    let empty_patch = super::super::devices_security::UiSecurityPrefsPatch {
+        custom_host_password: Some(String::new()),
+        ..Default::default()
+    };
+    empty_patch.apply_to(&mut prefs).unwrap();
+    assert_eq!(prefs.custom_host_password.as_deref(), Some(""));
+
+    let clear_patch = super::super::devices_security::UiSecurityPrefsPatch {
+        custom_host_password: Some("1".to_string()),
+        clear_custom_host_password: Some(true),
+        ..Default::default()
+    };
+    clear_patch.apply_to(&mut prefs).unwrap();
+    assert_eq!(prefs.custom_host_password, None);
 }
 
 #[test]

@@ -120,6 +120,49 @@
   }
 
   /* ── 验证码设置与连接审批弹窗 ────────────────────────────────── */
+  var MIN_CUSTOM_HOST_PASSWORD_LEN = 8;
+  var MAX_CUSTOM_HOST_PASSWORD_LEN = 64;
+
+  function validateCustomHostPassword(raw) {
+    var s = raw == null ? "" : String(raw);
+    if (s.length === 0) return null;
+    if (/[\u0000-\u001F\u007F-\u009F]/.test(s)) {
+      return "自定义验证码不能包含控制字符";
+    }
+    if (/\s/.test(s)) {
+      return "自定义验证码不能包含空格或空白字符";
+    }
+    if (/[^\x21-\x7E]/.test(s)) {
+      return "自定义验证码仅支持英文字母、数字及常用英文符号";
+    }
+    if (s.length < MIN_CUSTOM_HOST_PASSWORD_LEN) {
+      return "自定义验证码长度至少为 8 个字符";
+    }
+    if (s.length > MAX_CUSTOM_HOST_PASSWORD_LEN) {
+      return "自定义验证码长度不能超过 64 个字符";
+    }
+    return null;
+  }
+
+  function extractModalErrorMessage(err) {
+    if (!err) return "操作失败，请重试";
+    if (typeof err === "string") return err;
+    try {
+      if (typeof err.message === "string" && err.message) return err.message;
+      if (
+        typeof window !== "undefined" &&
+        window.RCErrorDisplay &&
+        typeof window.RCErrorDisplay.formatSummary === "function"
+      ) {
+        var summary = window.RCErrorDisplay.formatSummary(err);
+        if (summary) return summary;
+      }
+      return String(err);
+    } catch (_) {
+      return "操作失败，请重试";
+    }
+  }
+
   function openCodeSettingsModal(ctx, opts) {
     var options = opts || {};
     var curPw =
@@ -127,10 +170,24 @@
       "";
     var field = ns.createPasswordField({
       value: curPw,
-      placeholder: "输入自定义验证码（留空则关闭密码）",
+      placeholder: "输入 8–64 位自定义验证码（留空则关闭密码）",
       ariaLabel: "自定义验证码"
     });
     var input = field.input;
+    input.maxLength = MAX_CUSTOM_HOST_PASSWORD_LEN;
+
+    var errEl = ns.el("p", "rc-modal__error rc-modal__error--spaced");
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+
+    var bodyWrap = ns.el("div");
+    bodyWrap.appendChild(field.wrap);
+    bodyWrap.appendChild(errEl);
+
+    var setInlineError = function (msg) {
+      errEl.textContent = msg || "";
+      errEl.hidden = !msg;
+    };
 
     var actions = ns.el("div", "rc-modal__actions rc-modal__actions--split");
     var regenBtn = ns.el("button", "rc-btn rc-btn--secondary", "刷新临时验证码");
@@ -147,36 +204,84 @@
     actions.appendChild(regenBtn);
     actions.appendChild(right);
 
+    var submitting = false;
+    var closed = false;
+    var myModal = null;
+    var isStillOpen = function () {
+      return !closed && myModal != null && ctx.runtime.activeModal === myModal;
+    };
+    var setSubmitting = function (busy) {
+      submitting = busy;
+      input.disabled = busy;
+      saveBtn.disabled = busy;
+      cancelBtn.disabled = busy;
+      regenBtn.disabled = busy;
+    };
+
     var handleCancel = function () {
+      if (submitting) return;
+      closed = true;
       ns.closeModal(ctx);
-      if (typeof options.onCancel === "function") options.onCancel();
+    };
+
+    var submitHostPassword = function (password, regenerate, successMsg, errPrefix) {
+      if (submitting) return;
+      setInlineError("");
+      setSubmitting(true);
+      var pending;
+      try {
+        pending = Promise.resolve(ctx.Bridge.setHostPassword(password, regenerate));
+      } catch (syncErr) {
+        pending = Promise.reject(syncErr);
+      }
+      pending
+        .then(function (snap) {
+          var wasOpen = isStillOpen();
+          submitting = false;
+          if (wasOpen) {
+            closed = true;
+            ns.closeModal(ctx, true);
+          }
+          applyHostStatus(ctx, snap, { preserveActiveApproval: !wasOpen });
+          ns.toast(ctx, successMsg);
+        })
+        .catch(function (err) {
+          setSubmitting(false);
+          var detail = extractModalErrorMessage(err);
+          var msg = errPrefix ? errPrefix + detail : detail;
+          if (isStillOpen()) {
+            setInlineError(msg);
+            if (typeof input.focus === "function") input.focus();
+          } else {
+            ns.toast(ctx, msg);
+          }
+        });
     };
 
     regenBtn.addEventListener("click", function () {
-      ns.closeModal(ctx);
-      ctx.Bridge.setHostPassword(null, true)
-        .then(function (snap) {
-          applyHostStatus(ctx, snap);
-          ns.toast(ctx, "已生成新的临时验证码");
-        })
-        .catch(function (err) {
-          ns.toast(ctx, "刷新验证码失败：" + err);
-        });
+      submitHostPassword(null, true, "已生成新的临时验证码", "刷新验证码失败：");
     });
 
     var saveCustom = function () {
-      var val = input.value.trim();
-      ns.closeModal(ctx);
-      ctx.Bridge.setHostPassword(val.length > 0 ? val : null, false)
-        .then(function (snap) {
-          applyHostStatus(ctx, snap);
-          ns.toast(ctx, val.length > 0 ? "已保存自定义验证码" : "已关闭密码（仅机主审批）");
-        })
-        .catch(function (err) {
-          ns.toast(ctx, "保存验证码失败：" + err);
-        });
+      if (submitting) return;
+      var val = input.value;
+      var errMsg = validateCustomHostPassword(val);
+      if (errMsg) {
+        setInlineError(errMsg);
+        if (typeof input.focus === "function") input.focus();
+        return;
+      }
+      submitHostPassword(
+        val.length > 0 ? val : null,
+        false,
+        val.length > 0 ? "已保存自定义验证码" : "已关闭密码（仅机主审批）",
+        "保存验证码失败："
+      );
     };
 
+    input.addEventListener("input", function () {
+      if (!errEl.hidden) setInlineError("");
+    });
     cancelBtn.addEventListener("click", handleCancel);
     saveBtn.addEventListener("click", saveCustom);
     input.addEventListener("keydown", function (e) {
@@ -189,12 +294,16 @@
 
     ns.showModal(ctx, {
       title: "验证码设置",
-      desc: "可重新生成 8 位临时验证码，或设置固定自定义验证码。",
-      content: field.wrap,
+      desc: "可重新生成 8 位临时验证码，或设置 8–64 位不含空格的固定自定义验证码（留空仅机主审批）。",
+      content: bodyWrap,
       actions: actions,
       focusEl: input,
+      canDismiss: function () {
+        return !submitting;
+      },
       onCancel: options.onCancel
     });
+    myModal = ctx.runtime.activeModal;
   }
 
   function openApprovalModal(ctx, prompt) {
@@ -276,7 +385,7 @@
       });
   }
 
-  function applyHostStatus(ctx, snap) {
+  function applyHostStatus(ctx, snap, opts) {
     if (!snap) return;
     var dom = ctx.dom;
     ctx.state.hostStatus = snap;
@@ -321,7 +430,7 @@
 
     if (snap.pendingApproval) {
       openApprovalModal(ctx, snap.pendingApproval);
-    } else if (ctx.runtime.activeApprovalGen != null) {
+    } else if (!(opts && opts.preserveActiveApproval) && ctx.runtime.activeApprovalGen != null) {
       ns.closeModal(ctx);
     }
   }
@@ -843,6 +952,7 @@
   ns.getCachedDeviceCode = getCachedDeviceCode;
   ns.renderP2DeviceId = renderP2DeviceId;
   ns.applyServerStatus = applyServerStatus;
+  ns.validateCustomHostPassword = validateCustomHostPassword;
   ns.openCodeSettingsModal = openCodeSettingsModal;
   ns.openApprovalModal = openApprovalModal;
   ns.enableHostService = enableHostService;

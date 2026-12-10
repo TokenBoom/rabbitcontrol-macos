@@ -104,6 +104,41 @@ impl HostRuntime {
         }
     }
 
+    /// 将从磁盘 `prefs.json` 加载的 `custom_host_password` fail-closed 同步到 `HostRuntime`。
+    ///
+    /// 若历史配置含不合规弱口令或切回临时码模式且当前为自定义/空密码，立即重新生成 8 位随机临时验证码。
+    pub(crate) fn apply_loaded_custom_host_password(
+        &mut self,
+        custom_pw: Option<&str>,
+        log_context: &str,
+    ) {
+        match rc_ui::host_password::sanitize_loaded_custom_host_password(custom_pw) {
+            rc_ui::host_password::LoadedHostPassword::Custom(pw) => {
+                self.password = pw;
+                self.custom_password = true;
+            }
+            rc_ui::host_password::LoadedHostPassword::Passwordless => {
+                self.password.clear();
+                self.custom_password = true;
+            }
+            rc_ui::host_password::LoadedHostPassword::TempCode => {
+                if self.custom_password || self.password.is_empty() {
+                    self.password = host_bridge::generate_temp_code();
+                }
+                self.custom_password = false;
+            }
+            rc_ui::host_password::LoadedHostPassword::RejectedFallback(reason) => {
+                eprintln!(
+                    "[rc-ui] {log_context}检测到历史 custom_host_password 不满足安全要求（{reason}），已 fail-closed 回退为随机 8 位临时验证码"
+                );
+                if self.custom_password || self.password.is_empty() {
+                    self.password = host_bridge::generate_temp_code();
+                }
+                self.custom_password = false;
+            }
+        }
+    }
+
     /// 将实际监听地址格式化为对端可直连的展示地址（委托 `host_bridge::format_display_addr`：
     /// 未指定地址按「局域网 IPv4 → GUA/ULA IPv6 → 回环」回退，并自动解包 `::ffff:`）。
     pub fn format_display_addr(actual: SocketAddr) -> String {

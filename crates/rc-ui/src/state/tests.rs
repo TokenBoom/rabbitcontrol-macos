@@ -174,13 +174,85 @@ fn with_initial_configs_restores_saved_custom_host_password() {
     let state = AppState::with_initial_configs(
         ServerConfig::default(),
         AppPrefs {
-            custom_host_password: Some("SAVED42".to_string()),
+            custom_host_password: Some("SAVED420".to_string()),
             ..Default::default()
         },
     );
     let snap = state.host.lock().unwrap().snapshot();
     assert!(snap.custom_password);
-    assert_eq!(snap.password, "SAVED42");
+    assert_eq!(snap.password, "SAVED420");
+}
+
+#[test]
+fn with_initial_configs_fails_closed_on_weak_legacy_custom_host_password() {
+    for weak in [
+        "1",
+        "SAVED42",
+        "   ",
+        "bad pass",
+        "bad\npass",
+        "中文密码1234",
+    ] {
+        let state = AppState::with_initial_configs(
+            ServerConfig::default(),
+            AppPrefs {
+                custom_host_password: Some(weak.to_string()),
+                ..Default::default()
+            },
+        );
+        let snap = state.host.lock().unwrap().snapshot();
+        assert!(
+            !snap.custom_password,
+            "weak legacy password {weak:?} must fail closed to temp code"
+        );
+        assert_eq!(snap.password.chars().count(), 8);
+        assert_ne!(snap.password, weak);
+    }
+
+    let passwordless = AppState::with_initial_configs(
+        ServerConfig::default(),
+        AppPrefs {
+            custom_host_password: Some(String::new()),
+            ..Default::default()
+        },
+    );
+    let pl_snap = passwordless.host.lock().unwrap().snapshot();
+    assert!(pl_snap.custom_password);
+    assert!(pl_snap.password.is_empty());
+}
+
+#[test]
+fn apply_loaded_custom_host_password_regenerates_temp_code_on_rebind_fallback() {
+    let mut rt = HostRuntime::new();
+    // 场景 1：旧目录为固定自定义密码，重绑到无自定义密码目录时必须重生成 8 位临时码（不得残留旧自定义密码）
+    rt.password = "OldCustom1".to_string();
+    rt.custom_password = true;
+    rt.apply_loaded_custom_host_password(None, "测试重绑");
+    assert!(!rt.custom_password);
+    assert_eq!(rt.password.chars().count(), 8);
+    assert_ne!(rt.password, "OldCustom1");
+
+    // 场景 2：旧目录为无密码空串，重绑到含不合规短口令目录时必须 fail-closed 重生成 8 位临时码
+    rt.password.clear();
+    rt.custom_password = true;
+    rt.apply_loaded_custom_host_password(Some("1234"), "测试重绑");
+    assert!(!rt.custom_password);
+    assert_eq!(rt.password.chars().count(), 8);
+
+    // 场景 3：旧目录已是合法随机临时码，重绑遇到历史弱口令时保持非自定义临时码且不空
+    let prev_temp = rt.password.clone();
+    rt.apply_loaded_custom_host_password(Some("weak"), "测试重绑");
+    assert!(!rt.custom_password);
+    assert_eq!(rt.password, prev_temp);
+
+    // 场景 4：合规 8 位密码与显式无密码均正确切换
+    rt.apply_loaded_custom_host_password(Some("Valid#99"), "测试重绑");
+    assert!(rt.custom_password);
+    assert_eq!(rt.password, "Valid#99");
+
+    rt.apply_loaded_custom_host_password(Some(""), "测试重绑");
+    assert!(rt.custom_password);
+    assert!(rt.password.is_empty());
 }
 
 /// 回归测试（Issue 1a）：主线程 `attach_layer` 失败（如窗口不存在 / `ns_view()` 失败 /

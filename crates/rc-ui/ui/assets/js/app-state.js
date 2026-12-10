@@ -192,9 +192,14 @@
     backdrop.appendChild(dialog);
 
     var dismissible = opts.dismissible !== false;
+    var canDismiss = function () {
+      if (!dismissible) return false;
+      if (typeof opts.canDismiss === "function" && !opts.canDismiss()) return false;
+      return true;
+    };
     if (dismissible) {
       backdrop.addEventListener("click", function (e) {
-        if (e.target === backdrop) {
+        if (e.target === backdrop && canDismiss()) {
           closeModal(ctx);
         }
       });
@@ -204,7 +209,9 @@
       if (e.key === "Escape" && dismissible) {
         e.preventDefault();
         e.stopPropagation();
-        closeModal(ctx);
+        if (canDismiss()) {
+          closeModal(ctx);
+        }
       }
     };
     document.addEventListener("keydown", onKeyDown, true);

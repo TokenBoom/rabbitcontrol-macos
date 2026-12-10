@@ -240,11 +240,25 @@ pub(crate) fn resolve_host_password_mode(
     prev_custom: bool,
     current_pw: &str,
 ) -> (String, bool) {
-    match custom_host_password {
+    match rc_ui::host_password::sanitize_loaded_custom_host_password(
+        custom_host_password.as_deref(),
+    ) {
         // 空串明确表示「无密码（仅机主交互审批）」；LoginWindow 会在 effective_allow_remote_assist 中拒绝无密码协助。
-        Some(pw) if pw.trim().is_empty() => (String::new(), true),
-        Some(pw) => (pw, true),
-        None => {
+        rc_ui::host_password::LoadedHostPassword::Passwordless => (String::new(), true),
+        rc_ui::host_password::LoadedHostPassword::Custom(pw) => (pw, true),
+        rc_ui::host_password::LoadedHostPassword::TempCode => {
+            if session_type == ServiceSessionType::LoginWindow {
+                (String::new(), false)
+            } else if !prev_custom && !current_pw.is_empty() {
+                (current_pw.to_string(), false)
+            } else {
+                (host_bridge::generate_temp_code(), false)
+            }
+        }
+        rc_ui::host_password::LoadedHostPassword::RejectedFallback(reason) => {
+            eprintln!(
+                "[rc-host-agent] 历史 custom_host_password 不满足安全要求（{reason}），已 fail-closed 回退"
+            );
             if session_type == ServiceSessionType::LoginWindow {
                 (String::new(), false)
             } else if !prev_custom && !current_pw.is_empty() {

@@ -2849,3 +2849,7 @@ body.is-tauri .p2__body.is-disabled .p2__verify-col {
   line-height: 1.45;
   word-break: break-word;
 }
+
+.rc-modal__error--spaced {
+  margin-bottom: 14px;
+}

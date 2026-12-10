@@ -548,15 +548,11 @@ impl AgentCoordinator {
 
     /// IPC：`SetPassword` —— 在 `config_io_lock -> agent` 下落盘；若需拉起 Host 异步单飞触发，不阻塞 2s IPC。
     pub(crate) fn handle_set_password(self: &Arc<Self>, pw: Option<String>) -> ServiceResponse {
-        let cleaned = pw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        if let Some(ref p) = cleaned {
-            if p.chars().count() > 64 || p.chars().any(|c| c.is_control() || c == '\0') {
-                return ServiceResponse::Error {
-                    message: "密码长度不能超过 64 个字符且不能包含控制字符".to_string(),
-                };
-            }
-        }
-        let persisted_pw = cleaned.unwrap_or_default();
+        let validated = match rc_ui::host_password::validate_custom_host_password(pw) {
+            Ok(v) => v,
+            Err(message) => return ServiceResponse::Error { message },
+        };
+        let persisted_pw = validated.unwrap_or_default();
         let prefs_path = app_prefs::default_prefs_path();
 
         let (resp, retired_host, need_async_spawn) = {

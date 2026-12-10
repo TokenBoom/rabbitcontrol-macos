@@ -245,12 +245,17 @@ pub(super) fn set_host_password_inner(
     password: Option<String>,
     regenerate: bool,
 ) -> Result<HostStatusSnapshot, String> {
+    let validated_password = if regenerate {
+        None
+    } else {
+        rc_ui::host_password::validate_custom_host_password(password)?
+    };
     if state.is_service_proxy() {
         let req = if regenerate {
             ServiceRequest::RotateTempCode
         } else {
             ServiceRequest::SetPassword {
-                password: password.clone(),
+                password: validated_password,
             }
         };
         match call_agent_ipc(req, Duration::from_secs(3))? {
@@ -269,7 +274,7 @@ pub(super) fn set_host_password_inner(
         host.password = host_bridge::generate_temp_code();
         host.custom_password = false;
     } else {
-        match password.filter(|p| !p.is_empty()) {
+        match validated_password {
             Some(pw) => {
                 host.password = pw;
                 host.custom_password = true;
@@ -525,6 +530,13 @@ pub(super) fn persist_custom_host_password_to_path(
     custom_password: Option<String>,
     path: &Path,
 ) -> Result<(), String> {
+    let custom_password = match custom_password {
+        None => None,
+        Some(pw) if pw.is_empty() => Some(String::new()),
+        Some(pw) => {
+            Some(rc_ui::host_password::validate_custom_host_password(Some(pw))?.unwrap_or_default())
+        }
+    };
     persist_prefs_mutation(state, path, |prefs| {
         prefs.custom_host_password = custom_password;
     })

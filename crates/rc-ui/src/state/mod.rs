@@ -278,10 +278,10 @@ impl AppState {
         test_temp_dir: Option<PathBuf>,
     ) -> Self {
         let mut host_rt = HostRuntime::new();
-        if let Some(ref pw) = initial_prefs.custom_host_password {
-            host_rt.password = pw.clone();
-            host_rt.custom_password = true;
-        }
+        host_rt.apply_loaded_custom_host_password(
+            initial_prefs.custom_host_password.as_deref(),
+            "初始化状态时",
+        );
         let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir).unwrap_or_else(|err| {
             eprintln!("[rc-ui] 初始化设备证书目录失败，将回退临时目录：{err}");
             let fallback =
@@ -709,12 +709,7 @@ impl AppState {
                 let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
                 if host.handle.is_none() {
                     host.allow_remote_assist = allow_assist;
-                    if let Some(pw) = custom_pw {
-                        host.password = pw;
-                        host.custom_password = true;
-                    } else {
-                        host.custom_password = false;
-                    }
+                    host.apply_loaded_custom_host_password(custom_pw.as_deref(), "重绑配置目录时");
                 }
             }
             // 在 prefs_io_lock 保护内清空旧配置目录的按设备意图缓存，杜绝跨目录重绑时的旧盘回写或新意图被误清。

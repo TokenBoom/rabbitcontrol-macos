@@ -130,11 +130,23 @@ impl From<SecurityPrefsPatch> for UiSecurityPrefsPatch {
 impl UiSecurityPrefsPatch {
     pub(super) fn apply_to(self, prefs: &mut AppPrefs) -> Result<(), String> {
         let allow_ft = self.allow_assist_file_transfer;
+        let validated_custom_pw = if self.clear_custom_host_password == Some(true) {
+            self.custom_host_password
+        } else {
+            match self.custom_host_password {
+                None => None,
+                Some(pw) if pw.is_empty() => Some(String::new()),
+                Some(pw) => Some(
+                    rc_ui::host_password::validate_custom_host_password(Some(pw))?
+                        .unwrap_or_default(),
+                ),
+            }
+        };
         prefs.apply_security_patch(SecurityPrefsPatch {
             allow_remote_assist: self.allow_remote_assist,
             default_encrypt_connection: self.default_encrypt_connection,
             show_lan_devices: self.show_lan_devices,
-            custom_host_password: self.custom_host_password,
+            custom_host_password: validated_custom_pw,
             clear_custom_host_password: self.clear_custom_host_password,
         })?;
         if let Some(v) = allow_ft {
