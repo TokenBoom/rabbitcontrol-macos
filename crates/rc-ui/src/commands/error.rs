@@ -99,12 +99,23 @@ impl UiCommandError {
             None,
         )
         .message;
+        let conflict_suffix = raw
+            .trim()
+            .strip_prefix(rc_tools::FILE_CONFLICT_ERROR_PREFIX)
+            .and_then(|rest| {
+                if rest.is_empty() || rest.starts_with(':') || rest.starts_with('：') {
+                    Some(rest.trim_start_matches([':', '：']).trim())
+                } else {
+                    None
+                }
+            });
         let is_tool_forbidden = !allow_file_transfer
-            || raw == core_forbidden_msg
-            || raw.contains(codes::TOOL_FORBIDDEN)
-            || raw.contains("TOOL_FORBIDDEN")
-            || raw.contains("已禁用工具");
-        let ui_error = if is_tool_forbidden {
+            || (conflict_suffix.is_none()
+                && (raw == core_forbidden_msg
+                    || raw.contains(codes::TOOL_FORBIDDEN)
+                    || raw.contains("TOOL_FORBIDDEN")
+                    || raw.contains("已禁用工具")));
+        let mut ui_error = if is_tool_forbidden {
             ui_error::tool_forbidden_ui_error(
                 rc_session::TOOL_CHANNEL_FILE,
                 ErrorPlatform::Macos,
@@ -119,6 +130,15 @@ impl UiCommandError {
                 Some(raw.clone()),
             )
         };
+        if !is_tool_forbidden {
+            if let Some(suffix) = conflict_suffix {
+                ui_error.message = if suffix.is_empty() {
+                    "目标文件已存在".to_string()
+                } else {
+                    suffix.to_string()
+                };
+            }
+        }
         Self::from_ui_error_with_message(raw, ui_error)
     }
 }

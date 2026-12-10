@@ -104,11 +104,28 @@
     </div>
   </div>
 
+  <div class="tr-modal-backdrop" id="tr-conflict-backdrop" hidden>
+    <div class="tr-modal" role="dialog" aria-modal="true" aria-labelledby="tr-conflict-title">
+      <h2 class="tr-modal__title" id="tr-conflict-title">目标文件已存在</h2>
+      <p class="tr-modal__desc" id="tr-conflict-desc"></p>
+      <label class="tr-modal__check" id="tr-conflict-apply-all-wrap" hidden>
+        <input type="checkbox" class="checkbox" id="tr-conflict-apply-all" />
+        <span>对其余冲突文件应用相同操作</span>
+      </label>
+      <div class="tr-modal__actions">
+        <button type="button" class="btn btn--secondary" id="tr-conflict-skip">跳过</button>
+        <button type="button" class="btn btn--secondary" id="tr-conflict-rename">自动重命名</button>
+        <button type="button" class="btn btn--danger" id="tr-conflict-overwrite">覆盖</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="assets/js/bridge.js"></script>
   <script src="assets/js/error-display.js"></script>
   <script src="assets/js/transfer-render.js"></script>
+  <script src="assets/js/transfer-conflict.js"></script>
   <script src="assets/js/transfer-actions.js"></script>
   <script src="assets/js/transfer.js"></script>
 </body>

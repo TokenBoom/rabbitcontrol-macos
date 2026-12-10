@@ -26,7 +26,6 @@
   var mapEntries = ns.mapEntries;
   var syncTransferBanner = ns.syncTransferBanner;
   var renderPane = ns.renderPane;
-  var truncateAll = ns.truncateAll;
   var renderQueue = ns.renderQueue;
   var checkedFiles = ns.checkedFiles;
   var syncSendState = ns.syncSendState;
@@ -34,6 +33,8 @@
   var setHeaderDeviceName = ns.setHeaderDeviceName;
 
   var applyFileTransferPermission = ns.applyFileTransferPermission;
+  var schedulePaneRefresh = ns.schedulePaneRefresh;
+  var consumeMkdirTimer = ns.consumeMkdirTimer;
   var loadLocalDir = ns.loadLocalDir;
   var loadRemoteDir = ns.loadRemoteDir;
   var upsertTransfer = ns.upsertTransfer;
@@ -42,6 +43,7 @@
   var enqueueMock = ns.enqueueMock;
   var startRealTransfer = ns.startRealTransfer;
   var bindPane = ns.bindPane;
+  var setupConflictModal = ns.setupConflictModal;
   var setupContextMenu = ns.setupContextMenu;
 
   function applyActiveSessionInfo(raw) {
@@ -148,6 +150,7 @@
       pane.pendingHistoryDir = null;
       pane.loading = false;
       if (ev.error) {
+        pane.targetDir = pane.dir;
         pane.error = String(ev.error);
         pane.files = [];
         renderPane(pane);
@@ -159,17 +162,21 @@
         }
         pane.error = '';
         pane.dir = nextDir;
+        pane.targetDir = nextDir;
         pane.files = mapEntries(ev.entries || []);
         renderPane(pane);
       }
       return;
     }
     if (ev.type === 'mkdirResult') {
-      window.clearTimeout(panes.remote.mkdirTimeoutId);
-      panes.remote.mkdirTimeoutId = 0;
+      consumeMkdirTimer(ev.path);
       if (ev.ok) {
         toast('已新建远端文件夹');
-        loadRemoteDir(panes.remote.dir || null, false);
+        if (panes.remote.dir) {
+          schedulePaneRefresh('remote', panes.remote.dir);
+        } else {
+          loadRemoteDir(null, false);
+        }
       } else {
         toast('新建失败：' + String(ev.error || '未知错误'));
       }
@@ -178,7 +185,7 @@
     if (ev.type === 'deleteResult') {
       if (ev.ok) {
         toast('已删除远端项目');
-        if (panes.remote.dir) loadRemoteDir(panes.remote.dir, false);
+        if (panes.remote.dir) schedulePaneRefresh('remote', panes.remote.dir);
       } else {
         toast('删除失败：' + String(ev.error || '未知错误'));
       }
@@ -187,7 +194,7 @@
     if (ev.type === 'renameResult') {
       if (ev.ok) {
         toast('重命名成功');
-        if (panes.remote.dir) loadRemoteDir(panes.remote.dir, false);
+        if (panes.remote.dir) schedulePaneRefresh('remote', panes.remote.dir);
       } else {
         toast('重命名失败：' + String(ev.error || '未知错误'));
       }
@@ -312,6 +319,7 @@
 
   function init() {
     var panes = state.panes;
+    if (typeof setupConflictModal === 'function') setupConflictModal();
     setupContextMenu();
     panes.local.el = document.getElementById('pane-local');
     panes.remote.el = document.getElementById('pane-remote');
@@ -486,7 +494,6 @@
       renderPane(panes.local);
       renderPane(panes.remote);
       renderQueue();
-      truncateAll();
     }
 
     syncSendState();

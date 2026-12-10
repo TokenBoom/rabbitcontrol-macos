@@ -6,11 +6,12 @@
 //! 3. 锁外按各自 `(sid, handle_gen)` 独立执行主线程 Metal 挂载/缩放、自动适配、端口恢复、定向 `emit_to` 路由、
 //!    单应用 `owner_sid` 门控同步及断线自动重连，彻底消除多会话单变量覆盖与串台。
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 
-use rc_tools::{FileEvent, PortMapRuleSnapshot, TerminalEvent};
+use rc_tools::{FileEvent, PortMapRuleSnapshot, TerminalEvent, TransferStatus};
 use rc_ui::metal_attach::Frame;
 use rc_ui::session_bridge::{LayerLease, SessionUpdate};
 use tauri::{AppHandle, Emitter, Manager};
@@ -862,7 +863,7 @@ pub(super) fn dispatch_polled_session_batch(
                 }),
             );
         }
-        for ev in batch.file_events {
+        for ev in coalesce_file_events(batch.file_events) {
             emit_router::emit_file_event(app, sid, &ev);
         }
         for ev in batch.terminal_events {
@@ -906,4 +907,35 @@ pub(super) fn dispatch_polled_session_batch(
             }
         });
     }
+}
+
+/// 合并单 tick 内同一传输任务的冗余 `Active` 进度事件，降低前端 IPC 洪水：
+/// - 同一 `transfer.id` 连续活跃进度仅保留最新快照；
+/// - 任何终态（`Done` / `Failed` / `Cancelled`）永不丢弃且不跨越终态重排；
+/// - 所有非传输事件（`RemoteDir` / `MkdirResult` / `DeleteResult` / `RenameResult`）严格保持原 FIFO 顺序。
+pub(crate) fn coalesce_file_events(events: Vec<FileEvent>) -> Vec<FileEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut last_active_idx: HashMap<u64, usize> = HashMap::new();
+    for ev in events {
+        match ev {
+            FileEvent::TransferUpdated(item) => {
+                if item.status == TransferStatus::Active {
+                    if let Some(&idx) = last_active_idx.get(&item.id) {
+                        out[idx] = FileEvent::TransferUpdated(item);
+                    } else {
+                        let idx = out.len();
+                        last_active_idx.insert(item.id, idx);
+                        out.push(FileEvent::TransferUpdated(item));
+                    }
+                } else {
+                    last_active_idx.remove(&item.id);
+                    out.push(FileEvent::TransferUpdated(item));
+                }
+            }
+            other => {
+                out.push(other);
+            }
+        }
+    }
+    out
 }

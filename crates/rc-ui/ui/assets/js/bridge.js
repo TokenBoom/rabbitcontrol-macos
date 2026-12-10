@@ -347,17 +347,15 @@
         withSessionId({ path: String(path), newName: String(newName) }, sessionId)
       );
     },
-    fileUpload: function (localPath, remoteDir, sessionId) {
-      return invoke(
-        "file_upload",
-        withSessionId({ localPath: String(localPath), remoteDir: String(remoteDir) }, sessionId)
-      );
+    fileUpload: function (localPath, remoteDir, sessionId, conflictPolicy) {
+      var args = { localPath: String(localPath), remoteDir: String(remoteDir) };
+      if (typeof conflictPolicy === "string" && conflictPolicy) args.conflictPolicy = conflictPolicy;
+      return invoke("file_upload", withSessionId(args, sessionId));
     },
-    fileDownload: function (remotePath, localDir, sessionId) {
-      return invoke(
-        "file_download",
-        withSessionId({ remotePath: String(remotePath), localDir: String(localDir) }, sessionId)
-      );
+    fileDownload: function (remotePath, localDir, sessionId, conflictPolicy) {
+      var args = { remotePath: String(remotePath), localDir: String(localDir) };
+      if (typeof conflictPolicy === "string" && conflictPolicy) args.conflictPolicy = conflictPolicy;
+      return invoke("file_download", withSessionId(args, sessionId));
     },
     fileCancel: function (id, sessionId) {
       return invoke("file_cancel", withSessionId({ id: Number(id) }, sessionId));

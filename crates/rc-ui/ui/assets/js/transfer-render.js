@@ -34,6 +34,9 @@
           node.textContent = String(v);
         } else if (k === 'disabled') {
           node.disabled = Boolean(v);
+        } else if (k === 'checked') {
+          node.checked = Boolean(v);
+          if (v) node.setAttribute('checked', '');
         } else if (k === 'value') {
           node.value = String(v);
         } else if (k === 'type') {
@@ -132,6 +135,33 @@
     QUEUE: MOCK_QUEUE
   };
 
+  var mockQueueSeq = 0;
+
+  function nextMockRowId() {
+    mockQueueSeq += 1;
+    return mockQueueSeq;
+  }
+
+  function cloneInitialMockQueue() {
+    return MOCK_QUEUE.map(function (item) {
+      var copy = {};
+      Object.keys(item).forEach(function (k) {
+        copy[k] = item[k];
+      });
+      copy._mockId = nextMockRowId();
+      return copy;
+    });
+  }
+
+  function queueRowKey(row) {
+    if (!row) return '';
+    if (IS_TAURI) return String(row.id);
+    if (row._mockId == null) {
+      row._mockId = nextMockRowId();
+    }
+    return 'mock:' + String(row._mockId);
+  }
+
   /* 运行态状态 */
   var ErrorDisplay = (ns.ErrorDisplay = window.RCErrorDisplay || null);
   var REMOTE_REQ_TIMEOUT_MS = (ns.REMOTE_REQ_TIMEOUT_MS = 15000);
@@ -150,15 +180,20 @@
       endedReason: '',
       deviceName: ''
     },
-    queue: IS_TAURI ? [] : MOCK_QUEUE.slice(),
+    queue: IS_TAURI ? [] : cloneInitialMockQueue(),
     panes: {
       local: {
         side: 'local',
         el: null,
         dir: IS_TAURI ? '' : MOCK_LOCAL_DIR,
+        targetDir: IS_TAURI ? '' : MOCK_LOCAL_DIR,
+        lastRenderedDir: '',
         files: IS_TAURI ? [] : MOCK_LOCAL_FILES.slice(),
+        selectedKeys: Object.create(null),
         history: [],
         reqSeq: 0,
+        refreshDebounceId: 0,
+        refreshExpectedDir: '',
         loading: false,
         error: '',
         mkdirOpen: false,
@@ -170,13 +205,18 @@
         side: 'remote',
         el: null,
         dir: IS_TAURI ? '' : MOCK_REMOTE_DIR,
+        targetDir: IS_TAURI ? '' : MOCK_REMOTE_DIR,
+        lastRenderedDir: '',
         files: IS_TAURI ? [] : MOCK_REMOTE_FILES.slice(),
+        selectedKeys: Object.create(null),
         history: [],
         reqSeq: 0,
         pendingRemoteResponses: 0,
         pendingHistoryDir: null,
         timeoutId: 0,
-        mkdirTimeoutId: 0,
+        refreshDebounceId: 0,
+        refreshExpectedDir: '',
+        mkdirTimers: [],
         loading: false,
         error: '',
         mkdirOpen: false,
@@ -448,13 +488,64 @@
     };
   }
 
+  /* ── 面板勾选状态持久化辅助 ──────────────────────────────── */
+
+  function entrySelectionKey(file) {
+    if (!file) return '';
+    return String(file.path || file.name || '');
+  }
+
+  function paneForElement(paneEl) {
+    if (!paneEl) return null;
+    if (state.panes.local.el === paneEl) return state.panes.local;
+    if (state.panes.remote.el === paneEl) return state.panes.remote;
+    return null;
+  }
+
+  function clearPaneSelection(pane) {
+    if (!pane) return;
+    pane.selectedKeys = Object.create(null);
+  }
+
+  function setPaneKeySelected(pane, key, checked) {
+    if (!pane || !key) return;
+    if (!pane.selectedKeys) pane.selectedKeys = Object.create(null);
+    if (checked) {
+      pane.selectedKeys[key] = true;
+    } else {
+      delete pane.selectedKeys[key];
+    }
+  }
+
+  function prunePaneSelection(pane) {
+    if (!pane || !pane.selectedKeys) return;
+    var existing = Object.create(null);
+    (pane.files || []).forEach(function (file) {
+      var k = entrySelectionKey(file);
+      if (k) existing[k] = true;
+    });
+    Object.keys(pane.selectedKeys).forEach(function (k) {
+      if (!existing[k]) {
+        delete pane.selectedKeys[k];
+      }
+    });
+  }
+
   /* ── 双栏文件浏览器渲染 ─────────────────────────────────── */
 
   function renderPane(pane) {
     var paneEl = pane.el;
     if (!paneEl) return;
 
+    var sameDir = pane.dir === pane.lastRenderedDir;
+    var prevTbody = paneEl.querySelector('.tr-tbody');
+    var prevScrollTop = prevTbody && sameDir ? Number(prevTbody.scrollTop || 0) : 0;
+    if (!sameDir) {
+      clearPaneSelection(pane);
+    }
+
     applyPaneSort(pane);
+    prunePaneSelection(pane);
     var rs = state.remoteSession;
     var files = pane.files || [];
     var dirDisplay = pane.dir || (pane.loading ? '加载中…' : '--');
@@ -622,23 +713,38 @@
       var tbodyEl = dom('div', { className: 'tr-tbody', role: 'rowgroup' });
       var rowsFrag = document.createDocumentFragment();
       files.forEach(function (file, index) {
+        var selKey = entrySelectionKey(file);
+        var isSelected = Boolean(selKey && pane.selectedKeys && pane.selectedKeys[selKey]);
         rowsFrag.appendChild(
-          dom('div', { className: 'tr-file-row', role: 'row', 'data-index': String(index) }, [
-            dom('span', { className: 'tr-file-row__check', role: 'cell' }, [
-              dom('input', { type: 'checkbox', className: 'checkbox', 'aria-label': file.name })
-            ]),
-            dom('span', { className: 'tr-file-row__name', role: 'cell' }, [
-              dom(
-                'span',
-                { className: 'tr-file-row__icon' + (file.folder ? ' tr-file-row__icon--folder' : '') },
-                svgIcon(file.folder ? 'folder' : 'file')
-              ),
-              dom('span', { className: 'tr-file-row__label', 'data-full': file.name, title: file.name, textContent: file.name })
-            ]),
-            dom('span', { className: 'tr-file-row__meta', role: 'cell', textContent: file.date }),
-            dom('span', { className: 'tr-file-row__meta', role: 'cell', textContent: file.type }),
-            dom('span', { className: 'tr-file-row__size', role: 'cell', textContent: file.size })
-          ])
+          dom(
+            'div',
+            {
+              className: 'tr-file-row' + (isSelected ? ' is-selected' : ''),
+              role: 'row',
+              'data-index': String(index)
+            },
+            [
+              dom('span', { className: 'tr-file-row__check', role: 'cell' }, [
+                dom('input', {
+                  type: 'checkbox',
+                  className: 'checkbox',
+                  checked: isSelected,
+                  'aria-label': file.name
+                })
+              ]),
+              dom('span', { className: 'tr-file-row__name', role: 'cell' }, [
+                dom(
+                  'span',
+                  { className: 'tr-file-row__icon' + (file.folder ? ' tr-file-row__icon--folder' : '') },
+                  svgIcon(file.folder ? 'folder' : 'file')
+                ),
+                dom('span', { className: 'tr-file-row__label', 'data-full': file.name, title: file.name, textContent: file.name })
+              ]),
+              dom('span', { className: 'tr-file-row__meta', role: 'cell', textContent: file.date }),
+              dom('span', { className: 'tr-file-row__meta', role: 'cell', textContent: file.type }),
+              dom('span', { className: 'tr-file-row__size', role: 'cell', textContent: file.size })
+            ]
+          )
         );
       });
       tbodyEl.appendChild(rowsFrag);
@@ -652,6 +758,12 @@
     paneFrag.appendChild(dom('div', { className: 'tr-table' }, [theadEl, contentEl]));
     paneEl.appendChild(paneFrag);
 
+    pane.lastRenderedDir = pane.dir;
+    if (prevScrollTop > 0) {
+      var nextTbody = paneEl.querySelector('.tr-tbody');
+      if (nextTbody) nextTbody.scrollTop = prevScrollTop;
+    }
+
     if (IS_TAURI && pane.editingPath) {
       var pathInput = paneEl.querySelector('[data-path-input]');
       if (pathInput) {
@@ -663,93 +775,118 @@
       if (input) input.focus();
     }
 
-    truncatePane(paneEl);
     syncSendState();
   }
 
-  /* ── 名称超长中截断（§6 W2「名称（超长中截断）」） ───────── */
+  /* ── 队列按 ID 合帧增量渲染（零全量重建、零布局抖动） ──────── */
 
-  function middleTruncate(el) {
-    var full = el.getAttribute('data-full') || '';
-    el.textContent = full;
-    if (el.scrollWidth <= el.clientWidth) {
-      return;
-    }
-    var ext = '';
-    var dot = full.lastIndexOf('.');
-    if (dot > 0 && full.length - dot <= 12) {
-      ext = full.slice(dot);
-    }
-    var stem = ext ? full.slice(0, dot) : full;
-    var head = Math.max(1, Math.ceil(stem.length * 0.5));
-    var tail = Math.max(1, stem.length - head);
-    var text = '…';
-    while (head >= 1 && tail >= 1) {
-      text = stem.slice(0, head) + '…' + stem.slice(stem.length - tail) + ext;
-      el.textContent = text;
-      if (el.scrollWidth <= el.clientWidth) {
-        return;
-      }
-      head -= 1;
-      tail -= 1;
-    }
-    el.textContent = text;
-  }
+  var queueRowNodes = Object.create(null);
+  var queueOrderKeys = [];
+  var queueRafId = 0;
+  var queueRafIsTimeout = false;
+  var queueNeedsFullRebuild = false;
+  var dirtyRowKeys = Object.create(null);
 
-  function truncatePane(paneEl) {
-    Array.prototype.forEach.call(paneEl.querySelectorAll('.tr-file-row__label'), middleTruncate);
-  }
-
-  function truncateAll() {
-    Array.prototype.forEach.call(document.querySelectorAll('.tr-file-row__label'), middleTruncate);
-  }
-
-  var resizeTimer = 0;
-
-  window.addEventListener('resize', function () {
-    window.clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(truncateAll, 100);
-  });
-
-  /* ── 队列渲染 ───────────────────────────────────────────── */
-
-  function statusCell(row) {
+  function buildStatusCell(row) {
     if (row.status === 'done') {
       var doneLabel = row.direction === 'download' ? '已接收' : '已发送';
-      return dom('span', { className: 'tr-qrow__status tr-qrow__status--done', role: 'cell' }, [
-        svgIcon('check'),
-        dom('span', { className: 'tr-qrow__status-text', textContent: doneLabel })
-      ]);
+      return {
+        el: dom('span', { className: 'tr-qrow__status tr-qrow__status--done', role: 'cell' }, [
+          svgIcon('check'),
+          dom('span', { className: 'tr-qrow__status-text', textContent: doneLabel })
+        ]),
+        fillEl: null,
+        pctEl: null
+      };
     }
     if (row.status === 'failed' || row.status === 'cancelled') {
       var failLabel = row.status === 'cancelled' ? '已取消' : '失败';
       var hint = row.hint || (row.status === 'cancelled' ? '已取消传输' : '传输失败');
-      return dom('span', { className: 'tr-qrow__status tr-qrow__status--failed', role: 'cell', title: hint }, [
-        svgIcon('x'),
-        dom('span', { className: 'tr-qrow__status-text', textContent: failLabel })
-      ]);
+      return {
+        el: dom('span', { className: 'tr-qrow__status tr-qrow__status--failed', role: 'cell', title: hint }, [
+          svgIcon('x'),
+          dom('span', { className: 'tr-qrow__status-text', textContent: failLabel })
+        ]),
+        fillEl: null,
+        pctEl: null
+      };
     }
     var pct = Math.max(0, Math.min(100, Number(row.progress || 0)));
     var fillEl = dom('span', { className: 'progress__fill' });
     fillEl.style.width = pct + '%';
-    return dom('span', { className: 'tr-qrow__status tr-qrow__status--active', role: 'cell' }, [
-      dom('span', { className: 'tr-qrow__status-text', textContent: '进行中' }),
-      dom('span', { className: 'progress' }, [
-        dom('span', { className: 'progress__track' }, fillEl),
-        dom('span', { className: 'progress__pct', textContent: pct + '%' })
-      ])
-    ]);
+    var pctEl = dom('span', { className: 'progress__pct', textContent: pct + '%' });
+    return {
+      el: dom('span', { className: 'tr-qrow__status tr-qrow__status--active', role: 'cell' }, [
+        dom('span', { className: 'tr-qrow__status-text', textContent: '进行中' }),
+        dom('span', { className: 'progress' }, [
+          dom('span', { className: 'progress__track' }, fillEl),
+          pctEl
+        ])
+      ]),
+      fillEl: fillEl,
+      pctEl: pctEl
+    };
   }
 
-  function renderQueue() {
-    var body = document.getElementById('queue-body');
-    var count = document.getElementById('queue-count');
-    var queue = state.queue;
-    var done = queue.filter(function (row) {
-      return row.status === 'done';
-    }).length;
+  function buildQueueOpBtn(row, index) {
+    if (IS_TAURI && row.status === 'active') {
+      return dom(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn--ghost',
+          'data-cancel': String(row.id),
+          'aria-label': '取消任务',
+          title: '取消'
+        },
+        svgIcon('x')
+      );
+    }
+    var removeVal = IS_TAURI ? String(row.id) : String(index);
+    return dom(
+      'button',
+      {
+        type: 'button',
+        className: 'btn btn--ghost',
+        'data-remove': removeVal,
+        'aria-label': '移除任务',
+        title: '移除'
+      },
+      svgIcon('trash')
+    );
+  }
 
+  function updateQueueCount() {
+    var count = document.getElementById('queue-count');
+    if (!count) return;
+    var done = 0;
+    for (var i = 0; i < state.queue.length; i += 1) {
+      if (state.queue[i].status === 'done') done += 1;
+    }
     count.textContent = '已传输 ' + done + ' 个文件';
+  }
+
+  function cancelScheduledQueueRender() {
+    if (!queueRafId) return;
+    if (queueRafIsTimeout) {
+      window.clearTimeout(queueRafId);
+    } else if (typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(queueRafId);
+    }
+    queueRafId = 0;
+    queueRafIsTimeout = false;
+  }
+
+  function renderQueueFull() {
+    var body = document.getElementById('queue-body');
+    var queue = state.queue;
+    updateQueueCount();
+    queueRowNodes = Object.create(null);
+    queueOrderKeys = [];
+    queueNeedsFullRebuild = false;
+    dirtyRowKeys = Object.create(null);
+
+    if (!body) return;
     clearChildren(body);
 
     if (!queue.length) {
@@ -759,6 +896,7 @@
 
     var frag = document.createDocumentFragment();
     queue.forEach(function (row, index) {
+      var key = queueRowKey(row);
       var isDownload = row.direction === 'download';
       var fromPill = dom('span', {
         className: isDownload ? 'pill pill--remote' : 'pill pill--local',
@@ -768,58 +906,175 @@
         className: isDownload ? 'pill pill--local' : 'pill pill--remote',
         textContent: isDownload ? '本机' : '远端'
       });
-
-      var opBtn;
-      if (IS_TAURI && row.status === 'active') {
-        opBtn = dom(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn--ghost',
-            'data-cancel': String(row.id),
-            'aria-label': '取消任务',
-            title: '取消'
-          },
-          svgIcon('x')
-        );
-      } else {
-        var removeVal = IS_TAURI ? String(row.id) : String(index);
-        opBtn = dom(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn--ghost',
-            'data-remove': removeVal,
-            'aria-label': '移除任务',
-            title: '移除'
-          },
-          svgIcon('trash')
-        );
-      }
-
-      frag.appendChild(
-        dom('div', { className: 'tr-qrow', role: 'row', 'data-index': String(index) }, [
+      var labelEl = dom('span', {
+        className: 'tr-qrow__label',
+        'data-full': row.name,
+        title: row.name,
+        textContent: row.name
+      });
+      var statusBuilt = buildStatusCell(row);
+      var sizeEl = dom('span', { className: 'tr-qrow__size', role: 'cell', textContent: row.size });
+      var fromEl = dom('span', { className: 'tr-qrow__mono', title: row.from, textContent: row.from });
+      var toEl = dom('span', { className: 'tr-qrow__mono', title: row.to, textContent: row.to });
+      var opCellEl = dom('span', { className: 'tr-qrow__op', role: 'cell' }, buildQueueOpBtn(row, index));
+      var rowEl = dom(
+        'div',
+        { className: 'tr-qrow', role: 'row', 'data-index': String(index), 'data-row-key': key },
+        [
           dom('span', { className: 'tr-qrow__name', role: 'cell' }, [
             dom('span', { className: 'tr-qrow__icon' }, svgIcon('file')),
-            dom('span', { className: 'tr-qrow__label', 'data-full': row.name, title: row.name, textContent: row.name })
+            labelEl
           ]),
-          statusCell(row),
-          dom('span', { className: 'tr-qrow__size', role: 'cell', textContent: row.size }),
-          dom('span', { className: 'tr-qrow__path', role: 'cell' }, [
-            fromPill,
-            dom('span', { className: 'tr-qrow__mono', title: row.from, textContent: row.from })
-          ]),
-          dom('span', { className: 'tr-qrow__path', role: 'cell' }, [
-            toPill,
-            dom('span', { className: 'tr-qrow__mono', title: row.to, textContent: row.to })
-          ]),
-          dom('span', { className: 'tr-qrow__op', role: 'cell' }, opBtn)
-        ])
+          statusBuilt.el,
+          sizeEl,
+          dom('span', { className: 'tr-qrow__path', role: 'cell' }, [fromPill, fromEl]),
+          dom('span', { className: 'tr-qrow__path', role: 'cell' }, [toPill, toEl]),
+          opCellEl
+        ]
       );
+      queueOrderKeys.push(key);
+      queueRowNodes[key] = {
+        rowEl: rowEl,
+        labelEl: labelEl,
+        statusEl: statusBuilt.el,
+        fillEl: statusBuilt.fillEl,
+        pctEl: statusBuilt.pctEl,
+        sizeEl: sizeEl,
+        fromPillEl: fromPill,
+        fromEl: fromEl,
+        toPillEl: toPill,
+        toEl: toEl,
+        opCellEl: opCellEl,
+        direction: row.direction,
+        status: row.status,
+        hint: row.hint || ''
+      };
+      frag.appendChild(rowEl);
     });
     body.appendChild(frag);
+  }
 
-    truncateAll();
+  function patchQueueRow(entry, row, index) {
+    if (entry.sizeEl.textContent !== row.size) entry.sizeEl.textContent = row.size;
+    if (entry.labelEl.textContent !== row.name) {
+      entry.labelEl.textContent = row.name;
+      entry.labelEl.setAttribute('data-full', row.name);
+      entry.labelEl.setAttribute('title', row.name);
+    }
+    if (entry.fromEl.textContent !== row.from) {
+      entry.fromEl.textContent = row.from;
+      entry.fromEl.setAttribute('title', row.from);
+    }
+    if (entry.toEl.textContent !== row.to) {
+      entry.toEl.textContent = row.to;
+      entry.toEl.setAttribute('title', row.to);
+    }
+    var dirChanged = entry.direction !== row.direction;
+    if (dirChanged) {
+      var isDl = row.direction === 'download';
+      entry.fromPillEl.className = isDl ? 'pill pill--remote' : 'pill pill--local';
+      entry.fromPillEl.textContent = isDl ? '远端' : '本机';
+      entry.toPillEl.className = isDl ? 'pill pill--local' : 'pill pill--remote';
+      entry.toPillEl.textContent = isDl ? '本机' : '远端';
+      entry.direction = row.direction;
+    }
+    if (entry.status === 'active' && row.status === 'active' && entry.fillEl && entry.pctEl) {
+      var pct = Math.max(0, Math.min(100, Number(row.progress || 0)));
+      var pctText = pct + '%';
+      if (entry.fillEl.style.width !== pctText) entry.fillEl.style.width = pctText;
+      if (entry.pctEl.textContent !== pctText) entry.pctEl.textContent = pctText;
+      return;
+    }
+    var nextHint = row.hint || '';
+    if (entry.status !== row.status || entry.hint !== nextHint || (dirChanged && row.status === 'done')) {
+      var nextStatus = buildStatusCell(row);
+      if (entry.statusEl.parentNode) {
+        entry.statusEl.parentNode.replaceChild(nextStatus.el, entry.statusEl);
+      }
+      entry.statusEl = nextStatus.el;
+      entry.fillEl = nextStatus.fillEl;
+      entry.pctEl = nextStatus.pctEl;
+      if (entry.status !== row.status) {
+        clearChildren(entry.opCellEl);
+        entry.opCellEl.appendChild(buildQueueOpBtn(row, index));
+      }
+      entry.status = row.status;
+      entry.hint = nextHint;
+    }
+  }
+
+  function flushQueueRender() {
+    cancelScheduledQueueRender();
+    if (queueNeedsFullRebuild) {
+      renderQueueFull();
+      return;
+    }
+    var keys = Object.keys(dirtyRowKeys);
+    dirtyRowKeys = Object.create(null);
+    if (!keys.length) return;
+
+    var byKey = Object.create(null);
+    for (var i = 0; i < state.queue.length; i += 1) {
+      byKey[queueRowKey(state.queue[i])] = { row: state.queue[i], index: i };
+    }
+    for (var k = 0; k < keys.length; k += 1) {
+      var key = keys[k];
+      var entry = queueRowNodes[key];
+      var found = byKey[key];
+      if (!entry || !found) {
+        renderQueueFull();
+        return;
+      }
+      patchQueueRow(entry, found.row, found.index);
+    }
+    updateQueueCount();
+  }
+
+  function scheduleQueueUpdate(rowKey) {
+    if (rowKey && !queueNeedsFullRebuild && queueRowNodes[rowKey]) {
+      dirtyRowKeys[rowKey] = true;
+    } else {
+      queueNeedsFullRebuild = true;
+    }
+    if (queueRafId) return;
+    if (typeof window.requestAnimationFrame === 'function') {
+      queueRafIsTimeout = false;
+      queueRafId = window.requestAnimationFrame(flushQueueRender);
+    } else {
+      queueRafIsTimeout = true;
+      queueRafId = window.setTimeout(flushQueueRender, 16);
+    }
+  }
+
+  function renderQueue() {
+    cancelScheduledQueueRender();
+    renderQueueFull();
+  }
+
+  function reconcileQueueRender() {
+    cancelScheduledQueueRender();
+    var queue = state.queue;
+    if (queue.length === queueOrderKeys.length && queue.length > 0) {
+      var sameOrder = true;
+      for (var i = 0; i < queue.length; i += 1) {
+        var key = queueRowKey(queue[i]);
+        if (queueOrderKeys[i] !== key || !queueRowNodes[key]) {
+          sameOrder = false;
+          break;
+        }
+      }
+      if (sameOrder) {
+        queueNeedsFullRebuild = false;
+        dirtyRowKeys = Object.create(null);
+        for (var j = 0; j < queue.length; j += 1) {
+          var rowKey = queueOrderKeys[j];
+          patchQueueRow(queueRowNodes[rowKey], queue[j], j);
+        }
+        updateQueueCount();
+        return;
+      }
+    }
+    renderQueueFull();
   }
 
   /* ── 勾选状态 → 发送按钮激活（§6 W2） ───────────────────── */
@@ -840,6 +1095,7 @@
 
   function clearPaneChecks(paneEl) {
     if (!paneEl) return;
+    clearPaneSelection(paneForElement(paneEl));
     Array.prototype.forEach.call(paneEl.querySelectorAll('.tr-file-row'), function (row) {
       var box = row.querySelector('.checkbox');
       if (box) box.checked = false;
@@ -903,8 +1159,14 @@
   ns.handleRemoteToolError = handleRemoteToolError;
   ns.mapTransferItem = mapTransferItem;
   ns.renderPane = renderPane;
-  ns.truncatePane = truncatePane;
-  ns.truncateAll = truncateAll;
+  ns.entrySelectionKey = entrySelectionKey;
+  ns.clearPaneSelection = clearPaneSelection;
+  ns.setPaneKeySelected = setPaneKeySelected;
+  ns.nextMockRowId = nextMockRowId;
+  ns.queueRowKey = queueRowKey;
+  ns.scheduleQueueUpdate = scheduleQueueUpdate;
+  ns.flushQueueRender = flushQueueRender;
+  ns.reconcileQueueRender = reconcileQueueRender;
   ns.renderQueue = renderQueue;
   ns.checkedFiles = checkedFiles;
   ns.clearPaneChecks = clearPaneChecks;

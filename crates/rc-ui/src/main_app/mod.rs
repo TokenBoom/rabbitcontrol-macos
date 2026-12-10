@@ -3,7 +3,7 @@ mod layer_attach;
 mod menu;
 mod poller;
 mod proxy_sync;
-mod session_poller;
+pub(crate) mod session_poller;
 mod startup_guard;
 mod window_lifecycle;
 

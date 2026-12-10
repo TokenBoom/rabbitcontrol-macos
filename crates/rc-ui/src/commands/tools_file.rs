@@ -276,6 +276,7 @@ pub async fn file_upload(
     local_path: String,
     remote_dir: String,
     session_id: Option<u64>,
+    conflict_policy: Option<rc_tools::ConflictPolicy>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<u64, UiCommandError> {
@@ -284,18 +285,21 @@ pub async fn file_upload(
     let allow_ft = session_file_transfer_allowed(&state, sid);
     let tools = session_tools(&state, sid)
         .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
-    tauri::async_runtime::spawn_blocking(move || tools.file_upload(&local_path, &remote_dir))
-        .await
-        .map_err(|e| {
-            UiCommandError::from_file_tool_error_with_policy(
-                format!("发起文件上传任务异常：{e}"),
-                allow_ft,
-            )
-        })?
-        .map_err(|e| {
-            let cur_allow_ft = session_file_transfer_allowed(&state, sid);
-            UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
-        })
+    let policy = conflict_policy.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        tools.file_upload_with_policy(&local_path, &remote_dir, policy)
+    })
+    .await
+    .map_err(|e| {
+        UiCommandError::from_file_tool_error_with_policy(
+            format!("发起文件上传任务异常：{e}"),
+            allow_ft,
+        )
+    })?
+    .map_err(|e| {
+        let cur_allow_ft = session_file_transfer_allowed(&state, sid);
+        UiCommandError::from_file_tool_error_with_policy(e, cur_allow_ft)
+    })
 }
 
 /// IPC 命令：从远端下载文件至本地目录，返回传输任务 ID（H12：不阻塞 UI IPC 线程与 60fps 视频线程）。
@@ -304,6 +308,7 @@ pub async fn file_download(
     remote_path: String,
     local_dir: String,
     session_id: Option<u64>,
+    conflict_policy: Option<rc_tools::ConflictPolicy>,
     app: AppHandle,
     window: WebviewWindow,
 ) -> Result<u64, UiCommandError> {
@@ -316,6 +321,7 @@ pub async fn file_download(
             .map_err(|e| UiCommandError::from_file_tool_error_with_policy(e, allow_ft))?;
         (allow_ft, tools)
     };
+    let policy = conflict_policy.unwrap_or_default();
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let fallback_dir = if local_dir.trim().is_empty() {
@@ -363,7 +369,7 @@ pub async fn file_download(
             }
             None => local_dir,
         };
-        tools.file_download(&remote_path, &effective_dir)
+        tools.file_download_with_policy(&remote_path, &effective_dir, policy)
     })
     .await
     .map_err(|e| {

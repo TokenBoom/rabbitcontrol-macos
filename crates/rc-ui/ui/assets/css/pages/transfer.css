@@ -587,7 +587,8 @@ body {
 
 .tr-ctx-menu[hidden],
 .tr-modal-backdrop[hidden],
-.tr-modal__error[hidden] {
+.tr-modal__error[hidden],
+.tr-modal__check[hidden] {
   display: none;
 }
 
@@ -680,6 +681,18 @@ body {
   font-size: var(--size-secondary);
   color: var(--text-secondary);
   line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tr-modal__check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--size-secondary);
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
 }
 
 .tr-modal__form {

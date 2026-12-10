@@ -26,6 +26,13 @@
   var syncTransferBanner = ns.syncTransferBanner;
   var parentDir = ns.parentDir;
   var renderPane = ns.renderPane;
+  var entrySelectionKey = ns.entrySelectionKey;
+  var clearPaneSelection = ns.clearPaneSelection;
+  var setPaneKeySelected = ns.setPaneKeySelected;
+  var nextMockRowId = ns.nextMockRowId;
+  var queueRowKey = ns.queueRowKey;
+  var scheduleQueueUpdate = ns.scheduleQueueUpdate;
+  var reconcileQueueRender = ns.reconcileQueueRender;
   var renderQueue = ns.renderQueue;
   var checkedFiles = ns.checkedFiles;
   var clearPaneChecks = ns.clearPaneChecks;
@@ -33,12 +40,85 @@
   var settleAll = ns.settleAll;
   var sortQueueDesc = ns.sortQueueDesc;
 
+  var isFileConflictError = ns.isFileConflictError;
+  var getConflictSessionEpoch = ns.getConflictSessionEpoch;
+  var beginConflictBatch = ns.beginConflictBatch;
+  var onBatchStartSettled = ns.onBatchStartSettled;
+  var registerPendingTransfer = ns.registerPendingTransfer;
+  var onSyncTransferConflict = ns.onSyncTransferConflict;
+  var onTransferTerminal = ns.onTransferTerminal;
+  var resetConflictState = ns.resetConflictState;
+
+  var AUTO_REFRESH_DEBOUNCE_MS = 150;
+
+  function clearPaneRefreshTimer(pane) {
+    if (!pane) return;
+    if (pane.refreshDebounceId) {
+      window.clearTimeout(pane.refreshDebounceId);
+      pane.refreshDebounceId = 0;
+    }
+    pane.refreshExpectedDir = '';
+  }
+
+  function schedulePaneRefresh(side, expectedDir) {
+    var pane = side === 'local' ? state.panes.local : state.panes.remote;
+    if (!pane) return;
+    var target = expectedDir != null ? String(expectedDir) : pane.dir;
+    if (!target || pane.dir !== target) return;
+    if (side === 'remote' && IS_TAURI && !isRemoteReady()) return;
+    if (pane.loading && pane.targetDir && pane.targetDir !== target) return;
+
+    clearPaneRefreshTimer(pane);
+    pane.refreshExpectedDir = target;
+    pane.refreshDebounceId = window.setTimeout(function () {
+      var expected = pane.refreshExpectedDir;
+      pane.refreshDebounceId = 0;
+      pane.refreshExpectedDir = '';
+      if (!expected || pane.dir !== expected) return;
+      if (side === 'remote' && IS_TAURI && !isRemoteReady()) return;
+      if (pane.loading && pane.targetDir && pane.targetDir !== expected) return;
+      if (side === 'local') {
+        loadLocalDir(expected, false);
+      } else {
+        loadRemoteDir(expected, false);
+      }
+    }, AUTO_REFRESH_DEBOUNCE_MS);
+  }
+
+  function pathBasename(path) {
+    if (!path) return '';
+    var cleaned = String(path).replace(/[\\/]+$/, '');
+    var idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+    return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+  }
+
+  function consumeMkdirTimer(path) {
+    var timers = state.panes.remote.mkdirTimers;
+    if (!Array.isArray(timers) || !timers.length) return;
+    var base = pathBasename(path);
+    var matchIdx = -1;
+    if (base) {
+      for (var i = 0; i < timers.length; i += 1) {
+        if (timers[i].name === base) {
+          matchIdx = i;
+          break;
+        }
+      }
+    }
+    var removed = matchIdx >= 0 ? timers.splice(matchIdx, 1)[0] : timers.shift();
+    if (removed && removed.id) {
+      window.clearTimeout(removed.id);
+      removed.id = 0;
+    }
+  }
+
   function applyFileTransferPermission(allowed, uiErr) {
     var remoteSession = state.remoteSession;
     var nextAllowed = allowed !== false;
     var prevAllowed = remoteSession.allowFileTransfer;
     remoteSession.allowFileTransfer = nextAllowed;
     if (!nextAllowed) {
+      if (typeof resetConflictState === 'function') resetConflictState();
       var effectiveUi =
         (ErrorDisplay && ErrorDisplay.extractUiError(uiErr)) ||
         remoteSession.permissionUiError ||
@@ -63,6 +143,9 @@
 
   function loadLocalDir(path, pushHistory) {
     var pane = state.panes.local;
+    var nextTarget = path == null ? pane.dir : String(path);
+    clearPaneRefreshTimer(pane);
+    pane.targetDir = nextTarget;
     var prevDir = pushHistory && pane.dir && pane.dir !== path ? pane.dir : null;
     var seq = ++pane.reqSeq;
     pane.loading = true;
@@ -80,12 +163,14 @@
         pane.loading = false;
         pane.error = '';
         pane.dir = nextDir;
+        pane.targetDir = nextDir;
         pane.files = mapEntries((res && res.entries) || []);
         renderPane(pane);
       },
       function (err) {
         if (seq !== pane.reqSeq) return;
         pane.loading = false;
+        pane.targetDir = pane.dir;
         pane.error = errMessage(err);
         pane.files = [];
         renderPane(pane);
@@ -95,10 +180,18 @@
   }
 
   function clearRemoteTimers() {
-    window.clearTimeout(state.panes.remote.timeoutId);
-    state.panes.remote.timeoutId = 0;
-    window.clearTimeout(state.panes.remote.mkdirTimeoutId);
-    state.panes.remote.mkdirTimeoutId = 0;
+    var remote = state.panes.remote;
+    window.clearTimeout(remote.timeoutId);
+    remote.timeoutId = 0;
+    clearPaneRefreshTimer(remote);
+    if (Array.isArray(remote.mkdirTimers)) {
+      remote.mkdirTimers.forEach(function (entry) {
+        if (entry && entry.id) {
+          window.clearTimeout(entry.id);
+        }
+      });
+      remote.mkdirTimers = [];
+    }
   }
 
   function loadRemoteDir(path, pushHistory) {
@@ -106,6 +199,7 @@
     var remoteSession = state.remoteSession;
     if (IS_TAURI && !isRemoteReady()) {
       pane.loading = false;
+      pane.targetDir = pane.dir;
       pane.error = remoteSession.watchOnly
         ? '当前为只读观看模式，无法使用文件传输'
         : !remoteSession.allowFileTransfer
@@ -123,6 +217,9 @@
       renderPane(pane);
       return;
     }
+    var nextTarget = path == null ? pane.dir : String(path);
+    clearPaneRefreshTimer(pane);
+    pane.targetDir = nextTarget;
     var seq = ++pane.reqSeq;
     pane.pendingHistoryDir = pushHistory && pane.dir && pane.dir !== path ? pane.dir : null;
     pane.pendingRemoteResponses += 1;
@@ -138,6 +235,7 @@
       pane.timeoutId = 0;
       pane.pendingHistoryDir = null;
       pane.loading = false;
+      pane.targetDir = pane.dir;
       pane.error = '远端响应超时，请点击刷新重试';
       renderPane(pane);
       toast('远端目录读取超时');
@@ -150,6 +248,7 @@
       pane.timeoutId = 0;
       pane.pendingHistoryDir = null;
       pane.loading = false;
+      pane.targetDir = pane.dir;
       var msg = handleRemoteToolError(err, '');
       if (remoteSession.allowFileTransfer) {
         pane.error = msg;
@@ -174,18 +273,22 @@
     }
     if (foundIdx >= 0) {
       queue[foundIdx] = mapped;
+      scheduleQueueUpdate(queueRowKey(mapped));
     } else {
       queue.push(mapped);
+      sortQueueDesc();
+      scheduleQueueUpdate(null);
     }
-    sortQueueDesc();
-    renderQueue();
 
     if (prevStatus !== 'done' && mapped.status === 'done') {
       if (mapped.direction === 'upload' && panes.remote.dir) {
-        loadRemoteDir(panes.remote.dir, false);
+        schedulePaneRefresh('remote', panes.remote.dir);
       } else if (mapped.direction === 'download' && panes.local.dir) {
-        loadLocalDir(panes.local.dir, false);
+        schedulePaneRefresh('local', panes.local.dir);
       }
+    }
+    if (mapped.status !== 'active' && typeof onTransferTerminal === 'function') {
+      onTransferTerminal(mapped, true);
     }
   }
 
@@ -196,6 +299,7 @@
     var seenIds = Object.create(null);
     var refreshRemote = false;
     var refreshLocal = false;
+    var terminalItems = [];
 
     items.forEach(function (rawItem) {
       var mapped = mapTransferItem(rawItem);
@@ -221,24 +325,34 @@
           refreshLocal = true;
         }
       }
+      if (mapped.status !== 'active') {
+        terminalItems.push(mapped);
+      }
     });
 
     state.queue = queue.filter(function (row) {
       return Boolean(seenIds[row.id]);
     });
     sortQueueDesc();
-    renderQueue();
+    reconcileQueueRender();
+
+    if (typeof onTransferTerminal === 'function') {
+      terminalItems.forEach(function (mapped) {
+        onTransferTerminal(mapped, false);
+      });
+    }
 
     if (refreshRemote && panes.remote.dir) {
-      loadRemoteDir(panes.remote.dir, false);
+      schedulePaneRefresh('remote', panes.remote.dir);
     }
     if (refreshLocal && panes.local.dir) {
-      loadLocalDir(panes.local.dir, false);
+      schedulePaneRefresh('local', panes.local.dir);
     }
   }
 
   function resetRemotePaneDisconnected(message, failQueue) {
     clearRemoteTimers();
+    if (typeof resetConflictState === 'function') resetConflictState();
     var pane = state.panes.remote;
     pane.reqSeq += 1;
     pane.pendingRemoteResponses = 0;
@@ -247,7 +361,9 @@
     pane.mkdirOpen = false;
     pane.editingPath = false;
     pane.dir = '';
+    pane.targetDir = '';
     pane.files = [];
+    clearPaneSelection(pane);
     pane.history = [];
     pane.error = message;
 
@@ -308,6 +424,7 @@
       var file = files[index];
       if (!file) return;
       state.queue.push({
+        _mockId: nextMockRowId(),
         name: file.name,
         direction: isDownload ? 'download' : 'upload',
         status: 'done',
@@ -360,26 +477,76 @@
 
     clearPaneChecks(srcPane.el);
 
+    var dstDir = dstPane.dir;
+    var epoch = typeof getConflictSessionEpoch === 'function' ? getConflictSessionEpoch() : 0;
+    var batchId = typeof beginConflictBatch === 'function' ? beginConflictBatch(selectedFiles.length) : '';
+
     var promises = selectedFiles.map(function (file) {
-      return side === 'local'
-        ? Bridge.fileUpload(file.path, dstPane.dir)
-        : Bridge.fileDownload(file.path, dstPane.dir);
+      var req =
+        side === 'local'
+          ? Bridge.fileUpload(file.path, dstDir, null, 'fail')
+          : Bridge.fileDownload(file.path, dstDir, null, 'fail');
+      return Promise.resolve(req).then(
+        function (transferId) {
+          if (typeof registerPendingTransfer === 'function') {
+            registerPendingTransfer(
+              transferId,
+              {
+                side: side,
+                srcPath: file.path,
+                dstDir: dstDir,
+                name: file.name,
+                batchId: batchId,
+                policy: 'fail'
+              },
+              epoch
+            );
+          }
+          if (typeof onBatchStartSettled === 'function') onBatchStartSettled(batchId);
+          return { kind: 'started', id: transferId };
+        },
+        function (err) {
+          if (typeof isFileConflictError === 'function' && isFileConflictError(err)) {
+            if (typeof onSyncTransferConflict === 'function') {
+              onSyncTransferConflict(
+                {
+                  side: side,
+                  srcPath: file.path,
+                  dstDir: dstDir,
+                  name: file.name,
+                  batchId: batchId,
+                  failedTransferId: null
+                },
+                epoch
+              );
+            }
+            if (typeof onBatchStartSettled === 'function') onBatchStartSettled(batchId);
+            return { kind: 'conflict' };
+          }
+          if (typeof onBatchStartSettled === 'function') onBatchStartSettled(batchId);
+          return { kind: 'error', reason: err, name: file.name };
+        }
+      );
     });
 
     settleAll(promises).then(function (results) {
       var okCount = 0;
+      var conflictCount = 0;
       var errors = [];
       var forbiddenUi = null;
-      results.forEach(function (res, i) {
-        if (res.status === 'fulfilled') {
+      results.forEach(function (res) {
+        if (res.status !== 'fulfilled' || !res.value) return;
+        var out = res.value;
+        if (out.kind === 'started') {
           okCount += 1;
-        } else {
-          var ui = ErrorDisplay ? ErrorDisplay.extractUiError(res.reason) : null;
+        } else if (out.kind === 'conflict') {
+          conflictCount += 1;
+        } else if (out.kind === 'error') {
+          var ui = ErrorDisplay ? ErrorDisplay.extractUiError(out.reason) : null;
           if (ui && ui.code === 'tool.forbidden' && !forbiddenUi) {
             forbiddenUi = ui;
           }
-          var name = selectedFiles[i] ? selectedFiles[i].name : '';
-          errors.push((name ? name + '：' : '') + errMessage(res.reason));
+          errors.push((out.name ? out.name + '：' : '') + errMessage(out.reason));
         }
       });
       if (forbiddenUi) {
@@ -392,15 +559,21 @@
 
       var verb = side === 'local' ? '上传' : '下载';
       if (errors.length === 0) {
-        toast(
-          skippedDirs > 0
-            ? '已开始' + verb + ' ' + okCount + ' 个文件（已跳过文件夹）'
-            : '已开始' + verb + ' ' + okCount + ' 个文件'
-        );
-      } else if (okCount === 0) {
+        if (okCount > 0) {
+          toast(
+            skippedDirs > 0
+              ? '已开始' + verb + ' ' + okCount + ' 个文件（已跳过文件夹）'
+              : '已开始' + verb + ' ' + okCount + ' 个文件'
+          );
+        }
+      } else if (okCount === 0 && conflictCount === 0) {
         toast(verb + '失败：' + errors[0]);
       } else {
         toast(okCount + ' 个成功，' + errors.length + ' 个失败：' + errors[0]);
+      }
+
+      if (okCount === 0 && conflictCount > 0) {
+        return;
       }
 
       return Bridge.fileListTransfers()
@@ -513,6 +686,8 @@
       var box = row.querySelector('.checkbox');
       if (box) {
         box.checked = !box.checked;
+        var rowEntry = pane.files[Number(row.getAttribute('data-index'))];
+        setPaneKeySelected(pane, entrySelectionKey(rowEntry), box.checked);
         syncSendState();
       }
     });
@@ -573,14 +748,23 @@
           }
         );
       } else {
-        window.clearTimeout(panes.remote.mkdirTimeoutId);
-        panes.remote.mkdirTimeoutId = window.setTimeout(function () {
-          panes.remote.mkdirTimeoutId = 0;
+        var timerEntry = { id: 0, name: pathBasename(name) };
+        timerEntry.id = window.setTimeout(function () {
+          var timers = panes.remote.mkdirTimers;
+          var pos = timers.indexOf(timerEntry);
+          if (pos >= 0) timers.splice(pos, 1);
+          timerEntry.id = 0;
           toast('远端新建文件夹超时，请刷新确认');
         }, REMOTE_REQ_TIMEOUT_MS);
+        panes.remote.mkdirTimers.push(timerEntry);
         Bridge.fileMkdirRemote(pane.dir, name).catch(function (err) {
-          window.clearTimeout(panes.remote.mkdirTimeoutId);
-          panes.remote.mkdirTimeoutId = 0;
+          var timers = panes.remote.mkdirTimers;
+          var pos = timers.indexOf(timerEntry);
+          if (pos >= 0) timers.splice(pos, 1);
+          if (timerEntry.id) {
+            window.clearTimeout(timerEntry.id);
+            timerEntry.id = 0;
+          }
           handleRemoteToolError(err, '新建失败：');
         });
       }
@@ -602,6 +786,11 @@
 
     paneEl.addEventListener('change', function (event) {
       if (event.target.classList.contains('checkbox')) {
+        var row = event.target.closest('.tr-file-row');
+        if (row) {
+          var rowEntry = pane.files[Number(row.getAttribute('data-index'))];
+          setPaneKeySelected(pane, entrySelectionKey(rowEntry), Boolean(event.target.checked));
+        }
         syncSendState();
       }
     });
@@ -618,6 +807,8 @@
         if (box && !box.checked) {
           clearPaneChecks(paneEl);
           box.checked = true;
+          var rowEntry = pane.files[Number(row.getAttribute('data-index'))];
+          setPaneKeySelected(pane, entrySelectionKey(rowEntry), true);
           syncSendState();
         }
       }
@@ -743,8 +934,11 @@
         closeCtxMenu();
 
         if (action === 'select-all') {
-          Array.prototype.forEach.call(pane.el.querySelectorAll('.tr-file-row .checkbox'), function (box) {
-            box.checked = true;
+          Array.prototype.forEach.call(pane.el.querySelectorAll('.tr-file-row'), function (rowEl) {
+            var box = rowEl.querySelector('.checkbox');
+            if (box) box.checked = true;
+            var entry = pane.files[Number(rowEl.getAttribute('data-index'))];
+            setPaneKeySelected(pane, entrySelectionKey(entry), true);
           });
           syncSendState();
           return;
@@ -879,6 +1073,8 @@
   }
 
   ns.applyFileTransferPermission = applyFileTransferPermission;
+  ns.schedulePaneRefresh = schedulePaneRefresh;
+  ns.consumeMkdirTimer = consumeMkdirTimer;
   ns.loadLocalDir = loadLocalDir;
   ns.clearRemoteTimers = clearRemoteTimers;
   ns.loadRemoteDir = loadRemoteDir;

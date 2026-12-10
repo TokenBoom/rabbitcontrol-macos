@@ -405,3 +405,158 @@ fn restore_saved_portmaps_auto_pauses_conflicting_local_port() {
 
     drop(occupied);
 }
+
+#[test]
+fn file_tool_error_preserves_conflict_message_and_respects_forbidden_precedence() {
+    let conflict_raw = format!(
+        "{}: 目标文件已存在: report.pdf",
+        rc_tools::FILE_CONFLICT_ERROR_PREFIX
+    );
+    let err = crate::commands::error::UiCommandError::from_file_tool_error_with_policy(
+        conflict_raw.clone(),
+        true,
+    );
+    assert_eq!(err.message, conflict_raw);
+    assert_eq!(
+        err.ui_error.code,
+        rc_client_core::ui_error::codes::TOOL_FILE_TRANSFER_FAILED
+    );
+    assert_eq!(err.ui_error.message, "目标文件已存在: report.pdf");
+    assert_eq!(err.ui_error.detail.as_deref(), Some(conflict_raw.as_str()));
+
+    let bare_conflict = crate::commands::error::UiCommandError::from_file_tool_error_with_policy(
+        rc_tools::FILE_CONFLICT_ERROR_PREFIX,
+        true,
+    );
+    assert_eq!(bare_conflict.ui_error.message, "目标文件已存在");
+
+    // 路径中间碰巧含 file.already_exists 的普通错误不得被误判或截断为冲突错误。
+    let unrelated_path_err =
+        crate::commands::error::UiCommandError::from_file_tool_error_with_policy(
+            "failed to resolve local file '/tmp/file.already_exists.txt': No such file or directory",
+            true,
+        );
+    assert_eq!(
+        unrelated_path_err.ui_error.code,
+        rc_client_core::ui_error::codes::TOOL_FILE_TRANSFER_FAILED
+    );
+    assert_ne!(
+        unrelated_path_err.ui_error.message,
+        ".txt': No such file or directory"
+    );
+    assert_ne!(unrelated_path_err.ui_error.message, "目标文件已存在");
+
+    // 允许文件传输时，冲突文件名含敏感词（如 已禁用工具.txt）不得误判为 tool.forbidden。
+    let keyword_filename_conflict = format!(
+        "{}: 目标文件已存在: 已禁用工具.txt",
+        rc_tools::FILE_CONFLICT_ERROR_PREFIX
+    );
+    let keyword_err = crate::commands::error::UiCommandError::from_file_tool_error_with_policy(
+        keyword_filename_conflict.clone(),
+        true,
+    );
+    assert_eq!(
+        keyword_err.ui_error.code,
+        rc_client_core::ui_error::codes::TOOL_FILE_TRANSFER_FAILED
+    );
+    assert_eq!(
+        keyword_err.ui_error.message,
+        "目标文件已存在: 已禁用工具.txt"
+    );
+
+    // 当被控端已禁止文件传输时，tool.forbidden 仍必须优先，不能被冲突文案覆盖。
+    let forbidden = crate::commands::error::UiCommandError::from_file_tool_error_with_policy(
+        keyword_filename_conflict,
+        false,
+    );
+    assert_eq!(
+        forbidden.ui_error.code,
+        rc_client_core::ui_error::codes::TOOL_FORBIDDEN
+    );
+}
+
+#[test]
+fn coalesce_file_events_merges_active_progress_and_preserves_terminals_and_order() {
+    use rc_tools::{FileEvent, TransferDirection, TransferItem, TransferStatus};
+
+    let mk_item = |id: u64, done: u64, status: TransferStatus| TransferItem {
+        id,
+        direction: TransferDirection::Download,
+        name: format!("f{id}.bin"),
+        from_path: format!("/remote/f{id}.bin"),
+        to_path: format!("/local/f{id}.bin"),
+        total_bytes: 1000,
+        done_bytes: done,
+        status,
+        error: None,
+    };
+
+    let events = vec![
+        FileEvent::TransferUpdated(mk_item(1, 100, TransferStatus::Active)),
+        FileEvent::TransferUpdated(mk_item(2, 50, TransferStatus::Active)),
+        FileEvent::TransferUpdated(mk_item(1, 300, TransferStatus::Active)),
+        FileEvent::MkdirResult {
+            path: "/remote/new".to_string(),
+            ok: true,
+            error: None,
+        },
+        FileEvent::TransferUpdated(mk_item(1, 700, TransferStatus::Active)),
+        FileEvent::TransferUpdated(mk_item(1, 1000, TransferStatus::Done)),
+        FileEvent::TransferUpdated(mk_item(2, 900, TransferStatus::Active)),
+        FileEvent::DeleteResult {
+            path: "/remote/old".to_string(),
+            ok: true,
+            error: None,
+        },
+        FileEvent::TransferUpdated(mk_item(2, 900, TransferStatus::Failed)),
+    ];
+
+    let coalesced = crate::main_app::session_poller::coalesce_file_events(events);
+    assert_eq!(coalesced.len(), 6);
+
+    // 1) id=1 的 3 条 Active 合并为 1 条最新快照 (700)，位置保持首次出现处。
+    match &coalesced[0] {
+        FileEvent::TransferUpdated(it) => {
+            assert_eq!(it.id, 1);
+            assert_eq!(it.status, TransferStatus::Active);
+            assert_eq!(it.done_bytes, 700);
+        }
+        other => panic!("unexpected event[0]: {other:?}"),
+    }
+    // 2) id=2 的 2 条 Active 合并为 1 条最新快照 (900)。
+    match &coalesced[1] {
+        FileEvent::TransferUpdated(it) => {
+            assert_eq!(it.id, 2);
+            assert_eq!(it.status, TransferStatus::Active);
+            assert_eq!(it.done_bytes, 900);
+        }
+        other => panic!("unexpected event[1]: {other:?}"),
+    }
+    // 3) 非传输事件 MkdirResult 严格保留相对顺序。
+    assert!(matches!(
+        &coalesced[2],
+        FileEvent::MkdirResult { ok: true, .. }
+    ));
+    // 4) id=1 的终态 Done 保留在 MkdirResult 之后。
+    match &coalesced[3] {
+        FileEvent::TransferUpdated(it) => {
+            assert_eq!(it.id, 1);
+            assert_eq!(it.status, TransferStatus::Done);
+            assert_eq!(it.done_bytes, 1000);
+        }
+        other => panic!("unexpected event[3]: {other:?}"),
+    }
+    // 5) 非传输事件 DeleteResult 严格保序。
+    assert!(matches!(
+        &coalesced[4],
+        FileEvent::DeleteResult { ok: true, .. }
+    ));
+    // 6) id=2 的终态 Failed 保留在 DeleteResult 之后。
+    match &coalesced[5] {
+        FileEvent::TransferUpdated(it) => {
+            assert_eq!(it.id, 2);
+            assert_eq!(it.status, TransferStatus::Failed);
+        }
+        other => panic!("unexpected event[5]: {other:?}"),
+    }
+}
