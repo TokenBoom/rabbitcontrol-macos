@@ -442,8 +442,13 @@ impl AgentCoordinator {
                 }
             }
             let (prev_allow, latest) = {
-                let _file_lock =
-                    config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                let _file_lock = match rc_ui::file_lock::acquire_file_lock_or_err(
+                    &prefs_path,
+                    Duration::from_secs(3),
+                ) {
+                    Ok(g) => g,
+                    Err(message) => return ServiceResponse::Error { message },
+                };
                 let mut latest = app_prefs::load_from_path(&prefs_path);
                 let prev = latest.allow_remote_assist;
                 latest.allow_remote_assist = enabled;
@@ -497,20 +502,28 @@ impl AgentCoordinator {
                     !self.is_stopping() && guard.assist_toggle_seq == my_seq
                 };
                 if should_revert {
-                    let reverted = {
-                        let _file_lock =
-                            config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                        let mut rev = app_prefs::load_from_path(&prefs_path);
-                        rev.allow_remote_assist = prev_allow;
-                        let _ = app_prefs::save_to_path(&prefs_path, &rev);
-                        rc_ui::service_manager::permissions::tighten_path_mode_and_owner(
-                            &prefs_path,
+                    if let Ok(_file_lock) = rc_ui::file_lock::acquire_file_lock_or_err(
+                        &prefs_path,
+                        Duration::from_secs(3),
+                    ) {
+                        let reverted = {
+                            let mut rev = app_prefs::load_from_path(&prefs_path);
+                            rev.allow_remote_assist = prev_allow;
+                            let _ = app_prefs::save_to_path(&prefs_path, &rev);
+                            rc_ui::service_manager::permissions::tighten_path_mode_and_owner(
+                                &prefs_path,
+                            );
+                            rev
+                        };
+                        drop(_file_lock);
+                        let mut guard = self.agent.lock().unwrap_or_else(|e| e.into_inner());
+                        if !self.is_stopping() && guard.assist_toggle_seq == my_seq {
+                            let _ = guard.apply_prefs_after_remote_assist(reverted);
+                        }
+                    } else {
+                        eprintln!(
+                            "[rc-host-agent] 回滚远程协助偏好获取 prefs.json 文件锁超时，跳过本次磁盘回滚"
                         );
-                        rev
-                    };
-                    let mut guard = self.agent.lock().unwrap_or_else(|e| e.into_inner());
-                    if !self.is_stopping() && guard.assist_toggle_seq == my_seq {
-                        let _ = guard.apply_prefs_after_remote_assist(reverted);
                     }
                 }
                 ServiceResponse::Error { message: err }
@@ -526,7 +539,13 @@ impl AgentCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let latest = {
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _file_lock = match rc_ui::file_lock::acquire_file_lock_or_err(
+                &prefs_path,
+                Duration::from_secs(3),
+            ) {
+                Ok(g) => g,
+                Err(message) => return ServiceResponse::Error { message },
+            };
             let mut latest = app_prefs::load_from_path(&prefs_path);
             latest.allow_assist_file_transfer = enabled;
             if let Err(message) = app_prefs::save_to_path(&prefs_path, &latest) {
@@ -561,8 +580,13 @@ impl AgentCoordinator {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let latest = {
-                let _file_lock =
-                    config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                let _file_lock = match rc_ui::file_lock::acquire_file_lock_or_err(
+                    &prefs_path,
+                    Duration::from_secs(3),
+                ) {
+                    Ok(g) => g,
+                    Err(message) => return ServiceResponse::Error { message },
+                };
                 let mut latest = app_prefs::load_from_path(&prefs_path);
                 latest.custom_host_password = Some(persisted_pw.clone());
                 if let Err(message) = app_prefs::save_to_path(&prefs_path, &latest) {
@@ -613,7 +637,13 @@ impl AgentCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let latest = {
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _file_lock = match rc_ui::file_lock::acquire_file_lock_or_err(
+                &prefs_path,
+                Duration::from_secs(3),
+            ) {
+                Ok(g) => g,
+                Err(message) => return ServiceResponse::Error { message },
+            };
             let mut latest = app_prefs::load_from_path(&prefs_path);
             latest.custom_host_password = None;
             if let Err(message) = app_prefs::save_to_path(&prefs_path, &latest) {

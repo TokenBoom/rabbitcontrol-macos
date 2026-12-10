@@ -127,3 +127,102 @@ fn startup_recovery_cleans_up_malformed_journal_without_panicking() {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn follow_default_output_device_snapshots_mutes_new_device_and_preserves_original_on_repeat() {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let path = unique_test_journal_path("follow-switch");
+    let saved = Mutex::new(HashMap::new());
+    let hw_state = RefCell::new(HashMap::from([((100, 0), 0), ((200, 0), 0)]));
+
+    let dev1 = super::follow_default_output_device_with(
+        &saved,
+        &path,
+        || Ok(100),
+        |_| vec![0],
+        |d, e| hw_state.borrow().get(&(d, e)).copied(),
+        |d, e, v| {
+            hw_state.borrow_mut().insert((d, e), v);
+            Ok(())
+        },
+    )
+    .expect("mute device 100");
+    assert_eq!(dev1, 100);
+    assert_eq!(hw_state.borrow().get(&(100, 0)), Some(&1));
+
+    // 默认输出切换至耳机设备 200：自动快照原值 0、写入静音 1，且持久化 journal 同时包含 100 与 200
+    let dev2 = super::follow_default_output_device_with(
+        &saved,
+        &path,
+        || Ok(200),
+        |_| vec![0],
+        |d, e| hw_state.borrow().get(&(d, e)).copied(),
+        |d, e, v| {
+            hw_state.borrow_mut().insert((d, e), v);
+            Ok(())
+        },
+    )
+    .expect("mute device 200");
+    assert_eq!(dev2, 200);
+    assert_eq!(hw_state.borrow().get(&(200, 0)), Some(&1));
+
+    // 再次切回设备 100（此时硬件已被静音为 1）：不得覆盖首次快照的原始未静音值 0！
+    let _ = super::follow_default_output_device_with(
+        &saved,
+        &path,
+        || Ok(100),
+        |_| vec![0],
+        |d, e| hw_state.borrow().get(&(d, e)).copied(),
+        |d, e, v| {
+            hw_state.borrow_mut().insert((d, e), v);
+            Ok(())
+        },
+    )
+    .expect("re-mute device 100");
+
+    let map = saved.lock().unwrap();
+    assert_eq!(map.get(&100), Some(&vec![(0, 0)]));
+    assert_eq!(map.get(&200), Some(&vec![(0, 0)]));
+    let journal = fs::read_to_string(&path).expect("journal exists");
+    let parsed = parse_journal_json(&journal).expect("parse journal");
+    assert_eq!(parsed.get(&100), Some(&vec![(0, 0)]));
+    assert_eq!(parsed.get(&200), Some(&vec![(0, 0)]));
+    drop(map);
+
+    // 退出恢复：所有会话期间切过的设备（100 和 200）全部恢复至原始状态 0，且恢复日志被清理
+    super::restore_saved_audio_with(&saved, &path, |d, e, v| {
+        hw_state.borrow_mut().insert((d, e), v);
+        Ok(())
+    });
+    assert_eq!(hw_state.borrow().get(&(100, 0)), Some(&0));
+    assert_eq!(hw_state.borrow().get(&(200, 0)), Some(&0));
+    assert!(saved.lock().unwrap().is_empty());
+    assert!(!path.exists(), "journal must be removed after restore");
+
+    // 迟到唤醒保护：HOST_MUTE_ACTIVE == false 时绝不调用 HAL 也不重创恢复日志
+    let inactive = std::sync::atomic::AtomicBool::new(false);
+    let mut hal_called = false;
+    let res = super::handle_follow_wakeup_with(
+        &inactive,
+        &saved,
+        &path,
+        || {
+            hal_called = true;
+            Ok(300)
+        },
+        |_| vec![0],
+        |_, _| Some(0),
+        |_, _, _| Ok(()),
+    )
+    .expect("inactive wakeup must return Ok(None)");
+    assert_eq!(res, None);
+    assert!(!hal_called, "inactive wakeup must not touch HAL");
+    assert!(!path.exists(), "inactive wakeup must not recreate journal");
+
+    if let Some(dir) = path.parent() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}

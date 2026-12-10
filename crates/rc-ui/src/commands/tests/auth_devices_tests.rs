@@ -145,15 +145,25 @@ fn probe_and_save_server_to_path_probes_mock_https_and_advances_gate() {
     let port = listener.local_addr().unwrap().port();
     let ca_pem_srv = ca_pem.clone();
     let ca_fp_srv = ca_fp.clone();
+    let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv_bg = std::sync::Arc::clone(&stop_srv);
     let server_thread = std::thread::spawn(move || {
-        for _ in 0..3 {
-            let (tcp, _) = listener.accept().unwrap();
+        while !stop_srv_bg.load(std::sync::atomic::Ordering::Acquire) {
+            let Ok((tcp, _)) = listener.accept() else {
+                break;
+            };
+            if stop_srv_bg.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
             let conn = rustls::ServerConnection::new(std::sync::Arc::clone(&tls_cfg)).unwrap();
             let mut stream = rustls::StreamOwned::new(conn, tcp);
             let mut buf = [0u8; 2048];
             let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
             let req = String::from_utf8_lossy(&buf[..n]);
             let (status, body) = if req.starts_with("GET /api/v1/pki/ca") {
                 (
@@ -221,7 +231,8 @@ fn probe_and_save_server_to_path_probes_mock_https_and_advances_gate() {
         "use_https=false must fail closed before TCP dial"
     );
 
-    let res = probe_and_save_server_to_path(
+    // C4: save=true 未携带已核对的 CA 指纹必须 fail-closed 拒绝落盘
+    let unconfirmed_err = probe_and_save_server_to_path(
         &state,
         ProbeAndSaveServerRequest {
             server_host: "127.0.0.1".to_string(),
@@ -234,7 +245,78 @@ fn probe_and_save_server_to_path_probes_mock_https_and_advances_gate() {
         },
         &cfg_path,
     )
-    .expect("probe_and_save_server_to_path must succeed");
+    .expect_err("save=true without expected_ca_fingerprint_sha256 must fail closed");
+    assert!(
+        unconfirmed_err.contains("检测连接") || unconfirmed_err.contains("指纹"),
+        "unexpected error: {unconfirmed_err}"
+    );
+    assert_eq!(state.gate_state(), AppGateState::Unconfigured);
+    assert!(!cfg_path.exists());
+
+    // C4 Step 1: save=false 探测成功返回 CA 指纹但不落盘
+    let probed = probe_and_save_server_to_path(
+        &state,
+        ProbeAndSaveServerRequest {
+            server_host: "127.0.0.1".to_string(),
+            api_port: Some(port),
+            signal_port: Some(21116),
+            relay_port: Some(21117),
+            use_https: true,
+            expected_ca_fingerprint_sha256: None,
+            save: false,
+        },
+        &cfg_path,
+    )
+    .expect("probe with save=false must succeed");
+    assert!(!probed.saved);
+    assert_eq!(
+        probed.ca_fingerprint_sha256.as_deref(),
+        Some(ca_fp.as_str())
+    );
+    assert_eq!(state.gate_state(), AppGateState::Unconfigured);
+    assert!(!cfg_path.exists());
+
+    // C4: 指纹不匹配必须拒绝保存
+    let mismatch = probe_and_save_server_to_path(
+        &state,
+        ProbeAndSaveServerRequest {
+            server_host: "127.0.0.1".to_string(),
+            api_port: Some(port),
+            signal_port: Some(21116),
+            relay_port: Some(21117),
+            use_https: true,
+            expected_ca_fingerprint_sha256: Some("00".repeat(32)),
+            save: true,
+        },
+        &cfg_path,
+    );
+    assert!(
+        mismatch.is_err(),
+        "mismatched CA fingerprint must fail closed"
+    );
+    assert_eq!(state.gate_state(), AppGateState::Unconfigured);
+
+    // C4 Step 2: 传入带冒号与大写的已确认 CA 指纹 -> 规范化匹配后保存并推进门禁
+    let colon_upper_fp = ca_fp
+        .as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap().to_ascii_uppercase())
+        .collect::<Vec<_>>()
+        .join(":");
+    let res = probe_and_save_server_to_path(
+        &state,
+        ProbeAndSaveServerRequest {
+            server_host: "127.0.0.1".to_string(),
+            api_port: Some(port),
+            signal_port: Some(21116),
+            relay_port: Some(21117),
+            use_https: true,
+            expected_ca_fingerprint_sha256: Some(format!("  {colon_upper_fp}  ")),
+            save: true,
+        },
+        &cfg_path,
+    )
+    .expect("probe_and_save_server_to_path with confirmed CA fingerprint must succeed");
 
     assert!(res.saved);
     assert!(res.use_https);
@@ -243,6 +325,8 @@ fn probe_and_save_server_to_path_probes_mock_https_and_advances_gate() {
     assert_eq!(state.gate_state(), AppGateState::Unauthenticated);
     assert!(server_config::load_from_path(&cfg_path).is_configured());
 
+    stop_srv.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     let _ = server_thread.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -792,4 +876,530 @@ fn my_device_entry_maps_active_controllers_and_clears_when_offline() {
         offline_entry.active_controllers.is_empty(),
         "离线设备不应展示活跃控制端列表"
     );
+}
+
+#[test]
+fn renew_device_cert_atomic_preserves_existing_cert_on_network_failure() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let dir = std::env::temp_dir().join(format!(
+        "rc-ui-cert-renew-a4-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let certs_dir = dir.join("certs");
+    let auth_path = dir.join("auth.json");
+    let cfg_path = dir.join("server.json");
+    std::fs::create_dir_all(&certs_dir).unwrap();
+
+    let (ca_pem, ca_fp, tls_cfg) = super::test_loopback_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock https");
+    let port = listener.local_addr().unwrap().port();
+    let server_thread = std::thread::spawn(move || {
+        if let Ok((tcp, _)) = listener.accept() {
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(std::sync::Arc::clone(&tls_cfg)).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"code":"internal_error","message":"pki backend down"}"#;
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let server_cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        api_port: port,
+        signal_port: 21116,
+        relay_port: 21117,
+        use_https: true,
+        ca_cert_pem: Some(ca_pem),
+        ca_fingerprint_sha256: Some(ca_fp),
+        cached_device_id: Some("604928235".to_string()),
+        ..ServerConfig::default()
+    };
+    let state = AppState::with_initial_configs_and_paths(
+        server_cfg,
+        AppPrefs::default(),
+        auth_path,
+        certs_dir.clone(),
+        Some(dir.clone()),
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    state
+        .auth
+        .apply_external_session(rc_ui::auth_client::StoredAuthSession {
+            access_token: "valid-access-token".to_string(),
+            access_expires_at_unix_sec: now + 3600,
+            refresh_token: "valid-refresh-token".to_string(),
+            user_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            email: "alice@example.com".to_string(),
+            display_name: "Alice".to_string(),
+            role: "user".to_string(),
+            must_change_password: false,
+            server_host: "127.0.0.1".to_string(),
+            api_port: port,
+        });
+
+    // 预写入既有设备证书与元数据文件（续签失败绝不能删除或破坏）
+    let cert_file = certs_dir.join("device_cert.pem");
+    let meta_file = certs_dir.join("device_cert_meta.json");
+    let sentinel_cert =
+        "-----BEGIN CERTIFICATE-----\nEXISTING_VALID_CERT\n-----END CERTIFICATE-----\n";
+    let sentinel_meta = serde_json::json!({
+        "serial_hex": "deadbeef01",
+        "user_id": "11111111-1111-1111-1111-111111111111",
+        "device_id": "604928235",
+        "expires_at_unix_sec": now + 86400 * 5,
+        "fingerprint_sha256": "aa".repeat(32),
+        "issued_at_unix_sec": now
+    })
+    .to_string();
+    std::fs::write(&cert_file, sentinel_cert).unwrap();
+    std::fs::write(&meta_file, &sentinel_meta).unwrap();
+
+    let err = super::super::devices_security::renew_device_cert_atomic(&state, &cfg_path, None)
+        .expect_err("mock 500 must fail renewal");
+    assert!(!err.is_empty());
+
+    // 断言既有证书与元数据 100% 完好（零先删后签证书空窗）
+    assert_eq!(std::fs::read_to_string(&cert_file).unwrap(), sentinel_cert);
+    assert_eq!(std::fs::read_to_string(&meta_file).unwrap(), sentinel_meta);
+
+    let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renew_device_cert_atomic_overwrites_with_fresh_cert_on_success() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use sha2::{Digest, Sha256};
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(body.len() + 4);
+        out.push(tag);
+        if body.len() < 128 {
+            out.push(body.len() as u8);
+        } else if body.len() <= 0xFF {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((body.len() >> 8) as u8);
+            out.push((body.len() & 0xFF) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_signed_leaf_pem(
+        tls_key_pem: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> (String, String) {
+        const OID_EC_PUB: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        const OID_P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+        const OID_ECDSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+        const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+        const OID_SAN: &[u8] = &[0x55, 0x1D, 0x11];
+
+        let b64: String = tls_key_pem
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        let pkcs8 = B64.decode(b64).expect("decode tls key pem");
+        let rng = SystemRandom::new();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8, &rng)
+            .expect("load p256 key");
+        let seq = |b: &[u8]| der_tlv(0x30, b);
+        let oid = |o: &[u8]| der_tlv(0x06, o);
+        let bit_str = |b: &[u8]| {
+            let mut v = Vec::with_capacity(b.len() + 1);
+            v.push(0x00);
+            v.extend_from_slice(b);
+            der_tlv(0x03, &v)
+        };
+        let spki = seq(&[
+            seq(&[oid(OID_EC_PUB), oid(OID_P256)].concat()),
+            bit_str(kp.public_key().as_ref()),
+        ]
+        .concat());
+        let dn = seq(&der_tlv(
+            0x31,
+            &seq(&[oid(OID_CN), der_tlv(0x0C, b"rc-test-device")].concat()),
+        ));
+        let san_uri = format!("urn:rabbitcontrol:user:{user_id}:device:{device_id}");
+        let san_ext = seq(&[
+            oid(OID_SAN),
+            der_tlv(0x04, &seq(&der_tlv(0x86, san_uri.as_bytes()))),
+        ]
+        .concat());
+        let sig_alg = seq(&oid(OID_ECDSA_SHA256));
+        let validity = seq(&[
+            der_tlv(0x17, b"250101000000Z"),
+            der_tlv(0x17, b"350101000000Z"),
+        ]
+        .concat());
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x02, &[0x02])));
+        tbs_body.extend_from_slice(&der_tlv(0x02, &[0x42]));
+        tbs_body.extend_from_slice(&sig_alg);
+        tbs_body.extend_from_slice(&dn);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&dn);
+        tbs_body.extend_from_slice(&spki);
+        tbs_body.extend_from_slice(&der_tlv(0xA3, &seq(&san_ext)));
+        let tbs = seq(&tbs_body);
+        let sig = kp.sign(&rng, &tbs).expect("sign leaf");
+        let cert_der = seq(&[tbs, sig_alg, bit_str(sig.as_ref())].concat());
+        let fp: String = Sha256::digest(&cert_der)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            B64.encode(&cert_der)
+        );
+        (pem, fp)
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "rc-ui-cert-renew-a4-ok-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let certs_dir = dir.join("certs");
+    let auth_path = dir.join("auth.json");
+    let cfg_path = dir.join("server.json");
+    std::fs::create_dir_all(&certs_dir).unwrap();
+
+    let (ca_pem, ca_fp, tls_cfg) = super::test_loopback_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock https");
+    let port = listener.local_addr().unwrap().port();
+    let user_id = "11111111-1111-1111-1111-111111111111";
+    let device_id = "604928235";
+
+    let server_cfg = ServerConfig {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        api_port: port,
+        signal_port: 21116,
+        relay_port: 21117,
+        use_https: true,
+        ca_cert_pem: Some(ca_pem),
+        ca_fingerprint_sha256: Some(ca_fp),
+        cached_device_id: Some(device_id.to_string()),
+        ..ServerConfig::default()
+    };
+    let state = AppState::with_initial_configs_and_paths(
+        server_cfg,
+        AppPrefs::default(),
+        auth_path,
+        certs_dir.clone(),
+        Some(dir.clone()),
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    state
+        .auth
+        .apply_external_session(rc_ui::auth_client::StoredAuthSession {
+            access_token: "valid-access-token".to_string(),
+            access_expires_at_unix_sec: now + 3600,
+            refresh_token: "valid-refresh-token".to_string(),
+            user_id: user_id.to_string(),
+            email: "alice@example.com".to_string(),
+            display_name: "Alice".to_string(),
+            role: "user".to_string(),
+            must_change_password: false,
+            server_host: "127.0.0.1".to_string(),
+            api_port: port,
+        });
+
+    let tls_key_pem = state.auth.cert_manager().tls_key_pem().unwrap();
+    let (new_cert_pem, new_fp) = build_signed_leaf_pem(&tls_key_pem, user_id, device_id);
+    let new_cert_srv = new_cert_pem.clone();
+    let new_fp_srv = new_fp.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        if let Ok((tcp, _)) = listener.accept() {
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(std::sync::Arc::clone(&tls_cfg)).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = serde_json::json!({
+                "cert_pem": new_cert_srv,
+                "serial_hex": "cafebabe42",
+                "user_id": user_id,
+                "device_id": device_id,
+                "expires_at": "2035-01-01T00:00:00Z",
+                "expires_at_unix_sec": now + 86400 * 7,
+                "issued_at": "2026-12-10T00:00:00Z",
+                "fingerprint_sha256": new_fp_srv
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // 预置旧证书，验证成功续签后原子替换为新 serial_hex 与新 PEM
+    std::fs::write(certs_dir.join("device_cert.pem"), "OLD_CERT").unwrap();
+    std::fs::write(
+        certs_dir.join("device_cert_meta.json"),
+        r#"{"serial_hex":"old00001","user_id":"11111111-1111-1111-1111-111111111111","device_id":"604928235","expires_at_unix_sec":1999999999,"fingerprint_sha256":"00","issued_at_unix_sec":1700000000}"#,
+    )
+    .unwrap();
+
+    let status = super::super::devices_security::renew_device_cert_atomic(&state, &cfg_path, None)
+        .expect("atomic renewal must succeed");
+    assert!(status.issued);
+    assert_eq!(status.serial_hex.as_deref(), Some("cafebabe42"));
+    let (loaded_pem, loaded_meta) = state
+        .auth
+        .cert_manager()
+        .load_device_cert()
+        .expect("new cert persisted");
+    assert_eq!(loaded_pem, new_cert_pem);
+    assert_eq!(loaded_meta.serial_hex, "cafebabe42");
+    assert_eq!(loaded_meta.fingerprint_sha256, new_fp);
+
+    let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normalize_ca_fingerprint_strips_colons_whitespace_and_lowercases() {
+    use super::super::auth::normalize_ca_fingerprint;
+
+    assert_eq!(normalize_ca_fingerprint(None), None);
+    assert_eq!(normalize_ca_fingerprint(Some("")), None);
+    assert_eq!(normalize_ca_fingerprint(Some("  ::: \t\n ")), None);
+    assert_eq!(
+        normalize_ca_fingerprint(Some("  AA:BB:cc DD\n")),
+        Some("aabbccdd".to_string())
+    );
+}
+
+#[test]
+fn c4_probe_and_save_fails_closed_when_server_omits_ca_fingerprint() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let (ca_pem, _ca_fp, tls_cfg) = super::test_loopback_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock https");
+    let port = listener.local_addr().unwrap().port();
+    let ca_pem_srv = ca_pem.clone();
+    let stop_srv = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv_bg = std::sync::Arc::clone(&stop_srv);
+    let server_thread = std::thread::spawn(move || {
+        while !stop_srv_bg.load(std::sync::atomic::Ordering::Acquire) {
+            let Ok((tcp, _)) = listener.accept() else {
+                break;
+            };
+            if stop_srv_bg.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(std::sync::Arc::clone(&tls_cfg)).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.starts_with("GET /api/v1/pki/ca") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "ca_cert_pem": ca_pem_srv,
+                        "ca_fingerprint_sha256": "  :::  ",
+                        "auth_pubkey_hex": "00".repeat(32),
+                    })
+                    .to_string(),
+                )
+            } else if req.starts_with("GET /api/v1/health") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "status": "ok",
+                        "version": "0.1.0",
+                        "tls_enabled": true,
+                        "allow_registration": false,
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("200 OK", r#"{"allow_registration":false}"#.to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "rc-ui-probe-no-ca-fp-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let cfg_path = dir.join("server.json");
+
+    let state = AppState::new_for_test();
+    let err = probe_and_save_server_to_path(
+        &state,
+        ProbeAndSaveServerRequest {
+            server_host: "127.0.0.1".to_string(),
+            api_port: Some(port),
+            signal_port: Some(21116),
+            relay_port: Some(21117),
+            use_https: true,
+            expected_ca_fingerprint_sha256: None,
+            save: true,
+        },
+        &cfg_path,
+    )
+    .expect_err("save=true must fail closed when server provides no Root CA fingerprint");
+    assert!(
+        err.contains("Root CA") || err.contains("指纹"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(state.gate_state(), AppGateState::Unconfigured);
+    assert!(!cfg_path.exists());
+
+    stop_srv.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = server_thread.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c2_debug_redacts_secrets_in_ui_command_and_state_types() {
+    use super::super::auth::{AuthChangePasswordRequest, AuthLoginRequest, AuthRegisterRequest};
+    use super::super::devices_security::UiSecurityPrefsPatch;
+    use super::super::session::OpenSessionRequest;
+    use crate::state::{ActiveSessionMeta, HostStatusSnapshot};
+
+    let login = AuthLoginRequest {
+        email: "user@example.com".to_string(),
+        password: "SENTINEL_LOGIN_PW".to_string(),
+    };
+    let s_login = format!("{login:?}");
+    assert!(s_login.contains("[REDACTED]"));
+    assert!(!s_login.contains("SENTINEL_LOGIN_PW"));
+    assert!(s_login.contains("user@example.com"));
+
+    let reg = AuthRegisterRequest {
+        email: "reg@example.com".to_string(),
+        password: "SENTINEL_REG_PW".to_string(),
+        display_name: Some("Alice".to_string()),
+    };
+    let s_reg = format!("{reg:?}");
+    assert!(s_reg.contains("[REDACTED]"));
+    assert!(!s_reg.contains("SENTINEL_REG_PW"));
+
+    let cp = AuthChangePasswordRequest {
+        current_password: "SENTINEL_OLD_PW".to_string(),
+        new_password: "SENTINEL_NEW_PW".to_string(),
+    };
+    let s_cp = format!("{cp:?}");
+    assert!(s_cp.contains("[REDACTED]"));
+    assert!(!s_cp.contains("SENTINEL_OLD_PW"));
+    assert!(!s_cp.contains("SENTINEL_NEW_PW"));
+
+    let sec = UiSecurityPrefsPatch {
+        custom_host_password: Some("SENTINEL_HOST_CUSTOM_PW".to_string()),
+        ..Default::default()
+    };
+    let s_sec = format!("{sec:?}");
+    assert!(s_sec.contains("[REDACTED]"));
+    assert!(!s_sec.contains("SENTINEL_HOST_CUSTOM_PW"));
+
+    let open_req = OpenSessionRequest {
+        target: "604928235".to_string(),
+        password: Some("SENTINEL_OPEN_PW".to_string()),
+        watch_only: false,
+        width: None,
+        height: None,
+        fps: None,
+        bitrate_bps: None,
+        prefer_hardware: true,
+        clipboard_enabled: true,
+        audio_enabled: true,
+        device_name: None,
+        force_relay: false,
+        connection_mode: None,
+        headless: false,
+        encrypt_connection: None,
+        takeover: false,
+        for_window_picker: false,
+    };
+    let s_open = format!("{open_req:?}");
+    assert!(s_open.contains("[REDACTED]"));
+    assert!(!s_open.contains("SENTINEL_OPEN_PW"));
+
+    let meta = ActiveSessionMeta {
+        target: "604928235".to_string(),
+        password: Some("SENTINEL_META_PW".to_string()),
+        ..Default::default()
+    };
+    let s_meta = format!("{meta:?}");
+    assert!(s_meta.contains("[REDACTED]"));
+    assert!(!s_meta.contains("SENTINEL_META_PW"));
+
+    let host_snap = HostStatusSnapshot {
+        enabled: true,
+        listen_addr: None,
+        display_addr: None,
+        password: "SENTINEL_HOST_SNAP_PW".to_string(),
+        custom_password: true,
+        backend: "sck+videotoolbox".to_string(),
+        connected_peer: None,
+        pending_approval: None,
+    };
+    let s_host = format!("{host_snap:?}");
+    assert!(s_host.contains("[REDACTED]"));
+    assert!(!s_host.contains("SENTINEL_HOST_SNAP_PW"));
 }

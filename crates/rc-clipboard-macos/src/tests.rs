@@ -673,6 +673,213 @@ fn async_backend_host_overwritten_before_pump_never_leaks_prior_local_text_and_s
     stop_worker_cleanly(&worker);
 }
 
+#[test]
+fn write_text_with_rollback_restores_previous_clipboard_on_put_failure() {
+    use std::cell::RefCell;
+
+    let current: RefCell<Option<Vec<u8>>> = RefCell::new(Some(b"precious-local-text".to_vec()));
+    let mut put_calls = 0usize;
+    let mut sync_calls = 0usize;
+
+    let res = crate::write_text_with_rollback(
+        "remote-payload",
+        || current.borrow().clone(),
+        || {
+            *current.borrow_mut() = None;
+            Ok(())
+        },
+        |bytes| {
+            put_calls += 1;
+            if put_calls == 1 {
+                return Err(rc_types::Error::Io(std::io::Error::other("put failed")));
+            }
+            *current.borrow_mut() = Some(bytes.to_vec());
+            Ok(())
+        },
+        || {
+            sync_calls += 1;
+        },
+    );
+    assert!(res.is_err());
+    assert_eq!(
+        current.borrow().as_deref(),
+        Some(b"precious-local-text".as_slice())
+    );
+    assert_eq!(sync_calls, 1);
+
+    // 空串显式清空不得读取旧快照或触发回滚
+    let mut read_prev_called = false;
+    let res_clear = crate::write_text_with_rollback(
+        "",
+        || {
+            read_prev_called = true;
+            current.borrow().clone()
+        },
+        || {
+            *current.borrow_mut() = None;
+            Ok(())
+        },
+        |_bytes| panic!("empty write must not call put"),
+        || {
+            sync_calls += 1;
+        },
+    );
+    assert!(res_clear.is_ok());
+    assert!(!read_prev_called);
+    assert!(current.borrow().is_none());
+}
+
+#[test]
+fn async_backend_write_failure_handles_both_timings_and_allows_retry() {
+    use std::sync::atomic::AtomicU64;
+
+    struct FailOnceBackend {
+        fail_writes: Arc<AtomicBool>,
+        block_writes: Arc<AtomicBool>,
+        release_cv: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        text: Arc<Mutex<Option<String>>>,
+        count: Arc<AtomicU64>,
+    }
+
+    impl ClipboardBackend for FailOnceBackend {
+        fn change_count(&mut self) -> rc_types::Result<u64> {
+            Ok(self.count.load(Ordering::Acquire))
+        }
+        fn read_text(&mut self) -> rc_types::Result<Option<String>> {
+            Ok(self.text.lock().unwrap().clone())
+        }
+        fn write_text(&mut self, text: &str) -> rc_types::Result<()> {
+            if self.block_writes.load(Ordering::Acquire) {
+                let (lock, cv) = &*self.release_cv;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(rc_types::Error::Io(std::io::Error::other("pasteboard err")));
+            }
+            *self.text.lock().unwrap() = Some(text.to_string());
+            self.count.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    // 时序 1：worker 写入失败早于 change_count() → 不伪造 own_write_count，且 take_external_invalidation 清理 CB7 缓存允许重试
+    {
+        let fail_writes = Arc::new(AtomicBool::new(true));
+        let block_writes = Arc::new(AtomicBool::new(false));
+        let release_cv = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let text = Arc::new(Mutex::new(None));
+        let count = Arc::new(AtomicU64::new(0));
+
+        let f_clone = Arc::clone(&fail_writes);
+        let b_clone = Arc::clone(&block_writes);
+        let r_clone = Arc::clone(&release_cv);
+        let t_clone = Arc::clone(&text);
+        let c_clone = Arc::clone(&count);
+        let worker = PasteboardWorker::spawn(
+            true,
+            Box::new(move || {
+                Ok(Box::new(FailOnceBackend {
+                    fail_writes: Arc::clone(&f_clone),
+                    block_writes: Arc::clone(&b_clone),
+                    release_cv: Arc::clone(&r_clone),
+                    text: Arc::clone(&t_clone),
+                    count: Arc::clone(&c_clone),
+                }))
+            }),
+        );
+        let mut handle = worker.acquire_handle();
+        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
+        ch.pump_local(&mut handle, 0).unwrap();
+        let cc_before = handle.change_count().unwrap();
+
+        assert_eq!(
+            ch.on_peer_text(&mut handle, "retry-me").unwrap(),
+            ClipboardAction::WrittenLocal("retry-me".to_string())
+        );
+        assert!(wait_until(Duration::from_millis(500), || {
+            handle.write_error_count() == 1
+        }));
+        assert_eq!(
+            handle.change_count().unwrap(),
+            cc_before,
+            "时序 1：失败写入不得递增 own_write_count"
+        );
+        assert!(handle.read_text().unwrap().is_none());
+        // 下次 pump_local 经 take_external_invalidation 清空 CB7 last_written
+        ch.pump_local(&mut handle, 100_000).unwrap();
+        fail_writes.store(false, Ordering::Release);
+        assert_eq!(
+            ch.on_peer_text(&mut handle, "retry-me").unwrap(),
+            ClipboardAction::WrittenLocal("retry-me".to_string()),
+            "时序 1：写入失败后重试相同文本不得被 CB7 去重吞掉"
+        );
+        drop(handle);
+        stop_worker_cleanly(&worker);
+    }
+
+    // 时序 2：change_count() 发生于 worker 写入失败之前 → 后续 take_external_invalidation 仍必须清掉 last_written 允许重试
+    {
+        let fail_writes = Arc::new(AtomicBool::new(true));
+        let block_writes = Arc::new(AtomicBool::new(true));
+        let release_cv = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let text = Arc::new(Mutex::new(None));
+        let count = Arc::new(AtomicU64::new(0));
+
+        let f_clone = Arc::clone(&fail_writes);
+        let b_clone = Arc::clone(&block_writes);
+        let r_clone = Arc::clone(&release_cv);
+        let t_clone = Arc::clone(&text);
+        let c_clone = Arc::clone(&count);
+        let worker = PasteboardWorker::spawn(
+            true,
+            Box::new(move || {
+                Ok(Box::new(FailOnceBackend {
+                    fail_writes: Arc::clone(&f_clone),
+                    block_writes: Arc::clone(&b_clone),
+                    release_cv: Arc::clone(&r_clone),
+                    text: Arc::clone(&t_clone),
+                    count: Arc::clone(&c_clone),
+                }))
+            }),
+        );
+        let mut handle = worker.acquire_handle();
+        let mut ch = ClipboardChannel::new(ClipboardConfig::default());
+        ch.pump_local(&mut handle, 0).unwrap();
+
+        assert_eq!(
+            ch.on_peer_text(&mut handle, "retry-late").unwrap(),
+            ClipboardAction::WrittenLocal("retry-late".to_string())
+        );
+        // 在 worker 阻塞完成前先 pump_local（消费 pending_own_echo）
+        ch.pump_local(&mut handle, 100_000).unwrap();
+
+        // 放行 worker，让 write_text 失败
+        {
+            let (lock, cv) = &*release_cv;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(wait_until(Duration::from_millis(500), || {
+            handle.write_error_count() == 1
+        }));
+
+        // 后续 pump_local 经 take_external_invalidation 感知失败并允许同文本重试
+        ch.pump_local(&mut handle, 200_000).unwrap();
+        block_writes.store(false, Ordering::Release);
+        fail_writes.store(false, Ordering::Release);
+        assert_eq!(
+            ch.on_peer_text(&mut handle, "retry-late").unwrap(),
+            ClipboardAction::WrittenLocal("retry-late".to_string()),
+            "时序 2：延迟失败后重试相同文本不得被 CB7 去重吞掉"
+        );
+        drop(handle);
+        stop_worker_cleanly(&worker);
+    }
+}
+
 /// 真机剪贴板读写回环（`#[ignore]`：无需 TCC，但会覆盖当前登录会话的真实剪贴板）。
 ///
 /// 验证：

@@ -460,36 +460,39 @@ fn curl_get_text(
     String::from_utf8(stdout_buf).map_err(|e| format!("更新元数据不是合法 UTF-8: {e}"))
 }
 
+/// 可注入的拉取并解析最新 Release 元数据辅助函数：配置了非空镜像时优先镜像，
+/// 无论网络错误还是镜像返回 HTTP 200 非法 HTML/JSON 均自动回退直连 GitHub。
+pub(crate) fn fetch_latest_release_with<T, F>(
+    clean_mirror: &str,
+    mut fetch_and_parse: F,
+) -> Result<T, String>
+where
+    F: FnMut(&str) -> Result<T, String>,
+{
+    if clean_mirror.is_empty() {
+        return fetch_and_parse(GITHUB_LATEST_RELEASE_URL);
+    }
+    let mirrored = apply_mirror_prefix(clean_mirror, GITHUB_LATEST_RELEASE_URL)?;
+    match fetch_and_parse(&mirrored) {
+        Ok(res) => Ok(res),
+        Err(mirror_err) => fetch_and_parse(GITHUB_LATEST_RELEASE_URL).map_err(|direct_err| {
+            format!("镜像与直连均无法获取最新版本信息（镜像: {mirror_err}；直连: {direct_err}）")
+        }),
+    }
+}
+
 /// 拉取 GitHub 最新 Release 元数据并附带各架构安装包的 SHA-256 校验值。
 pub fn fetch_latest_release(mirror_url: &str) -> Result<ReleaseInfo, String> {
     let clean_mirror = sanitize_update_mirror_url(mirror_url)?;
-    let json = match curl_get_text(
-        GITHUB_LATEST_RELEASE_URL,
-        Some("Accept: application/vnd.github+json"),
-        CURL_META_TIMEOUT_SECS,
-        MAX_RELEASE_JSON_BYTES,
-    ) {
-        Ok(body) => body,
-        Err(direct_err) => {
-            if clean_mirror.is_empty() {
-                return Err(direct_err);
-            }
-            let mirrored = apply_mirror_prefix(&clean_mirror, GITHUB_LATEST_RELEASE_URL)?;
-            curl_get_text(
-                &mirrored,
-                Some("Accept: application/vnd.github+json"),
-                CURL_META_TIMEOUT_SECS,
-                MAX_RELEASE_JSON_BYTES,
-            )
-            .map_err(|mirror_err| {
-                format!(
-                    "直连与镜像均无法获取最新版本信息（直连: {direct_err}；镜像: {mirror_err}）"
-                )
-            })?
-        }
-    };
-
-    let mut info = parse_github_release_json(&json)?;
+    let mut info = fetch_latest_release_with(&clean_mirror, |url| {
+        let json = curl_get_text(
+            url,
+            Some("Accept: application/vnd.github+json"),
+            CURL_META_TIMEOUT_SECS,
+            MAX_RELEASE_JSON_BYTES,
+        )?;
+        parse_github_release_json(&json)
+    })?;
 
     // 优先拉取 SHA256SUMS.txt 批量绑定各资产摘要。
     if let Some(sums_asset) = find_sha256sums_asset(&info).cloned() {

@@ -670,10 +670,15 @@ impl DisplayModeGuard {
         }
         self.modified = true;
 
-        // 给 WindowServer 短暂过渡时间刷新显示边界。
-        std::thread::sleep(Duration::from_millis(120));
-        main_display_logical_resolution()
-            .ok_or_else(|| "切换显示模式后无法读取主显示器逻辑分辨率".to_string())
+        // 以有界步长快速轮询等待 WindowServer 生效目标逻辑分辨率，避免固定 120ms 盲等。
+        super::display_power_helpers::wait_for_logical_resolution_with(
+            target_w,
+            target_h,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            main_display_logical_resolution,
+        )
+        .ok_or_else(|| "切换显示模式后无法读取主显示器逻辑分辨率".to_string())
     }
 
     /// 恢复为捕获时的原始显示模式（幂等）。
@@ -856,15 +861,9 @@ pub(crate) fn main_display_wallpaper_jpeg(max_width: u32, max_height: u32) -> Op
     })?;
 
     let initial_max_px = max_width.max(max_height).max(1);
-    let mut jpeg = encode_thumbnail_jpeg(image_source.as_ptr().cast_const(), initial_max_px, 0.72)?;
-    if jpeg.len() > 48 * 1024 {
-        let retry_max_px = initial_max_px.min(480);
-        jpeg = encode_thumbnail_jpeg(image_source.as_ptr().cast_const(), retry_max_px, 0.50)?;
-    }
-    if jpeg.len() > 60 * 1024 || jpeg.is_empty() {
-        return None;
-    }
-    Some(jpeg)
+    super::display_power_helpers::select_wallpaper_jpeg_with(initial_max_px, |max_px, quality| {
+        encode_thumbnail_jpeg(image_source.as_ptr().cast_const(), max_px, quality)
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -951,34 +950,37 @@ pub(crate) fn has_lock_screen_symbol() -> bool {
     }
 }
 
-/// 立即锁定当前 macOS 登录会话屏幕（优先调用 `SACLockScreenImmediate`，失败回退 `pmset displaysleepnow`）。
-pub(crate) fn lock_screen_now() -> bool {
-    // SAFETY: `dlopen`/`dlsym` 解析 Apple `login.framework` 的零参无返回值函数
-    // `SACLockScreenImmediate`（`extern "C" fn()`），调用后配对 `dlclose` 释放句柄。
-    let locked = unsafe {
-        let handle = raw::dlopen(LOGIN_FRAMEWORK_PATH.as_ptr(), RTLD_LAZY);
+/// 动态加载并调用零参锁屏符号；框架或符号不可用时诚实返回 `false`（绝不误用 `pmset displaysleepnow` 伪报成功）。
+///
+/// # Safety
+/// 若 `framework_path` 中存在 `symbol`，其导出 ABI 必须为 `extern "C" fn()`。
+pub(super) unsafe fn lock_screen_with_symbol(
+    framework_path: &std::ffi::CStr,
+    symbol: &std::ffi::CStr,
+) -> bool {
+    // SAFETY: `framework_path` 与 `symbol` 为有效 NUL 结尾 C 字符串；调用方保证匹配符号 ABI 为 `extern "C" fn()`，且非空句柄必配对 `dlclose`。
+    unsafe {
+        let handle = raw::dlopen(framework_path.as_ptr(), RTLD_LAZY);
         if handle.is_null() {
-            false
-        } else {
-            let sym = raw::dlsym(handle, cstr!("SACLockScreenImmediate").as_ptr());
-            let invoked = if !sym.is_null() {
-                let lock_fn: extern "C" fn() = std::mem::transmute(sym);
-                lock_fn();
-                true
-            } else {
-                false
-            };
-            let _ = raw::dlclose(handle);
-            invoked
+            return false;
         }
-    };
-    if locked {
-        return true;
+        let sym = raw::dlsym(handle, symbol.as_ptr());
+        let invoked = if !sym.is_null() {
+            let lock_fn: extern "C" fn() = std::mem::transmute(sym);
+            lock_fn();
+            true
+        } else {
+            false
+        };
+        let _ = raw::dlclose(handle);
+        invoked
     }
-    std::process::Command::new("/usr/bin/pmset")
-        .arg("displaysleepnow")
-        .status()
-        .is_ok_and(|s| s.success())
+}
+
+/// 立即锁定当前 macOS 登录会话屏幕（调用 `SACLockScreenImmediate`；不可用时诚实返回 `false`，绝不以仅熄屏的 `pmset displaysleepnow` 伪报成功）。
+pub(crate) fn lock_screen_now() -> bool {
+    // SAFETY: `LOGIN_FRAMEWORK_PATH` 中的 `SACLockScreenImmediate` 为 Apple `login.framework` 零参 `extern "C" fn()`。
+    unsafe { lock_screen_with_symbol(LOGIN_FRAMEWORK_PATH, cstr!("SACLockScreenImmediate")) }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

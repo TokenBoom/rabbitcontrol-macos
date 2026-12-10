@@ -67,6 +67,8 @@ pub(crate) struct PasteboardWorker {
     pub(crate) cv: Condvar,
     local_change_count_atomic: AtomicU64,
     write_gen_atomic: AtomicU64,
+    last_failed_write_gen_atomic: AtomicU64,
+    write_error_count_atomic: AtomicU64,
     next_handle_id: AtomicU64,
     stoppable: bool,
 }
@@ -80,6 +82,8 @@ impl PasteboardWorker {
             cv: Condvar::new(),
             local_change_count_atomic: AtomicU64::new(0),
             write_gen_atomic: AtomicU64::new(0),
+            last_failed_write_gen_atomic: AtomicU64::new(0),
+            write_error_count_atomic: AtomicU64::new(0),
             next_handle_id: AtomicU64::new(1),
             stoppable,
         });
@@ -115,6 +119,7 @@ impl PasteboardWorker {
             pending_own_echo: false,
             own_last_written: None,
             seen_write_gen: initial_write_gen,
+            reported_failed_write_gen: 0,
         }
     }
 }
@@ -238,9 +243,21 @@ fn run_worker_loop(worker: Arc<PasteboardWorker>, mut factory: BackendFactory) {
         };
 
         // 4) Step 1：优先落盘对端写入，紧接着刷新 raw_last_count 并跳过本轮轮询，
-        //    彻底杜绝 NspasteboardBackend::write_text 自增 change_count 触发冗余回读。
-        if let Some((_gen, text)) = pending_write {
-            let _ = backend.write_text(&text);
+        //    彻底杜绝 NspasteboardBackend::write_text 自增 change_count 或失败回滚触发冗余回读。
+        if let Some((gen, text)) = pending_write {
+            if let Err(err) = backend.write_text(&text) {
+                eprintln!("[rc-clipboard-macos] async clipboard write failed: {err}");
+                worker
+                    .write_error_count_atomic
+                    .fetch_add(1, Ordering::AcqRel);
+                worker
+                    .last_failed_write_gen_atomic
+                    .store(gen, Ordering::Release);
+                let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.write_gen == gen {
+                    st.last_writer_handle_id = 0;
+                }
+            }
             if let Ok(c) = backend.change_count() {
                 raw_last_count = c;
             }
@@ -307,6 +324,7 @@ pub struct AsyncPasteboardBackend {
     pending_own_echo: bool,
     own_last_written: Option<(u64, String)>,
     seen_write_gen: u64,
+    reported_failed_write_gen: u64,
 }
 
 impl AsyncPasteboardBackend {
@@ -321,6 +339,11 @@ impl AsyncPasteboardBackend {
             )
         });
         worker.acquire_handle()
+    }
+
+    /// 返回底层后台工作线程累计发生的剪贴板写入失败次数（用于观测与回归验证）。
+    pub fn write_error_count(&self) -> u64 {
+        self.worker.write_error_count_atomic.load(Ordering::Acquire)
     }
 }
 
@@ -357,7 +380,16 @@ impl ClipboardBackend for AsyncPasteboardBackend {
     fn change_count(&mut self) -> Result<u64> {
         if self.pending_own_echo {
             self.pending_own_echo = false;
-            if self.worker.write_gen_atomic.load(Ordering::Acquire) == self.seen_write_gen {
+            let failed_self = self.seen_write_gen != 0
+                && self
+                    .worker
+                    .last_failed_write_gen_atomic
+                    .load(Ordering::Acquire)
+                    == self.seen_write_gen;
+            if failed_self {
+                // 后台写入已失败：不伪造自增 own_write_count，并交由随后的 take_external_invalidation 清理通道缓存。
+                self.own_last_written = None;
+            } else if self.worker.write_gen_atomic.load(Ordering::Acquire) == self.seen_write_gen {
                 self.own_write_count = self.own_write_count.wrapping_add(1);
             } else {
                 // 本句柄自写尚未被泵消费就已被他路句柄写入覆盖：放弃自增，防止触发虚假 `read_text()`（P0-1）。
@@ -418,11 +450,28 @@ impl ClipboardBackend for AsyncPasteboardBackend {
         self.pending_own_echo = false;
         self.own_last_written = None;
         self.seen_write_gen = self.worker.write_gen_atomic.load(Ordering::Acquire);
+        self.reported_failed_write_gen = self
+            .worker
+            .last_failed_write_gen_atomic
+            .load(Ordering::Acquire);
     }
 
     fn take_external_invalidation(&mut self) -> bool {
         let cur_write_gen = self.worker.write_gen_atomic.load(Ordering::Acquire);
         if cur_write_gen == self.seen_write_gen {
+            let failed_gen = self
+                .worker
+                .last_failed_write_gen_atomic
+                .load(Ordering::Acquire);
+            if self.seen_write_gen != 0
+                && failed_gen == self.seen_write_gen
+                && self.reported_failed_write_gen != self.seen_write_gen
+            {
+                self.reported_failed_write_gen = self.seen_write_gen;
+                self.pending_own_echo = false;
+                self.own_last_written = None;
+                return true;
+            }
             return false;
         }
         let invalidated = {

@@ -915,3 +915,77 @@ fn ipc_server_poll_handles_burst_connections_and_idempotent_fast_stop() {
     assert!(!sock.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn c2_debug_redacts_secrets_in_service_ipc_types() {
+    let snap = AgentSnapshot {
+        enabled: true,
+        allow_assist_file_transfer: true,
+        host_running: true,
+        listen_addr: None,
+        display_addr: None,
+        password: "SENTINEL_AGENT_SNAP_PW".to_string(),
+        custom_password: true,
+        backend: "sck+videotoolbox".to_string(),
+        connected_peer: None,
+        pending_approval: None,
+        device_id: Some("604928235".to_string()),
+        signal_online: true,
+        session_type: ServiceSessionType::Aqua,
+        degraded_permissions: false,
+        permissions: PermissionSnapshot::from_flags(true, true, true, true, None),
+        upnp_status: None,
+        active_controllers: Vec::new(),
+    };
+    let s_snap = format!("{snap:?}");
+    assert!(s_snap.contains("[REDACTED]"));
+    assert!(!s_snap.contains("SENTINEL_AGENT_SNAP_PW"));
+
+    let req_pw = ServiceRequest::SetPassword {
+        password: Some("SENTINEL_IPC_SET_PW".to_string()),
+    };
+    let s_req_pw = format!("{req_pw:?}");
+    assert!(s_req_pw.contains("[REDACTED]"));
+    assert!(!s_req_pw.contains("SENTINEL_IPC_SET_PW"));
+
+    let req_tok = ServiceRequest::EnsureAccessToken {
+        failed_token: Some("SENTINEL_FAILED_JWT".to_string()),
+    };
+    let s_req_tok = format!("{req_tok:?}");
+    assert!(s_req_tok.contains("[REDACTED]"));
+    assert!(!s_req_tok.contains("SENTINEL_FAILED_JWT"));
+
+    let resp_pw = ServiceResponse::PasswordChanged {
+        password: "SENTINEL_RESP_PW".to_string(),
+        custom_password: true,
+    };
+    let s_resp_pw = format!("{resp_pw:?}");
+    assert!(s_resp_pw.contains("[REDACTED]"));
+    assert!(!s_resp_pw.contains("SENTINEL_RESP_PW"));
+
+    let resp_auth = ServiceResponse::AuthSession(Box::new(crate::auth_client::StoredAuthSession {
+        access_token: "SENTINEL_ACCESS_TOKEN".to_string(),
+        refresh_token: "SENTINEL_REFRESH_TOKEN".to_string(),
+        access_expires_at_unix_sec: 1_900_000_000,
+        user_id: "uid-1".to_string(),
+        email: "u@example.com".to_string(),
+        display_name: "U".to_string(),
+        role: "user".to_string(),
+        must_change_password: false,
+        server_host: "example.com".to_string(),
+        api_port: 21118,
+    }));
+    let s_resp_auth = format!("{resp_auth:?}");
+    assert!(s_resp_auth.contains("[REDACTED]"));
+    assert!(!s_resp_auth.contains("SENTINEL_ACCESS_TOKEN"));
+    assert!(!s_resp_auth.contains("SENTINEL_REFRESH_TOKEN"));
+
+    let env = IpcEnvelope {
+        secret: "SENTINEL_IPC_SECRET".to_string(),
+        req: req_pw,
+    };
+    let s_env = format!("{env:?}");
+    assert!(s_env.contains("[REDACTED]"));
+    assert!(!s_env.contains("SENTINEL_IPC_SECRET"));
+    assert!(!s_env.contains("SENTINEL_IPC_SET_PW"));
+}

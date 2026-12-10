@@ -292,3 +292,313 @@ fn daemon_update_readiness_and_ipc_error_formatting_enforce_fail_closed_guidance
     let biz = format_daemon_update_ipc_error("已有更新安装任务正在执行，请稍候");
     assert_eq!(biz, "已有更新安装任务正在执行，请稍候");
 }
+
+#[test]
+fn fetch_latest_release_tries_mirror_first_and_falls_back_on_err_or_html() {
+    use crate::updater::parse_github_release_json;
+
+    let valid_release_json = r#"{"tag_name":"v0.2.99","body":"ok","assets":[]}"#;
+
+    // 1) 配置镜像且镜像返回合法 JSON：绝不发直连请求（避免受限网络 15-25s 死等）
+    let mut visited = Vec::new();
+    let ok = super::fetch_latest_release_with("https://mirror.example.com/", |url| {
+        visited.push(url.to_string());
+        parse_github_release_json(valid_release_json)
+    })
+    .expect("mirror success should return immediately");
+    assert_eq!(ok.version, "0.2.99");
+    assert_eq!(visited.len(), 1);
+    assert!(visited[0].starts_with("https://mirror.example.com/"));
+
+    // 2) 镜像返回 HTTP 200 HTML（仅代理下载不支持 api.github.com）：解析失败后自动回退直连 GitHub
+    let mut visited_html = Vec::new();
+    let fallback_html = super::fetch_latest_release_with("https://mirror.example.com/", |url| {
+        visited_html.push(url.to_string());
+        let body = if url.starts_with("https://mirror.example.com/") {
+            "<html><body>404 proxy error</body></html>"
+        } else {
+            r#"{"tag_name":"v0.2.98","body":"direct","assets":[]}"#
+        };
+        parse_github_release_json(body)
+    })
+    .expect("HTTP 200 HTML from mirror must fall back to direct GitHub");
+    assert_eq!(fallback_html.version, "0.2.98");
+    assert_eq!(visited_html.len(), 2);
+    assert!(visited_html[0].starts_with("https://mirror.example.com/"));
+    assert!(visited_html[1].starts_with("https://api.github.com/"));
+
+    // 3) 镜像与直连均失败：双向错误上下文完整保留
+    let err_both =
+        super::fetch_latest_release_with::<(), _>("https://mirror.example.com/", |url| {
+            if url.starts_with("https://mirror.example.com/") {
+                Err("mirror 502".to_string())
+            } else {
+                Err("direct timeout".to_string())
+            }
+        })
+        .unwrap_err();
+    assert!(err_both.contains("mirror 502"));
+    assert!(err_both.contains("direct timeout"));
+
+    // 4) 未配置镜像时仅直连一次
+    let mut visited3 = Vec::new();
+    let direct_only = super::fetch_latest_release_with("", |url| {
+        visited3.push(url.to_string());
+        parse_github_release_json(r#"{"tag_name":"v0.2.97","body":"","assets":[]}"#)
+    })
+    .expect("direct without mirror should succeed");
+    assert_eq!(direct_only.version, "0.2.97");
+    assert_eq!(visited3.len(), 1);
+    assert!(visited3[0].starts_with("https://api.github.com/"));
+}
+
+#[test]
+fn swap_staged_app_preserves_backup_dir_on_double_failure_and_cleans_otherwise() {
+    use super::install_and_verify::{swap_staged_app_with_rollback, StageDirGuard};
+
+    let root = std::env::temp_dir().join(format!(
+        "rc-b4-rollback-{}-{}",
+        std::process::id(),
+        random_hex8()
+    ));
+    let stage = root.join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let target = root.join("RabbitControl.app");
+    let staging_new = stage.join("RabbitControl.app");
+    let backup_old = stage.join("RabbitControl.app.bak");
+    fs::write(&target, "old-app").unwrap();
+    fs::write(&staging_new, "new-app").unwrap();
+
+    // 双重失败：备份成功，但新包替换失败且回滚也失败 → StageDirGuard 绝不得删除 stage 目录与 .bak！
+    let err = {
+        let mut guard = StageDirGuard::new(stage.clone());
+        let mut call_idx = 0usize;
+        swap_staged_app_with_rollback(
+            &staging_new,
+            &target,
+            &backup_old,
+            true,
+            &mut guard,
+            |from, to| {
+                call_idx += 1;
+                if call_idx == 1 {
+                    fs::rename(from, to)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated failure",
+                    ))
+                }
+            },
+        )
+        .unwrap_err()
+    };
+    assert!(err.contains("已保留旧版本备份于"), "err={err}");
+    assert!(
+        backup_old.exists(),
+        "backup must survive StageDirGuard drop on double failure"
+    );
+
+    // 正常单次失败（回滚成功）：StageDirGuard 正常清理 stage 目录，旧应用回到 target
+    fs::rename(&backup_old, &target).unwrap();
+    let stage2 = root.join("stage2");
+    fs::create_dir_all(&stage2).unwrap();
+    let staging_new2 = stage2.join("RabbitControl.app");
+    let backup_old2 = stage2.join("RabbitControl.app.bak");
+    fs::write(&staging_new2, "new-app-2").unwrap();
+    let err2 = {
+        let mut guard = StageDirGuard::new(stage2.clone());
+        let mut call_idx = 0usize;
+        swap_staged_app_with_rollback(
+            &staging_new2,
+            &target,
+            &backup_old2,
+            true,
+            &mut guard,
+            |from, to| {
+                call_idx += 1;
+                if call_idx == 2 {
+                    Err(std::io::Error::other("replace fail"))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+        )
+        .unwrap_err()
+    };
+    assert!(err2.contains("已回滚旧版本"), "err2={err2}");
+    assert!(target.exists(), "old app must be restored");
+    assert!(
+        !stage2.exists(),
+        "stage2 must be cleaned up when rollback succeeds"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reconcile_daemon_install_status_handles_running_succeeded_failed_and_legacy_daemon() {
+    use super::install_and_verify::{is_ipc_timeout_error, reconcile_daemon_install_status_with};
+    use crate::service_ipc::{DaemonUpdateInstallStatus, ServiceResponse};
+
+    assert!(is_ipc_timeout_error(
+        "读取 IPC 响应超时: Resource temporarily unavailable (os error 35)"
+    ));
+    assert!(is_ipc_timeout_error(
+        "读取 IPC 响应失败: Resource temporarily unavailable (os error 35)"
+    ));
+    assert!(!is_ipc_timeout_error(
+        "连接本地服务失败: Connection refused"
+    ));
+
+    let sha = "a".repeat(64);
+
+    // 1) Running -> Succeeded：消除 120s 超时状态分叉，返回 Ok(())
+    let mut polls = 0usize;
+    let res = reconcile_daemon_install_status_with(
+        &sha,
+        "读取 IPC 响应超时: EAGAIN",
+        Duration::from_millis(200),
+        Duration::from_millis(5),
+        || {
+            polls += 1;
+            if polls < 3 {
+                Ok(ServiceResponse::InstallUpdateStatus(
+                    DaemonUpdateInstallStatus::Running {
+                        expected_sha256: sha.clone(),
+                        started_at_unix_sec: 1_700_000_000,
+                    },
+                ))
+            } else {
+                Ok(ServiceResponse::InstallUpdateStatus(
+                    DaemonUpdateInstallStatus::Succeeded {
+                        expected_sha256: sha.clone(),
+                    },
+                ))
+            }
+        },
+    );
+    assert!(res.is_ok());
+    assert_eq!(polls, 3);
+
+    // 2) Running -> Failed：精准透传后台真实错误
+    let err_failed = reconcile_daemon_install_status_with(
+        &sha,
+        "读取 IPC 响应超时: EAGAIN",
+        Duration::from_millis(100),
+        Duration::from_millis(5),
+        || {
+            Ok(ServiceResponse::InstallUpdateStatus(
+                DaemonUpdateInstallStatus::Failed {
+                    expected_sha256: sha.clone(),
+                    message: "codesign mismatch".to_string(),
+                },
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_failed, "codesign mismatch");
+
+    // 3) 持续 Running 耗尽对账预算：明确提示仍在安装、切勿重复触发
+    let err_still_running = reconcile_daemon_install_status_with(
+        &sha,
+        "读取 IPC 响应超时: EAGAIN",
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+        || {
+            Ok(ServiceResponse::InstallUpdateStatus(
+                DaemonUpdateInstallStatus::Running {
+                    expected_sha256: sha.clone(),
+                    started_at_unix_sec: 1_700_000_000,
+                },
+            ))
+        },
+    )
+    .unwrap_err();
+    assert!(err_still_running.contains("仍在安装更新"));
+
+    // 4) 旧版 rc-daemon 不认识 GetInstallUpdateStatus 返回解析错误、ServiceResponse::Ok、Idle 或 SHA 不匹配：立即回退原超时错误
+    for (label, resp) in [
+        (
+            "legacy_parse_err",
+            ServiceResponse::Error {
+                message: "IPC 请求解析失败: unknown variant `get_install_update_status`"
+                    .to_string(),
+            },
+        ),
+        ("legacy_ok", ServiceResponse::Ok),
+        (
+            "idle",
+            ServiceResponse::InstallUpdateStatus(DaemonUpdateInstallStatus::Idle),
+        ),
+        (
+            "sha_mismatch",
+            ServiceResponse::InstallUpdateStatus(DaemonUpdateInstallStatus::Succeeded {
+                expected_sha256: "b".repeat(64),
+            }),
+        ),
+    ] {
+        let mut count = 0usize;
+        let err = reconcile_daemon_install_status_with(
+            &sha,
+            "读取 IPC 响应超时: EAGAIN",
+            Duration::from_millis(100),
+            Duration::from_millis(5),
+            || {
+                count += 1;
+                Ok(resp.clone())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(count, 1, "{label} must abort reconciliation immediately");
+        assert!(err.contains("读取 IPC 响应超时"), "{label}: {err}");
+    }
+
+    // 5) 线协议 serde_json 往返验证（覆盖内部标记嵌套与全部 4 种 DaemonUpdateInstallStatus 变体）
+    let req_json = serde_json::to_string(&ServiceRequest::GetInstallUpdateStatus).unwrap();
+    let req_back: ServiceRequest = serde_json::from_str(&req_json).unwrap();
+    assert_eq!(req_back, ServiceRequest::GetInstallUpdateStatus);
+
+    for status in [
+        DaemonUpdateInstallStatus::Idle,
+        DaemonUpdateInstallStatus::Running {
+            expected_sha256: sha.clone(),
+            started_at_unix_sec: 1_700_000_000,
+        },
+        DaemonUpdateInstallStatus::Succeeded {
+            expected_sha256: sha.clone(),
+        },
+        DaemonUpdateInstallStatus::Failed {
+            expected_sha256: sha.clone(),
+            message: "verify failed".to_string(),
+        },
+    ] {
+        let resp = ServiceResponse::InstallUpdateStatus(status);
+        let wire = serde_json::to_string(&resp).expect("serialize InstallUpdateStatus");
+        let back: ServiceResponse =
+            serde_json::from_str(&wire).expect("deserialize InstallUpdateStatus");
+        assert_eq!(back, resp);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn osascript_install_script_preserves_backup_on_rollback_failure_and_quotes_paths() {
+    let (shell_cmd, script) = super::install_and_verify::build_osascript_install_script(
+        "/tmp/stage dir/Rabbit's.app",
+        "/Applications/My Apps",
+        "/Applications/My Apps/RabbitControl.app",
+        "0.2.66",
+        super::DEV_CERT_LEAF_SHA1,
+    );
+    assert!(shell_cmd.contains("KEEP_STAGE=0;"));
+    assert!(shell_cmd.contains(
+        "trap 'if [ \"$KEEP_STAGE\" = \"0\" ]; then /bin/rm -rf \"$ROOT_STAGE\"; fi' EXIT;"
+    ));
+    assert!(shell_cmd.contains("if ! /bin/mv \"$ROOT_STAGE/RabbitControl.app.bak\""));
+    assert!(shell_cmd.contains("KEEP_STAGE=1;"));
+    assert!(shell_cmd.contains("rollback failed, backup preserved at"));
+    assert!(script.starts_with("do shell script \""));
+    assert!(script.ends_with("\" with administrator privileges\n"));
+    assert!(shell_cmd.contains("Rabbit'\\''s.app"));
+}

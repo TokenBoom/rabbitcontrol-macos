@@ -45,3 +45,60 @@ fn mdns_addr_query_finish_gives_aaaa_grace_after_v4_and_finishes_when_dual_stack
         AddrQueryFinishAction::FinishNow
     );
 }
+
+#[test]
+fn mdns_provider_retries_after_transient_spawn_failure_and_rebuilds_after_exit() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use super::imp::MacosMdnsProvider;
+
+    let provider = MacosMdnsProvider::new();
+
+    // 第 1 次启动失败不得被永久缓存为 None
+    assert!(provider.ensure_worker_with(|| None).is_none());
+
+    // 第 2 次重试应能正常拉起并缓存复用
+    let mut spawn_count = 0usize;
+    let first = provider
+        .ensure_worker_with(|| {
+            spawn_count += 1;
+            let (r, w) = super::ffi::create_wake_pipe()?;
+            drop(r);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            Some(Arc::new(super::imp::WorkerHandle {
+                cmd_tx: std::sync::Mutex::new(tx),
+                wake_write: w,
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }))
+        })
+        .expect("second attempt should succeed");
+    assert_eq!(spawn_count, 1);
+
+    let reused = provider
+        .ensure_worker_with(|| {
+            spawn_count += 1;
+            None
+        })
+        .expect("cached live worker should be reused");
+    assert!(Arc::ptr_eq(&first, &reused));
+    assert_eq!(spawn_count, 1);
+
+    // 模拟工作线程意外退出后，下次 ensure_worker_with 自动淘汰死句柄并重建
+    first.alive.store(false, Ordering::Release);
+    let rebuilt = provider
+        .ensure_worker_with(|| {
+            spawn_count += 1;
+            let (r, w) = super::ffi::create_wake_pipe()?;
+            drop(r);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            Some(Arc::new(super::imp::WorkerHandle {
+                cmd_tx: std::sync::Mutex::new(tx),
+                wake_write: w,
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }))
+        })
+        .expect("dead worker must be replaced");
+    assert!(!Arc::ptr_eq(&first, &rebuilt));
+    assert_eq!(spawn_count, 2);
+}

@@ -621,7 +621,12 @@
           return;
         }
         if (upd.kind === "remote_update_status") {
+          if (updCtx.stage === "succeeded") return;
           var st = String(data.stage || "");
+          if (st === "succeeded") {
+            updCtx.complete(data.targetVersion || updCtx.targetVersion);
+            return;
+          }
           updCtx.stage = st;
           var pct = Math.max(0, Math.min(100, Number(data.progressPct || 0)));
           fill.style.width = pct + "%";
@@ -658,8 +663,6 @@
             okBtn.disabled = true;
             okBtn.textContent = "等待重连…";
             startRestartPolling();
-          } else if (st === "succeeded") {
-            updCtx.complete(data.targetVersion || updCtx.targetVersion);
           } else if (st === "failed") {
             cleanupMainRemoteUpdate(ctx, true);
             showErr(data.error || data.message || "被控端更新失败");

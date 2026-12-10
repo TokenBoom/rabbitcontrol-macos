@@ -24,8 +24,9 @@ use rc_ui::metal_attach;
 use rc_ui::proxy;
 use rc_ui::server_config;
 use rc_ui::service_ipc::{
-    current_exe_sha256, is_unix_socket_listening, read_or_create_ipc_secret, IpcClient, IpcServer,
-    ServiceRequest, ServiceResponse, ServiceSessionType,
+    current_exe_sha256, is_unix_socket_listening, read_or_create_ipc_secret,
+    DaemonUpdateInstallStatus, IpcClient, IpcServer, ServiceRequest, ServiceResponse,
+    ServiceSessionType,
 };
 use rc_ui::service_manager::daemon_guard::{
     check_daemon_launch_guard_for_current_process, handle_helper_cli_args_from_env,
@@ -113,6 +114,7 @@ struct DaemonRuntime {
     maintainer: Mutex<Option<AuthMaintainerHandle>>,
     auth_sync_lock: Mutex<()>,
     install_lock: Mutex<()>,
+    install_status: Mutex<DaemonUpdateInstallStatus>,
     ipc_secret: String,
     stop_flag: Arc<AtomicBool>,
 }
@@ -316,6 +318,14 @@ fn bind_daemon_ipc_server(
                 rt_ipc.stop_flag.store(true, Ordering::Release);
                 ServiceResponse::Ok
             }
+            ServiceRequest::GetInstallUpdateStatus => {
+                let st = rt_ipc
+                    .install_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                ServiceResponse::InstallUpdateStatus(st)
+            }
             ServiceRequest::InstallVerifiedUpdate {
                 dmg_path,
                 expected_sha256,
@@ -331,13 +341,67 @@ fn bind_daemon_ipc_server(
                         message: "后台守护服务正在关闭，请稍后重试".to_string(),
                     };
                 }
+                let norm_sha = expected_sha256.to_ascii_lowercase();
+                let started_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                *rt_ipc
+                    .install_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = DaemonUpdateInstallStatus::Running {
+                    expected_sha256: norm_sha.clone(),
+                    started_at_unix_sec: started_at,
+                };
+                struct InstallStatusDropGuard<'a> {
+                    slot: &'a Mutex<DaemonUpdateInstallStatus>,
+                    sha: String,
+                    finalized: bool,
+                }
+                impl Drop for InstallStatusDropGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.finalized {
+                            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                DaemonUpdateInstallStatus::Failed {
+                                    expected_sha256: self.sha.clone(),
+                                    message: "后台更新安装任务异常中断".to_string(),
+                                };
+                        }
+                    }
+                }
+                let mut status_guard = InstallStatusDropGuard {
+                    slot: &rt_ipc.install_status,
+                    sha: norm_sha.clone(),
+                    finalized: false,
+                };
                 match rc_ui::updater_macos::install_verified_dmg_from_daemon(
                     std::path::Path::new(&dmg_path),
-                    &expected_sha256,
+                    &norm_sha,
                     std::path::Path::new(&target_app_path),
                 ) {
-                    Ok(()) => ServiceResponse::Ok,
-                    Err(message) => ServiceResponse::Error { message },
+                    Ok(()) => {
+                        *rt_ipc
+                            .install_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            DaemonUpdateInstallStatus::Succeeded {
+                                expected_sha256: norm_sha,
+                            };
+                        status_guard.finalized = true;
+                        ServiceResponse::Ok
+                    }
+                    Err(message) => {
+                        *rt_ipc
+                            .install_status
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            DaemonUpdateInstallStatus::Failed {
+                                expected_sha256: norm_sha,
+                                message: message.clone(),
+                            };
+                        status_guard.finalized = true;
+                        ServiceResponse::Error { message }
+                    }
                 }
             }
             _ => ServiceResponse::Ok,
@@ -440,6 +504,7 @@ fn main() {
         maintainer: Mutex::new(None),
         auth_sync_lock: Mutex::new(()),
         install_lock: Mutex::new(()),
+        install_status: Mutex::new(DaemonUpdateInstallStatus::Idle),
         ipc_secret: ipc_secret.clone(),
         stop_flag: Arc::clone(&stop_flag),
     });

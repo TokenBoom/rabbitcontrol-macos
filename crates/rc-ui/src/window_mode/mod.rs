@@ -943,7 +943,11 @@ pub(crate) fn persist_window_display_scheme_blocking_for_device(
         }
     };
     let target_str = display_scheme_to_pref_str(latest_mode);
-    let _fl = rc_ui::config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
+    let Ok(_fl) = rc_ui::file_lock::acquire_file_lock_or_err(prefs_path, Duration::from_secs(3))
+    else {
+        eprintln!("[rc-ui] 持久化窗口显示方案获取 prefs.json 文件锁超时，跳过本次写盘");
+        return false;
+    };
     let is_proxy_reload = state.is_service_proxy() && prefs_path.exists();
     let mut next = if is_proxy_reload {
         rc_ui::app_prefs::load_from_path(prefs_path)

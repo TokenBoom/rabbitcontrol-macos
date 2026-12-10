@@ -38,9 +38,9 @@ mod imp {
     use std::collections::{BTreeMap, HashMap};
     use std::ffi::{c_int, c_void, CString};
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -924,9 +924,18 @@ mod imp {
         }
     }
 
-    struct WorkerHandle {
-        cmd_tx: Mutex<Sender<WorkerCmd>>,
-        wake_write: FdGuard,
+    pub(super) struct WorkerHandle {
+        pub(super) cmd_tx: Mutex<Sender<WorkerCmd>>,
+        pub(super) wake_write: FdGuard,
+        pub(super) alive: Arc<AtomicBool>,
+    }
+
+    struct AliveDropGuard(Arc<AtomicBool>);
+
+    impl Drop for AliveDropGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
 
     impl WorkerHandle {
@@ -935,6 +944,10 @@ mod imp {
                 let _ = tx.send(cmd);
             }
             wake_pipe_notify(self.wake_write.0);
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
         }
     }
 
@@ -952,37 +965,58 @@ mod imp {
     }
 
     pub(super) struct MacosMdnsProvider {
-        worker: OnceLock<Option<Arc<WorkerHandle>>>,
+        worker: Mutex<Option<Arc<WorkerHandle>>>,
         next_sub_id: AtomicU64,
     }
 
     impl MacosMdnsProvider {
         pub(super) fn new() -> Self {
             Self {
-                worker: OnceLock::new(),
+                worker: Mutex::new(None),
                 next_sub_id: AtomicU64::new(1),
             }
         }
 
+        fn spawn_default_worker() -> Option<Arc<WorkerHandle>> {
+            let (wake_read, wake_write) = create_wake_pipe()?;
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let alive = Arc::new(AtomicBool::new(true));
+            let alive_for_thread = Arc::clone(&alive);
+            let spawned = thread::Builder::new()
+                .name("rc-macos-mdns".to_string())
+                .spawn(move || {
+                    let _alive_guard = AliveDropGuard(alive_for_thread);
+                    WorkerState::new(cmd_rx, wake_read).run();
+                });
+            if spawned.is_err() {
+                alive.store(false, Ordering::Release);
+                return None;
+            }
+            Some(Arc::new(WorkerHandle {
+                cmd_tx: Mutex::new(cmd_tx),
+                wake_write,
+                alive,
+            }))
+        }
+
+        pub(super) fn ensure_worker_with<F>(&self, spawner: F) -> Option<Arc<WorkerHandle>>
+        where
+            F: FnOnce() -> Option<Arc<WorkerHandle>>,
+        {
+            let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = slot.as_ref() {
+                if existing.is_alive() {
+                    return Some(Arc::clone(existing));
+                }
+                *slot = None;
+            }
+            let created = spawner()?;
+            *slot = Some(Arc::clone(&created));
+            Some(created)
+        }
+
         fn ensure_worker(&self) -> Option<Arc<WorkerHandle>> {
-            self.worker
-                .get_or_init(|| {
-                    let (wake_read, wake_write) = create_wake_pipe()?;
-                    let (cmd_tx, cmd_rx) = mpsc::channel();
-                    let spawned = thread::Builder::new()
-                        .name("rc-macos-mdns".to_string())
-                        .spawn(move || {
-                            WorkerState::new(cmd_rx, wake_read).run();
-                        });
-                    if spawned.is_err() {
-                        return None;
-                    }
-                    Some(Arc::new(WorkerHandle {
-                        cmd_tx: Mutex::new(cmd_tx),
-                        wake_write,
-                    }))
-                })
-                .clone()
+            self.ensure_worker_with(Self::spawn_default_worker)
         }
     }
 
@@ -1015,7 +1049,11 @@ mod imp {
         }
 
         fn refresh(&self) {
-            if let Some(Some(worker)) = self.worker.get() {
+            let worker = {
+                let slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                slot.as_ref().filter(|w| w.is_alive()).map(Arc::clone)
+            };
+            if let Some(worker) = worker {
                 worker.send(WorkerCmd::Refresh);
             }
         }

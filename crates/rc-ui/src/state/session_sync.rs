@@ -148,7 +148,7 @@ impl Default for TerminalLockStateSnapshot {
 }
 
 /// 当前活动远控会话的控制端元数据（用于主窗状态显示、壁纸归档与中继热切换）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ActiveSessionMeta {
     /// 原始连接目标（`ip:port` 或 9 位设备码）。
     pub target: String,
@@ -198,6 +198,37 @@ pub struct ActiveSessionMeta {
     pub transport: Option<String>,
     /// 当前会话由被控端下发的工具通道权限状态。
     pub tool_permissions: ToolPermissionsSnapshot,
+}
+
+impl std::fmt::Debug for ActiveSessionMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveSessionMeta")
+            .field("target", &self.target)
+            .field("device_key", &self.device_key)
+            .field("device_name", &self.device_name)
+            .field("relay_target_id", &self.relay_target_id)
+            .field("password", &self.password.as_deref().map(|_| "[REDACTED]"))
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("fps", &self.fps)
+            .field("bitrate_bps", &self.bitrate_bps)
+            .field("prefer_hardware", &self.prefer_hardware)
+            .field("clipboard_enabled", &self.clipboard_enabled)
+            .field("audio_enabled", &self.audio_enabled)
+            .field("force_relay", &self.force_relay)
+            .field("connection_mode", &self.connection_mode)
+            .field("media_active", &self.media_active)
+            .field("phase", &self.phase)
+            .field("tools_only", &self.tools_only)
+            .field("picker_owned", &self.picker_owned)
+            .field("encrypt_connection", &self.encrypt_connection)
+            .field("mtls_active", &self.mtls_active)
+            .field("peer_cert_fingerprint", &self.peer_cert_fingerprint)
+            .field("connected", &self.connected)
+            .field("transport", &self.transport)
+            .field("tool_permissions", &self.tool_permissions)
+            .finish()
+    }
 }
 
 /// 面向主窗前端展示的当前活动会话只读状态快照（`list_active_sessions` / `get_active_session_info` / `session://active-list`）。

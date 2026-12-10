@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config_paths;
-use crate::service_ipc::{IpcClient, ServiceRequest, ServiceResponse};
+use crate::service_ipc::{DaemonUpdateInstallStatus, IpcClient, ServiceRequest, ServiceResponse};
 use crate::service_manager;
 #[cfg(target_os = "macos")]
 use crate::service_manager::APP_BUNDLE_ID;
@@ -171,6 +171,66 @@ pub(super) fn verify_candidate_app_codesign(
     Err("更新包或其后台服务组件未通过官方证书钉扎校验（codesign -R），已拒绝安装".to_string())
 }
 
+/// 原子替换应用的目录级 RAII 守卫：默认退出时清理暂存目录；若回滚旧版本也失败则置 `keep = true` 保留 `.bak` 防止丢应用。
+pub(crate) struct StageDirGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl StageDirGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    pub(crate) fn keep_dir(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// 可注入 rename 原语的双重失败安全替换状态机：仅在「替换失败且回滚同样失败」时令 `stage_guard` 保留旧版备份目录。
+pub(crate) fn swap_staged_app_with_rollback<FRename>(
+    staging_new: &Path,
+    target_app_path: &Path,
+    backup_old: &Path,
+    had_existing: bool,
+    stage_guard: &mut StageDirGuard,
+    mut rename_fn: FRename,
+) -> Result<(), String>
+where
+    FRename: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if had_existing {
+        if let Err(e) = rename_fn(target_app_path, backup_old) {
+            return Err(format!("备份旧版应用失败（可能缺少目录写权限）: {e}"));
+        }
+    }
+
+    if let Err(replace_err) = rename_fn(staging_new, target_app_path) {
+        if had_existing {
+            if let Err(rollback_err) = rename_fn(backup_old, target_app_path) {
+                stage_guard.keep_dir();
+                return Err(format!(
+                    "原子替换目标应用失败（{replace_err}），且回滚旧版本亦失败（{rollback_err}）；已保留旧版本备份于 {}，请手动恢复",
+                    backup_old.display()
+                ));
+            }
+        }
+        return Err(format!(
+            "原子替换目标应用失败（已回滚旧版本）: {replace_err}"
+        ));
+    }
+
+    Ok(())
+}
+
 /// 使用 `ditto` 在目标父目录原子暂存并替换目标 `.app`（root 安装时使用 root-only `0700` 暂存目录 + 收紧归属与权限 + 二次 `codesign -R` 复核 + 验签后 `xattr -drs` + 失败自动回滚）。
 #[cfg(target_os = "macos")]
 fn atomic_replace_app_bundle(
@@ -186,13 +246,7 @@ fn atomic_replace_app_bundle(
     let suffix = format!("{}.{}", std::process::id(), random_hex8());
     let stage_dir = parent.join(format!(".rc-upd-stage.{suffix}"));
     create_private_dir_0700(&stage_dir)?;
-    struct StageDirGuard(PathBuf);
-    impl Drop for StageDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _stage_guard = StageDirGuard(stage_dir.clone());
+    let mut stage_guard = StageDirGuard::new(stage_dir.clone());
     let staging_new = stage_dir.join("RabbitControl.app");
     let backup_old = stage_dir.join("RabbitControl.app.bak");
 
@@ -249,20 +303,14 @@ fn atomic_replace_app_bundle(
         .status();
 
     let had_existing = fs::symlink_metadata(target_app_path).is_ok();
-    if had_existing {
-        if let Err(e) = fs::rename(target_app_path, &backup_old) {
-            return Err(format!("备份旧版应用失败（可能缺少目录写权限）: {e}"));
-        }
-    }
-
-    if let Err(e) = fs::rename(&staging_new, target_app_path) {
-        if had_existing {
-            let _ = fs::rename(&backup_old, target_app_path);
-        }
-        return Err(format!("原子替换目标应用失败（已回滚旧版本）: {e}"));
-    }
-
-    Ok(())
+    swap_staged_app_with_rollback(
+        &staging_new,
+        target_app_path,
+        &backup_old,
+        had_existing,
+        &mut stage_guard,
+        |from, to| fs::rename(from, to),
+    )
 }
 
 fn install_verified_dmg_internal(
@@ -438,50 +486,13 @@ fn install_verified_dmg_via_osascript(
         return Err("更新安装路径包含非法控制字符".to_string());
     }
 
-    let q_src = service_manager::shell_quote_posix(&verified_copy_str);
-    let q_parent = service_manager::shell_quote_posix(&target_parent_str);
-    let q_dst = service_manager::shell_quote_posix(&target_app_str);
-    let q_ver = service_manager::shell_quote_posix(&expected_ver);
-    let q_req_app = service_manager::shell_quote_posix(&build_codesign_requirement(
-        APP_BUNDLE_ID,
+    let (_shell_cmd, script) = build_osascript_install_script(
+        &verified_copy_str,
+        &target_parent_str,
+        &target_app_str,
+        &expected_ver,
         verified_leaf,
-    ));
-    let q_req_daemon = service_manager::shell_quote_posix(&build_codesign_requirement(
-        &format!("{APP_BUNDLE_ID}.daemon"),
-        verified_leaf,
-    ));
-    let q_req_agent = service_manager::shell_quote_posix(&build_codesign_requirement(
-        &format!("{APP_BUNDLE_ID}.agent"),
-        verified_leaf,
-    ));
-
-    // 在目标父目录内由 root 创建 0700 私有暂存目录（同文件系统原子 mv），使用 `ditto --noacl` 剥离用户侧 ACL，
-    // 收紧 root:wheel / ug-s,go-w 权限并复核 codesign -R + 版本号，验签通过后再以 xattr -drs（不跟随符号链接）清 quarantine。
-    let shell_cmd = format!(
-        "set -e; \
-         ROOT_STAGE=$(/usr/bin/mktemp -d {q_parent}/.rc-root-upd.XXXXXX); \
-         trap '/bin/rm -rf \"$ROOT_STAGE\"' EXIT; \
-         /bin/chmod 0700 \"$ROOT_STAGE\"; \
-         /usr/bin/ditto --noacl {q_src} \"$ROOT_STAGE/RabbitControl.app\"; \
-         /usr/sbin/chown -Rh root:wheel \"$ROOT_STAGE/RabbitControl.app\"; \
-         /bin/chmod -RN \"$ROOT_STAGE/RabbitControl.app\" 2>/dev/null || true; \
-         /bin/chmod -R ug-s,go-w \"$ROOT_STAGE/RabbitControl.app\"; \
-         /usr/bin/codesign --verify --deep --strict -R {q_req_app} \"$ROOT_STAGE/RabbitControl.app\"; \
-         /usr/bin/codesign --verify --strict -R {q_req_daemon} \"$ROOT_STAGE/RabbitControl.app/Contents/MacOS/rc-daemon\"; \
-         /usr/bin/codesign --verify --strict -R {q_req_agent} \"$ROOT_STAGE/RabbitControl.app/Contents/MacOS/rc-host-agent\"; \
-         VER=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - \"$ROOT_STAGE/RabbitControl.app/Contents/Info.plist\"); \
-         VER=${{VER#v}}; VER=${{VER#V}}; \
-         [ \"$VER\" = {q_ver} ]; \
-         /usr/bin/xattr -drs com.apple.quarantine \"$ROOT_STAGE/RabbitControl.app\" 2>/dev/null || true; \
-         if [ -e {q_dst} ] || [ -L {q_dst} ]; then /bin/mv {q_dst} \"$ROOT_STAGE/RabbitControl.app.bak\"; fi; \
-         if ! /bin/mv \"$ROOT_STAGE/RabbitControl.app\" {q_dst}; then \
-           if [ -e \"$ROOT_STAGE/RabbitControl.app.bak\" ] || [ -L \"$ROOT_STAGE/RabbitControl.app.bak\" ]; then /bin/mv \"$ROOT_STAGE/RabbitControl.app.bak\" {q_dst}; fi; \
-           exit 1; \
-         fi"
     );
-    let escaped_applescript = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
-    let script =
-        format!("do shell script \"{escaped_applescript}\" with administrator privileges\n");
 
     // 经 stdin 传入脚本而非 `-e` argv，避免在授权弹窗期间通过 `ps` 暴露暂存路径。
     let mut child = Command::new("/usr/bin/osascript")
@@ -717,6 +728,122 @@ pub fn format_daemon_update_ipc_error(err: &str) -> String {
     err.to_string()
 }
 
+/// 构造 `osascript` 管理员提权替换脚本与原始 shell 命令（供生产与离线单测断言 `KEEP_STAGE=1` 备份保护及引号转义）。
+#[cfg(target_os = "macos")]
+pub(crate) fn build_osascript_install_script(
+    verified_copy_str: &str,
+    target_parent_str: &str,
+    target_app_str: &str,
+    expected_ver: &str,
+    verified_leaf: &str,
+) -> (String, String) {
+    let q_src = service_manager::shell_quote_posix(verified_copy_str);
+    let q_parent = service_manager::shell_quote_posix(target_parent_str);
+    let q_dst = service_manager::shell_quote_posix(target_app_str);
+    let q_ver = service_manager::shell_quote_posix(expected_ver);
+    let q_req_app = service_manager::shell_quote_posix(&build_codesign_requirement(
+        APP_BUNDLE_ID,
+        verified_leaf,
+    ));
+    let q_req_daemon = service_manager::shell_quote_posix(&build_codesign_requirement(
+        &format!("{APP_BUNDLE_ID}.daemon"),
+        verified_leaf,
+    ));
+    let q_req_agent = service_manager::shell_quote_posix(&build_codesign_requirement(
+        &format!("{APP_BUNDLE_ID}.agent"),
+        verified_leaf,
+    ));
+    let shell_cmd = format!(
+        "set -e; \
+         KEEP_STAGE=0; \
+         ROOT_STAGE=$(/usr/bin/mktemp -d {q_parent}/.rc-root-upd.XXXXXX); \
+         trap 'if [ \"$KEEP_STAGE\" = \"0\" ]; then /bin/rm -rf \"$ROOT_STAGE\"; fi' EXIT; \
+         /bin/chmod 0700 \"$ROOT_STAGE\"; \
+         /usr/bin/ditto --noacl {q_src} \"$ROOT_STAGE/RabbitControl.app\"; \
+         /usr/sbin/chown -Rh root:wheel \"$ROOT_STAGE/RabbitControl.app\"; \
+         /bin/chmod -RN \"$ROOT_STAGE/RabbitControl.app\" 2>/dev/null || true; \
+         /bin/chmod -R ug-s,go-w \"$ROOT_STAGE/RabbitControl.app\"; \
+         /usr/bin/codesign --verify --deep --strict -R {q_req_app} \"$ROOT_STAGE/RabbitControl.app\"; \
+         /usr/bin/codesign --verify --strict -R {q_req_daemon} \"$ROOT_STAGE/RabbitControl.app/Contents/MacOS/rc-daemon\"; \
+         /usr/bin/codesign --verify --strict -R {q_req_agent} \"$ROOT_STAGE/RabbitControl.app/Contents/MacOS/rc-host-agent\"; \
+         VER=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - \"$ROOT_STAGE/RabbitControl.app/Contents/Info.plist\"); \
+         VER=${{VER#v}}; VER=${{VER#V}}; \
+         [ \"$VER\" = {q_ver} ]; \
+         /usr/bin/xattr -drs com.apple.quarantine \"$ROOT_STAGE/RabbitControl.app\" 2>/dev/null || true; \
+         if [ -e {q_dst} ] || [ -L {q_dst} ]; then /bin/mv {q_dst} \"$ROOT_STAGE/RabbitControl.app.bak\"; fi; \
+         if ! /bin/mv \"$ROOT_STAGE/RabbitControl.app\" {q_dst}; then \
+           if [ -e \"$ROOT_STAGE/RabbitControl.app.bak\" ] || [ -L \"$ROOT_STAGE/RabbitControl.app.bak\" ]; then \
+             if ! /bin/mv \"$ROOT_STAGE/RabbitControl.app.bak\" {q_dst}; then \
+               KEEP_STAGE=1; \
+               echo \"rollback failed, backup preserved at $ROOT_STAGE/RabbitControl.app.bak\" >&2; \
+             fi; \
+           fi; \
+           exit 1; \
+         fi"
+    );
+    let escaped_applescript = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script =
+        format!("do shell script \"{escaped_applescript}\" with administrator privileges\n");
+    (shell_cmd, script)
+}
+
+/// 判定 IPC 报错是否属于读写超时（覆盖 macOS `SO_RCVTIMEO` `EAGAIN` 及统一超时前缀）。
+pub(crate) fn is_ipc_timeout_error(err: &str) -> bool {
+    err.contains("读取 IPC 响应超时")
+        || err.contains("发送 IPC 请求超时")
+        || err.contains("刷新 IPC 请求超时")
+        || err.contains("TimedOut")
+        || err.contains("WouldBlock")
+        || err.contains("Resource temporarily unavailable")
+}
+
+/// 当 `InstallVerifiedUpdate` 120s IPC 超时后，向 `rc-daemon` 轮询 `GetInstallUpdateStatus` 对账真实安装结果，消除状态分叉。
+pub(crate) fn reconcile_daemon_install_status_with<F>(
+    expected_sha256: &str,
+    original_err: &str,
+    max_wait: Duration,
+    poll_interval: Duration,
+    mut query_status: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<ServiceResponse, String>,
+{
+    let target_sha = expected_sha256.to_ascii_lowercase();
+    let poll_step = poll_interval.max(Duration::from_millis(1));
+    let start = Instant::now();
+    loop {
+        match query_status() {
+            Ok(ServiceResponse::InstallUpdateStatus(DaemonUpdateInstallStatus::Succeeded {
+                expected_sha256: sha,
+            })) if sha.eq_ignore_ascii_case(&target_sha) => return Ok(()),
+            Ok(ServiceResponse::InstallUpdateStatus(DaemonUpdateInstallStatus::Failed {
+                expected_sha256: sha,
+                message,
+            })) if sha.eq_ignore_ascii_case(&target_sha) => return Err(message),
+            Ok(ServiceResponse::InstallUpdateStatus(DaemonUpdateInstallStatus::Running {
+                expected_sha256: sha,
+                ..
+            })) if sha.eq_ignore_ascii_case(&target_sha) => {
+                let Some(remaining) = max_wait.checked_sub(start.elapsed()) else {
+                    return Err(
+                        "后台守护服务仍在安装更新，请稍后确认版本状态，切勿重复触发安装"
+                            .to_string(),
+                    );
+                };
+                if remaining.is_zero() {
+                    return Err(
+                        "后台守护服务仍在安装更新，请稍后确认版本状态，切勿重复触发安装"
+                            .to_string(),
+                    );
+                }
+                thread::sleep(remaining.min(poll_step));
+            }
+            // 旧版 rc-daemon（不识别 GetInstallUpdateStatus 返回 Error/Ok）、Idle、SHA 不匹配或非超时通信故障：立即回退原超时错误。
+            Ok(_) | Err(_) => return Err(format_daemon_update_ipc_error(original_err)),
+        }
+    }
+}
+
 /// 统一执行已校验安装包的安装与可选重启。
 pub fn install_verified_update(
     package_path: &Path,
@@ -736,27 +863,50 @@ pub fn install_verified_update(
             svc_status.daemon_running,
             daemon_sock.exists(),
         )?;
-        let resp = IpcClient::call(
+        let norm_sha = expected_sha256.to_ascii_lowercase();
+        let call_res = IpcClient::call(
             &daemon_sock,
             &secret_path,
             ServiceRequest::InstallVerifiedUpdate {
                 dmg_path: package_path.to_string_lossy().to_string(),
-                expected_sha256: expected_sha256.to_ascii_lowercase(),
+                expected_sha256: norm_sha.clone(),
                 target_app_path: target_app.to_string_lossy().to_string(),
             },
             Duration::from_secs(120),
-        )
-        .map_err(|e| format_daemon_update_ipc_error(&e))?;
-        match resp {
-            ServiceResponse::Ok => {
+        );
+        match call_res {
+            Ok(ServiceResponse::Ok) => {
                 if restart_after {
                     schedule_post_install_restart(target_app, true, is_remote_headless);
                 }
                 return Ok(());
             }
-            ServiceResponse::Error { message } => return Err(message),
-            other => {
+            Ok(ServiceResponse::Error { message }) => return Err(message),
+            Ok(other) => {
                 return Err(format!("后台守护服务返回异常更新响应: {other:?}"));
+            }
+            Err(ipc_err) => {
+                if is_ipc_timeout_error(&ipc_err) {
+                    reconcile_daemon_install_status_with(
+                        &norm_sha,
+                        &ipc_err,
+                        Duration::from_secs(60),
+                        Duration::from_secs(1),
+                        || {
+                            IpcClient::call(
+                                &daemon_sock,
+                                &secret_path,
+                                ServiceRequest::GetInstallUpdateStatus,
+                                Duration::from_secs(3),
+                            )
+                        },
+                    )?;
+                    if restart_after {
+                        schedule_post_install_restart(target_app, true, is_remote_headless);
+                    }
+                    return Ok(());
+                }
+                return Err(format_daemon_update_ipc_error(&ipc_err));
             }
         }
     }

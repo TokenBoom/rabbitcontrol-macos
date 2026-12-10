@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use rc_tools::{PortMapRuleSnapshot, PortMapStatus};
 use rc_ui::app_prefs::{self, SavedPortMapRule};
-use rc_ui::config_paths;
 use rc_ui::model;
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -42,7 +41,11 @@ fn persist_portmaps_locked(
     if clean_key.is_empty() {
         return;
     }
-    let _file_lock = config_paths::acquire_file_lock(path, Duration::from_secs(3));
+    let Ok(_file_lock) = rc_ui::file_lock::acquire_file_lock_or_err(path, Duration::from_secs(3))
+    else {
+        eprintln!("[rc-ui] 持久化端口映射规则获取 prefs.json 文件锁超时，跳过本次写盘");
+        return;
+    };
     let saved: Vec<SavedPortMapRule> = rules
         .iter()
         .map(|r| SavedPortMapRule {

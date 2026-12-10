@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod file_lock;
 pub mod host_password;
 pub mod keychain;
 pub mod metal_attach;

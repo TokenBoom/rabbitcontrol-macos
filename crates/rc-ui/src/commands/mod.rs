@@ -24,6 +24,7 @@ pub(crate) mod session_dispatch;
 pub(crate) mod session_modes;
 pub(crate) mod session_routing;
 pub(crate) mod session_teardown;
+pub(crate) mod session_types;
 pub(crate) mod tools_file;
 pub(crate) mod tools_portmap;
 pub(crate) mod tools_terminal;

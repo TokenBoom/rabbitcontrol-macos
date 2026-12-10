@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rc_ui::app_prefs::{self, ConnectionMode};
-use rc_ui::config_paths;
 use rc_ui::model::{self, ConnectTarget};
 use rc_ui::network_monitor::NetworkChangeEvent;
 use rc_ui::proxy::{self, ProxyConfig, ProxyMode, ProxyProtocol};
@@ -209,7 +208,8 @@ pub(super) fn save_proxy_prefs_to_path(
         .prefs_io_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _file_lock = config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
+    let _file_lock = rc_ui::file_lock::acquire_file_lock_or_err(prefs_path, Duration::from_secs(3))
+        .map_err(UiCommandError::from_validation_error)?;
 
     let mut next = if state.is_service_proxy() && prefs_path.exists() {
         app_prefs::load_from_path(prefs_path)

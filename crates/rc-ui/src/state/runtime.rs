@@ -9,7 +9,7 @@ use rc_ui::service_ipc::AgentSnapshot;
 use rc_ui::signal_client::SignalClientHandle;
 
 /// 被控端实时状态快照（供前端 P2「允许控制本机」卡片与审批弹窗渲染）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostStatusSnapshot {
     /// 被控端服务是否已启用并处于监听/服务中。
@@ -28,6 +28,21 @@ pub struct HostStatusSnapshot {
     pub connected_peer: Option<String>,
     /// 当前待机主审批的连接请求（无待审批请求时为 `None`）。
     pub pending_approval: Option<HostApprovalPrompt>,
+}
+
+impl std::fmt::Debug for HostStatusSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostStatusSnapshot")
+            .field("enabled", &self.enabled)
+            .field("listen_addr", &self.listen_addr)
+            .field("display_addr", &self.display_addr)
+            .field("password", &"[REDACTED]")
+            .field("custom_password", &self.custom_password)
+            .field("backend", &self.backend)
+            .field("connected_peer", &self.connected_peer)
+            .field("pending_approval", &self.pending_approval)
+            .finish()
+    }
 }
 
 impl HostStatusSnapshot {

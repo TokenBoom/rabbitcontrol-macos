@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use rc_ui::app_prefs::{self, AppPrefs, SecurityPrefsPatch};
 use rc_ui::auth_client::MyDeviceInfo;
-use rc_ui::config_paths;
 use rc_ui::host_bridge::{self, HostUpdate};
 use rc_ui::permissions::{self};
 use rc_ui::server_config::{self};
 use rc_ui::service_ipc::{ActiveControllerEntry, ServiceRequest, ServiceResponse};
+use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::{AppGateState, AppState, GateCertStatus};
@@ -97,7 +97,7 @@ pub struct SecurityPrefsSnapshot {
 }
 
 /// 桌面端安全设置偏好补丁（包含核心 `SecurityPrefsPatch` 与 Issue #6 文件互传门控）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSecurityPrefsPatch {
     /// 可选「允许其他设备远程协助本机」开关。
@@ -112,6 +112,31 @@ pub struct UiSecurityPrefsPatch {
     pub custom_host_password: Option<String>,
     /// 为 `Some(true)` 时清除自定义密码并切回临时验证码模式。
     pub clear_custom_host_password: Option<bool>,
+}
+
+impl std::fmt::Debug for UiSecurityPrefsPatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiSecurityPrefsPatch")
+            .field("allow_remote_assist", &self.allow_remote_assist)
+            .field(
+                "allow_assist_file_transfer",
+                &self.allow_assist_file_transfer,
+            )
+            .field(
+                "default_encrypt_connection",
+                &self.default_encrypt_connection,
+            )
+            .field("show_lan_devices", &self.show_lan_devices)
+            .field(
+                "custom_host_password",
+                &self.custom_host_password.as_deref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "clear_custom_host_password",
+                &self.clear_custom_host_password,
+            )
+            .finish()
+    }
 }
 
 impl From<SecurityPrefsPatch> for UiSecurityPrefsPatch {
@@ -502,7 +527,8 @@ pub async fn save_security_prefs(
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _file_lock =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -604,7 +630,89 @@ pub async fn save_security_prefs(
     Ok(snap)
 }
 
-/// IPC 命令：手动立即续签本机 mTLS 设备证书。
+/// 零空窗原子续签本机 mTLS 设备证书（绝不先删旧证书；联网失败或并发登出时旧证书完整保留）。
+pub(super) fn renew_device_cert_atomic(
+    state: &AppState,
+    server_cfg_path: &Path,
+    kick_app: Option<&AppHandle>,
+) -> Result<GateCertStatus, String> {
+    let initial_sess = state
+        .auth
+        .current_session()
+        .ok_or_else(|| "尚未登录，无法续签设备证书".to_string())?;
+    if initial_sess.must_change_password {
+        return Err("首次登录必须修改密码后才能续签设备证书".to_string());
+    }
+
+    let cached_did = {
+        let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+        rt.current_status()
+            .device_id
+            .or_else(|| rt.config.cached_device_id.clone())
+    };
+    let raw_did = match cached_did {
+        Some(did) if !did.trim().is_empty() => did,
+        _ => bind_device_and_ensure_cert(state, server_cfg_path, kick_app)?,
+    };
+    let norm_did = rc_ui::server_config::parse_device_id_input(&raw_did)
+        .ok_or_else(|| format!("无效设备码：{raw_did:?}"))?;
+
+    let cert_mgr = state.auth.cert_manager();
+    let csr_pem = cert_mgr.generate_csr_pem(Some(&format!("rc-device-{norm_did}")))?;
+    let issued = super::auth::with_valid_token_in_mode_raw(
+        &state.auth,
+        state.is_service_proxy(),
+        |client, token| client.issue_device_cert(token, &norm_did, &csr_pem),
+    )
+    .map_err(|err| super::auth::map_auth_client_err(kick_app, err))?;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "系统时间异常，无法签发设备证书".to_string())?
+        .as_secs();
+    if now == 0 || now == u64::MAX {
+        return Err("系统时间异常，无法签发设备证书".to_string());
+    }
+    let expires_at_unix_sec = issued
+        .expires_at_unix_sec
+        .filter(|&v| v > 0 && v != u64::MAX)
+        .or_else(|| {
+            rc_ui::auth_client::parse_rfc3339_unix_sec(&issued.expires_at)
+                .filter(|&v| v > 0 && v != u64::MAX)
+        })
+        .or_else(|| now.checked_add(7 * 86_400))
+        .ok_or_else(|| "设备证书过期时间无效".to_string())?;
+    let issued_at_unix_sec = rc_ui::auth_client::parse_rfc3339_unix_sec(&issued.issued_at)
+        .filter(|&v| v > 0 && v != u64::MAX)
+        .unwrap_or(now);
+
+    // 复检并发登出或切号，防止在联网期间会话已变更后回写旧账号证书。
+    let latest_sess = state
+        .auth
+        .current_session()
+        .ok_or_else(|| "登录状态已失效，已取消写入续签证书".to_string())?;
+    if latest_sess.must_change_password
+        || !latest_sess
+            .user_id
+            .eq_ignore_ascii_case(&initial_sess.user_id)
+    {
+        return Err("当前登录账号已变更，已取消写入续签证书".to_string());
+    }
+
+    let meta = rc_ui::cert_manager::DeviceCertMetadata {
+        serial_hex: issued.serial_hex,
+        user_id: issued.user_id,
+        device_id: issued.device_id,
+        expires_at_unix_sec,
+        fingerprint_sha256: issued.fingerprint_sha256,
+        issued_at_unix_sec,
+    };
+    cert_mgr.save_device_cert(&issued.cert_pem, &meta)?;
+    rc_ui::service_manager::permissions::tighten_dir_tree_shallow(cert_mgr.certs_dir());
+    Ok(state.cert_status())
+}
+
+/// IPC 命令：手动立即续签本机 mTLS 设备证书（零空窗原子覆盖，失败保留原有效证书）。
 #[tauri::command]
 pub async fn renew_device_cert(app: AppHandle) -> Result<GateCertStatus, String> {
     let app_for_blocking = app.clone();
@@ -612,19 +720,14 @@ pub async fn renew_device_cert(app: AppHandle) -> Result<GateCertStatus, String>
         let state = app_for_blocking.state::<AppState>();
         state.require_unlocked()?;
         state.require_authenticated()?;
-        let _ = state.auth.cert_manager().clear_device_cert();
-        if let Err(err) = bind_device_and_ensure_cert(
+        let status = renew_device_cert_atomic(
             &state,
             &server_config::default_config_path(),
             Some(&app_for_blocking),
-        ) {
-            refresh_host_security_runtime(&state);
-            let _ = app_for_blocking.emit("gate://status", &state.gate_status_snapshot());
-            return Err(err);
-        }
+        )?;
         refresh_host_security_runtime(&state);
         notify_background_services_reload(&state, true);
-        Ok::<_, String>(state.cert_status())
+        Ok::<_, String>(status)
     })
     .await
     .map_err(|e| format!("续签设备证书任务异常：{e}"))??;
@@ -683,7 +786,8 @@ pub async fn lock_client(
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _file_lock =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -750,7 +854,8 @@ pub async fn unlock_client(password: String, app: AppHandle) -> Result<ClientLoc
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _file_lock =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -803,7 +908,8 @@ pub async fn change_client_lock_password(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             state.require_unlocked()?;
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _file_lock =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {

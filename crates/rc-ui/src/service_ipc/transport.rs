@@ -583,18 +583,39 @@ mod imp {
             let mut payload =
                 serde_json::to_vec(&envelope).map_err(|e| format!("序列化 IPC 请求失败: {e}"))?;
             payload.push(b'\n');
-            stream
-                .write_all(&payload)
-                .map_err(|e| format!("发送 IPC 请求失败: {e}"))?;
-            stream
-                .flush()
-                .map_err(|e| format!("刷新 IPC 请求失败: {e}"))?;
+            stream.write_all(&payload).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    format!("发送 IPC 请求超时: {e}")
+                } else {
+                    format!("发送 IPC 请求失败: {e}")
+                }
+            })?;
+            stream.flush().map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    format!("刷新 IPC 请求超时: {e}")
+                } else {
+                    format!("刷新 IPC 请求失败: {e}")
+                }
+            })?;
 
             let mut reader = BufReader::new(stream.take((MAX_IPC_LINE_BYTES + 1) as u64));
             let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("读取 IPC 响应失败: {e}"))?;
+            let n = reader.read_line(&mut line).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    format!("读取 IPC 响应超时: {e}")
+                } else {
+                    format!("读取 IPC 响应失败: {e}")
+                }
+            })?;
             if n == 0 {
                 return Err("本地服务提前关闭连接".to_string());
             }

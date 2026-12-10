@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rc_ui::app_prefs::{self, AppPrefs};
-use rc_ui::config_paths;
 use tauri::{AppHandle, Manager, State};
 
 use crate::state::AppState;
@@ -193,7 +192,8 @@ pub(super) fn save_general_prefs_to_path(
         .prefs_io_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _file_lock = config_paths::acquire_file_lock(prefs_path, Duration::from_secs(3));
+    let _file_lock =
+        rc_ui::file_lock::acquire_file_lock_or_err(prefs_path, Duration::from_secs(3))?;
     let mut next = if state.is_service_proxy() && prefs_path.exists() {
         app_prefs::load_from_path(prefs_path)
     } else {

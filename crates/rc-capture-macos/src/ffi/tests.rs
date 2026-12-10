@@ -1584,3 +1584,22 @@ fn neon_nv12_and_bgra_match_bt709_float_reference_across_aligned_and_tail_widths
         }
     }
 }
+
+#[test]
+fn lock_screen_with_symbol_fails_closed_when_framework_or_symbol_missing() {
+    let missing_fw = c"/System/Library/PrivateFrameworks/__RC_NONEXISTENT_FW__.framework/x";
+    let missing_sym = c"__RC_NONEXISTENT_LOCK_SYMBOL__";
+    let login_fw = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+
+    // SAFETY: 目标框架与符号均不存在，仅验证 `dlopen`/`dlsym` 失败路径返回 false 且配对 `dlclose`。
+    unsafe {
+        assert!(!super::display_power::lock_screen_with_symbol(
+            missing_fw,
+            missing_sym
+        ));
+        assert!(!super::display_power::lock_screen_with_symbol(
+            login_fw,
+            missing_sym
+        ));
+    }
+}

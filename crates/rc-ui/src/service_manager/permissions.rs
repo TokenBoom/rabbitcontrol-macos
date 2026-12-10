@@ -246,7 +246,7 @@ pub fn tighten_dir_tree_shallow(dir: &Path) {
 }
 
 /// 启动期权限树自愈结果统计（供日志与单测验证）。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct HardenTreeReport {
     /// 收紧的目录数量。
     pub hardened_dirs: usize,
@@ -260,6 +260,28 @@ pub struct HardenTreeReport {
     pub rotated_ipc_secret: bool,
     /// 若本轮执行了 `ipc.secret` 轮换，记录轮换前的旧密钥（仅用于向抢跑启动的旧 Agent 发送 `RestartForUpgrade`）。
     pub rotated_previous_secret: Option<String>,
+}
+
+impl std::fmt::Debug for HardenTreeReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HardenTreeReport")
+            .field("hardened_dirs", &self.hardened_dirs)
+            .field("hardened_files", &self.hardened_files)
+            .field("removed_symlinks", &self.removed_symlinks)
+            .field(
+                "had_legacy_permissive_mode",
+                &self.had_legacy_permissive_mode,
+            )
+            .field("rotated_ipc_secret", &self.rotated_ipc_secret)
+            .field(
+                "rotated_previous_secret",
+                &self
+                    .rotated_previous_secret
+                    .as_deref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// 对系统配置根目录树执行无符号链接递归权限自愈（收敛为 `owner_uid:0`、`0700`/`0600`）。

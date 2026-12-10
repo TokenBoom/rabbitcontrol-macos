@@ -14,6 +14,8 @@
 
     var postRestartVerifyTimer = 0;
     var remoteUpdateReleaseLookupInFlight = false;
+    var cancelInFlight = false;
+    var remoteUpdateOpGen = 0;
 
     function cancelPostRestartVerifyTimer() {
       if (postRestartVerifyTimer) {
@@ -234,10 +236,12 @@
         }
         if (dom.remoteUpdateCancelBtn) {
           dom.remoteUpdateCancelBtn.hidden = false;
-          dom.remoteUpdateCancelBtn.disabled = false;
+          dom.remoteUpdateCancelBtn.disabled = cancelInFlight;
           dom.remoteUpdateCancelBtn.textContent = '取消升级';
         }
       } else if (st === 'installing') {
+        cancelInFlight = false;
+        remoteUpdateOpGen += 1;
         remoteUpdateState.inProgress = true;
         remoteUpdateState.lastError = '';
         if (dom.remoteUpdateError) dom.remoteUpdateError.hidden = true;
@@ -251,6 +255,8 @@
           dom.remoteUpdateCancelBtn.disabled = true;
         }
       } else if (st === 'restarting') {
+        cancelInFlight = false;
+        remoteUpdateOpGen += 1;
         remoteUpdateState.inProgress = true;
         remoteUpdateState.lastError = '';
         if (dom.remoteUpdateError) dom.remoteUpdateError.hidden = true;
@@ -265,7 +271,12 @@
           dom.remoteUpdateCancelBtn.textContent = '隐藏窗口';
         }
         toast('被控端已完成安装，正在重启并自动重连…');
+      } else if (st === 'succeeded') {
+        cancelInFlight = false;
+        remoteUpdateOpGen += 1;
       } else if (st === 'failed') {
+        cancelInFlight = false;
+        remoteUpdateOpGen += 1;
         var errMsg = String(data.error || data.message || '被控端升级失败');
         remoteUpdateState.inProgress = false;
         remoteUpdateState.lastError = errMsg;
@@ -368,6 +379,8 @@
     function resetRemoteUpdateState(keepIfSwitching) {
       remoteUpdateState.hostVersion = null;
       if (!keepIfSwitching) {
+        cancelInFlight = false;
+        remoteUpdateOpGen += 1;
         cancelPostRestartVerifyTimer();
         remoteUpdateState.inProgress = false;
         remoteUpdateState.stage = 'idle';
@@ -395,20 +408,66 @@
     if (dom.remoteUpdateCloseBtn) {
       dom.remoteUpdateCloseBtn.addEventListener('click', closeRemoteUpdateModal);
     }
+    function isCancellableStage(st) {
+      return st === 'downloading' || st === 'relaying' || st === 'verifying';
+    }
+
     if (dom.remoteUpdateCancelBtn) {
       dom.remoteUpdateCancelBtn.addEventListener('click', function () {
         if (
           remoteUpdateState.inProgress &&
-          remoteUpdateState.stage !== 'restarting' &&
-          remoteUpdateState.stage !== 'installing' &&
+          isCancellableStage(remoteUpdateState.stage) &&
           Bridge &&
           typeof Bridge.cancelRemoteUpdate === 'function'
         ) {
+          if (cancelInFlight || dom.remoteUpdateCancelBtn.disabled) return;
+          var opGen = remoteUpdateOpGen;
+          cancelInFlight = true;
           dom.remoteUpdateCancelBtn.disabled = true;
-          Bridge.cancelRemoteUpdate().catch(function () {});
-          remoteUpdateState.inProgress = false;
-          remoteUpdateState.stage = 'idle';
-          syncRemoteUpdateUi();
+          var isCancelStillApplicable = function () {
+            return (
+              opGen === remoteUpdateOpGen &&
+              remoteUpdateState.inProgress &&
+              isCancellableStage(remoteUpdateState.stage)
+            );
+          };
+          var pending;
+          try {
+            pending = Promise.resolve(Bridge.cancelRemoteUpdate());
+          } catch (syncErr) {
+            pending = Promise.reject(syncErr);
+          }
+          pending
+            .then(function () {
+              if (opGen === remoteUpdateOpGen) cancelInFlight = false;
+              if (!isCancelStillApplicable()) return;
+              dom.remoteUpdateCancelBtn.disabled = false;
+              remoteUpdateState.inProgress = false;
+              remoteUpdateState.stage = 'idle';
+              remoteUpdateState.lastError = '';
+              if (dom.remoteUpdateError) dom.remoteUpdateError.hidden = true;
+              syncRemoteUpdateUi();
+              closeRemoteUpdateModal();
+            })
+            .catch(function (err) {
+              if (opGen === remoteUpdateOpGen) cancelInFlight = false;
+              if (!isCancelStillApplicable()) return;
+              dom.remoteUpdateCancelBtn.disabled = false;
+              var detail = '请重试';
+              try {
+                if (typeof err === 'string' && err) detail = err;
+                else if (err && typeof err.message === 'string' && err.message) detail = err.message;
+                else if (err != null) detail = String(err);
+              } catch (_) {}
+              var msg = '取消升级失败：' + detail;
+              remoteUpdateState.lastError = msg;
+              if (dom.remoteUpdateError) {
+                dom.remoteUpdateError.textContent = msg;
+                dom.remoteUpdateError.hidden = false;
+              }
+              syncRemoteUpdateUi();
+            });
+          return;
         }
         closeRemoteUpdateModal();
       });
@@ -420,6 +479,8 @@
         if (!Bridge || typeof Bridge.triggerRemoteUpdate !== 'function' || !targetVer) {
           return;
         }
+        cancelInFlight = false;
+        remoteUpdateOpGen += 1;
         remoteUpdateState.inProgress = true;
         remoteUpdateState.stage = 'downloading';
         remoteUpdateState.targetVersion = String(targetVer);

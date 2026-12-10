@@ -162,6 +162,40 @@ impl Drop for NspasteboardBackend {
     }
 }
 
+/// `PasteboardPutItemFlavor` 失败时用于回滚保护的原剪贴板快照最大字节上限（1 MiB）。
+const MAX_ROLLBACK_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+/// 带回滚保护的剪贴板写入状态机（先快照旧 UTF-8 文本，再 Clear → Put；若 Put 失败则尽力恢复旧内容且不递增 `change_count`）。
+pub(crate) fn write_text_with_rollback<FRead, FClear, FPut, FSync>(
+    text: &str,
+    mut read_prev: FRead,
+    mut clear: FClear,
+    mut put: FPut,
+    mut sync_only: FSync,
+) -> Result<()>
+where
+    FRead: FnMut() -> Option<Vec<u8>>,
+    FClear: FnMut() -> Result<()>,
+    FPut: FnMut(&[u8]) -> Result<()>,
+    FSync: FnMut(),
+{
+    let prev = if text.is_empty() { None } else { read_prev() };
+    clear()?;
+    if !text.is_empty() {
+        if let Err(put_err) = put(text.as_bytes()) {
+            if let Some(prev_bytes) = prev {
+                if clear().is_ok() {
+                    let _ = put(&prev_bytes);
+                }
+            }
+            sync_only();
+            return Err(put_err);
+        }
+    }
+    sync_only();
+    Ok(())
+}
+
 impl NspasteboardBackend {
     /// 构造并取得系统剪贴板（`com.apple.pasteboard.clipboard`）本地引用。
     ///
@@ -194,6 +228,43 @@ impl NspasteboardBackend {
         if (flags & K_PASTEBOARD_MODIFIED) != 0 {
             self.change_count = self.change_count.wrapping_add(1);
         }
+    }
+
+    /// 写入前在 `max_bytes` 上限内读取既有 UTF-8 剪贴板快照（绝不修改 `self.change_count`，且先检长度再拷贝防大对象 OOM）。
+    fn read_prev_utf8_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        // SAFETY: `self.pb` 有效，`&self` 仅由 `&mut self` 路径串行调用。
+        let _ = unsafe { raw::PasteboardSynchronize(self.pb) };
+        let mut item_count: ItemCount = 0;
+        // SAFETY: `self.pb` 与 `item_count` 栈指针均有效。
+        if unsafe { raw::PasteboardGetItemCount(self.pb, &mut item_count) } != 0 || item_count == 0
+        {
+            return None;
+        }
+        let mut item_id: PasteboardItemID = ptr::null_mut();
+        // SAFETY: `self.pb` 有效，`in_index = 1` 在 `1..=item_count` 内。
+        if unsafe { raw::PasteboardGetItemIdentifier(self.pb, 1, &mut item_id) } != 0 {
+            return None;
+        }
+        let mut data_ref: CFDataRef = ptr::null();
+        // SAFETY: `self.pb`、`item_id`、`utf8_flavor` 均有效；返回 0 且非空时归属 `CFData::wrap_under_create_rule`。
+        let status = unsafe {
+            raw::PasteboardCopyItemFlavorData(
+                self.pb,
+                item_id,
+                self.utf8_flavor.as_concrete_TypeRef(),
+                &mut data_ref,
+            )
+        };
+        if status != 0 || data_ref.is_null() {
+            return None;
+        }
+        // SAFETY: `PasteboardCopyItemFlavorData` 返回拥有所有权的非空 `CFDataRef`。
+        let data = unsafe { CFData::wrap_under_create_rule(data_ref) };
+        let bytes = data.bytes();
+        if bytes.is_empty() || bytes.len() > max_bytes {
+            return None;
+        }
+        Some(bytes.to_vec())
     }
 }
 
@@ -261,36 +332,43 @@ impl ClipboardBackend for NspasteboardBackend {
     }
 
     fn write_text(&mut self, text: &str) -> Result<()> {
-        // SAFETY: `self.pb` 有效，`&mut self` 保证串行访问。
-        let status = unsafe { raw::PasteboardClear(self.pb) };
-        if status != 0 {
-            return Err(osstatus_err("PasteboardClear", status));
-        }
-
-        if !text.is_empty() {
-            let data = CFData::from_buffer(text.as_bytes());
-            // 固定非零 item ID（仅在单次 clear 后的同一应用内区分条目）。
-            let item_id = 1usize as PasteboardItemID;
-            // SAFETY: `self.pb` 已由上方 `PasteboardClear` 取得所有权；
-            // `utf8_flavor` 与 `data` 均为调用期间存活的有效 CF 引用。
-            let status = unsafe {
-                raw::PasteboardPutItemFlavor(
-                    self.pb,
-                    item_id,
-                    self.utf8_flavor.as_concrete_TypeRef(),
-                    data.as_concrete_TypeRef(),
-                    K_PASTEBOARD_FLAVOR_NO_FLAGS,
-                )
-            };
-            if status != 0 {
-                return Err(osstatus_err("PasteboardPutItemFlavor", status));
-            }
-        }
-
-        // 将本端引用同步到刚写入的版本，防止下次 `change_count()` 重复观测到
-        // 本次写入的 `kPasteboardModified`，同时按契约显式递增本地变更计数。
-        // SAFETY: `self.pb` 有效，`&mut self` 保证串行访问。
-        let _ = unsafe { raw::PasteboardSynchronize(self.pb) };
+        let pb = self.pb;
+        let flavor_ref = self.utf8_flavor.as_concrete_TypeRef();
+        write_text_with_rollback(
+            text,
+            || self.read_prev_utf8_bounded(MAX_ROLLBACK_SNAPSHOT_BYTES),
+            || {
+                // SAFETY: `pb` 有效，`&mut self` 保证串行访问。
+                let status = unsafe { raw::PasteboardClear(pb) };
+                if status != 0 {
+                    return Err(osstatus_err("PasteboardClear", status));
+                }
+                Ok(())
+            },
+            |bytes| {
+                let data = CFData::from_buffer(bytes);
+                let item_id = 1usize as PasteboardItemID;
+                // SAFETY: `pb` 已由上方 `PasteboardClear` 取得所有权；`flavor_ref` 与 `data` 调用期间有效。
+                let status = unsafe {
+                    raw::PasteboardPutItemFlavor(
+                        pb,
+                        item_id,
+                        flavor_ref,
+                        data.as_concrete_TypeRef(),
+                        K_PASTEBOARD_FLAVOR_NO_FLAGS,
+                    )
+                };
+                if status != 0 {
+                    return Err(osstatus_err("PasteboardPutItemFlavor", status));
+                }
+                Ok(())
+            },
+            || {
+                // 将本端引用同步到当前版本，防止下次 `change_count()` 重复观测到本端写入或回滚写入的 `kPasteboardModified`。
+                // SAFETY: `pb` 有效，`&mut self` 保证串行访问。
+                let _ = unsafe { raw::PasteboardSynchronize(pb) };
+            },
+        )?;
         self.change_count = self.change_count.wrapping_add(1);
         Ok(())
     }

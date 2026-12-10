@@ -52,7 +52,7 @@ pub(crate) fn resolve_request_connect_timeout(timeout_ms: u64) -> Duration {
     Duration::from_millis(effective_ms)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SignalIdentityKey {
     pub(crate) authenticated: bool,
     pub(crate) enabled: bool,
@@ -65,6 +65,24 @@ pub(crate) struct SignalIdentityKey {
     pub(crate) device_key: String,
     pub(crate) user_id: Option<String>,
     pub(crate) device_pubkey_hex: String,
+}
+
+impl std::fmt::Debug for SignalIdentityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignalIdentityKey")
+            .field("authenticated", &self.authenticated)
+            .field("enabled", &self.enabled)
+            .field("server_host", &self.server_host)
+            .field("signal_port", &self.signal_port)
+            .field("relay_port", &self.relay_port)
+            .field("use_https", &self.use_https)
+            .field("ca_cert_pem", &self.ca_cert_pem.as_ref().map(|_| "<pem>"))
+            .field("ca_fingerprint_sha256", &self.ca_fingerprint_sha256)
+            .field("device_key", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("device_pubkey_hex", &self.device_pubkey_hex)
+            .finish()
+    }
 }
 
 fn fetch_access_token(
@@ -692,11 +710,11 @@ pub(crate) fn handle_ipc_request(
             let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
             guard.release_p2p_port_lease(lease_id)
         }
-        ServiceRequest::EnsureAccessToken { .. } | ServiceRequest::InstallVerifiedUpdate { .. } => {
-            ServiceResponse::Error {
-                message: "该请求仅由 rc-daemon 处理".to_string(),
-            }
-        }
+        ServiceRequest::EnsureAccessToken { .. }
+        | ServiceRequest::InstallVerifiedUpdate { .. }
+        | ServiceRequest::GetInstallUpdateStatus => ServiceResponse::Error {
+            message: "该请求仅由 rc-daemon 处理".to_string(),
+        },
         ServiceRequest::ExitForUpgradeTakeover | ServiceRequest::ShowControlledPanel => {
             ServiceResponse::Error {
                 message: "该请求仅由前台 gui.sock 处理".to_string(),

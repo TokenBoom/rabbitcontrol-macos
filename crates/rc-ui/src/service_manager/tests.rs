@@ -781,3 +781,18 @@ fn helper_cli_args_and_daemon_launch_guard_enforce_isolation() {
     assert!(agent_err.contains("RC_DAEMON_MODE"));
     assert!(daemon_guard::validate_agent_launch_guard(true, true).is_ok());
 }
+
+#[test]
+fn c2_harden_tree_report_debug_redacts_rotated_secret() {
+    let report = permissions::HardenTreeReport {
+        hardened_dirs: 2,
+        hardened_files: 3,
+        removed_symlinks: 0,
+        had_legacy_permissive_mode: true,
+        rotated_ipc_secret: true,
+        rotated_previous_secret: Some("SENTINEL_ROTATED_PREV_SECRET".to_string()),
+    };
+    let s = format!("{report:?}");
+    assert!(s.contains("[REDACTED]"));
+    assert!(!s.contains("SENTINEL_ROTATED_PREV_SECRET"));
+}

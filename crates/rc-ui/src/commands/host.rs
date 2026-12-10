@@ -5,7 +5,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use rc_ui::app_prefs::{self, AppPrefs};
-use rc_ui::config_paths;
 use rc_ui::host_bridge::{self, HostHandle, HostUpdate, UiHostConfig};
 use rc_ui::lan_discovery::{self, LanPeer};
 use rc_ui::metal_attach::{self, StatusBarDisplay};
@@ -509,7 +508,7 @@ pub(super) fn persist_prefs_mutation(
         .prefs_io_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _file_lock = config_paths::acquire_file_lock(path, Duration::from_secs(3));
+    let _file_lock = rc_ui::file_lock::acquire_file_lock_or_err(path, Duration::from_secs(3))?;
     let mut next = if state.is_service_proxy() && path.exists() {
         app_prefs::load_from_path(path)
     } else {
@@ -604,10 +603,17 @@ pub async fn set_host_enabled(
                         .prefs_io_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let _file_lock =
-                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                    let loaded = app_prefs::load_from_path(&prefs_path);
-                    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                    if let Ok(_file_lock) = rc_ui::file_lock::acquire_file_lock_or_err(
+                        &prefs_path,
+                        Duration::from_secs(3),
+                    ) {
+                        let loaded = app_prefs::load_from_path(&prefs_path);
+                        *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                    } else {
+                        eprintln!(
+                            "[rc-ui] 代理开启远程协助后刷新 prefs 缓存获取文件锁超时，保留内存副本"
+                        );
+                    }
                     snap
                 } else {
                     let perms = permissions::check_permissions();
@@ -622,8 +628,11 @@ pub async fn set_host_enabled(
                         .prefs_io_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let _file_lock =
-                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                    let _file_lock = rc_ui::file_lock::acquire_file_lock_or_err(
+                        &prefs_path,
+                        Duration::from_secs(3),
+                    )
+                    .map_err(UiCommandError::from_host_error)?;
                     let (prev_allow, mut next_prefs) = {
                         let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
                         (prefs.allow_remote_assist, prefs.clone())
@@ -681,18 +690,28 @@ pub async fn set_host_enabled(
                         .prefs_io_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let _file_lock =
-                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                    let loaded = app_prefs::load_from_path(&prefs_path);
-                    *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                    if let Ok(_file_lock) = rc_ui::file_lock::acquire_file_lock_or_err(
+                        &prefs_path,
+                        Duration::from_secs(3),
+                    ) {
+                        let loaded = app_prefs::load_from_path(&prefs_path);
+                        *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+                    } else {
+                        eprintln!(
+                            "[rc-ui] 代理关闭远程协助后刷新 prefs 缓存获取文件锁超时，保留内存副本"
+                        );
+                    }
                     (snap, None)
                 } else {
                     let _io = state
                         .prefs_io_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let _file_lock =
-                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+                    let _file_lock = rc_ui::file_lock::acquire_file_lock_or_err(
+                        &prefs_path,
+                        Duration::from_secs(3),
+                    )
+                    .map_err(UiCommandError::from_host_error)?;
                     let mut next_prefs = state
                         .prefs
                         .lock()
@@ -760,9 +779,14 @@ pub async fn set_host_password(
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-            let loaded = app_prefs::load_from_path(&prefs_path);
-            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+            if let Ok(_file_lock) =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))
+            {
+                let loaded = app_prefs::load_from_path(&prefs_path);
+                *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+            } else {
+                eprintln!("[rc-ui] 代理改密后刷新 prefs 缓存获取文件锁超时，保留内存副本");
+            }
             return Ok(snap);
         }
         let persisted_pw = if regenerate {
@@ -952,7 +976,16 @@ pub(super) fn sync_prefs_from_disk_if_proxy(state: &AppState) -> AppPrefs {
         .prefs_io_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+    let Ok(_file_lock) =
+        rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))
+    else {
+        eprintln!("[rc-ui] 代理模式同步磁盘 prefs 获取文件锁超时，回退返回内存副本");
+        return state
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+    };
     let latest = app_prefs::load_from_path(&prefs_path);
     *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = latest.clone();
     latest

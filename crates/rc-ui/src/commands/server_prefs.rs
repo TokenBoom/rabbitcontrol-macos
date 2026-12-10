@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use rc_ui::app_prefs::{self, AppPrefs, DeviceSnapshotView, StreamPrefsPatch, TerminalPrefsPatch};
 use rc_ui::auth_client::AuthSessionManager;
-use rc_ui::config_paths;
 use rc_ui::host_bridge::{self, HostHandle};
 use rc_ui::lan_discovery::{self};
 use rc_ui::server_config::{self, ServerConfig, ServerStatusSnapshot};
@@ -593,7 +592,7 @@ pub(super) fn save_stream_prefs_to_path(
         .prefs_io_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _file_lock = config_paths::acquire_file_lock(path, Duration::from_secs(3));
+    let _file_lock = rc_ui::file_lock::acquire_file_lock_or_err(path, Duration::from_secs(3))?;
     let mut next = if state.is_service_proxy() && path.exists() {
         app_prefs::load_from_path(path)
     } else {
@@ -619,7 +618,7 @@ pub(super) fn save_terminal_prefs_to_path(
         .prefs_io_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _file_lock = config_paths::acquire_file_lock(path, Duration::from_secs(3));
+    let _file_lock = rc_ui::file_lock::acquire_file_lock_or_err(path, Duration::from_secs(3))?;
     let mut next = if state.is_service_proxy() && path.exists() {
         app_prefs::load_from_path(path)
     } else {
@@ -636,9 +635,12 @@ pub(super) fn save_terminal_prefs_to_path(
     Ok(next)
 }
 
-/// 脱敏面向前端返回的 `AppPrefs` 副本，确保代理密码绝不经通用偏好 IPC 泄露至渲染层。
+/// 脱敏面向前端返回的 `AppPrefs` 副本，确保代理密码、自定义被控密码与锁屏口令哈希/盐绝不经通用偏好 IPC 泄露至渲染层。
 pub(super) fn sanitize_app_prefs_for_ui(mut prefs: AppPrefs) -> AppPrefs {
     prefs.proxy.password = None;
+    prefs.custom_host_password = None;
+    prefs.client_lock_salt_hex = None;
+    prefs.client_lock_hash_hex = None;
     prefs
 }
 

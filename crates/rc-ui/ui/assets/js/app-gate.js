@@ -78,6 +78,51 @@
     elErr.hidden = !text;
   }
 
+  function setGateServerInputsDisabled(dom, disabled) {
+    var flag = Boolean(disabled);
+    [
+      dom.gateServerHost,
+      dom.gateApiPort,
+      dom.gateSignalPort,
+      dom.gateRelayPort,
+      dom.gateBackToLoginBtn
+    ].forEach(function (el) {
+      if (el) el.disabled = flag;
+    });
+  }
+
+  function resetGateServerControls(ctx) {
+    var dom = ctx.dom || {};
+    if (dom.gateProbeBtn) {
+      dom.gateProbeBtn.disabled = false;
+      dom.gateProbeBtn.textContent = "检测连接";
+    }
+    if (dom.gateConfirmServerBtn) {
+      dom.gateConfirmServerBtn.disabled = false;
+      dom.gateConfirmServerBtn.textContent = "确认并进入登录";
+    }
+    setGateServerInputsDisabled(dom, false);
+  }
+
+  function invalidateGateProbe(ctx) {
+    var dom = ctx.dom || {};
+    ctx.runtime.gateProbeGen = (ctx.runtime.gateProbeGen || 0) + 1;
+    ctx.runtime.gateLastProbe = null;
+    ctx.runtime.gateLastProbeFormKey = null;
+    if (dom.gateProbeResult) dom.gateProbeResult.hidden = true;
+    setGateError(dom.gateServerError, "");
+    if (!ctx.runtime.gateServerSaving) {
+      ctx.runtime.gateServerReqId = (ctx.runtime.gateServerReqId || 0) + 1;
+      resetGateServerControls(ctx);
+    }
+  }
+
+  function normalizedCaFingerprint(res) {
+    var raw = res && typeof res.caFingerprintSha256 === "string" ? res.caFingerprintSha256 : "";
+    var cleaned = raw.replace(/[\s:]+/g, "").toLowerCase();
+    return cleaned || null;
+  }
+
   function showGateStep(ctx, stepName) {
     var dom = ctx.dom;
     if (dom.gateStepLoading) dom.gateStepLoading.hidden = stepName !== "loading";
@@ -151,6 +196,7 @@
     syncOverlayAccountFromGate(ctx, snap);
 
     if (snap.gate === "authenticated") {
+      invalidateGateProbe(ctx);
       ctx.runtime.gateServerViewOverride = false;
       if (dom.gateOverlay) dom.gateOverlay.hidden = true;
       if (!ctx.runtime.gateAuthedInitialized) {
@@ -209,12 +255,29 @@
     if (dom.gateOverlay) dom.gateOverlay.hidden = false;
 
     if (snap.gate === "unconfigured" || ctx.runtime.gateServerViewOverride) {
-      if (dom.gateServerHost && snap.serverHost && !dom.gateServerHost.value) {
-        dom.gateServerHost.value = snap.serverHost;
+      var enteringServerStep = !dom.gateStepServer || dom.gateStepServer.hidden;
+      if (enteringServerStep) {
+        invalidateGateProbe(ctx);
+        if (dom.gateServerHost && snap.serverHost) {
+          dom.gateServerHost.value = snap.serverHost;
+        }
+        if (dom.gateApiPort && snap.apiPort) dom.gateApiPort.value = String(snap.apiPort);
+        if (dom.gateSignalPort && snap.signalPort) dom.gateSignalPort.value = String(snap.signalPort);
+        if (dom.gateRelayPort && snap.relayPort) dom.gateRelayPort.value = String(snap.relayPort);
+      } else {
+        if (dom.gateServerHost && snap.serverHost && !dom.gateServerHost.value) {
+          dom.gateServerHost.value = snap.serverHost;
+        }
+        if (dom.gateApiPort && snap.apiPort && !dom.gateApiPort.value) {
+          dom.gateApiPort.value = String(snap.apiPort);
+        }
+        if (dom.gateSignalPort && snap.signalPort && !dom.gateSignalPort.value) {
+          dom.gateSignalPort.value = String(snap.signalPort);
+        }
+        if (dom.gateRelayPort && snap.relayPort && !dom.gateRelayPort.value) {
+          dom.gateRelayPort.value = String(snap.relayPort);
+        }
       }
-      if (dom.gateApiPort && snap.apiPort) dom.gateApiPort.value = String(snap.apiPort);
-      if (dom.gateSignalPort && snap.signalPort) dom.gateSignalPort.value = String(snap.signalPort);
-      if (dom.gateRelayPort && snap.relayPort) dom.gateRelayPort.value = String(snap.relayPort);
       if (dom.gateUseHttps) {
         dom.gateUseHttps.checked = true;
         dom.gateUseHttps.disabled = true;
@@ -226,6 +289,7 @@
       return;
     }
 
+    invalidateGateProbe(ctx);
     if (snap.gate === "password_change_required") {
       setGateError(dom.gateCpError, "");
       showGateStep(ctx, "cp");
@@ -298,14 +362,32 @@
       });
     }
 
-    function invalidateProbe() {
-      ctx.runtime.gateLastProbe = null;
-      if (dom.gateProbeResult) dom.gateProbeResult.hidden = true;
-      setGateError(dom.gateServerError, "");
+    function gateFormKey(form) {
+      if (!form) return "";
+      return (
+        String(form.serverHost || "") +
+        "|" +
+        String(form.apiPort || "") +
+        "|" +
+        String(form.signalPort || "") +
+        "|" +
+        String(form.relayPort || "")
+      );
     }
 
-    function renderGateProbeResult(res) {
-      ctx.runtime.gateLastProbe = res;
+    function invalidateProbe() {
+      invalidateGateProbe(ctx);
+    }
+
+    function renderGateProbeResult(res, formKey) {
+      var validCaFp = normalizedCaFingerprint(res);
+      if (validCaFp) {
+        ctx.runtime.gateLastProbe = res;
+        ctx.runtime.gateLastProbeFormKey = formKey || null;
+      } else {
+        ctx.runtime.gateLastProbe = null;
+        ctx.runtime.gateLastProbeFormKey = null;
+      }
       if (dom.gateProbeResult) dom.gateProbeResult.hidden = false;
       if (dom.gateProbeBadge) {
         dom.gateProbeBadge.textContent = res.status === "ok" ? "连接正常" : res.status;
@@ -315,14 +397,16 @@
           (res.version ? "v" + res.version + " · " : "") + res.latencyMs + " ms";
       }
       if (dom.gateCaFingerprint) {
-        dom.gateCaFingerprint.textContent =
-          res.caFingerprintSha256 || res.tlsLeafFingerprintSha256 || "未提供证书指纹";
+        dom.gateCaFingerprint.textContent = validCaFp
+          ? res.caFingerprintSha256
+          : "未提供有效的 Root CA 证书指纹";
       }
       if (dom.gateProbeReg) {
         dom.gateProbeReg.textContent = res.allowRegistration
           ? "注册策略：开放自助注册"
           : "注册策略：管理员已关闭自助注册";
       }
+      return validCaFp !== null;
     }
 
     [dom.gateServerHost, dom.gateApiPort, dom.gateSignalPort, dom.gateRelayPort].forEach(
@@ -365,14 +449,34 @@
       };
     }
 
+    function callProbeAndSaveServer(payload) {
+      try {
+        return Promise.resolve(ctx.Bridge.probeAndSaveServer(payload));
+      } catch (e) {
+        return Promise.reject(e);
+      }
+    }
+
+    function restoreGateServerButtons(reqId) {
+      if (ctx.runtime.gateServerReqId !== reqId) return;
+      resetGateServerControls(ctx);
+    }
+
     if (dom.gateProbeBtn) {
       dom.gateProbeBtn.addEventListener("click", function () {
+        if (ctx.runtime.gateServerSaving) return;
         var form = readGateServerForm();
         if (!form) return;
+        var formKey = gateFormKey(form);
+        var reqId = (ctx.runtime.gateServerReqId || 0) + 1;
+        ctx.runtime.gateServerReqId = reqId;
+        var probeGen = (ctx.runtime.gateProbeGen || 0) + 1;
+        ctx.runtime.gateProbeGen = probeGen;
         setGateError(dom.gateServerError, "");
         dom.gateProbeBtn.disabled = true;
         dom.gateProbeBtn.textContent = "检测中…";
-        ctx.Bridge.probeAndSaveServer({
+        if (dom.gateConfirmServerBtn) dom.gateConfirmServerBtn.disabled = true;
+        callProbeAndSaveServer({
           serverHost: form.serverHost,
           apiPort: form.apiPort,
           signalPort: form.signalPort,
@@ -381,66 +485,95 @@
           save: false
         })
           .then(function (res) {
-            renderGateProbeResult(res);
+            if (ctx.runtime.gateProbeGen !== probeGen) return;
+            if (!renderGateProbeResult(res, formKey)) {
+              setGateError(
+                dom.gateServerError,
+                "服务器未返回有效的 Root CA 证书指纹，无法信任并保存该服务器"
+              );
+            }
           })
           .catch(function (err) {
+            if (ctx.runtime.gateProbeGen !== probeGen) return;
             invalidateProbe();
             setGateError(dom.gateServerError, err || "连接服务器失败");
           })
           .then(function () {
-            dom.gateProbeBtn.disabled = false;
-            dom.gateProbeBtn.textContent = "检测连接";
+            restoreGateServerButtons(reqId);
           });
       });
     }
 
     if (dom.gateConfirmServerBtn) {
       dom.gateConfirmServerBtn.addEventListener("click", function () {
+        if (ctx.runtime.gateServerSaving) return;
         var form = readGateServerForm();
         if (!form) return;
+        var formKey = gateFormKey(form);
+        var expectedFp =
+          ctx.runtime.gateLastProbe && ctx.runtime.gateLastProbeFormKey === formKey
+            ? normalizedCaFingerprint(ctx.runtime.gateLastProbe)
+            : null;
+        var hasMatchingProbe = expectedFp !== null;
+        var reqId = (ctx.runtime.gateServerReqId || 0) + 1;
+        ctx.runtime.gateServerReqId = reqId;
+        var probeGen = (ctx.runtime.gateProbeGen || 0) + 1;
+        ctx.runtime.gateProbeGen = probeGen;
         setGateError(dom.gateServerError, "");
         dom.gateConfirmServerBtn.disabled = true;
         if (dom.gateProbeBtn) dom.gateProbeBtn.disabled = true;
 
-        var savePromise;
-        if (ctx.runtime.gateLastProbe) {
-          dom.gateConfirmServerBtn.textContent = "保存中…";
-          savePromise = ctx.Bridge.probeAndSaveServer({
-            serverHost: form.serverHost,
-            apiPort: form.apiPort,
-            signalPort: form.signalPort,
-            relayPort: form.relayPort,
-            useHttps: form.useHttps,
-            expectedCaFingerprintSha256: ctx.runtime.gateLastProbe.caFingerprintSha256 || null,
-            save: true
-          });
-        } else {
-          dom.gateConfirmServerBtn.textContent = "检测并保存中…";
-          savePromise = ctx.Bridge.probeAndSaveServer({
+        if (!hasMatchingProbe) {
+          dom.gateConfirmServerBtn.textContent = "检测中…";
+          callProbeAndSaveServer({
             serverHost: form.serverHost,
             apiPort: form.apiPort,
             signalPort: form.signalPort,
             relayPort: form.relayPort,
             useHttps: form.useHttps,
             save: false
-          }).then(function (probe) {
-            renderGateProbeResult(probe);
-            dom.gateConfirmServerBtn.textContent = "保存中…";
-            return ctx.Bridge.probeAndSaveServer({
-              serverHost: form.serverHost,
-              apiPort: form.apiPort,
-              signalPort: form.signalPort,
-              relayPort: form.relayPort,
-              useHttps: form.useHttps,
-              expectedCaFingerprintSha256:
-                probe && probe.caFingerprintSha256 ? probe.caFingerprintSha256 : null,
-              save: true
+          })
+            .then(function (probe) {
+              if (ctx.runtime.gateProbeGen !== probeGen) return;
+              if (!renderGateProbeResult(probe, formKey)) {
+                setGateError(
+                  dom.gateServerError,
+                  "服务器未返回有效的 Root CA 证书指纹，无法信任并保存该服务器"
+                );
+                return;
+              }
+              setGateError(
+                dom.gateServerError,
+                "已获取服务器 CA 证书指纹，请核对上方指纹无误后再次点击「确认并进入登录」"
+              );
+            })
+            .catch(function (err) {
+              if (ctx.runtime.gateProbeGen !== probeGen) return;
+              invalidateProbe();
+              setGateError(dom.gateServerError, err || "连接服务器失败");
+            })
+            .then(function () {
+              restoreGateServerButtons(reqId);
             });
-          });
+          return;
         }
 
-        savePromise
+        ctx.runtime.gateServerSaving = true;
+        setGateServerInputsDisabled(dom, true);
+        dom.gateConfirmServerBtn.textContent = "保存中…";
+        callProbeAndSaveServer({
+          serverHost: form.serverHost,
+          apiPort: form.apiPort,
+          signalPort: form.signalPort,
+          relayPort: form.relayPort,
+          useHttps: form.useHttps,
+          expectedCaFingerprintSha256: ctx.runtime.gateLastProbe.caFingerprintSha256,
+          save: true
+        })
           .then(function (res) {
+            ctx.runtime.gateServerSaving = false;
+            resetGateServerControls(ctx);
+            invalidateProbe();
             ctx.runtime.gateServerViewOverride = false;
             if (res && res.gateStatus) {
               applyGateStatus(ctx, res.gateStatus);
@@ -449,19 +582,18 @@
             }
           })
           .catch(function (err) {
+            ctx.runtime.gateServerSaving = false;
+            resetGateServerControls(ctx);
             invalidateProbe();
             setGateError(dom.gateServerError, err || "连接或保存服务器失败");
-          })
-          .then(function () {
-            dom.gateConfirmServerBtn.disabled = false;
-            dom.gateConfirmServerBtn.textContent = "确认并进入登录";
-            if (dom.gateProbeBtn) dom.gateProbeBtn.disabled = false;
           });
       });
     }
 
     if (dom.gateBackToLoginBtn) {
       dom.gateBackToLoginBtn.addEventListener("click", function () {
+        if (ctx.runtime.gateServerSaving) return;
+        invalidateProbe();
         ctx.runtime.gateServerViewOverride = false;
         if (ctx.state.gateStatus) applyGateStatus(ctx, ctx.state.gateStatus);
       });
@@ -469,6 +601,7 @@
 
     if (dom.gateChangeServerBtn) {
       dom.gateChangeServerBtn.addEventListener("click", function () {
+        invalidateProbe();
         ctx.runtime.gateServerViewOverride = true;
         if (ctx.state.gateStatus) applyGateStatus(ctx, ctx.state.gateStatus);
       });

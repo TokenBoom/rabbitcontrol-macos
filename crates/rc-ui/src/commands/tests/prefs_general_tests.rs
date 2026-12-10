@@ -395,3 +395,29 @@ fn general_prefs_debug_log_toggle_persists_and_updates_runtime_flag() {
     assert!(!app_prefs::load_from_path(&prefs_path).debug_log_enabled);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn c5_sanitize_app_prefs_for_ui_strips_all_secret_fields() {
+    use crate::commands::server_prefs::sanitize_app_prefs_for_ui;
+
+    let mut prefs = app_prefs::AppPrefs::default();
+    prefs.proxy.host = "127.0.0.1".to_string();
+    prefs.proxy.password = Some("SENTINEL_PROXY_PW".to_string());
+    prefs.custom_host_password = Some("SENTINEL_CUSTOM_HOST_PW".to_string());
+    prefs.client_lock_enabled = true;
+    prefs.client_lock_salt_hex = Some("SENTINEL_LOCK_SALT".to_string());
+    prefs.client_lock_hash_hex = Some("SENTINEL_LOCK_HASH".to_string());
+    prefs.fps = 60;
+    prefs.allow_remote_assist = true;
+
+    let sanitized = sanitize_app_prefs_for_ui(prefs);
+    assert!(sanitized.proxy.password.is_none());
+    assert!(sanitized.custom_host_password.is_none());
+    assert!(sanitized.client_lock_salt_hex.is_none());
+    assert!(sanitized.client_lock_hash_hex.is_none());
+    // 非敏感字段必须完整保留
+    assert_eq!(sanitized.proxy.host, "127.0.0.1");
+    assert!(sanitized.client_lock_enabled);
+    assert_eq!(sanitized.fps, 60);
+    assert!(sanitized.allow_remote_assist);
+}

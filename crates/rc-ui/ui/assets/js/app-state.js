@@ -837,6 +837,10 @@
         activeCtxMenu: null,
         lastPermSnapshot: null,
         gateLastProbe: null,
+        gateLastProbeFormKey: null,
+        gateProbeGen: 0,
+        gateServerReqId: 0,
+        gateServerSaving: false,
         gateServerViewOverride: false,
         gateAuthedInitialized: false
       }

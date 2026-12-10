@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rc_ui::app_prefs::{self, AppPrefs};
-use rc_ui::config_paths;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::state::AppState;
@@ -98,7 +97,8 @@ pub async fn save_privacy_custom_image(data_url: String, app: AppHandle) -> Resu
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _file_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _file_lock =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -215,7 +215,8 @@ pub(crate) async fn set_session_privacy_mode_for_sid(
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _fl = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _fl =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -345,7 +346,8 @@ pub(crate) async fn set_session_host_mute_for_sid(
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _fl = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _fl =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -623,7 +625,8 @@ pub async fn set_session_peripherals(
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _fl = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _fl =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -678,22 +681,27 @@ pub async fn set_session_peripherals(
                             .prefs_io_lock
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        let _fl =
-                            config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                        let mut reverted = if state.is_service_proxy() && prefs_path.exists() {
-                            app_prefs::load_from_path(&prefs_path)
+                        if let Ok(_fl) = rc_ui::file_lock::acquire_file_lock_or_err(
+                            &prefs_path,
+                            Duration::from_secs(3),
+                        ) {
+                            let mut reverted = if state.is_service_proxy() && prefs_path.exists() {
+                                app_prefs::load_from_path(&prefs_path)
+                            } else {
+                                state
+                                    .prefs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone()
+                            };
+                            reverted.send_system_shortcuts = prev_send;
+                            reverted.shortcut_exceptions = prev_exc;
+                            reverted.mouse_mode = prev_mouse;
+                            let _ = app_prefs::save_to_path(&prefs_path, &reverted);
+                            *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = reverted;
                         } else {
-                            state
-                                .prefs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone()
-                        };
-                        reverted.send_system_shortcuts = prev_send;
-                        reverted.shortcut_exceptions = prev_exc;
-                        reverted.mouse_mode = prev_mouse;
-                        let _ = app_prefs::save_to_path(&prefs_path, &reverted);
-                        *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = reverted;
+                            eprintln!("[rc-ui] 回滚快捷键偏好获取文件锁超时，跳过本次磁盘回滚");
+                        }
                     }
                     return Err(err);
                 }

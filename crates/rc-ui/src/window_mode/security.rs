@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use rc_dock_proxy_macos::ProxySecurityState;
 use rc_ui::app_prefs::{self, PrivacyPrefsPatch};
-use rc_ui::config_paths;
 use rc_ui::display_ctrl::{DesktopUnlockPrivacyConfig, DisplayControlMsg};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -260,7 +259,12 @@ pub(crate) fn handle_proxy_toggle_lock_on_exit(app: &AppHandle, sid: u64) {
             {
                 return;
             }
-            let _fl = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let Ok(_fl) =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))
+            else {
+                eprintln!("[rc-ui] 代理安全菜单切换断开自动锁屏获取文件锁超时，跳过本次写盘");
+                return;
+            };
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {
@@ -724,7 +728,8 @@ pub async fn window_mode_set_lock_on_exit(
                 .prefs_io_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let _fl = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
+            let _fl =
+                rc_ui::file_lock::acquire_file_lock_or_err(&prefs_path, Duration::from_secs(3))?;
             let mut next = if state.is_service_proxy() && prefs_path.exists() {
                 app_prefs::load_from_path(&prefs_path)
             } else {

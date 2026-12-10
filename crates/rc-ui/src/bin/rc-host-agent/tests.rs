@@ -803,3 +803,25 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn c2_signal_identity_key_debug_redacts_device_key() {
+    let key = SignalIdentityKey {
+        authenticated: true,
+        enabled: true,
+        server_host: "example.com".to_string(),
+        signal_port: 21116,
+        relay_port: 21117,
+        use_https: true,
+        ca_cert_pem: Some(
+            "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----".to_string(),
+        ),
+        ca_fingerprint_sha256: Some("aabb".to_string()),
+        device_key: "SENTINEL_DEVICE_KEY_SECRET".to_string(),
+        user_id: Some("uid-1".to_string()),
+        device_pubkey_hex: "001122".to_string(),
+    };
+    let s = format!("{key:?}");
+    assert!(s.contains("[REDACTED]"));
+    assert!(!s.contains("SENTINEL_DEVICE_KEY_SECRET"));
+}

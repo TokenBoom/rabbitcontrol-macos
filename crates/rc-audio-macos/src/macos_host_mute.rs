@@ -14,8 +14,9 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 
 type OSStatus = i32;
 type AudioObjectID = u32;
@@ -38,6 +39,10 @@ struct AudioObjectPropertyAddress {
     m_scope: AudioObjectPropertyScope,
     m_element: AudioObjectPropertyElement,
 }
+
+use crate::app_capture::hal_helpers::{
+    raw as hal_raw, AudioObjectPropertyAddress as HalAudioObjectPropertyAddress,
+};
 
 #[link(name = "CoreAudio", kind = "framework")]
 extern "C" {
@@ -74,12 +79,201 @@ extern "C" {
 type SavedMuteMap = HashMap<AudioObjectID, Vec<(AudioObjectPropertyElement, u32)>>;
 
 static SAVED_AUDIO_STATE: OnceLock<Mutex<SavedMuteMap>> = OnceLock::new();
+static MUTE_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LISTENER_REGISTERED: OnceLock<Mutex<bool>> = OnceLock::new();
+static HOST_MUTE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+static FOLLOW_THREAD_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
 static JOURNAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const JOURNAL_FILENAME: &str = "host-audio-mute-recovery.json";
 
 fn saved_state_lock() -> &'static Mutex<SavedMuteMap> {
     SAVED_AUDIO_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mute_op_lock() -> &'static Mutex<()> {
+    MUTE_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn listener_registered_lock() -> &'static Mutex<bool> {
+    LISTENER_REGISTERED.get_or_init(|| Mutex::new(false))
+}
+
+fn default_output_property_address() -> HalAudioObjectPropertyAddress {
+    HalAudioObjectPropertyAddress {
+        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    }
+}
+
+/// CoreAudio 默认输出设备变更回调：零 Rust 锁、零 HAL 调用、零磁盘 I/O，仅在静音激活时向非阻塞自管道写 1 字节唤醒后台线程。
+unsafe extern "C" fn default_output_device_changed_cb(
+    _in_object_id: AudioObjectID,
+    _in_number_addresses: u32,
+    _in_addresses: *const HalAudioObjectPropertyAddress,
+    _in_client_data: *mut c_void,
+) -> OSStatus {
+    if HOST_MUTE_ACTIVE.load(Ordering::Acquire) {
+        let fd = WAKE_WRITE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            // SAFETY: `fd` 为已设 `O_NONBLOCK` 的有效写端描述符，`&byte` 为 1 字节有效栈指针；异步信号安全且绝不阻塞 HAL 线程。
+            let _ = unsafe { libc::write(fd, (&byte as *const u8).cast::<c_void>(), 1) };
+        }
+    }
+    0
+}
+
+fn set_fd_nonblock_cloexec(fd: i32) -> bool {
+    // SAFETY: `fd` 为刚由 `libc::pipe` 返回的有效文件描述符。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    // SAFETY: 仅叠加 `O_NONBLOCK` 标志。
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+    // SAFETY: 设置 `FD_CLOEXEC` 防止泄露至子进程。
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    rc >= 0
+}
+
+fn ensure_follow_worker_started() -> bool {
+    let lock = FOLLOW_THREAD_STARTED.get_or_init(|| Mutex::new(false));
+    let mut started = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *started {
+        return true;
+    }
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` 为有效 2 元素 `i32` 数组指针。
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    if !set_fd_nonblock_cloexec(read_fd) || !set_fd_nonblock_cloexec(write_fd) {
+        // SAFETY: 关闭刚创建的管道描述符避免泄漏。
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return false;
+    }
+    WAKE_WRITE_FD.store(write_fd, Ordering::Release);
+    let spawned = thread::Builder::new()
+        .name("rc-audio-mute-follow".to_string())
+        .spawn(move || run_mute_follow_loop(read_fd));
+    if spawned.is_err() {
+        WAKE_WRITE_FD.store(-1, Ordering::Release);
+        // SAFETY: 线程拉起失败时关闭管道描述符。
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return false;
+    }
+    *started = true;
+    true
+}
+
+fn drain_pipe_nonblocking(read_fd: i32) {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `read_fd` 有效且已置 `O_NONBLOCK`，`buf` 为合法可写栈缓冲。
+        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn run_mute_follow_loop(read_fd: i32) {
+    let mut pfd = libc::pollfd {
+        fd: read_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        pfd.revents = 0;
+        // SAFETY: `pfd` 指向单个有效 `pollfd`，等待自管道唤醒。
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0 {
+            break;
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            drain_pipe_nonblocking(read_fd);
+            let _op = mute_op_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let journal_path = default_journal_path();
+            if let Err(err) = handle_follow_wakeup_with(
+                &HOST_MUTE_ACTIVE,
+                saved_state_lock(),
+                &journal_path,
+                default_output_device,
+                settable_mute_elements,
+                read_mute,
+                write_mute,
+            ) {
+                eprintln!("[rc-audio-macos] follow default output mute failed: {err}");
+            }
+        }
+    }
+}
+
+fn ensure_default_output_listener_registered() {
+    if !ensure_follow_worker_started() {
+        return;
+    }
+    let mut reg = listener_registered_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *reg {
+        return;
+    }
+    let addr = default_output_property_address();
+    // SAFETY: `addr` 为有效栈指针，`default_output_device_changed_cb` 为静态函数指针，`in_client_data` 为空指针（无悬垂风险）。
+    let st = unsafe {
+        hal_raw::AudioObjectAddPropertyListener(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            default_output_device_changed_cb,
+            std::ptr::null_mut(),
+        )
+    };
+    if st == 0 {
+        *reg = true;
+    } else {
+        eprintln!(
+            "[rc-audio-macos] AudioObjectAddPropertyListener(defaultOutput) failed (OSStatus={st})"
+        );
+    }
+}
+
+fn unregister_default_output_listener() {
+    let mut reg = listener_registered_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !*reg {
+        return;
+    }
+    let addr = default_output_property_address();
+    // SAFETY: 与 `AudioObjectAddPropertyListener` 注册参数（对象、地址、函数指针、空指针）完全对称。
+    let _ = unsafe {
+        hal_raw::AudioObjectRemovePropertyListener(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            default_output_device_changed_cb,
+            std::ptr::null_mut(),
+        )
+    };
+    *reg = false;
 }
 
 /// 返回默认的被控端系统静音崩溃恢复日志路径（优先 Application Support，回退系统临时目录）。
@@ -462,9 +656,107 @@ fn write_mute(
     Ok(())
 }
 
+/// 对当前默认输出设备执行「首次快照 → 原子写恢复日志 → 写入静音」的可注入实现（供真实监听线程与离线单测共用）。
+pub(crate) fn follow_default_output_device_with<FDev, FEls, FRead, FWrite>(
+    saved_state: &Mutex<SavedMuteMap>,
+    journal_path: &Path,
+    get_default_device: FDev,
+    get_settable_elements: FEls,
+    mut read_fn: FRead,
+    mut write_fn: FWrite,
+) -> Result<AudioObjectID, String>
+where
+    FDev: FnOnce() -> Result<AudioObjectID, String>,
+    FEls: FnOnce(AudioObjectID) -> Vec<AudioObjectPropertyElement>,
+    FRead: FnMut(AudioObjectID, AudioObjectPropertyElement) -> Option<u32>,
+    FWrite: FnMut(AudioObjectID, AudioObjectPropertyElement, u32) -> Result<(), String>,
+{
+    let device_id = get_default_device()?;
+    let elements = get_settable_elements(device_id);
+    if elements.is_empty() {
+        return Err("当前默认音频输出设备不支持系统静音属性".to_string());
+    }
+    let snap = {
+        let mut map = saved_state.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(device_id).or_insert_with(|| {
+            let mut s = Vec::with_capacity(elements.len());
+            for &el in &elements {
+                if let Some(orig) = read_fn(device_id, el) {
+                    s.push((el, orig));
+                }
+            }
+            s
+        });
+        map.clone()
+    };
+    if let Err(err) = write_journal_atomic(journal_path, &snap) {
+        eprintln!("[rc-audio-macos] persist mute recovery journal failed: {err}");
+    }
+    for &el in &elements {
+        write_fn(device_id, el, 1)?;
+    }
+    Ok(device_id)
+}
+
+/// 在持有 `MUTE_OP_LOCK` 的前提下处理一次跟随唤醒：仅当 `active == true` 时快照并静音当前默认输出设备。
+pub(crate) fn handle_follow_wakeup_with<FDev, FEls, FRead, FWrite>(
+    active: &AtomicBool,
+    saved_state: &Mutex<SavedMuteMap>,
+    journal_path: &Path,
+    get_default_device: FDev,
+    get_settable_elements: FEls,
+    read_fn: FRead,
+    write_fn: FWrite,
+) -> Result<Option<AudioObjectID>, String>
+where
+    FDev: FnOnce() -> Result<AudioObjectID, String>,
+    FEls: FnOnce(AudioObjectID) -> Vec<AudioObjectPropertyElement>,
+    FRead: FnMut(AudioObjectID, AudioObjectPropertyElement) -> Option<u32>,
+    FWrite: FnMut(AudioObjectID, AudioObjectPropertyElement, u32) -> Result<(), String>,
+{
+    if !active.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    follow_default_output_device_with(
+        saved_state,
+        journal_path,
+        get_default_device,
+        get_settable_elements,
+        read_fn,
+        write_fn,
+    )
+    .map(Some)
+}
+
+/// 恢复 `saved_state` 中记录的全部设备静音状态并清理崩溃恢复日志（供生产与离线单测共用）。
+pub(crate) fn restore_saved_audio_with<FWrite>(
+    saved_state: &Mutex<SavedMuteMap>,
+    journal_path: &Path,
+    mut write_fn: FWrite,
+) where
+    FWrite: FnMut(AudioObjectID, AudioObjectPropertyElement, u32) -> Result<(), String>,
+{
+    let saved = {
+        let mut map = saved_state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *map)
+    };
+    for (device_id, elements) in saved {
+        for (el, orig) in elements {
+            let _ = write_fn(device_id, el, orig);
+        }
+    }
+    remove_journal(journal_path);
+}
+
 /// 设置当前默认输出设备的系统静音状态；首次调用前自动保存原始状态，
-/// 并在 `muted == true` 时原子落盘 JSON 恢复日志供异常崩溃/重启后自动恢复。
+/// 并在 `muted == true` 时原子落盘 JSON 恢复日志与注册默认输出设备切换跟随监听。
 pub fn set_host_system_muted(muted: bool) -> Result<bool, String> {
+    let _op = mute_op_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if !muted {
+        HOST_MUTE_ACTIVE.store(false, Ordering::Release);
+        unregister_default_output_listener();
+    }
+
     let device_id = default_output_device()?;
     let elements = settable_mute_elements(device_id);
     if elements.is_empty() {
@@ -496,25 +788,43 @@ pub fn set_host_system_muted(muted: bool) -> Result<bool, String> {
     for &el in &elements {
         write_mute(device_id, el, target)?;
     }
+
+    if muted {
+        HOST_MUTE_ACTIVE.store(true, Ordering::Release);
+        ensure_default_output_listener_registered();
+        // 关闭 subscribe-after-read 竞态窗：若在 journal fsync/静音期间系统已切至新默认输出设备，立即补静音新设备。
+        if let Ok(latest_dev) = default_output_device() {
+            if latest_dev != device_id {
+                let journal_path = default_journal_path();
+                if let Err(err) = follow_default_output_device_with(
+                    saved_state_lock(),
+                    &journal_path,
+                    || Ok(latest_dev),
+                    settable_mute_elements,
+                    read_mute,
+                    write_mute,
+                ) {
+                    eprintln!("[rc-audio-macos] post-subscribe default output mute failed: {err}");
+                }
+            }
+        }
+    }
     Ok(muted)
 }
 
-/// 恢复会话前记录的全部输出设备静音状态（幂等；兼容会话中切换默认输出设备）并清理恢复日志。
+/// 恢复会话前记录的全部输出设备静音状态（幂等；兼容会话中切换默认输出设备）并清理恢复日志与监听器。
 pub fn restore_host_system_audio() {
-    let saved = {
-        let mut map = saved_state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *map)
-    };
-    for (device_id, elements) in saved {
-        for (el, orig) in elements {
-            let _ = write_mute(device_id, el, orig);
-        }
-    }
-    remove_journal(&default_journal_path());
+    let _op = mute_op_lock().lock().unwrap_or_else(|e| e.into_inner());
+    HOST_MUTE_ACTIVE.store(false, Ordering::Release);
+    unregister_default_output_listener();
+    restore_saved_audio_with(saved_state_lock(), &default_journal_path(), write_mute);
 }
 
 /// 清除已保存的原始静音快照与恢复日志而不改动当前硬件静音状态（用于 `restore_on_exit == false` 结束会话，防止污染下次会话）。
 pub fn clear_host_audio_snapshot() {
+    let _op = mute_op_lock().lock().unwrap_or_else(|e| e.into_inner());
+    HOST_MUTE_ACTIVE.store(false, Ordering::Release);
+    unregister_default_output_listener();
     saved_state_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

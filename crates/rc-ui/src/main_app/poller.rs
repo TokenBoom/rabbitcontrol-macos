@@ -3,7 +3,6 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rc_ui::app_prefs;
-use rc_ui::config_paths;
 use rc_ui::display_ctrl;
 use rc_ui::host_bridge::HostUpdate;
 use rc_ui::server_config;
@@ -110,10 +109,15 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                             let wallpapers_dir = app_prefs::default_wallpapers_dir();
                             let prefs_path = app_prefs::default_prefs_path();
                             let _io = st.prefs_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                            let _file_lock = config_paths::acquire_file_lock(
+                            let Ok(_file_lock) = rc_ui::file_lock::acquire_file_lock_or_err(
                                 &prefs_path,
                                 Duration::from_secs(2),
-                            );
+                            ) else {
+                                eprintln!(
+                                    "[rc-ui] 保存设备快照获取 prefs.json 文件锁超时，跳过本次写盘以避免覆盖并发变更"
+                                );
+                                return;
+                            };
                             let now_ts = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default()

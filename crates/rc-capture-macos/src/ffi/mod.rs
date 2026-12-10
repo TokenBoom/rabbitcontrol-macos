@@ -19,6 +19,7 @@ mod color_config;
 mod cursor_probe;
 mod dirty_rects;
 mod display_power;
+mod display_power_helpers;
 pub(crate) mod privacy_and_virtual;
 pub(crate) mod still_snapshot;
 mod stream_handler;

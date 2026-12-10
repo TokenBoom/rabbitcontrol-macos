@@ -24,7 +24,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
-mod hal_helpers;
+pub(crate) mod hal_helpers;
 mod process_tap;
 mod sck_app;
 

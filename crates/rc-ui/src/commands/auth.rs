@@ -99,7 +99,7 @@ pub struct AuthConfigView {
 }
 
 /// 邮箱登录请求负载。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthLoginRequest {
     /// 登录邮箱。
@@ -108,8 +108,17 @@ pub struct AuthLoginRequest {
     pub password: String,
 }
 
+impl std::fmt::Debug for AuthLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthLoginRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// 邮箱注册请求负载。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthRegisterRequest {
     /// 注册邮箱。
@@ -121,14 +130,33 @@ pub struct AuthRegisterRequest {
     pub display_name: Option<String>,
 }
 
+impl std::fmt::Debug for AuthRegisterRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthRegisterRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("display_name", &self.display_name)
+            .finish()
+    }
+}
+
 /// 修改密码请求负载。
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthChangePasswordRequest {
     /// 当前密码。
     pub current_password: String,
     /// 新密码。
     pub new_password: String,
+}
+
+impl std::fmt::Debug for AuthChangePasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthChangePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 pub(super) fn format_auth_error(err: AuthClientError) -> String {
@@ -214,7 +242,7 @@ pub(crate) fn restore_proxy_session_from_daemon(
     }
 }
 
-fn with_valid_token_in_mode_raw<T>(
+pub(super) fn with_valid_token_in_mode_raw<T>(
     auth: &AuthSessionManager,
     use_daemon_ipc: bool,
     f: impl Fn(&AuthHttpClient, &str) -> Result<T, AuthClientError>,
@@ -269,6 +297,13 @@ fn handle_relogin_required_ui_error(app: &AppHandle, err: AuthClientError) -> Ui
             UiCommandError::from_ui_error_with_message(zh, ui_err)
         }
         other => UiCommandError::from_auth_error(&other),
+    }
+}
+
+pub(super) fn map_auth_client_err(kick_app: Option<&AppHandle>, err: AuthClientError) -> String {
+    match kick_app {
+        Some(app) => handle_relogin_required_error(app, err),
+        None => format_auth_error(err),
     }
 }
 
@@ -477,6 +512,20 @@ fn post_auth_ready_with_reload(app: &AppHandle, state: &AppState, reload_proxy: 
     let _ = app.emit("gate://status", &state.gate_status_snapshot());
 }
 
+/// 规范化 CA SHA-256 指纹字符串（去除空格与冒号并转小写；空白或全分隔符归 `None`）。
+pub(super) fn normalize_ca_fingerprint(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 fn probe_and_save_server_to_path_ui(
     state: &AppState,
     req: ProbeAndSaveServerRequest,
@@ -497,22 +546,44 @@ fn probe_and_save_server_to_path_ui(
         server_config::parse_server_input(&req.server_host, default_api_port)
             .map_err(UiCommandError::from_validation_error)?;
 
+    let expected_fp = normalize_ca_fingerprint(req.expected_ca_fingerprint_sha256.as_deref());
     let client = AuthHttpClient::new(clean_host.clone(), effective_api_port, req.use_https, None)
         .map_err(|e| UiCommandError::from_auth_error(&e))?;
     let probe = client
-        .probe_server(req.expected_ca_fingerprint_sha256.as_deref())
+        .probe_server(expected_fp.as_deref())
         .map_err(|e| UiCommandError::from_auth_error(&e))?;
-
-    *state
-        .allow_registration
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = probe.allow_registration;
 
     let ca_fp = probe
         .ca_bundle
         .as_ref()
         .map(|b| b.ca_fingerprint_sha256.clone())
         .or_else(|| probe.health.ca_fingerprint_sha256.clone());
+
+    if req.save {
+        let norm_server_fp = normalize_ca_fingerprint(ca_fp.as_deref()).ok_or_else(|| {
+            UiCommandError::from_validation_error(
+                "服务器未返回有效的 Root CA 证书指纹，无法信任并保存该服务器",
+            )
+        })?;
+        match expected_fp.as_deref() {
+            None => {
+                return Err(UiCommandError::from_validation_error(
+                    "首次连接服务器前请先点击「检测连接」并核对服务器 CA 证书指纹",
+                ));
+            }
+            Some(exp) if exp != norm_server_fp => {
+                return Err(UiCommandError::from_validation_error(format!(
+                    "服务器 CA 证书指纹不匹配（期望 {exp}，实际 {norm_server_fp}）"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+
+    *state
+        .allow_registration
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = probe.allow_registration;
 
     let mut endpoint_logout_task: Option<(
         ServerConfig,

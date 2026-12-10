@@ -93,7 +93,7 @@ pub struct DeviceControlStateEvent {
 }
 
 /// 后台 `rc-host-agent` 暴露给前台 GUI 与状态栏菜单的状态快照。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSnapshot {
     /// 「允许远程协助」开关当前状态（仅本人自控监听运行但未开放他人协助时为 `false`）。
@@ -135,8 +135,35 @@ pub struct AgentSnapshot {
     pub active_controllers: Vec<rc_client_core::host_bridge::ActiveControllerSession>,
 }
 
+impl std::fmt::Debug for AgentSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSnapshot")
+            .field("enabled", &self.enabled)
+            .field(
+                "allow_assist_file_transfer",
+                &self.allow_assist_file_transfer,
+            )
+            .field("host_running", &self.host_running)
+            .field("listen_addr", &self.listen_addr)
+            .field("display_addr", &self.display_addr)
+            .field("password", &"[REDACTED]")
+            .field("custom_password", &self.custom_password)
+            .field("backend", &self.backend)
+            .field("connected_peer", &self.connected_peer)
+            .field("pending_approval", &self.pending_approval)
+            .field("device_id", &self.device_id)
+            .field("signal_online", &self.signal_online)
+            .field("session_type", &self.session_type)
+            .field("degraded_permissions", &self.degraded_permissions)
+            .field("permissions", &self.permissions)
+            .field("upnp_status", &self.upnp_status)
+            .field("active_controllers", &self.active_controllers)
+            .finish()
+    }
+}
+
 /// 前台 GUI 或状态栏发往后台服务的请求消息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ServiceRequest {
     /// 存活探针。
@@ -265,10 +292,150 @@ pub enum ServiceRequest {
     },
     /// 通知已运行的前台 GUI（仅限 Aqua 桌面会话）弹出/刷新「本机被控中」悬浮状态窗口。
     ShowControlledPanel,
+    /// 查询后台守护服务（`rc-daemon`）当前更新安装状态（用于在 120s IPC 超时后对账真实结果，消除状态分叉）。
+    GetInstallUpdateStatus,
+}
+
+impl std::fmt::Debug for ServiceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ping => f.write_str("Ping"),
+            Self::GetSnapshot => f.write_str("GetSnapshot"),
+            Self::SetRemoteAssist { enabled } => f
+                .debug_struct("SetRemoteAssist")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SetAssistFileTransfer { enabled } => f
+                .debug_struct("SetAssistFileTransfer")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SetPassword { password } => f
+                .debug_struct("SetPassword")
+                .field("password", &password.as_deref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::RotateTempCode => f.write_str("RotateTempCode"),
+            Self::EnsureAccessToken { failed_token } => f
+                .debug_struct("EnsureAccessToken")
+                .field(
+                    "failed_token",
+                    &failed_token.as_deref().map(|_| "[REDACTED]"),
+                )
+                .finish(),
+            Self::RespondApproval { generation, accept } => f
+                .debug_struct("RespondApproval")
+                .field("generation", generation)
+                .field("accept", accept)
+                .finish(),
+            Self::DisconnectClient => f.write_str("DisconnectClient"),
+            Self::RefreshAuthAndCerts => f.write_str("RefreshAuthAndCerts"),
+            Self::ReloadPrefs => f.write_str("ReloadPrefs"),
+            Self::OpenMainGui => f.write_str("OpenMainGui"),
+            Self::RequestConnect {
+                target_id,
+                timeout_ms,
+                force_relay,
+                takeover,
+            } => f
+                .debug_struct("RequestConnect")
+                .field("target_id", target_id)
+                .field("timeout_ms", timeout_ms)
+                .field("force_relay", force_relay)
+                .field("takeover", takeover)
+                .finish(),
+            Self::ForceDisconnectRemoteDevice {
+                device_id,
+                controller_device_id,
+                session_id,
+            } => f
+                .debug_struct("ForceDisconnectRemoteDevice")
+                .field("device_id", device_id)
+                .field("controller_device_id", controller_device_id)
+                .field("session_id", session_id)
+                .finish(),
+            Self::GetServerStatus => f.write_str("GetServerStatus"),
+            Self::DrainDeviceStatusEvents => f.write_str("DrainDeviceStatusEvents"),
+            Self::DrainControlStateEvents => f.write_str("DrainControlStateEvents"),
+            Self::QuitAll => f.write_str("QuitAll"),
+            Self::RestartForUpgrade => f.write_str("RestartForUpgrade"),
+            Self::ExitForUpgradeTakeover => f.write_str("ExitForUpgradeTakeover"),
+            Self::InstallVerifiedUpdate {
+                dmg_path,
+                expected_sha256,
+                target_app_path,
+            } => f
+                .debug_struct("InstallVerifiedUpdate")
+                .field("dmg_path", dmg_path)
+                .field("expected_sha256", expected_sha256)
+                .field("target_app_path", target_app_path)
+                .finish(),
+            Self::TriggerPermissionCheck => f.write_str("TriggerPermissionCheck"),
+            Self::RequestWol {
+                target_device_id,
+                timeout_ms,
+            } => f
+                .debug_struct("RequestWol")
+                .field("target_device_id", target_device_id)
+                .field("timeout_ms", timeout_ms)
+                .finish(),
+            Self::GetWolCapableSnapshot => f.write_str("GetWolCapableSnapshot"),
+            Self::DrainDeviceWolEvents => f.write_str("DrainDeviceWolEvents"),
+            Self::AcquireP2pUdpPort { port, lease_ttl_ms } => f
+                .debug_struct("AcquireP2pUdpPort")
+                .field("port", port)
+                .field("lease_ttl_ms", lease_ttl_ms)
+                .finish(),
+            Self::RenewP2pUdpPort {
+                lease_id,
+                lease_ttl_ms,
+            } => f
+                .debug_struct("RenewP2pUdpPort")
+                .field("lease_id", lease_id)
+                .field("lease_ttl_ms", lease_ttl_ms)
+                .finish(),
+            Self::ReleaseP2pUdpPort { lease_id } => f
+                .debug_struct("ReleaseP2pUdpPort")
+                .field("lease_id", lease_id)
+                .finish(),
+            Self::DisconnectControllers { session_id } => f
+                .debug_struct("DisconnectControllers")
+                .field("session_id", session_id)
+                .finish(),
+            Self::ShowControlledPanel => f.write_str("ShowControlledPanel"),
+            Self::GetInstallUpdateStatus => f.write_str("GetInstallUpdateStatus"),
+        }
+    }
+}
+
+/// 后台守护服务（`rc-daemon`）最近一次更新安装的实时状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DaemonUpdateInstallStatus {
+    /// 当前无进行中或最近一次更新安装记录。
+    #[default]
+    Idle,
+    /// 后台守护服务正在校验并安装指定 SHA-256 的安装包。
+    Running {
+        /// 正在安装的 DMG SHA-256（小写十六进制）。
+        expected_sha256: String,
+        /// 任务启动时的 Unix 秒时间戳。
+        started_at_unix_sec: u64,
+    },
+    /// 指定 SHA-256 的安装包已成功完成原子替换。
+    Succeeded {
+        /// 已安装完成的 DMG SHA-256（小写十六进制）。
+        expected_sha256: String,
+    },
+    /// 指定 SHA-256 的安装包安装失败。
+    Failed {
+        /// 安装失败的 DMG SHA-256（小写十六进制）。
+        expected_sha256: String,
+        /// 人类可读失败原因。
+        message: String,
+    },
 }
 
 /// 后台服务返回的 IPC 响应消息。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServiceResponse {
     /// 通用成功应答。
@@ -337,6 +504,8 @@ pub enum ServiceResponse {
         /// 是否命中并触发了至少一个活跃控制端连接断开。
         disconnected: bool,
     },
+    /// 后台守护服务当前更新安装状态快照应答。
+    InstallUpdateStatus(DaemonUpdateInstallStatus),
     /// 请求被拒绝或执行失败。
     Error {
         /// 人类可读错误原因。
@@ -344,13 +513,87 @@ pub enum ServiceResponse {
     },
 }
 
+impl std::fmt::Debug for ServiceResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ok => f.write_str("Ok"),
+            Self::Pong {
+                pid,
+                session_type,
+                binary_sha256,
+                app_version,
+            } => f
+                .debug_struct("Pong")
+                .field("pid", pid)
+                .field("session_type", session_type)
+                .field("binary_sha256", binary_sha256)
+                .field("app_version", app_version)
+                .finish(),
+            Self::Snapshot(snap) => f.debug_tuple("Snapshot").field(snap).finish(),
+            Self::PasswordChanged {
+                password: _,
+                custom_password,
+            } => f
+                .debug_struct("PasswordChanged")
+                .field("password", &"[REDACTED]")
+                .field("custom_password", custom_password)
+                .finish(),
+            Self::ConnectGrant(grant) => f.debug_tuple("ConnectGrant").field(grant).finish(),
+            Self::ServerStatus(status) => f.debug_tuple("ServerStatus").field(status).finish(),
+            Self::DeviceStatusEvents(events) => {
+                f.debug_tuple("DeviceStatusEvents").field(events).finish()
+            }
+            Self::ControlStateEvents { events } => f
+                .debug_struct("ControlStateEvents")
+                .field("events", events)
+                .finish(),
+            Self::DeviceWolEvents { events } => f
+                .debug_struct("DeviceWolEvents")
+                .field("events", events)
+                .finish(),
+            Self::WolCapableSnapshot { devices } => f
+                .debug_struct("WolCapableSnapshot")
+                .field("devices", devices)
+                .finish(),
+            Self::WolAck(ack) => f.debug_tuple("WolAck").field(ack).finish(),
+            Self::WolError(err) => f.debug_tuple("WolError").field(err).finish(),
+            Self::AuthSession(_) => f.debug_tuple("AuthSession").field(&"[REDACTED]").finish(),
+            Self::ReloginRequired { message } => f
+                .debug_struct("ReloginRequired")
+                .field("message", message)
+                .finish(),
+            Self::P2pUdpPortLease { lease_id } => f
+                .debug_struct("P2pUdpPortLease")
+                .field("lease_id", lease_id)
+                .finish(),
+            Self::ControllersDisconnected { disconnected } => f
+                .debug_struct("ControllersDisconnected")
+                .field("disconnected", disconnected)
+                .finish(),
+            Self::InstallUpdateStatus(status) => {
+                f.debug_tuple("InstallUpdateStatus").field(status).finish()
+            }
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+        }
+    }
+}
+
 /// 带共享密钥鉴权信封的单条 IPC 请求。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcEnvelope {
     /// 与 `ipc.secret` 一致的共享密钥。
     pub secret: String,
     /// 实际请求载荷。
     pub req: ServiceRequest,
+}
+
+impl std::fmt::Debug for IpcEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IpcEnvelope")
+            .field("secret", &"[REDACTED]")
+            .field("req", &self.req)
+            .finish()
+    }
 }
 
 /// 常量时间校验客户端传入密钥是否与预期密钥一致。
@@ -497,8 +740,16 @@ pub fn read_or_create_ipc_secret(path: &Path) -> Result<String, String> {
             }
             Err(_) => {
                 // 使用跨进程文件锁串行化损坏密钥自愈，避免两个进程并发 rename 各自保留不同内存密钥。
-                let _repair_lock =
-                    crate::config_paths::acquire_file_lock(path, std::time::Duration::from_secs(3));
+                let _repair_lock = match crate::file_lock::acquire_file_lock_or_err(
+                    path,
+                    std::time::Duration::from_secs(3),
+                ) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(format!("获取 IPC 密钥修复锁失败 {}: {err}", path.display()));
+                    }
+                };
                 if let Ok(repaired) = read_ipc_secret(path) {
                     let _ = std::fs::remove_file(&tmp_path);
                     return Ok(repaired);
