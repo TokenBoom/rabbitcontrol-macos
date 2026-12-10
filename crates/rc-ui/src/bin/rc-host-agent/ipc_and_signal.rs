@@ -1,17 +1,15 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use rc_session::proto::ByeReason;
-use rc_ui::app_prefs::{self, AppPrefs};
-use rc_ui::auth_client::{self, AuthSessionManager};
-use rc_ui::cert_manager::{self, CertManager};
+use rc_ui::app_prefs::AppPrefs;
+use rc_ui::auth_client::AuthSessionManager;
 use rc_ui::config_paths;
 use rc_ui::host_bridge::{self, HostHandle};
-use rc_ui::lan_discovery::{self, LanDiscoveryHandle};
-use rc_ui::metal_attach;
-use rc_ui::server_config::{self, ServerConfig, ServerConnectionState};
+use rc_ui::lan_discovery::LanDiscoveryHandle;
+use rc_ui::server_config::{ServerConfig, ServerConnectionState};
 use rc_ui::service_ipc::{IpcClient, ServiceRequest, ServiceResponse, ServiceSessionType};
 #[cfg(target_os = "macos")]
 use rc_ui::service_manager;
@@ -22,6 +20,7 @@ use rc_ui::signal_client::{
 use rc_ui::ui_error::{self, codes, ErrorPlatform};
 
 use crate::agent_state::AgentInner;
+use crate::host_lifecycle::AgentCoordinator;
 
 pub(crate) const DEFAULT_REQUEST_CONNECT_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const MAX_EXTERNAL_P2P_PORT_LEASES: usize = 16;
@@ -122,18 +121,24 @@ pub(crate) fn should_restart_signal(
 
 #[derive(Default)]
 pub(crate) struct RetiredHandles {
-    pub(crate) host: Option<HostHandle>,
+    pub(crate) hosts: Vec<HostHandle>,
     pub(crate) signal: Option<Arc<SignalClientHandle>>,
     pub(crate) lan: Option<LanDiscoveryHandle>,
 }
 
 impl RetiredHandles {
+    pub(crate) fn push_host(&mut self, host: Option<HostHandle>) {
+        if let Some(h) = host {
+            self.hosts.push(h);
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.host.is_none() && self.signal.is_none() && self.lan.is_none()
+        self.hosts.is_empty() && self.signal.is_none() && self.lan.is_none()
     }
 
     pub(crate) fn stop_all(mut self, host_bye_reason: ByeReason) {
-        if let Some(mut h) = self.host.take() {
+        for mut h in self.hosts.drain(..) {
             h.stop_with_reason(host_bye_reason);
         }
         if let Some(s) = self.signal.take() {
@@ -153,6 +158,8 @@ pub(crate) struct ReloadedContext {
     pub(crate) prefs: AppPrefs,
     pub(crate) auth: Option<Arc<AuthSessionManager>>,
     pub(crate) local_wol_mac: Option<String>,
+    pub(crate) local_hostname: String,
+    pub(crate) lan_addrs: Vec<String>,
 }
 
 pub(crate) fn probe_local_wol_mac_if_enabled(allow_wol: bool) -> Option<String> {
@@ -160,28 +167,6 @@ pub(crate) fn probe_local_wol_mac_if_enabled(allow_wol: bool) -> Option<String> 
         rc_ui::platform::primary_mac_address()
     } else {
         None
-    }
-}
-
-fn load_reloaded_context() -> ReloadedContext {
-    let server_cfg = server_config::load_from_path(&server_config::default_config_path());
-    let prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
-    let local_wol_mac = probe_local_wol_mac_if_enabled(prefs.allow_wol);
-    let certs_dir = cert_manager::default_certs_dir();
-    let auth = CertManager::load_or_init(certs_dir).ok().map(|cert_mgr| {
-        let mgr = Arc::new(AuthSessionManager::new(
-            server_cfg.clone(),
-            auth_client::default_auth_path(),
-            Arc::new(cert_mgr),
-        ));
-        let _ = mgr.restore_on_startup();
-        mgr
-    });
-    ReloadedContext {
-        server_cfg,
-        prefs,
-        auth,
-        local_wol_mac,
     }
 }
 
@@ -193,8 +178,9 @@ pub(crate) fn launch_main_gui() {
     #[cfg(target_os = "macos")]
     {
         // 防抖：短时间内连续点击菜单或 Dock Reopen 时避免重复触发唤醒/拉起线程。
-        static LAST_SPAWN: std::sync::OnceLock<Mutex<Option<Instant>>> = std::sync::OnceLock::new();
-        let guard_slot = LAST_SPAWN.get_or_init(|| Mutex::new(None));
+        static LAST_SPAWN: std::sync::OnceLock<std::sync::Mutex<Option<Instant>>> =
+            std::sync::OnceLock::new();
+        let guard_slot = LAST_SPAWN.get_or_init(|| std::sync::Mutex::new(None));
         {
             let mut last = guard_slot.lock().unwrap_or_else(|e| e.into_inner());
             if last.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
@@ -312,6 +298,8 @@ impl AgentInner {
     pub(crate) fn start_signal(
         &mut self,
         local_mac: Option<String>,
+        local_hostname: String,
+        lan_addrs: Vec<String>,
     ) -> Option<Arc<SignalClientHandle>> {
         let old = self.signal.take();
         if let Some(ref o) = old {
@@ -324,6 +312,7 @@ impl AgentInner {
             || self.server_cfg.signal_port == 0
         {
             self.signal_online = false;
+            self.bump_state_epoch();
             self.sync_host_signal_client();
             return old;
         }
@@ -343,10 +332,9 @@ impl AgentInner {
             dynamic_lan_discovery: true,
             upnp_enabled: self.prefs.upnp_enabled,
         };
-        let lan_addrs = host_bridge::collect_host_lan_addrs(host_bridge::DEFAULT_HOST_PORT);
         let handle = SignalClientHandle::spawn_with_options(
             self.server_cfg.clone(),
-            lan_discovery::local_hostname(),
+            local_hostname,
             lan_addrs,
             options,
             |_| {},
@@ -369,6 +357,7 @@ impl AgentInner {
             }
         }
         self.signal = Some(Arc::new(handle));
+        self.bump_state_epoch();
         self.sync_host_signal_client();
         old
     }
@@ -468,52 +457,27 @@ impl AgentInner {
     }
 }
 
-pub(crate) fn perform_quit_all(
-    agent: &Arc<Mutex<AgentInner>>,
-    stop_flag: &Arc<AtomicBool>,
-    secret: &str,
-) {
-    let stop_path = config_paths::manual_stop_path();
-    if let Err(err) = config_paths::write_private_file(&stop_path, b"manual-stop\n") {
-        eprintln!("[rc-host-agent] 写入 manual-stop 失败: {err}");
-    } else {
-        rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&stop_path);
-    }
-    let _ = IpcClient::call_with_secret(
-        &config_paths::daemon_socket_path(),
-        secret,
-        ServiceRequest::QuitAll,
-        Duration::from_millis(800),
-    );
-    let gui_sock = config_paths::gui_socket_path();
-    if gui_sock.exists() {
-        if let Err(err) = IpcClient::call_with_secret(
-            &gui_sock,
-            secret,
-            ServiceRequest::QuitAll,
-            Duration::from_millis(800),
-        ) {
-            eprintln!("[rc-host-agent] 通知前台 GUI 退出失败（忽略）: {err}");
-        }
-    }
-    stop_flag.store(true, Ordering::Release);
-    let retired = agent
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_all_handles();
-    retired.stop_all(ByeReason::Normal);
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_ipc_request(
     req: ServiceRequest,
-    agent_ipc: &Arc<Mutex<AgentInner>>,
-    stop_ipc: &Arc<AtomicBool>,
+    coordinator: &Arc<AgentCoordinator>,
     secret_ipc: &str,
     session_type: ServiceSessionType,
     binary_sha_ipc: Option<&str>,
     app_ver_ipc: Option<&str>,
 ) -> ServiceResponse {
+    // 停机门禁：一旦进入退出流程，仅允许 Ping / QuitAll / RestartForUpgrade，杜绝停机窗口泄漏 lan/signal/host。
+    if coordinator.is_stopping()
+        && !matches!(
+            req,
+            ServiceRequest::Ping | ServiceRequest::QuitAll | ServiceRequest::RestartForUpgrade
+        )
+    {
+        return ServiceResponse::Error {
+            message: "后台被控服务正在关闭".to_string(),
+        };
+    }
+
+    let agent_ipc = &coordinator.agent;
     match req {
         ServiceRequest::Ping => ServiceResponse::Pong {
             pid: std::process::id(),
@@ -526,61 +490,13 @@ pub(crate) fn handle_ipc_request(
             ServiceResponse::Snapshot(Box::new(guard.snapshot()))
         }
         ServiceRequest::SetRemoteAssist { enabled } => {
-            let (res, tray_snap, retired_host) = {
-                let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
-                match guard.set_remote_assist(enabled) {
-                    Ok((snap, retired)) => (
-                        ServiceResponse::Snapshot(Box::new(snap)),
-                        Some(guard.status_bar_display()),
-                        retired,
-                    ),
-                    Err(message) => (ServiceResponse::Error { message }, None, None),
-                }
-            };
-            if let Some(mut h) = retired_host {
-                h.stop();
-            }
-            if let Some(tray) = tray_snap {
-                metal_attach::update_status_bar(tray);
-            }
-            res
+            coordinator.handle_set_remote_assist(enabled)
         }
         ServiceRequest::SetAssistFileTransfer { enabled } => {
-            let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.set_assist_file_transfer(enabled) {
-                Ok(snap) => ServiceResponse::Snapshot(Box::new(snap)),
-                Err(message) => ServiceResponse::Error { message },
-            }
+            coordinator.handle_set_assist_file_transfer(enabled)
         }
-        ServiceRequest::SetPassword { password } => {
-            let (res, retired_host) = {
-                let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
-                match guard.set_password(password) {
-                    Ok((pw, custom, retired)) => (
-                        ServiceResponse::PasswordChanged {
-                            password: pw,
-                            custom_password: custom,
-                        },
-                        retired,
-                    ),
-                    Err(message) => (ServiceResponse::Error { message }, None),
-                }
-            };
-            if let Some(mut h) = retired_host {
-                h.stop();
-            }
-            res
-        }
-        ServiceRequest::RotateTempCode => {
-            let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.rotate_temp_code() {
-                Ok((pw, custom)) => ServiceResponse::PasswordChanged {
-                    password: pw,
-                    custom_password: custom,
-                },
-                Err(message) => ServiceResponse::Error { message },
-            }
-        }
+        ServiceRequest::SetPassword { password } => coordinator.handle_set_password(password),
+        ServiceRequest::RotateTempCode => coordinator.handle_rotate_temp_code(),
         ServiceRequest::RespondApproval { generation, accept } => {
             let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref host) = guard.host {
@@ -606,46 +522,9 @@ pub(crate) fn handle_ipc_request(
                 }
             }
         }
-        ServiceRequest::RefreshAuthAndCerts => {
-            // 磁盘与认证恢复在无锁上下文完成，避免阻塞 AppKit 主循环或 GetSnapshot IPC。
-            let ctx = load_reloaded_context();
-            let (retired, tray) = {
-                let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
-                let retired = guard.apply_reloaded_context(ctx);
-                (retired, guard.status_bar_display())
-            };
-            retired.stop_all(ByeReason::Normal);
-            metal_attach::update_status_bar(tray);
-            ServiceResponse::Ok
-        }
-        ServiceRequest::ReloadPrefs => {
-            // 在获取 agent_ipc 锁前读取磁盘偏好并按需探测本机 MAC，严禁持锁派生外部子进程。
-            let next_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
-            let local_wol_mac = probe_local_wol_mac_if_enabled(next_prefs.allow_wol);
-            let (retired_host, tray) = {
-                let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
-                let retired = guard.reload_prefs(next_prefs, local_wol_mac);
-                (retired, guard.status_bar_display())
-            };
-            if let Some(mut h) = retired_host {
-                h.stop();
-            }
-            metal_attach::update_status_bar(tray);
-            ServiceResponse::Ok
-        }
-        ServiceRequest::TriggerPermissionCheck => {
-            let (retired_host, snap, tray) = {
-                let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
-                let retired = guard.ensure_host_state();
-                guard.sync_signal_allow_assist();
-                (retired, guard.snapshot(), guard.status_bar_display())
-            };
-            if let Some(mut h) = retired_host {
-                h.stop();
-            }
-            metal_attach::update_status_bar(tray);
-            ServiceResponse::Snapshot(Box::new(snap))
-        }
+        ServiceRequest::RefreshAuthAndCerts => coordinator.handle_refresh_auth_and_certs(),
+        ServiceRequest::ReloadPrefs => coordinator.handle_reload_prefs(),
+        ServiceRequest::TriggerPermissionCheck => coordinator.handle_trigger_permission_check(),
         ServiceRequest::OpenMainGui => {
             launch_main_gui();
             ServiceResponse::Ok
@@ -775,12 +654,13 @@ pub(crate) fn handle_ipc_request(
             }
         }
         ServiceRequest::QuitAll => {
-            perform_quit_all(agent_ipc, stop_ipc, secret_ipc);
+            coordinator.initiate_quit_all(secret_ipc.to_string());
             ServiceResponse::Ok
         }
         ServiceRequest::RestartForUpgrade => {
             // 绝不写入 manual-stop：令主循环按 ByeReason::SessionSwitching 优雅退场，由 launchd 拉起新版。
-            stop_ipc.store(true, Ordering::Release);
+            coordinator.stop_flag.store(true, Ordering::Release);
+            coordinator.cancel_active_spawn();
             ServiceResponse::Ok
         }
         ServiceRequest::AcquireP2pUdpPort { port, lease_ttl_ms } => {

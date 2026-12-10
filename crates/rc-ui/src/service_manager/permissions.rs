@@ -28,7 +28,7 @@ pub const PRIVATE_DIR_MODE: u32 = 0o700;
 
 /// macOS `open(2)` `O_NOFOLLOW | O_NONBLOCK` 标志位常量（拒绝末端符号链接与 FIFO 永久阻塞）。
 #[cfg(target_os = "macos")]
-pub(crate) const MACOS_O_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+pub const MACOS_O_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
 
 /// 解析当前系统后台服务绑定的非 root 桌面用户 UID。
 ///

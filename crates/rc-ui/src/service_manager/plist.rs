@@ -185,6 +185,8 @@ pub fn render_daemon_plist(
     </dict>
     <key>RunAtLoad</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
     <key>KeepAlive</key>
     <dict>
         <key>PathState</key>
@@ -274,6 +276,8 @@ pub fn render_agent_plist(
     </dict>
     <key>RunAtLoad</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
     <key>KeepAlive</key>
     <dict>
         <key>PathState</key>

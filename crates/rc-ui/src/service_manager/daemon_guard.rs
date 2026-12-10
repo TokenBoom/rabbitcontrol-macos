@@ -109,3 +109,34 @@ pub fn check_daemon_launch_guard_for_current_process(
         cfg!(target_os = "macos"),
     )
 }
+
+/// 校验 `rc-host-agent` 启动环境是否允许接管目标 `agent.sock`（纯逻辑，便于单测）。
+///
+/// - 当目标 socket 不在系统托管目录（例如通过 `RC_CONFIG_DIR` 指定独立测试目录）时放行；
+/// - 当目标落在系统托管目录 `/Library/Application Support/RabbitControl` 时，必须具备
+///   `RC_DAEMON_MODE` 环境变量，防止人工在终端误启 `rc-host-agent` 触碰或争抢生产目录。
+pub fn validate_agent_launch_guard(
+    is_shared_system_socket: bool,
+    has_daemon_mode_env: bool,
+) -> Result<(), String> {
+    if !is_shared_system_socket {
+        return Ok(());
+    }
+    if !has_daemon_mode_env {
+        return Err(
+            "拒绝在未设置 RC_DAEMON_MODE=1 的情况下接管系统后台目录（本地调试请设置 RC_CONFIG_DIR 指向独立临时目录）"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// 校验当前 `rc-host-agent` 进程是否满足系统共享目录启动护栏。
+pub fn check_agent_launch_guard_for_current_process(
+    agent_socket_path: &Path,
+) -> Result<(), String> {
+    let is_shared_system = config_paths::is_shared_system_path(agent_socket_path);
+    let has_daemon_mode_env = std::env::var_os(config_paths::ENV_DAEMON_MODE)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    validate_agent_launch_guard(is_shared_system, has_daemon_mode_env)
+}

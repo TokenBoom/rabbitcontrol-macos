@@ -14,7 +14,7 @@ use rc_ui::server_config::{ServerConfig, ServerConnectionState};
 use rc_ui::service_ipc::{ServiceResponse, ServiceSessionType};
 use rc_ui::signal_client::SignalClientHandle;
 
-use crate::agent_state::{normalize_device_id_digits, AgentInner};
+use crate::agent_state::{normalize_device_id_digits, AgentInner, HostTransitionPlan};
 use crate::ipc_and_signal::{
     resolve_request_connect_timeout, should_restart_signal, SignalIdentityKey,
     DEFAULT_REQUEST_CONNECT_TIMEOUT_MS, MAX_EXTERNAL_P2P_PORT_LEASES,
@@ -361,26 +361,32 @@ fn start_signal_syncs_live_host_signal_client_on_start_replace_and_clear() {
         permissions: permissions::check_permissions(),
         degraded_permissions: false,
         last_offline_disk_check: std::time::Instant::now(),
+        last_host_retry_at: None,
+        state_epoch: 0,
+        auth_epoch: 0,
+        assist_toggle_seq: 0,
+        active_spawn_cancel: None,
+        tray_dirty: false,
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
-        keep_awake: rc_ui::power::KeepAwakeManager::new(),
         signal_sync_log: Some(Arc::clone(&sync_log)),
+        mtls_build_count: 0,
     };
 
     // 1) 后启动信令：应向已存在的 HostHandle 同步 Some(ptr1)。
-    let old1 = inner.start_signal(None);
+    let old1 = inner.start_signal(None, "test-host".to_string(), Vec::new());
     assert!(old1.is_none());
     let ptr1 = Arc::as_ptr(inner.signal.as_ref().expect("signal spawned")) as usize;
 
     // 2) 替换信令：应向 HostHandle 同步新的 Some(ptr2)。
-    let old2 = inner.start_signal(None);
+    let old2 = inner.start_signal(None, "test-host".to_string(), Vec::new());
     assert!(old2.is_some());
     let ptr2 = Arc::as_ptr(inner.signal.as_ref().expect("signal replaced")) as usize;
     assert_ne!(ptr1, ptr2);
 
     // 3) 停用/未认证清空信令：应向 HostHandle 同步 None。
     inner.server_cfg.enabled = false;
-    let old3 = inner.start_signal(None);
+    let old3 = inner.start_signal(None, "test-host".to_string(), Vec::new());
     assert!(old3.is_some());
     assert!(inner.signal.is_none());
 
@@ -521,10 +527,16 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
         permissions: permissions::check_permissions(),
         degraded_permissions: false,
         last_offline_disk_check: std::time::Instant::now(),
+        last_host_retry_at: None,
+        state_epoch: 0,
+        auth_epoch: 0,
+        assist_toggle_seq: 0,
+        active_spawn_cancel: None,
+        tray_dirty: false,
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
-        keep_awake: rc_ui::power::KeepAwakeManager::new(),
         signal_sync_log: None,
+        mtls_build_count: 0,
     };
 
     let mut sig = SignalClientHandle::spawn(server_cfg, "agent-lease-test".into(), Vec::new());
@@ -608,7 +620,7 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
     for lease in inner.p2p_port_leases.values_mut() {
         lease.expires_at = expired_at;
     }
-    let _ = inner.pump_events();
+    let _ = inner.pump_events(Instant::now(), false);
     assert!(inner.p2p_port_leases.is_empty());
     assert!(UdpSocket::bind(("0.0.0.0", probe_port)).is_err());
 
@@ -620,6 +632,28 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
     let retired = inner.take_all_handles();
     retired.stop_all(ByeReason::Normal);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+fn try_ensure_host_state_with_permissions(
+    inner: &mut AgentInner,
+    perms: permissions::PermissionSnapshot,
+) -> Result<Option<HostHandle>, String> {
+    match inner.prepare_host_transition(perms, false) {
+        HostTransitionPlan::Retired(old) => Ok(old),
+        HostTransitionPlan::Updated => Ok(None),
+        HostTransitionPlan::NeedSpawn {
+            cfg,
+            epoch,
+            cancel_flag,
+        } => {
+            let res = HostHandle::spawn_cancelable(cfg, Some(cancel_flag));
+            let outcome = inner.commit_spawned_host(res, epoch, false);
+            if let Some(mut r) = outcome.retired {
+                r.stop();
+            }
+            outcome.result.map(|()| None)
+        }
+    }
 }
 
 #[test]
@@ -715,18 +749,23 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
         permissions: permissions::PermissionSnapshot::from_flags(true, true, true, true, None),
         degraded_permissions: false,
         last_offline_disk_check: std::time::Instant::now(),
+        last_host_retry_at: None,
+        state_epoch: 0,
+        auth_epoch: 0,
+        assist_toggle_seq: 0,
+        active_spawn_cancel: None,
+        tray_dirty: false,
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
-        keep_awake: rc_ui::power::KeepAwakeManager::new(),
         signal_sync_log: None,
+        mtls_build_count: 0,
     };
 
     assert!(inner.is_authenticated());
 
     // 1) Aqua 下 TCC 权限被撤销 -> 进入 degraded_permissions 分支停止 host，必须同步清空 active_controllers。
     let missing_tcc = permissions::PermissionSnapshot::from_flags(true, false, false, false, None);
-    let retired1 = inner
-        .try_ensure_host_state_with_permissions(missing_tcc)
+    let retired1 = try_ensure_host_state_with_permissions(&mut inner, missing_tcc)
         .expect("degraded branch succeeds");
     assert!(retired1.is_some());
     if let Some(mut h) = retired1 {
@@ -751,8 +790,7 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
     inner.current_auth().wipe_local_credentials();
 
     let granted_tcc = permissions::PermissionSnapshot::from_flags(true, true, true, true, None);
-    let retired2 = inner
-        .try_ensure_host_state_with_permissions(granted_tcc)
+    let retired2 = try_ensure_host_state_with_permissions(&mut inner, granted_tcc)
         .expect("!want_host branch succeeds");
     assert!(retired2.is_some());
     if let Some(mut h) = retired2 {

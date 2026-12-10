@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
@@ -8,21 +9,15 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use rc_session::auth::OwnerTicketVerifier;
 use rc_ui::app_prefs::{self, AppPrefs};
-use rc_ui::auth_client::{self, AuthSessionManager};
+use rc_ui::auth_client::{self, AuthSessionManager, StoredAuthSession};
 use rc_ui::cert_manager::{self, CertManager, RcOwnerTicketVerifier};
-use rc_ui::config_paths;
 use rc_ui::host_bridge::{
-    self, ActiveControllerSession, HostApprovalPrompt, HostHandle, HostUpdate, SessionMtlsBundle,
-    UiHostConfig,
+    self, ActiveControllerSession, HostApprovalPrompt, HostHandle, SessionMtlsBundle, UiHostConfig,
 };
-use rc_ui::lan_discovery::{self, LanDiscoveryHandle};
-use rc_ui::metal_attach::{self, StatusBarDisplay};
+use rc_ui::lan_discovery::LanDiscoveryHandle;
 use rc_ui::permissions::{self, PermissionSnapshot};
-use rc_ui::server_config::{self, ServerConfig, ServerConnectionState};
-use rc_ui::service_ipc::{
-    ActiveControllerEntry, AgentSnapshot, DeviceControlStateEvent, IpcClient, ServiceRequest,
-    ServiceSessionType,
-};
+use rc_ui::server_config::{self, ServerConfig};
+use rc_ui::service_ipc::{AgentSnapshot, DeviceControlStateEvent, ServiceSessionType};
 use rc_ui::signal_client::{DeviceStatusEvent, DeviceWolCapabilityEvent, SignalClientHandle};
 
 use crate::ipc_and_signal::{
@@ -31,11 +26,42 @@ use crate::ipc_and_signal::{
 };
 
 pub(crate) const MAX_PENDING_DEVICE_EVENTS: usize = 64;
+pub(crate) const HOST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const OFFLINE_DISK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn normalize_device_id_digits(raw: &str) -> String {
     raw.chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
         .collect()
+}
+
+/// 无锁三阶段 Host 启停状态转移规划。
+pub(crate) enum HostTransitionPlan {
+    /// 目标态不运行 Host（未登录/停机/权限降级），返回需在锁外停止的旧句柄。
+    Retired(Option<HostHandle>),
+    /// 既有运行中 Host 已在锁内完成热更新。
+    Updated,
+    /// 需在释放 `agent` 锁后调用 `HostHandle::spawn_cancelable`。
+    NeedSpawn {
+        cfg: UiHostConfig,
+        epoch: u64,
+        cancel_flag: Arc<AtomicBool>,
+    },
+}
+
+/// 三阶段提交结果（若提交时状态已失效，需在锁外释放 `retired`）。
+pub(crate) struct CommitHostOutcome {
+    pub(crate) result: Result<(), String>,
+    pub(crate) retired: Option<HostHandle>,
+}
+
+/// 主循环单次 `pump_events` 非阻塞返回动作（杜绝在 AppKit 主线程执行阻塞 I/O 或 `HostHandle::spawn`）。
+pub(crate) struct PumpOutcome {
+    pub(crate) tray_changed: bool,
+    pub(crate) retired: RetiredHandles,
+    pub(crate) schedule_host_retry: bool,
+    pub(crate) schedule_offline_auth_check: Option<u64>,
+    pub(crate) revoked_wipe: Option<(Arc<AuthSessionManager>, u64, String)>,
 }
 
 pub(crate) struct AgentInner {
@@ -64,12 +90,19 @@ pub(crate) struct AgentInner {
     pub(crate) signal_online: bool,
     pub(crate) permissions: PermissionSnapshot,
     pub(crate) degraded_permissions: bool,
-    pub(crate) last_offline_disk_check: std::time::Instant,
+    pub(crate) last_offline_disk_check: Instant,
+    pub(crate) last_host_retry_at: Option<Instant>,
+    pub(crate) state_epoch: u64,
+    pub(crate) auth_epoch: u64,
+    pub(crate) assist_toggle_seq: u64,
+    pub(crate) active_spawn_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) tray_dirty: bool,
     pub(crate) p2p_port_leases: HashMap<u64, ExternalP2pPortLease>,
     pub(crate) next_p2p_lease_id: u64,
-    pub(crate) keep_awake: rc_ui::power::KeepAwakeManager,
     #[cfg(test)]
     pub(crate) signal_sync_log: Option<Arc<Mutex<Vec<Option<usize>>>>>,
+    #[cfg(test)]
+    pub(crate) mtls_build_count: usize,
 }
 
 impl AgentInner {
@@ -81,15 +114,6 @@ impl AgentInner {
         let prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
         rc_ui::proxy::set_global_proxy_config(prefs.proxy.clone());
         rc_ui::debug_log::set_debug_log_enabled(prefs.debug_log_enabled);
-        let keep_awake = rc_ui::power::KeepAwakeManager::new();
-        if session_type != ServiceSessionType::LoginWindow {
-            if let Err(err) = keep_awake.apply_mode(&prefs.keep_awake_mode) {
-                eprintln!(
-                    "[rc-host-agent] 启动应用防休眠失败（mode={}）：{err}",
-                    prefs.keep_awake_mode
-                );
-            }
-        }
         let certs_dir = cert_manager::default_certs_dir();
         let cert_mgr = Arc::new(CertManager::load_or_init(certs_dir.clone())?);
         let auth_path = auth_client::default_auth_path();
@@ -134,13 +158,34 @@ impl AgentInner {
             signal_online: false,
             permissions,
             degraded_permissions: false,
-            last_offline_disk_check: std::time::Instant::now(),
+            last_offline_disk_check: Instant::now(),
+            last_host_retry_at: None,
+            state_epoch: 0,
+            auth_epoch: 0,
+            assist_toggle_seq: 0,
+            active_spawn_cancel: None,
+            tray_dirty: false,
             p2p_port_leases: HashMap::new(),
             next_p2p_lease_id: 1,
-            keep_awake,
             #[cfg(test)]
             signal_sync_log: None,
+            #[cfg(test)]
+            mtls_build_count: 0,
         })
+    }
+
+    pub(crate) fn set_ipc_secret(&mut self, secret: String) {
+        self.ipc_secret = secret;
+    }
+
+    pub(crate) fn bump_state_epoch(&mut self) {
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn cancel_active_spawn(&self) {
+        if let Some(ref flag) = self.active_spawn_cancel {
+            flag.store(true, Ordering::Release);
+        }
     }
 
     pub(crate) fn effective_allow_remote_assist(&self) -> bool {
@@ -188,7 +233,11 @@ impl AgentInner {
             .map(|v| Arc::new(v) as Arc<dyn OwnerTicketVerifier>)
     }
 
-    pub(crate) fn build_mtls_bundle(&self) -> Option<SessionMtlsBundle> {
+    pub(crate) fn build_mtls_bundle(&mut self) -> Option<SessionMtlsBundle> {
+        #[cfg(test)]
+        {
+            self.mtls_build_count = self.mtls_build_count.saturating_add(1);
+        }
         if !self.is_authenticated() {
             return None;
         }
@@ -220,7 +269,7 @@ impl AgentInner {
         })
     }
 
-    pub(crate) fn start_lan(&mut self) {
+    pub(crate) fn start_lan(&mut self, local_hostname: String) {
         if let Some(mut old) = self.lan.take() {
             old.stop();
         }
@@ -228,7 +277,7 @@ impl AgentInner {
         if instance_id == 0 {
             instance_id = 1;
         }
-        let handle = LanDiscoveryHandle::spawn(instance_id, lan_discovery::local_hostname());
+        let handle = LanDiscoveryHandle::spawn(instance_id, local_hostname);
         handle.set_local_device_id(self.device_id.clone());
         self.lan = Some(handle);
     }
@@ -252,76 +301,97 @@ impl AgentInner {
         lan.set_advertising(target);
     }
 
-    #[must_use]
-    pub(crate) fn ensure_host_state(&mut self) -> Option<HostHandle> {
-        self.try_ensure_host_state().ok().flatten()
+    pub(crate) fn clear_host_runtime_fields(&mut self, backend_label: &str, degraded: bool) {
+        self.listen_addr = None;
+        self.display_addr = None;
+        self.backend = backend_label.to_string();
+        self.connected_peer = None;
+        self.pending_approval = None;
+        self.active_controllers.clear();
+        self.degraded_permissions = degraded;
     }
 
-    pub(crate) fn try_ensure_host_state(&mut self) -> Result<Option<HostHandle>, String> {
-        self.try_ensure_host_state_with_permissions(permissions::check_permissions())
-    }
-
-    pub(crate) fn try_ensure_host_state_with_permissions(
-        &mut self,
-        perms: permissions::PermissionSnapshot,
-    ) -> Result<Option<HostHandle>, String> {
-        self.permissions = perms;
-        let owner_verifier = self.build_owner_verifier();
+    /// 将当前 `AgentInner` 全部运行期策略一次性同步至在途 `HostHandle`（用于热更新与 epoch 漂移对账）。
+    pub(crate) fn sync_running_host_runtime_fields(&mut self) {
         let allow_remote_assist = self.effective_allow_remote_assist();
-        let _ = (owner_verifier.is_some(), allow_remote_assist);
-        let want_host = self.is_authenticated();
+        let owner_verifier = self.build_owner_verifier();
+        let mtls_bundle = self.build_mtls_bundle();
+        let file_transfer_dir = Some(self.prefs.resolved_file_transfer_dir());
+        let pw_opt = if self.password.is_empty() {
+            None
+        } else {
+            Some(self.password.clone())
+        };
+        let auto_rotate =
+            self.session_type != ServiceSessionType::LoginWindow && !self.custom_password;
+        let window_mode_allowed = self.session_type != ServiceSessionType::LoginWindow;
+        let allow_owner = self.allow_owner_control;
+        let allow_assist_ft = self.prefs.allow_assist_file_transfer;
+        let sig = self.signal.clone();
+
+        if !allow_remote_assist {
+            if let (Some(host), Some(prompt)) = (self.host.as_ref(), self.pending_approval.take()) {
+                let _ = host.respond_approval(prompt.generation, false);
+            }
+        }
+
+        if let Some(ref host) = self.host {
+            host.set_allow_owner_control(allow_owner);
+            host.set_allow_remote_assist(allow_remote_assist);
+            host.set_allow_assist_file_transfer(allow_assist_ft);
+            host.set_window_mode_allowed(window_mode_allowed);
+            host.set_owner_verifier(owner_verifier);
+            host.set_mtls_config(mtls_bundle, true);
+            host.set_file_transfer_dir(file_transfer_dir);
+            host.set_password_mode(pw_opt, auto_rotate);
+            host.set_signal_client(sig);
+        }
+        self.sync_lan_advertising();
+        self.sync_signal_allow_assist();
+    }
+
+    /// 无锁三阶段 Phase 1（短持 `agent` 锁 `< 1ms`）：决策退场、热更新或组装 `UiHostConfig` 交由锁外启动。
+    pub(crate) fn prepare_host_transition(
+        &mut self,
+        perms: PermissionSnapshot,
+        stopping: bool,
+    ) -> HostTransitionPlan {
+        self.permissions = perms;
+        let want_host = !stopping && self.is_authenticated();
 
         if !want_host {
+            self.cancel_active_spawn();
             let old = self.host.take();
-            self.listen_addr = None;
-            self.display_addr = None;
-            self.backend.clear();
-            self.connected_peer = None;
-            self.pending_approval = None;
-            self.active_controllers.clear();
-            self.degraded_permissions = false;
+            self.clear_host_runtime_fields("", false);
+            self.tray_dirty = true;
             self.sync_lan_advertising();
-            return Ok(old);
+            self.sync_signal_allow_assist();
+            return HostTransitionPlan::Retired(old);
         }
 
         if self.session_type == ServiceSessionType::Aqua
             && permissions::ensure_host_ready(&self.permissions).is_err()
         {
+            self.cancel_active_spawn();
             let old = self.host.take();
-            self.listen_addr = None;
-            self.display_addr = None;
-            self.backend = "degraded".to_string();
-            self.connected_peer = None;
-            self.pending_approval = None;
-            self.active_controllers.clear();
-            self.degraded_permissions = true;
+            self.clear_host_runtime_fields("degraded", true);
+            self.last_host_retry_at = Some(Instant::now());
+            self.tray_dirty = true;
             self.sync_lan_advertising();
-            return Ok(old);
+            self.sync_signal_allow_assist();
+            return HostTransitionPlan::Retired(old);
         }
 
         self.degraded_permissions = false;
-        let mtls_bundle = self.build_mtls_bundle();
-        let accept_mtls_lan = true;
-        let file_transfer_dir = Some(self.prefs.resolved_file_transfer_dir());
-
-        if let Some(ref host) = self.host {
-            if !allow_remote_assist {
-                if let Some(prompt) = self.pending_approval.take() {
-                    let _ = host.respond_approval(prompt.generation, false);
-                }
-            }
-            host.set_allow_owner_control(self.allow_owner_control);
-            host.set_allow_remote_assist(allow_remote_assist);
-            host.set_allow_assist_file_transfer(self.prefs.allow_assist_file_transfer);
-            host.set_window_mode_allowed(self.session_type != ServiceSessionType::LoginWindow);
-            host.set_owner_verifier(owner_verifier);
-            host.set_mtls_config(mtls_bundle, accept_mtls_lan);
-            host.set_file_transfer_dir(file_transfer_dir);
-            host.set_signal_client(self.signal.clone());
-            self.sync_lan_advertising();
-            return Ok(None);
+        if self.host.is_some() {
+            self.sync_running_host_runtime_fields();
+            return HostTransitionPlan::Updated;
         }
 
+        let owner_verifier = self.build_owner_verifier();
+        let allow_remote_assist = self.effective_allow_remote_assist();
+        let mtls_bundle = self.build_mtls_bundle();
+        let file_transfer_dir = Some(self.prefs.resolved_file_transfer_dir());
         let listen_addr = host_bridge::default_host_listen_addr();
         let require_approval = self.session_type != ServiceSessionType::LoginWindow;
         let pw_opt = if self.password.is_empty() {
@@ -344,14 +414,47 @@ impl AgentInner {
             allow_remote_assist,
             owner_verifier,
             mtls_config: mtls_bundle,
-            accept_mtls_lan,
+            accept_mtls_lan: true,
             forbid_passwordless_auto_approve: self.session_type == ServiceSessionType::LoginWindow,
             file_transfer_dir,
             allow_assist_file_transfer: self.prefs.allow_assist_file_transfer,
             signal_client: self.signal.clone(),
         };
 
-        match HostHandle::spawn(cfg) {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.active_spawn_cancel = Some(Arc::clone(&cancel_flag));
+        HostTransitionPlan::NeedSpawn {
+            cfg,
+            epoch: self.state_epoch,
+            cancel_flag,
+        }
+    }
+
+    /// 无锁三阶段 Phase 3（短持 `agent` 锁 `< 1ms`）：先做有效态总门禁（同时覆盖 `Ok` 与 `Err`），
+    /// 通过后挂载句柄并执行 epoch 漂移全字段对账。
+    pub(crate) fn commit_spawned_host(
+        &mut self,
+        res: Result<HostHandle, String>,
+        spawned_epoch: u64,
+        stopping: bool,
+    ) -> CommitHostOutcome {
+        self.active_spawn_cancel = None;
+
+        if stopping || !self.is_authenticated() || self.degraded_permissions {
+            return CommitHostOutcome {
+                result: Err("被控端状态已变更，取消提交本次启动".to_string()),
+                retired: res.ok(),
+            };
+        }
+
+        if self.host.is_some() {
+            return CommitHostOutcome {
+                result: Ok(()),
+                retired: res.ok(),
+            };
+        }
+
+        match res {
             Ok(handle) => {
                 handle
                     .set_window_mode_allowed(self.session_type != ServiceSessionType::LoginWindow);
@@ -364,25 +467,53 @@ impl AgentInner {
                     "sck+videotoolbox".to_string()
                 };
                 self.host = Some(handle);
-                self.sync_lan_advertising();
-                Ok(None)
+                self.tray_dirty = true;
+                if self.state_epoch != spawned_epoch {
+                    self.sync_running_host_runtime_fields();
+                } else {
+                    self.sync_lan_advertising();
+                    self.sync_signal_allow_assist();
+                }
+                CommitHostOutcome {
+                    result: Ok(()),
+                    retired: None,
+                }
             }
             Err(err) => {
                 eprintln!("[rc-host-agent] 启动 HostHandle 失败: {err}");
                 self.backend = "error".to_string();
+                self.last_host_retry_at = Some(Instant::now());
+                self.tray_dirty = true;
                 self.sync_lan_advertising();
-                Err(err)
+                self.sync_signal_allow_assist();
+                CommitHostOutcome {
+                    result: Err(err),
+                    retired: None,
+                }
             }
         }
     }
 
+    /// 非阻塞提交 `RefreshAuthAndCerts` 磁盘上下文：返回需锁外停止的旧句柄以及是否应异步启动 Host。
     #[must_use]
-    pub(crate) fn apply_reloaded_context(&mut self, ctx: ReloadedContext) -> RetiredHandles {
+    pub(crate) fn apply_reloaded_context_nonblocking(
+        &mut self,
+        ctx: ReloadedContext,
+    ) -> (RetiredHandles, bool) {
         let prev_sig_key = self.signal_identity_key();
         let prev_proxy = self.prefs.proxy.clone();
         let prev_allow_wol = self.prefs.allow_wol;
+        let prev_allow_assist = self.prefs.allow_remote_assist;
+
+        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        self.bump_state_epoch();
+        self.tray_dirty = true;
+
         self.server_cfg = ctx.server_cfg;
         self.prefs = ctx.prefs;
+        if self.prefs.allow_remote_assist != prev_allow_assist {
+            self.assist_toggle_seq = self.assist_toggle_seq.wrapping_add(1);
+        }
         rc_ui::proxy::set_global_proxy_config(self.prefs.proxy.clone());
         if let Some(auth) = ctx.auth {
             self.replace_auth(auth);
@@ -404,36 +535,50 @@ impl AgentInner {
             self.lan.take()
         } else {
             if self.lan.is_none() {
-                self.start_lan();
+                self.start_lan(ctx.local_hostname.clone());
             } else if let Some(ref l) = self.lan {
                 l.set_local_device_id(self.device_id.clone());
             }
             None
         };
 
-        // 先收敛 host 状态与 allow_remote_assist（若 LoginWindow 下不再具备固定密码则先停机或禁用协助），
-        // 再同步 password_mode 与 SignalClient 广播，消除暴露空密码或权限降级期间误宣告可协助的窗口。
-        let host = self.ensure_host_state();
-        if let Some(ref running_host) = self.host {
-            let pw_opt = if self.password.is_empty() {
-                None
+        let mut retired = RetiredHandles {
+            hosts: Vec::new(),
+            signal: None,
+            lan,
+        };
+        let mut need_async_spawn = false;
+
+        if !self.is_authenticated() {
+            self.cancel_active_spawn();
+            retired.push_host(self.host.take());
+            self.clear_host_runtime_fields("", false);
+        } else if self.session_type == ServiceSessionType::Aqua
+            && permissions::ensure_host_ready(&self.permissions).is_err()
+        {
+            self.cancel_active_spawn();
+            retired.push_host(self.host.take());
+            self.clear_host_runtime_fields("degraded", true);
+            self.last_host_retry_at = Some(Instant::now());
+        } else {
+            self.degraded_permissions = false;
+            if self.host.is_some() {
+                self.sync_running_host_runtime_fields();
             } else {
-                Some(self.password.clone())
-            };
-            running_host.set_password_mode(
-                pw_opt,
-                self.session_type != ServiceSessionType::LoginWindow && !self.custom_password,
-            );
+                self.last_host_retry_at = Some(Instant::now());
+                need_async_spawn = true;
+            }
         }
+
         let next_sig_key = self.signal_identity_key();
         let signal_state = self.signal.as_ref().map(|s| s.status().state);
-        let signal = if should_restart_signal(
+        retired.signal = if should_restart_signal(
             self.is_authenticated(),
             &prev_sig_key,
             &next_sig_key,
             signal_state,
         ) {
-            self.start_signal(ctx.local_wol_mac)
+            self.start_signal(ctx.local_wol_mac, ctx.local_hostname, ctx.lan_addrs)
         } else {
             self.sync_signal_allow_assist();
             if prev_allow_wol != self.prefs.allow_wol {
@@ -448,28 +593,28 @@ impl AgentInner {
             None
         };
         self.sync_lan_advertising();
-        RetiredHandles { host, signal, lan }
+        (retired, need_async_spawn)
     }
 
+    /// 非阻塞提交 `ReloadPrefs`：返回需锁外停止的旧 Host 以及是否应异步启动 Host。
     #[must_use]
-    pub(crate) fn reload_prefs(
+    pub(crate) fn reload_prefs_nonblocking(
         &mut self,
         next_prefs: AppPrefs,
         local_wol_mac: Option<String>,
-    ) -> Option<HostHandle> {
+    ) -> (Option<HostHandle>, bool) {
         let prev_proxy = self.prefs.proxy.clone();
         let prev_allow_wol = self.prefs.allow_wol;
+        let prev_allow_assist = self.prefs.allow_remote_assist;
+
+        self.bump_state_epoch();
+        self.tray_dirty = true;
         self.prefs = next_prefs;
+        if self.prefs.allow_remote_assist != prev_allow_assist {
+            self.assist_toggle_seq = self.assist_toggle_seq.wrapping_add(1);
+        }
         rc_ui::proxy::set_global_proxy_config(self.prefs.proxy.clone());
         rc_ui::debug_log::set_debug_log_enabled(self.prefs.debug_log_enabled);
-        if self.session_type == ServiceSessionType::LoginWindow {
-            self.keep_awake.stop();
-        } else if let Err(err) = self.keep_awake.apply_mode(&self.prefs.keep_awake_mode) {
-            eprintln!(
-                "[rc-host-agent] 重载防休眠策略失败（mode={}）：{err}",
-                self.prefs.keep_awake_mode
-            );
-        }
         let (pw, custom) = resolve_host_password_mode(
             self.session_type,
             self.prefs.custom_host_password.clone(),
@@ -478,7 +623,30 @@ impl AgentInner {
         );
         self.password = pw;
         self.custom_password = custom;
-        let retired = self.ensure_host_state();
+
+        let mut retired = None;
+        let mut need_async_spawn = false;
+        if !self.is_authenticated() {
+            self.cancel_active_spawn();
+            retired = self.host.take();
+            self.clear_host_runtime_fields("", false);
+        } else if self.session_type == ServiceSessionType::Aqua
+            && permissions::ensure_host_ready(&self.permissions).is_err()
+        {
+            self.cancel_active_spawn();
+            retired = self.host.take();
+            self.clear_host_runtime_fields("degraded", true);
+            self.last_host_retry_at = Some(Instant::now());
+        } else {
+            self.degraded_permissions = false;
+            if self.host.is_some() {
+                self.sync_running_host_runtime_fields();
+            } else {
+                self.last_host_retry_at = Some(Instant::now());
+                need_async_spawn = true;
+            }
+        }
+
         self.sync_signal_allow_assist();
         if prev_allow_wol != self.prefs.allow_wol {
             self.sync_signal_wol(local_wol_mac);
@@ -489,532 +657,204 @@ impl AgentInner {
                 sig.trigger_reconnect("proxy_config_changed");
             }
         }
-        if let Some(ref running_host) = self.host {
-            let pw_opt = if self.password.is_empty() {
-                None
-            } else {
-                Some(self.password.clone())
-            };
-            running_host.set_password_mode(
-                pw_opt,
-                self.session_type != ServiceSessionType::LoginWindow && !self.custom_password,
-            );
-            running_host.set_file_transfer_dir(Some(self.prefs.resolved_file_transfer_dir()));
-            running_host.set_allow_assist_file_transfer(self.prefs.allow_assist_file_transfer);
-        }
-        retired
+        self.sync_lan_advertising();
+        (retired, need_async_spawn)
     }
 
-    pub(crate) fn snapshot(&self) -> AgentSnapshot {
-        AgentSnapshot {
-            enabled: self.host.is_some() && self.effective_allow_remote_assist(),
-            allow_assist_file_transfer: self.prefs.allow_assist_file_transfer,
-            host_running: self.host.is_some(),
-            listen_addr: self.listen_addr.clone(),
-            display_addr: self.display_addr.clone(),
-            password: self.password.clone(),
-            custom_password: self.custom_password,
-            backend: self.backend.clone(),
-            connected_peer: self.connected_peer.clone(),
-            pending_approval: self.pending_approval.clone(),
-            device_id: self.device_id.clone(),
-            signal_online: self.signal_online,
-            session_type: self.session_type,
-            degraded_permissions: self.degraded_permissions,
-            permissions: self.permissions.clone(),
-            upnp_status: self.signal.as_ref().map(|s| s.upnp_status()),
-            active_controllers: self
-                .host
-                .as_ref()
-                .map(|h| h.active_controllers())
-                .unwrap_or_else(|| self.active_controllers.clone()),
-        }
-    }
+    /// 非阻塞提交权限刷新结果：返回需锁外停止的旧 Host 以及是否应异步启动 Host。
+    #[must_use]
+    pub(crate) fn apply_permission_check_nonblocking(
+        &mut self,
+        perms: PermissionSnapshot,
+    ) -> (Option<HostHandle>, bool) {
+        self.permissions = perms;
+        self.bump_state_epoch();
+        self.tray_dirty = true;
 
-    pub(crate) fn status_bar_display(&self) -> StatusBarDisplay {
-        let session_label = match self.session_type {
-            ServiceSessionType::LoginWindow => "登录界面托管".to_string(),
-            ServiceSessionType::Aqua => "后台服务运行中".to_string(),
-            ServiceSessionType::Standalone => "独立后台模式".to_string(),
-        };
-        let list = self
-            .host
-            .as_ref()
-            .map(|h| h.active_controllers())
-            .unwrap_or_else(|| self.active_controllers.clone());
-        let active_controllers = list
-            .iter()
-            .map(metal_attach::format_controller_menu_label)
-            .collect::<Vec<_>>();
-        StatusBarDisplay {
-            device_id: self.device_id.clone(),
-            signal_online: self.signal_online,
-            connected_peer: self.connected_peer.clone(),
-            active_controllers,
-            missing_permissions: self.degraded_permissions
-                || (self.permissions.platform_supported && !self.permissions.host_ready),
-            session_label,
-        }
-    }
-
-    pub(crate) fn apply_device_status_event(&mut self, ev: &DeviceStatusEvent) -> bool {
-        let Some(ref local_did) = self.device_id else {
-            return false;
-        };
-        let norm_local = normalize_device_id_digits(local_did);
-        let norm_ev = normalize_device_id_digits(&ev.device_id);
-        if norm_local.is_empty() || norm_local != norm_ev {
-            return false;
-        }
-        let changed = self.allow_owner_control != ev.allow_remote_control;
-        self.allow_owner_control = ev.allow_remote_control;
-        if let Some(ref host) = self.host {
-            host.set_allow_owner_control(ev.allow_remote_control);
-        }
-        changed
-    }
-
-    pub(crate) fn enqueue_device_status_event(&mut self, ev: DeviceStatusEvent) {
-        if self.pending_device_events.len() >= MAX_PENDING_DEVICE_EVENTS {
-            self.pending_device_events.pop_front();
-        }
-        self.pending_device_events.push_back(ev);
-    }
-
-    pub(crate) fn enqueue_device_wol_event(&mut self, ev: DeviceWolCapabilityEvent) {
-        if self.pending_device_wol_events.len() >= MAX_PENDING_DEVICE_EVENTS {
-            self.pending_device_wol_events.pop_front();
-        }
-        self.pending_device_wol_events.push_back(ev);
-    }
-
-    pub(crate) fn enqueue_control_state_event(&mut self, ev: DeviceControlStateEvent) {
-        if self.pending_control_state_events.len() >= MAX_PENDING_DEVICE_EVENTS {
-            self.pending_control_state_events.pop_front();
-        }
-        self.pending_control_state_events.push_back(ev);
-    }
-
-    pub(crate) fn pump_events(&mut self) -> (bool, RetiredHandles) {
-        self.prune_expired_p2p_port_leases(Instant::now());
-        let mut changed = false;
-        let mut retired_host = None;
-        let mut revoked_reason: Option<String> = None;
-
-        if let Some(sig) = self.signal.clone() {
-            while let Some(raw_reason) = sig.try_recv_kicked_reason() {
-                if let Some(zh) = rc_ui::signal_client::classify_auth_revocation_kick(&raw_reason) {
-                    revoked_reason = Some(zh);
-                    break;
-                }
-            }
-
-            while let Some(status) = sig.try_recv_status() {
-                if revoked_reason.is_some() {
-                    break;
-                }
-                let next_online = status.state == ServerConnectionState::Connected;
-                if next_online != self.signal_online {
-                    self.signal_online = next_online;
-                    changed = true;
-                }
-                if let Some(did) = status.device_id {
-                    if self.device_id.as_deref() != Some(did.as_str()) {
-                        self.device_id = Some(did.clone());
-                        if let Some(ref lan) = self.lan {
-                            lan.set_local_device_id(Some(did));
-                        }
-                        changed = true;
-                        // device_id 首次就绪后立即同步 host 状态，避免 allow_remote_assist=false 时自控监听长期未启动。
-                        if let Some(retired) = self.ensure_host_state() {
-                            if let Some(mut prev) = retired_host.replace(retired) {
-                                prev.stop();
-                            }
-                        }
-                        self.sync_signal_allow_assist();
-                    }
-                }
-            }
-
-            while let Some(dev_ev) = sig.try_recv_device_status() {
-                if revoked_reason.is_some() {
-                    break;
-                }
-                if self.apply_device_status_event(&dev_ev) {
-                    changed = true;
-                }
-                self.enqueue_device_status_event(dev_ev);
-            }
-
-            while let Some(wol_ev) = sig.try_recv_device_wol_status() {
-                if revoked_reason.is_some() {
-                    break;
-                }
-                self.enqueue_device_wol_event(wol_ev);
-            }
-
-            if revoked_reason.is_none() {
-                for (device_id, active_controllers) in sig.drain_control_state_events() {
-                    self.enqueue_control_state_event(DeviceControlStateEvent {
-                        device_id,
-                        active_controllers: active_controllers
-                            .into_iter()
-                            .map(ActiveControllerEntry::from)
-                            .collect(),
-                    });
-                }
-            }
-
-            let reject_mtls = if revoked_reason.is_some() || self.host.is_none() {
-                self.build_mtls_bundle()
-                    .map(|b| b.to_relay_mtls_config(None))
-            } else {
-                None
-            };
-            while let Some(incoming) = sig.try_recv_incoming() {
-                if revoked_reason.is_none() {
-                    if let Some(ref host) = self.host {
-                        host.offer_relay_incoming(incoming);
-                        continue;
-                    }
-                }
-                rc_ui::relay_transport::reject_relay_incoming_fast(incoming, reject_mtls.clone());
-            }
-        }
-
-        if let Some(reason) = revoked_reason {
-            eprintln!("[rc-host-agent] 收到服务端强制下线通知 ({reason})，清空本地凭据");
-            self.current_auth().wipe_local_credentials();
-            let secret = self.ipc_secret.clone();
-            let _ = std::thread::Builder::new()
-                .name("rc-agent-daemon-kick".to_string())
-                .spawn(move || {
-                    let _ = IpcClient::call_with_secret(
-                        &config_paths::daemon_socket_path(),
-                        &secret,
-                        ServiceRequest::RefreshAuthAndCerts,
-                        Duration::from_secs(2),
-                    );
-                });
-        }
-
-        if !self.is_authenticated()
-            && (self.host.is_some() || self.signal.is_some() || self.lan.is_some())
-        {
-            if let Some(mut old_retired) = retired_host.take() {
-                old_retired.stop();
-            }
-            let retired_all = self.take_all_handles();
-            self.signal_online = false;
-            self.device_id = None;
-            self.allow_owner_control = true;
-            self.pending_device_events.clear();
-            self.pending_device_wol_events.clear();
-            self.pending_control_state_events.clear();
-            self.listen_addr = None;
-            self.display_addr = None;
-            self.backend.clear();
-            self.connected_peer = None;
-            self.pending_approval = None;
-            self.active_controllers.clear();
-            self.degraded_permissions = false;
-            return (true, retired_all);
-        }
-
-        // 离线启动恢复兜底：若开机时无网且本地 access token 已过期，rc-daemon 恢复网络后会在后台静默刷新写入 auth.json；
-        // 若 RefreshAuthAndCerts IPC 恰好赶在 agent.sock 就绪前完成，此处每 5s 仅做零网络开销的本地磁盘检测即可自动拉起托管。
-        if !self.is_authenticated()
-            && self.server_cfg.is_configured()
-            && self.host.is_none()
-            && self.signal.is_none()
-            && self.lan.is_none()
-            && self.last_offline_disk_check.elapsed() >= Duration::from_secs(5)
-        {
-            self.last_offline_disk_check = std::time::Instant::now();
-            let now_sec = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let auth = self.current_auth();
-            if let Some(sess) = auth_client::load_auth_session(&auth.auth_path()) {
-                if !sess.must_change_password && sess.access_expires_at_unix_sec > now_sec + 90 {
-                    self.server_cfg =
-                        server_config::load_from_path(&server_config::default_config_path());
-                    self.prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
-                    rc_ui::proxy::set_global_proxy_config(self.prefs.proxy.clone());
-                    auth.update_server_config(self.server_cfg.clone());
-                    auth.apply_external_session(sess);
-                    let (pw, custom) = resolve_host_password_mode(
-                        self.session_type,
-                        self.prefs.custom_host_password.clone(),
-                        self.custom_password,
-                        &self.password,
-                    );
-                    self.password = pw;
-                    self.custom_password = custom;
-                    self.device_id = self.server_cfg.cached_device_id.clone();
-                    if self.is_authenticated() {
-                        if self.lan.is_none() {
-                            self.start_lan();
-                        }
-                        let retired_all = RetiredHandles {
-                            host: self.ensure_host_state(),
-                            signal: self.start_signal(None),
-                            lan: None,
-                        };
-                        if self.prefs.allow_wol {
-                            if let Some(sig) = self.signal.clone() {
-                                let _ = std::thread::Builder::new()
-                                    .name("rc-agent-wol-mac".to_string())
-                                    .spawn(move || {
-                                        if let Some(mac) = rc_ui::platform::primary_mac_address() {
-                                            let _ = sig.set_mac_addr(Some(mac));
-                                        }
-                                        let _ = sig.set_wol_enabled(true);
-                                    });
-                            }
-                        }
-                        self.sync_lan_advertising();
-                        return (true, retired_all);
-                    }
-                }
-            }
-        }
-
-        let allow_assist = self.effective_allow_remote_assist();
-        let mut host_stopped = false;
-        let mut lan_dirty = false;
-        if let Some(ref host) = self.host {
-            while let Some(upd) = host.try_recv_update() {
-                changed = true;
-                match upd {
-                    HostUpdate::Listening {
-                        listen_addr,
-                        display_addr,
-                        backend,
-                    } => {
-                        self.listen_addr = Some(listen_addr);
-                        self.display_addr = Some(display_addr);
-                        self.backend = backend;
-                        self.active_controllers.clear();
-                        lan_dirty = true;
-                    }
-                    HostUpdate::ApprovalRequested(prompt) => {
-                        if !allow_assist {
-                            let _ = host.respond_approval(prompt.generation, false);
-                        } else {
-                            self.pending_approval = Some(prompt);
-                        }
-                    }
-                    HostUpdate::ApprovalCancelled { generation } => {
-                        if self
-                            .pending_approval
-                            .as_ref()
-                            .is_some_and(|p| p.generation == generation)
-                        {
-                            self.pending_approval = None;
-                        }
-                    }
-                    HostUpdate::ClientConnected { remote_addr } => {
-                        self.pending_approval = None;
-                        self.connected_peer = Some(remote_addr);
-                    }
-                    HostUpdate::OwnerConnected {
-                        caller_device_id, ..
-                    } => {
-                        self.pending_approval = None;
-                        self.connected_peer = Some(format!("自控设备 {caller_device_id}"));
-                    }
-                    HostUpdate::ClientDisconnected { .. } => {
-                        self.connected_peer = None;
-                    }
-                    HostUpdate::PasswordRotated { password } => {
-                        if !self.custom_password {
-                            self.password = password;
-                        }
-                    }
-                    HostUpdate::ActiveControllersChanged { controllers } => {
-                        self.active_controllers = controllers;
-                    }
-                    HostUpdate::Stopped => {
-                        self.listen_addr = None;
-                        self.display_addr = None;
-                        self.backend.clear();
-                        self.connected_peer = None;
-                        self.pending_approval = None;
-                        self.active_controllers.clear();
-                        host_stopped = true;
-                        lan_dirty = true;
-                        break;
-                    }
-                    HostUpdate::Error { message, ui_error } => {
-                        if let Some(ref ui) = ui_error {
-                            eprintln!(
-                                "[rc-host-agent] 被控端运行异常 [{}] {}: {}",
-                                ui.code, ui.title, message
-                            );
-                        } else {
-                            eprintln!("[rc-host-agent] 被控端运行异常: {message}");
-                        }
-                    }
-                }
-            }
-        }
-        if host_stopped {
-            if let Some(old) = self.host.take() {
-                if let Some(mut prev) = retired_host.replace(old) {
-                    prev.stop();
-                }
-            }
-            self.sync_signal_allow_assist();
-        }
-        if lan_dirty {
+        if !self.is_authenticated() {
+            self.cancel_active_spawn();
+            let old = self.host.take();
+            self.clear_host_runtime_fields("", false);
             self.sync_lan_advertising();
+            self.sync_signal_allow_assist();
+            return (old, false);
         }
+
+        if self.session_type == ServiceSessionType::Aqua
+            && permissions::ensure_host_ready(&self.permissions).is_err()
+        {
+            self.cancel_active_spawn();
+            let old = self.host.take();
+            self.clear_host_runtime_fields("degraded", true);
+            self.last_host_retry_at = Some(Instant::now());
+            self.sync_lan_advertising();
+            self.sync_signal_allow_assist();
+            return (old, false);
+        }
+
+        self.degraded_permissions = false;
+        if self.host.is_some() {
+            self.sync_running_host_runtime_fields();
+            (None, false)
+        } else {
+            self.last_host_retry_at = Some(Instant::now());
+            self.sync_lan_advertising();
+            self.sync_signal_allow_assist();
+            (None, true)
+        }
+    }
+
+    /// 离线磁盘恢复提交（由 `config_io_lock -> agent` 保护，且外部已核验 `auth_epoch` 未变）。
+    pub(crate) fn commit_offline_auth_recovery(
+        &mut self,
+        sess: StoredAuthSession,
+        next_cfg: ServerConfig,
+        next_prefs: AppPrefs,
+        local_hostname: String,
+        lan_addrs: Vec<String>,
+    ) -> (Option<Arc<SignalClientHandle>>, RetiredHandles) {
+        let prev_allow_assist = self.prefs.allow_remote_assist;
+        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        self.bump_state_epoch();
+        self.tray_dirty = true;
+
+        self.server_cfg = next_cfg;
+        self.prefs = next_prefs;
+        if self.prefs.allow_remote_assist != prev_allow_assist {
+            self.assist_toggle_seq = self.assist_toggle_seq.wrapping_add(1);
+        }
+        rc_ui::proxy::set_global_proxy_config(self.prefs.proxy.clone());
+        let auth = self.current_auth();
+        auth.update_server_config(self.server_cfg.clone());
+        auth.apply_external_session(sess);
+        let (pw, custom) = resolve_host_password_mode(
+            self.session_type,
+            self.prefs.custom_host_password.clone(),
+            self.custom_password,
+            &self.password,
+        );
+        self.password = pw;
+        self.custom_password = custom;
+        self.device_id = self.server_cfg.cached_device_id.clone();
+
+        if !self.is_authenticated() {
+            return (None, RetiredHandles::default());
+        }
+        if self.lan.is_none() {
+            self.start_lan(local_hostname.clone());
+        }
+        let old_sig = self.start_signal(None, local_hostname, lan_addrs);
+        self.last_host_retry_at = Some(Instant::now());
+        self.sync_lan_advertising();
+        let wol_sig = if self.prefs.allow_wol {
+            self.signal.clone()
+        } else {
+            None
+        };
         (
-            changed,
+            wol_sig,
             RetiredHandles {
-                host: retired_host,
-                signal: None,
+                hosts: Vec::new(),
+                signal: old_sig,
                 lan: None,
             },
         )
     }
 
-    pub(crate) fn set_remote_assist(
-        &mut self,
-        enabled: bool,
-    ) -> Result<(AgentSnapshot, Option<HostHandle>), String> {
-        if !self.is_authenticated() {
-            return Err("请先登录并完成初始化后再切换远程协助".to_string());
-        }
-        if enabled && self.session_type == ServiceSessionType::Aqua {
-            self.permissions = permissions::check_permissions();
-            permissions::ensure_host_ready(&self.permissions)?;
-        }
-        // 先从磁盘重读最新 prefs.json 并加跨进程锁，避免覆写前台保存的流参数/安全/端口映射/快照字段。
-        let prefs_path = app_prefs::default_prefs_path();
-        let prev_allow = {
-            let _prefs_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-            let mut latest = app_prefs::load_from_path(&prefs_path);
-            let prev = latest.allow_remote_assist;
-            latest.allow_remote_assist = enabled;
-            app_prefs::save_to_path(&prefs_path, &latest)?;
-            rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
-            self.prefs = latest;
-            prev
-        };
-        match self.try_ensure_host_state() {
-            Ok(retired) => {
-                self.sync_signal_allow_assist();
-                Ok((self.snapshot(), retired))
-            }
-            Err(err) => {
-                {
-                    let _prefs_lock =
-                        config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-                    let mut reverted = app_prefs::load_from_path(&prefs_path);
-                    reverted.allow_remote_assist = prev_allow;
-                    let _ = app_prefs::save_to_path(&prefs_path, &reverted);
-                    rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
-                    self.prefs = reverted;
-                }
-                if self.host.is_none() {
-                    self.backend.clear();
-                }
-                self.sync_lan_advertising();
-                self.sync_signal_allow_assist();
-                Err(err)
-            }
-        }
-    }
-
-    pub(crate) fn set_assist_file_transfer(
-        &mut self,
-        enabled: bool,
-    ) -> Result<AgentSnapshot, String> {
-        let prefs_path = app_prefs::default_prefs_path();
-        {
-            let _prefs_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-            let mut latest = app_prefs::load_from_path(&prefs_path);
-            latest.allow_assist_file_transfer = enabled;
-            app_prefs::save_to_path(&prefs_path, &latest)?;
-            rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
-            self.prefs = latest;
-        }
-        if let Some(ref host) = self.host {
-            host.set_allow_assist_file_transfer(enabled);
-        }
-        Ok(self.snapshot())
-    }
-
-    pub(crate) fn set_password(
-        &mut self,
-        pw: Option<String>,
-    ) -> Result<(String, bool, Option<HostHandle>), String> {
-        let cleaned = pw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        if let Some(ref p) = cleaned {
-            if p.chars().count() > 64 || p.chars().any(|c| c.is_control() || c == '\0') {
-                return Err("密码长度不能超过 64 个字符且不能包含控制字符".to_string());
-            }
-        }
-        let persisted_pw = cleaned.clone().unwrap_or_default();
-        let prefs_path = app_prefs::default_prefs_path();
-        let _prefs_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-        let mut latest = app_prefs::load_from_path(&prefs_path);
-        latest.custom_host_password = Some(persisted_pw.clone());
-        app_prefs::save_to_path(&prefs_path, &latest)?;
-        rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
+    pub(crate) fn apply_prefs_after_remote_assist(&mut self, latest: AppPrefs) -> u64 {
         self.prefs = latest;
+        self.bump_state_epoch();
+        self.assist_toggle_seq = self.assist_toggle_seq.wrapping_add(1);
+        self.tray_dirty = true;
+        if self.host.is_some() {
+            self.sync_running_host_runtime_fields();
+        } else {
+            if self.prefs.allow_remote_assist {
+                self.last_host_retry_at = Some(Instant::now());
+            }
+            self.sync_lan_advertising();
+            self.sync_signal_allow_assist();
+        }
+        self.assist_toggle_seq
+    }
 
+    pub(crate) fn apply_prefs_after_assist_file_transfer(
+        &mut self,
+        latest: AppPrefs,
+    ) -> AgentSnapshot {
+        self.prefs = latest;
+        self.bump_state_epoch();
+        if let Some(ref host) = self.host {
+            host.set_allow_assist_file_transfer(self.prefs.allow_assist_file_transfer);
+        }
+        self.snapshot()
+    }
+
+    pub(crate) fn apply_prefs_after_password(
+        &mut self,
+        latest: AppPrefs,
+        persisted_pw: String,
+    ) -> (String, bool, Option<HostHandle>, bool) {
+        self.prefs = latest;
         self.custom_password = true;
         self.password = persisted_pw;
-        let retired = self.ensure_host_state();
-        self.sync_signal_allow_assist();
-        if let Some(ref host) = self.host {
-            let pw_opt = if self.password.is_empty() {
-                None
-            } else {
-                Some(self.password.clone())
-            };
-            host.set_password_mode(pw_opt, false);
+        self.bump_state_epoch();
+        self.tray_dirty = true;
+
+        let mut retired = None;
+        let mut need_spawn = false;
+        if !self.is_authenticated() {
+            self.cancel_active_spawn();
+            retired = self.host.take();
+            self.clear_host_runtime_fields("", false);
+        } else if self.host.is_some() {
+            self.sync_running_host_runtime_fields();
+        } else if self.session_type != ServiceSessionType::Aqua
+            || permissions::ensure_host_ready(&self.permissions).is_ok()
+        {
+            self.last_host_retry_at = Some(Instant::now());
+            need_spawn = true;
         }
+        self.sync_signal_allow_assist();
         self.sync_lan_advertising();
-        Ok((self.password.clone(), self.custom_password, retired))
+        (
+            self.password.clone(),
+            self.custom_password,
+            retired,
+            need_spawn,
+        )
     }
 
-    pub(crate) fn rotate_temp_code(&mut self) -> Result<(String, bool), String> {
-        if self.session_type == ServiceSessionType::LoginWindow {
-            return Err("登录界面前会话不支持随机临时验证码，请使用账号免密或固定密码".to_string());
-        }
-        let prefs_path = app_prefs::default_prefs_path();
-        let _prefs_lock = config_paths::acquire_file_lock(&prefs_path, Duration::from_secs(3));
-        let mut latest = app_prefs::load_from_path(&prefs_path);
-        latest.custom_host_password = None;
-        app_prefs::save_to_path(&prefs_path, &latest)?;
-        rc_ui::service_manager::permissions::tighten_path_mode_and_owner(&prefs_path);
+    pub(crate) fn apply_prefs_after_rotate_temp_code(
+        &mut self,
+        latest: AppPrefs,
+    ) -> (String, bool) {
         self.prefs = latest;
         let code = host_bridge::generate_temp_code();
         self.password = code.clone();
         self.custom_password = false;
+        self.bump_state_epoch();
         if let Some(ref host) = self.host {
             host.set_password_mode(Some(code), true);
         }
         self.sync_lan_advertising();
-        Ok((self.password.clone(), false))
+        (self.password.clone(), false)
     }
 
     #[must_use]
     pub(crate) fn take_all_handles(&mut self) -> RetiredHandles {
+        self.cancel_active_spawn();
         self.p2p_port_leases.clear();
         self.active_controllers.clear();
         if let Some(ref s) = self.signal {
             s.request_stop();
         }
-        RetiredHandles {
-            host: self.host.take(),
+        let mut retired = RetiredHandles {
+            hosts: Vec::new(),
             signal: self.signal.take(),
             lan: self.lan.take(),
-        }
+        };
+        retired.push_host(self.host.take());
+        retired
     }
 }

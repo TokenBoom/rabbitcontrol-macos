@@ -38,6 +38,7 @@ fn renders_valid_plists_with_dual_session_and_xml_escaping() {
     assert!(!d.contains("/Library/Application Support/RabbitControl/logs/daemon"));
     assert!(d.contains(expected_soft_limits));
     assert!(d.contains(expected_hard_limits));
+    assert!(d.contains("<key>ThrottleInterval</key>\n    <integer>10</integer>"));
 
     let a = render_agent_plist(agent_bin, stop_path, cfg_dir, Some(501));
     assert!(a.contains(AGENT_LABEL));
@@ -50,6 +51,7 @@ fn renders_valid_plists_with_dual_session_and_xml_escaping() {
     assert!(!a.contains("<key>StandardErrorPath</key>"));
     assert!(a.contains(expected_soft_limits));
     assert!(a.contains(expected_hard_limits));
+    assert!(a.contains("<key>ThrottleInterval</key>\n    <integer>10</integer>"));
     assert!(!is_plist_security_outdated(&d, &a, cfg_dir));
 
     #[cfg(target_os = "macos")]
@@ -772,4 +774,10 @@ fn helper_cli_args_and_daemon_launch_guard_enforce_isolation() {
 
     // 非 macOS 平台若无需 root 校验，仅要求 RC_DAEMON_MODE=1。
     assert!(validate_daemon_launch_guard(true, true, Some(501), false).is_ok());
+
+    // rc-host-agent 启动护栏：独立目录放行，系统目录必须设置 RC_DAEMON_MODE=1。
+    assert!(daemon_guard::validate_agent_launch_guard(false, false).is_ok());
+    let agent_err = daemon_guard::validate_agent_launch_guard(true, false).unwrap_err();
+    assert!(agent_err.contains("RC_DAEMON_MODE"));
+    assert!(daemon_guard::validate_agent_launch_guard(true, true).is_ok());
 }

@@ -1039,3 +1039,52 @@ fn input_activity_injector_sync_lock_state_preserves_fifo_order_and_returns_lock
         "recorded ops must preserve both caps_lock=true and num_lock=true in FIFO order: {recorded:?}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn poll_two_fds_readable_handles_timeout_ready_wake_and_priority() {
+    use std::io::{Read, Write};
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut l_rx, mut l_tx) = UnixStream::pair().expect("listener pair");
+    let (mut w_rx, mut w_tx) = UnixStream::pair().expect("wake pair");
+    l_rx.set_nonblocking(true).unwrap();
+    w_rx.set_nonblocking(true).unwrap();
+
+    // 1) 双方均无事件：短超时返回 Timeout
+    assert_eq!(
+        poll_two_fds_readable(l_rx.as_fd(), w_rx.as_fd(), 5).unwrap(),
+        PollAcceptEvent::Timeout
+    );
+
+    // 2) 监听侧可读：返回 Ready
+    l_tx.write_all(&[1]).unwrap();
+    assert_eq!(
+        poll_two_fds_readable(l_rx.as_fd(), w_rx.as_fd(), 50).unwrap(),
+        PollAcceptEvent::Ready
+    );
+
+    // 3) 双方同时可读时，wake_fd 必须优先返回 Woken（保障停机响应不被连接洪峰饿死）
+    w_tx.write_all(&[1]).unwrap();
+    assert_eq!(
+        poll_two_fds_readable(l_rx.as_fd(), w_rx.as_fd(), 50).unwrap(),
+        PollAcceptEvent::Woken
+    );
+
+    // 排空后再次返回 Timeout
+    let mut buf = [0u8; 8];
+    let _ = l_rx.read(&mut buf);
+    let _ = w_rx.read(&mut buf);
+    assert_eq!(
+        poll_two_fds_readable(l_rx.as_fd(), w_rx.as_fd(), 5).unwrap(),
+        PollAcceptEvent::Timeout
+    );
+
+    // 4) 关闭 wake 写端触发 POLLHUP：必须返回 Woken
+    drop(w_tx);
+    assert_eq!(
+        poll_two_fds_readable(l_rx.as_fd(), w_rx.as_fd(), 50).unwrap(),
+        PollAcceptEvent::Woken
+    );
+}

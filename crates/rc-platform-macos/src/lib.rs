@@ -30,9 +30,9 @@ pub use sys_info::{
     parse_scutil_proxy_output, parse_sw_vers_product_version, parse_sysctl_cpu_brand,
     parse_sysctl_memsize_mb, parse_system_profiler_gpu_model, resolve_macos_gpu_model,
 };
+pub use unix_cred::{current_effective_gid, current_effective_uid, PollAcceptEvent};
 #[cfg(unix)]
-pub use unix_cred::unix_stream_peer_uid;
-pub use unix_cred::{current_effective_gid, current_effective_uid};
+pub use unix_cred::{poll_two_fds_readable, unix_stream_peer_uid};
 pub use window_mode::{recover_window_mode_on_startup, MacosWindowPlatformHooks};
 
 /// 启动阶段恢复上次异常退出遗留的宿主机系统静音状态（转发至 `rc-audio-macos`，STAB-P0-9）。

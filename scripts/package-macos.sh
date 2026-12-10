@@ -268,6 +268,8 @@ cat > "$APP_BUNDLE/Contents/Resources/com.rabbitcontrol.daemon.plist.template" <
     </dict>
     <key>RunAtLoad</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
     <key>KeepAlive</key>
     <dict>
         <key>PathState</key>
@@ -337,6 +339,8 @@ cat > "$APP_BUNDLE/Contents/Resources/com.rabbitcontrol.agent.plist.template" <<
     </dict>
     <key>RunAtLoad</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
     <key>KeepAlive</key>
     <dict>
         <key>PathState</key>

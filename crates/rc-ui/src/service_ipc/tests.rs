@@ -851,3 +851,67 @@ fn bind_exclusive_rejects_live_listener_takes_over_stale_socket_and_tracks_inode
     primary.stop();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn ipc_server_poll_handles_burst_connections_and_idempotent_fast_stop() {
+    use rand::rngs::OsRng;
+    use rand::RngCore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut b = [0u8; 8];
+    OsRng.fill_bytes(&mut b);
+    let root = std::env::temp_dir().join(format!("rc-ui-ipc-poll-{}", encode_hex_lower(&b)));
+    std::fs::create_dir_all(&root).unwrap();
+    let sock = root.join("run/agent.sock");
+    let secret_path = root.join("run/ipc.secret");
+    let secret = read_or_create_ipc_secret(&secret_path).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let mut server = IpcServer::bind_exclusive(sock.clone(), secret, move |req| match req {
+        ServiceRequest::Ping => {
+            hits_srv.fetch_add(1, Ordering::AcqRel);
+            ServiceResponse::Pong {
+                pid: 77,
+                session_type: ServiceSessionType::Aqua,
+                binary_sha256: None,
+                app_version: None,
+            }
+        }
+        _ => ServiceResponse::Ok,
+    })
+    .unwrap();
+
+    // 突发 8 路并发连接：poll(2) + 内层排空循环必须全部零丢失响应。
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let s = sock.clone();
+        let sp = secret_path.clone();
+        clients.push(std::thread::spawn(move || {
+            IpcClient::call(&s, &sp, ServiceRequest::Ping, Duration::from_secs(2)).unwrap()
+        }));
+    }
+    for jh in clients {
+        assert!(matches!(
+            jh.join().unwrap(),
+            ServiceResponse::Pong { pid: 77, .. }
+        ));
+    }
+    assert_eq!(hits.load(Ordering::Acquire), 8);
+
+    // 唤醒管道触发停机必须远快于 5s poll 超时，且二次 stop() + Drop 幂等安全。
+    let stop_begin = Instant::now();
+    server.stop();
+    assert!(
+        stop_begin.elapsed() < Duration::from_secs(1),
+        "wake pipe 必须立刻唤醒 poll 线程退出，实际耗时 {:?}",
+        stop_begin.elapsed()
+    );
+    server.stop();
+    drop(server);
+
+    assert!(!sock.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
