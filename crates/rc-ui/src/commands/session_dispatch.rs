@@ -408,6 +408,12 @@ pub(super) fn forward_session_command_inner(
                 }
             }
             SessionCommand::SetStreamParams { width, height, fps } => {
+                if *width == 0 && *height == 0 && *fps == 0 {
+                    return Err("无效的流参数：分辨率与帧率不能同时为 0".to_string());
+                }
+                if (*width == 0) != (*height == 0) {
+                    return Err("无效的流参数：分辨率宽与高必须同时有效".to_string());
+                }
                 if *width > 0 {
                     active.meta.width = *width;
                 }
@@ -534,6 +540,7 @@ pub fn session_command(
                     should_lock,
                 ) => {
                     let app_clone = app.clone();
+                    let lease = crate::main_app::MainThreadLeaseGuard::new(lease);
                     let _ = app.run_on_main_thread(move || {
                         metal_attach::detach_leased_layer(&lease);
                         let st = app_clone.state::<AppState>();
@@ -545,7 +552,6 @@ pub fn session_command(
                                 h.send(SessionCommand::Disconnect);
                             });
                         }
-                        drop(lease);
                     });
                 }
                 DisconnectCommandOutcome::SentNow
@@ -597,19 +603,22 @@ pub fn stage_rect(
         return;
     };
     let scale = window.scale_factor().unwrap_or(1.0);
+    let css_rect = (rect.x, rect.y, rect.width, rect.height);
     let frame = css_rect_to_physical_frame(rect, scale);
 
-    let sync_target = entry.prepare_stage_rect_capped(frame, |handle, cap_w, cap_h| {
-        if cap_w > 0 && cap_h > 0 {
-            handle.send(SessionCommand::StageRect {
-                width: cap_w,
-                height: cap_h,
-            });
-        }
-    });
+    let sync_target =
+        entry.prepare_stage_rect_capped(frame, Some(css_rect), |handle, cap_w, cap_h| {
+            if cap_w > 0 && cap_h > 0 {
+                handle.send(SessionCommand::StageRect {
+                    width: cap_w,
+                    height: cap_h,
+                });
+            }
+        });
 
     if let Some((handle_gen, lease, effective_frame)) = sync_target {
         let app_clone = app.clone();
+        let lease = crate::main_app::MainThreadLeaseGuard::new(lease);
         let _ = app.run_on_main_thread(move || {
             let st = app_clone.state::<AppState>();
             if let Some(entry_main) = st.get_session_entry(sid) {
@@ -617,7 +626,34 @@ pub fn stage_rect(
                     let _ = metal_attach::sync_leased_layer_frame(&lease, effective_frame);
                 }
             }
-            drop(lease);
+        });
+    }
+}
+
+/// 响应 `WindowEvent::ScaleFactorChanged`：按实时 `live_scale` 同步本会话 `drawableSize` 与 `CAMetalLayer.contentsScale`。
+pub(crate) fn handle_session_scale_factor_changed(app: &AppHandle, sid: u64, live_scale: f64) {
+    let state = app.state::<AppState>();
+    let Some(entry) = state.get_session_entry(sid) else {
+        return;
+    };
+    let sync_target = entry.prepare_scale_factor_resync(live_scale, |handle, cap_w, cap_h| {
+        if cap_w > 0 && cap_h > 0 {
+            handle.send(SessionCommand::StageRect {
+                width: cap_w,
+                height: cap_h,
+            });
+        }
+    });
+    if let Some((handle_gen, lease, effective_frame)) = sync_target {
+        let app_clone = app.clone();
+        let lease = crate::main_app::MainThreadLeaseGuard::new(lease);
+        let _ = app.run_on_main_thread(move || {
+            let st = app_clone.state::<AppState>();
+            if let Some(entry_main) = st.get_session_entry(sid) {
+                if entry_main.should_sync_layer_on_main_thread(handle_gen, &lease) {
+                    let _ = metal_attach::sync_leased_layer_frame(&lease, effective_frame);
+                }
+            }
         });
     }
 }

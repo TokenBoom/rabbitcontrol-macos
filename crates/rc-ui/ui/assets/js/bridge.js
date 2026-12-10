@@ -923,6 +923,9 @@
     onSessionFullscreenChanged: function (cb) {
       return listenScoped("session://fullscreen-changed", cb);
     },
+    onSessionScaleFactorChanged: function (cb) {
+      return listenScoped("session://scale-factor-changed", cb);
+    },
     onDeviceSnapshots: function (cb) {
       return listen("device://snapshots", function (ev) {
         if (typeof cb === "function") {

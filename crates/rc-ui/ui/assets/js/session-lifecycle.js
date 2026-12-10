@@ -190,7 +190,7 @@
       streamState.requestedHeight = null;
       streamState.requestedFps = null;
       streamState.hasServerPresets = false;
-      streamState.presets = ns.DEFAULT_MOCK_PRESETS.slice();
+      streamState.presets = IS_TAURI ? [] : ns.DEFAULT_MOCK_PRESETS.slice();
       if (typeof ctx.fn.renderFpsMenuOptions === 'function') {
         ctx.fn.renderFpsMenuOptions();
       }
@@ -493,6 +493,7 @@
         state.degradedVideoNotice = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        ctx.fn.renderAllResolutionLists();
         if (typeof ctx.fn.resetNetDetailSession === 'function') {
           ctx.fn.resetNetDetailSession();
         }
@@ -521,6 +522,7 @@
         state.hasHardwareVideo = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        ctx.fn.renderAllResolutionLists();
         if (typeof ctx.fn.resetNetDetailSession === 'function') {
           ctx.fn.resetNetDetailSession();
         }
@@ -538,7 +540,6 @@
     }
 
     function handleEndedUpdate(data) {
-      clearAdaptiveAndLimitsOnDisconnect();
       var endedUi = ErrorDisplay ? ErrorDisplay.extractUiError(data) : null;
       var reason =
         (endedUi && endedUi.message) ||
@@ -577,6 +578,7 @@
       state.degradedVideoNotice = false;
       ctx.fn.setHasVideo(false);
       state.realSessionActive = false;
+      clearAdaptiveAndLimitsOnDisconnect();
       if (typeof ctx.fn.resetNetDetailSession === 'function') {
         ctx.fn.resetNetDetailSession();
       }
@@ -654,7 +656,10 @@
       if (!upd || !upd.kind) return;
       var data = upd.data || {};
       if (upd.kind === 'connecting') {
-        if (state.sessionLifecycleState !== 'connecting' && state.sessionLifecycleState !== 'idle') {
+        var dirtyStream =
+          state.hasDisplayConfig || streamState.width > 0 || streamState.height > 0 ||
+          (Array.isArray(streamState.presets) && streamState.presets.length > 0);
+        if ((state.sessionLifecycleState !== 'connecting' && state.sessionLifecycleState !== 'idle') || dirtyStream) {
           resetSessionControlsForNewSession(false);
         }
         state.hostScreenLocked = false;
@@ -684,6 +689,7 @@
         state.hasHardwareVideo = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
+        ctx.fn.renderAllResolutionLists();
         if (typeof ctx.fn.resetNetDetailSession === 'function') {
           ctx.fn.resetNetDetailSession();
         }
@@ -858,6 +864,7 @@
         if (enteredActiveFromHud && typeof ctx.fn.syncCursorVisibility === 'function') {
           ctx.fn.syncCursorVisibility();
         }
+        var hudRenderedRes = false;
         if (
           streamState.width === 0 &&
           data.resolution &&
@@ -876,8 +883,10 @@
               );
             }
             ctx.fn.renderAllResolutionLists();
+            hudRenderedRes = true;
           }
         }
+        if (enteredActiveFromHud && !hudRenderedRes) ctx.fn.renderAllResolutionLists();
         ctx.fn.syncTransportUi(data.transport);
         applySavedSessionPrefsIfReady();
         ctx.fn.requestSessionDisplaysOnce();
@@ -887,6 +896,9 @@
       if (upd.kind === 'session_switching') {
         state.sessionSwitchingPending = true;
         state.sessionLifecycleState = 'reconnecting';
+        state.realSessionActive = false;
+        state.seenNegotiated = false;
+        ctx.fn.renderAllResolutionLists();
         ctx.fn.showStageOverlay(
           'reconnecting',
           data.reason || '远端正在切换系统桌面，自动重连中…',

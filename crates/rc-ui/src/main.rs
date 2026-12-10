@@ -469,6 +469,7 @@ fn main() {
                     Some(crate::window::labels::WindowLabel::Session(sid)) => {
                         let ah = win.app_handle();
                         let st = ah.state::<AppState>();
+                        st.clear_session_window_fullscreen(sid);
                         if st.clear_focused_session_if_sid(sid) {
                             commands::notify_session_window_focus(&st, false);
                         }
@@ -520,16 +521,9 @@ fn main() {
                                     emit_active_sessions_snapshot(ah, &st, Some(sid));
                                 }
                                 if let Some(lease) = detach_lease {
+                                    let lease = main_app::MainThreadLeaseGuard::new(lease);
                                     let _ = ah.run_on_main_thread(move || {
                                         metal_attach::detach_leased_layer(&lease);
-                                        if let Err(err) = std::thread::Builder::new()
-                                            .name("rc-drop-lease".into())
-                                            .spawn(move || drop(lease))
-                                        {
-                                            eprintln!(
-                                                "[rc-ui] spawn rc-drop-lease thread failed ({err}); dropping inline"
-                                            );
-                                        }
                                     });
                                 }
                             } else {
@@ -687,15 +681,47 @@ fn main() {
                     None => {}
                 }
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Resized(_) => {
                 if let Some(crate::window::labels::WindowLabel::Session(sid)) =
                     crate::window::labels::WindowLabel::parse(win.label())
                 {
                     let is_fs = win.is_fullscreen().unwrap_or(false);
-                    let _ = win.app_handle().emit_to(
+                    let st = win.app_handle().state::<AppState>();
+                    if st.check_and_update_session_fullscreen(sid, is_fs) {
+                        let _ = win.app_handle().emit_to(
+                            win.label(),
+                            "session://fullscreen-changed",
+                            serde_json::json!({ "sessionId": sid, "fullscreen": is_fs }),
+                        );
+                    }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(crate::window::labels::WindowLabel::Session(sid)) =
+                    crate::window::labels::WindowLabel::parse(win.label())
+                {
+                    let ah = win.app_handle();
+                    let st = ah.state::<AppState>();
+                    let is_fs = win.is_fullscreen().unwrap_or(false);
+                    if st.check_and_update_session_fullscreen(sid, is_fs) {
+                        let _ = ah.emit_to(
+                            win.label(),
+                            "session://fullscreen-changed",
+                            serde_json::json!({ "sessionId": sid, "fullscreen": is_fs }),
+                        );
+                    }
+                    let live_scale = win
+                        .scale_factor()
+                        .ok()
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .unwrap_or(*scale_factor);
+                    commands::session_dispatch::handle_session_scale_factor_changed(
+                        ah, sid, live_scale,
+                    );
+                    let _ = ah.emit_to(
                         win.label(),
-                        "session://fullscreen-changed",
-                        serde_json::json!({ "sessionId": sid, "fullscreen": is_fs }),
+                        "session://scale-factor-changed",
+                        serde_json::json!({ "sessionId": sid, "scaleFactor": live_scale }),
                     );
                 }
             }

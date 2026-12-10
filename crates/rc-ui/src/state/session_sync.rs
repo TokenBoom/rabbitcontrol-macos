@@ -328,6 +328,8 @@ pub struct ActiveSession<H = Arc<SessionHandle>> {
     pub layer_state: LayerAttachment,
     /// 最近一次前端上报并换算为物理像素的 stage 矩形（原始 stage 容器，未裁切黑边）。
     pub last_stage_frame: Option<Frame>,
+    /// 最近一次前端上报的 CSS 逻辑像素矩形 `(x, y, width, height)`，供 `ScaleFactorChanged` 跨 DPI 重算。
+    pub last_css_stage_rect: Option<(f64, f64, f64, f64)>,
     /// 握手裁定的远端视频分辨率 `(width, height)`；用于 aspect-fit 视口与指针归一化对齐。
     pub video_size: Option<(u32, u32)>,
     /// 无锁打包的远端视频分辨率 `(width << 32) | height`，供输入快路径读取。
@@ -396,6 +398,7 @@ impl<H> ActiveSession<H> {
             disconnecting: false,
             layer_state: LayerAttachment::None,
             last_stage_frame: None,
+            last_css_stage_rect: None,
             video_size: None,
             video_size_packed: Arc::new(AtomicU64::new(0)),
             portmaps_restored: false,
@@ -569,6 +572,7 @@ impl<H> ActiveSession<H> {
 
     /// 关闭 S1 窗口但保留底层无头工具会话时，将图层状态复位为 `None` 并返回待主线程摘除的 `LayerLease`。
     pub fn reset_layer_for_headless(&mut self) -> Option<LayerLease> {
+        self.last_css_stage_rect = None;
         let prev = std::mem::replace(&mut self.layer_state, LayerAttachment::None);
         match prev {
             LayerAttachment::Attached(lease) | LayerAttachment::Attaching(lease) => Some(lease),

@@ -771,15 +771,45 @@
 
       ctx.fn.reportStageRect = reportStageRect;
 
+      var stageSyncRafId = 0;
+      var stageSyncTimer120 = 0;
+      var stageSyncTimer350 = 0;
       window.__rcScheduleStageRectSync = function () {
+        if (stageSyncRafId && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(stageSyncRafId);
+          stageSyncRafId = 0;
+        }
+        if (stageSyncTimer120) {
+          window.clearTimeout(stageSyncTimer120);
+          stageSyncTimer120 = 0;
+        }
+        if (stageSyncTimer350) {
+          window.clearTimeout(stageSyncTimer350);
+          stageSyncTimer350 = 0;
+        }
         if (typeof window.requestAnimationFrame === 'function') {
-          window.requestAnimationFrame(reportStageRect);
+          stageSyncRafId = window.requestAnimationFrame(function () {
+            stageSyncRafId = 0;
+            reportStageRect();
+          });
         } else {
           reportStageRect();
         }
-        window.setTimeout(reportStageRect, 120);
-        window.setTimeout(reportStageRect, 350);
+        stageSyncTimer120 = window.setTimeout(function () {
+          stageSyncTimer120 = 0;
+          reportStageRect();
+        }, 120);
+        stageSyncTimer350 = window.setTimeout(function () {
+          stageSyncTimer350 = 0;
+          reportStageRect();
+        }, 350);
       };
+
+      if (IS_TAURI && typeof Bridge.onSessionScaleFactorChanged === 'function') {
+        Bridge.onSessionScaleFactorChanged(function () {
+          window.__rcScheduleStageRectSync();
+        });
+      }
 
       if (typeof window.ResizeObserver === 'function') {
         var ro = new window.ResizeObserver(reportStageRect);

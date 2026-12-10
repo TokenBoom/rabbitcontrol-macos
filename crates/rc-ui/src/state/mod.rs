@@ -181,6 +181,8 @@ pub struct AppState {
     next_session_id: AtomicU64,
     /// 单调递增底层连接句柄代际号分配器（从 1 开始，跨自动重连与热切严格递增，P0-5）。
     next_handle_gen: AtomicU64,
+    /// 各 S1 会话窗口最近一次上报的全屏布尔值缓存（严格叶子锁，用于消除 `Resized` 拖拽每帧冗余 emit）。
+    session_window_fullscreen: Mutex<HashMap<u64, bool>>,
     /// §6.0 mock 设备表（侧栏 3 台）。
     devices: Vec<DeviceEntry>,
     /// 未收录 DOM `KeyboardEvent.code` 的静默丢弃计数（T21 §6）。
@@ -348,6 +350,7 @@ impl AppState {
             window_mode,
             next_session_id: AtomicU64::new(1),
             next_handle_gen: AtomicU64::new(1),
+            session_window_fullscreen: Mutex::new(HashMap::new()),
             devices: default_mock_devices(),
             dropped_unmapped_keys: AtomicU64::new(0),
             test_temp_dir,
@@ -368,6 +371,25 @@ impl AppState {
     /// 分配下一个全局单调递增的底层连接句柄代际号（P0-5）。
     pub fn next_handle_gen(&self) -> u64 {
         self.next_handle_gen.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 检查并更新 `session-{sid}` 窗口的全屏状态去重缓存；仅当状态首次记录或真正翻转时返回 `true`。
+    pub fn check_and_update_session_fullscreen(&self, sid: u64, is_fs: bool) -> bool {
+        let mut map = self
+            .session_window_fullscreen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = map.insert(sid, is_fs);
+        prev != Some(is_fs)
+    }
+
+    /// 在 `session-{sid}` 窗口销毁时清理其全屏去重缓存，防长期会话 ID 递增泄漏与重建误抑制。
+    pub fn clear_session_window_fullscreen(&self, sid: u64) {
+        let mut map = self
+            .session_window_fullscreen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&sid);
     }
 
     /// 按 `sid` 获取会话槽位强引用（短持 `sessions.read()` 后立即释放）。

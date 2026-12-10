@@ -909,3 +909,118 @@ fn sync_tauri_commands_forbid_blocking_calls() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn offload_drop_off_main_thread_runs_drop_on_background_worker() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    struct DropProbe(mpsc::Sender<(thread::ThreadId, Option<String>)>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let cur = thread::current();
+            let _ = self
+                .0
+                .send((cur.id(), cur.name().map(std::string::ToString::to_string)));
+        }
+    }
+
+    let caller_tid = thread::current().id();
+    let (tx, rx) = mpsc::channel();
+    crate::main_app::layer_attach::offload_drop_off_main_thread(DropProbe(tx));
+    let (drop_tid, drop_name) = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("drop must complete promptly on background worker");
+    assert_ne!(
+        drop_tid, caller_tid,
+        "offloaded value must not drop inline on caller thread"
+    );
+    assert_eq!(drop_name.as_deref(), Some("rc-lease-dropper"));
+}
+
+#[test]
+fn session_fullscreen_dedup_tracks_transitions_and_clears_on_destroy() {
+    let st = AppState::new_for_test();
+    assert!(st.check_and_update_session_fullscreen(1, false));
+    assert!(!st.check_and_update_session_fullscreen(1, false));
+    assert!(st.check_and_update_session_fullscreen(1, true));
+    assert!(!st.check_and_update_session_fullscreen(1, true));
+    assert!(st.check_and_update_session_fullscreen(2, false));
+    assert!(!st.check_and_update_session_fullscreen(2, false));
+
+    st.clear_session_window_fullscreen(1);
+    assert!(
+        st.check_and_update_session_fullscreen(1, true),
+        "reopened window after destroy must emit initial state again"
+    );
+    assert!(!st.check_and_update_session_fullscreen(2, false));
+}
+
+#[test]
+fn scale_factor_resync_recomputes_physical_frame_and_rejects_invalid_scales() {
+    use rc_ui::metal_attach::Frame;
+
+    let entry = crate::state::SessionEntry::new(
+        7,
+        &std::sync::Arc::new(rc_ui::session_bridge::ClipboardOutboundBroker::new()),
+        crate::state::SessionTargetIdentity::default(),
+    );
+    let handle = std::sync::Arc::new(rc_ui::session_bridge::SessionHandle::spawn(
+        rc_ui::session_bridge::UiSessionConfig {
+            connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+            tools_only: true,
+            ..Default::default()
+        },
+    ));
+    {
+        let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = crate::state::ActiveSession::new(7, handle, false);
+        active.video_size = Some((3840, 2160));
+        slot.active = Some(active);
+    }
+
+    // 尚未缓存 CSS 矩形时，ScaleFactorChanged 不应发空 StageRect。
+    let mut sent = Vec::new();
+    let res = entry.prepare_scale_factor_resync(2.0, |_h, w, h| sent.push((w, h)));
+    assert!(res.is_none());
+    assert!(sent.is_empty());
+
+    // 先通过 prepare_stage_rect_capped 写入 1x 下的 CSS 矩形 (1000x600)。
+    let _ = entry.prepare_stage_rect_capped(
+        Frame {
+            x: 0.0,
+            y: 36.0,
+            width: 1000.0,
+            height: 600.0,
+        },
+        Some((0.0, 36.0, 1000.0, 600.0)),
+        |_h, w, h| sent.push((w, h)),
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 1000);
+    assert!(sent[0].1 >= 562 && sent[0].1 <= 564);
+
+    // 移至 2x Retina 屏：物理尺寸应等比放大到 2000x1200（按 16:9 钳制为 2000x1125）。
+    sent.clear();
+    let _ = entry.prepare_scale_factor_resync(2.0, |_h, w, h| sent.push((w, h)));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 2000);
+    assert!(sent[0].1 >= 1124 && sent[0].1 <= 1126);
+
+    // 移回 1x 屏：物理尺寸回落至 1000x563。
+    sent.clear();
+    let _ = entry.prepare_scale_factor_resync(1.0, |_h, w, h| sent.push((w, h)));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 1000);
+    assert!(sent[0].1 >= 562 && sent[0].1 <= 564);
+
+    // 非法 scale_factor（0 / 负值 / NaN）必须静默拒绝。
+    sent.clear();
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(entry
+            .prepare_scale_factor_resync(bad, |_h, w, h| sent.push((w, h)))
+            .is_none());
+    }
+    assert!(sent.is_empty());
+}

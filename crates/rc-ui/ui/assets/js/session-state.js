@@ -626,7 +626,7 @@
         requestedHeight: null,
         requestedFps: null,
         hasServerPresets: false,
-        presets: DEFAULT_MOCK_PRESETS.slice()
+        presets: IS_TAURI ? [] : DEFAULT_MOCK_PRESETS.slice()
       },
       privacyState: {
         mode: 'off',

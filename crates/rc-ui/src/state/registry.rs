@@ -442,10 +442,11 @@ impl SessionEntry {
         CompleteAttachOutcome::MustDetachNow
     }
 
-    /// 处理 `stage_rect`：更新本会话 `last_stage_frame`、发送按远端视频分辨率钳制的 `StageRect` 并返回同步参数。
+    /// 处理 `stage_rect`：更新本会话 `last_stage_frame` 与可选 CSS 矩形缓存、发送按远端视频分辨率钳制的 `StageRect` 并返回同步参数。
     pub fn prepare_stage_rect_capped(
         &self,
         frame: Frame,
+        css_rect: Option<(f64, f64, f64, f64)>,
         send_stage_rect: impl FnOnce(&Arc<SessionHandle>, u32, u32),
     ) -> Option<(u64, LayerLease, Frame)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,6 +454,53 @@ impl SessionEntry {
         if active.disconnecting {
             return None;
         }
+        if let Some((x, y, w, h)) = css_rect {
+            if x.is_finite()
+                && y.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+                && w > 0.0
+                && h > 0.0
+            {
+                active.last_css_stage_rect = Some((x, y, w, h));
+            }
+        }
+        active.last_stage_frame = Some(frame);
+        let effective = active.effective_layer_frame(frame);
+        let (cap_w, cap_h) = active.capped_stage_rect_size(effective);
+        send_stage_rect(&active.handle, cap_w, cap_h);
+        active
+            .layer_state
+            .attached_lease()
+            .map(|lease| (active.handle_gen, lease, effective))
+    }
+
+    /// 跨 DPI 显示器移动窗口（`ScaleFactorChanged`）时，用已缓存的 CSS 舞台矩形与实时 `scale_factor`
+    /// 重算物理 `Frame`、更新 `drawableSize` 并返回需要主线程同步 `contentsScale` 的租约参数。
+    pub fn prepare_scale_factor_resync(
+        &self,
+        scale_factor: f64,
+        send_stage_rect: impl FnOnce(&Arc<SessionHandle>, u32, u32),
+    ) -> Option<(u64, LayerLease, Frame)> {
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active = st.active.as_mut()?;
+        if active.disconnecting {
+            return None;
+        }
+        let (x, y, w, h) = active.last_css_stage_rect?;
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+        {
+            return None;
+        }
+        let frame = Frame {
+            x: x * scale_factor,
+            y: y * scale_factor,
+            width: (w * scale_factor).max(0.0),
+            height: (h * scale_factor).max(0.0),
+        };
         active.last_stage_frame = Some(frame);
         let effective = active.effective_layer_frame(frame);
         let (cap_w, cap_h) = active.capped_stage_rect_size(effective);

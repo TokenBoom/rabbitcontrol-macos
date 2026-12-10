@@ -1,5 +1,5 @@
 pub(crate) mod emit_router;
-mod layer_attach;
+pub(crate) mod layer_attach;
 mod menu;
 mod poller;
 mod proxy_sync;
@@ -8,7 +8,9 @@ mod startup_guard;
 mod window_lifecycle;
 
 pub(crate) use emit_router::emit_active_sessions_snapshot;
-pub(crate) use layer_attach::attach_layer_on_main_thread;
+pub(crate) use layer_attach::{
+    attach_layer_on_main_thread, drop_layer_lease_off_main_thread, MainThreadLeaseGuard,
+};
 pub(crate) use menu::build_app_menu;
 pub(crate) use poller::start_background_poller;
 #[cfg(test)]

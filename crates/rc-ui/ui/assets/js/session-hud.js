@@ -355,6 +355,9 @@
       state.hasHardwareVideo = false;
       setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.renderAllResolutionLists === 'function') {
+        ctx.fn.renderAllResolutionLists();
+      }
       if (typeof ctx.fn.resetNetDetailSession === 'function') {
         ctx.fn.resetNetDetailSession();
       }
@@ -435,6 +438,9 @@
       state.hasHardwareVideo = false;
       setHasVideo(false);
       state.realSessionActive = false;
+      if (typeof ctx.fn.renderAllResolutionLists === 'function') {
+        ctx.fn.renderAllResolutionLists();
+      }
       if (typeof ctx.fn.syncSignalIcon === 'function') {
         ctx.fn.syncSignalIcon();
       }

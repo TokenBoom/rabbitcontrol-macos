@@ -36,26 +36,18 @@ pub(crate) fn spawn_sync_shortcut_tap(app: &AppHandle) {
     });
 }
 
-/// 安全回收单路旧会话：若持有待挂载/已挂载的 `CAMetalLayer` 租约，先在主线程 `detach_layer`
-/// （期间由 [`rc_ui::session_bridge::LayerLease`] 保活底层 `MetalRenderer`），再在后台短线程 drop。
+/// 安全回收单路旧会话：若持有待挂载/已挂载的 `CAMetalLayer` 租约，先经 [`MainThreadLeaseGuard`]
+/// 在主线程 `detach_layer`（期间保活底层 `MetalRenderer` 并在离开主线程时卸载至常驻后台释放线程），
+/// 同时将 `ActiveSession` 直接交由后台短线程析构，绝不把 `ActiveSession` 或裸 `LayerLease` 留在主线程。
 pub(crate) fn teardown_session(app: &AppHandle, mut old: ActiveSession) {
     spawn_sync_shortcut_tap(app);
     if let Some(lease) = old.layer_state.take_lease() {
+        let lease = crate::main_app::MainThreadLeaseGuard::new(lease);
         let _ = app.run_on_main_thread(move || {
             metal_attach::detach_leased_layer(&lease);
-            if let Err(err) = std::thread::Builder::new()
-                .name("rc-teardown-session".into())
-                .spawn(move || {
-                    drop(lease);
-                    drop(old);
-                })
-            {
-                eprintln!(
-                    "[rc-ui] spawn rc-teardown-session thread failed ({err}); dropping inline"
-                );
-            }
         });
-    } else if let Err(err) = std::thread::Builder::new()
+    }
+    if let Err(err) = std::thread::Builder::new()
         .name("rc-teardown-session".into())
         .spawn(move || drop(old))
     {
@@ -101,9 +93,12 @@ pub(super) async fn teardown_session_and_wait(app: &AppHandle, mut old: ActiveSe
     let _ = tauri::async_runtime::spawn_blocking(move || {
         if let Some(lease) = old.layer_state.take_lease() {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let lease = crate::main_app::MainThreadLeaseGuard::new(lease);
             let scheduled = app_bg.run_on_main_thread(move || {
                 metal_attach::detach_leased_layer(&lease);
-                let _ = tx.send(lease);
+                if let Err(err) = tx.send(lease.into_inner()) {
+                    crate::main_app::drop_layer_lease_off_main_thread(err.0);
+                }
             });
             let returned_lease = if scheduled.is_ok() {
                 rx.recv_timeout(Duration::from_millis(500)).ok()
@@ -124,9 +119,9 @@ pub(crate) fn teardown_session_blocking(
     max_wait: Duration,
 ) {
     if let Some(lease) = old.layer_state.take_lease() {
+        let lease = crate::main_app::MainThreadLeaseGuard::new(lease);
         let _ = app.run_on_main_thread(move || {
             metal_attach::detach_leased_layer(&lease);
-            drop(lease);
         });
     }
     detach_and_abort_arc(old.handle, max_wait);
@@ -151,11 +146,14 @@ pub(super) fn teardown_sessions_parallel_blocking(
         handles.push(old.handle);
     }
     if !leases.is_empty() {
+        let leases: Vec<_> = leases
+            .into_iter()
+            .map(crate::main_app::MainThreadLeaseGuard::new)
+            .collect();
         let _ = app.run_on_main_thread(move || {
             for lease in &leases {
                 metal_attach::detach_leased_layer(lease);
             }
-            drop(leases);
         });
     }
     let mut join_handles = Vec::with_capacity(handles.len());

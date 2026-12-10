@@ -21,7 +21,7 @@ use crate::window::labels::has_other_windows_for_session;
 use crate::{commands, window};
 
 use super::emit_router;
-use super::layer_attach::attach_layer_on_main_thread;
+use super::layer_attach::{attach_layer_on_main_thread, MainThreadLeaseGuard};
 use super::poller::{is_cacheable_session_snapshot, sync_network_diagnostics_cache};
 use super::proxy_sync::{
     local_client_supports_hardware_av1_decode, resolve_disconnect_terminal_info,
@@ -656,6 +656,7 @@ pub(super) fn dispatch_polled_session_batch(
             attach_layer_on_main_thread(app, req_sid, req_gen, lease, frame);
         } else if let Some((req_sid, req_gen, lease, eff_frame)) = batch.sync_layer_req {
             let app_for_sync = app.clone();
+            let lease = MainThreadLeaseGuard::new(lease);
             let _ = app.run_on_main_thread(move || {
                 let st_sync = app_for_sync.state::<AppState>();
                 if let Some(entry_sync) = st_sync.get_session_entry(req_sid) {
@@ -663,7 +664,6 @@ pub(super) fn dispatch_polled_session_batch(
                         let _ = rc_ui::metal_attach::sync_leased_layer_frame(&lease, eff_frame);
                     }
                 }
-                drop(lease);
             });
         }
     }

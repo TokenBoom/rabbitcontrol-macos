@@ -1153,3 +1153,68 @@ fn prepare_session_security_enforces_device_id_and_mtls_with_spec_codes() {
     };
     assert_eq!(err_no_cert.ui_error.code, codes::PKI_CERT_MISSING);
 }
+
+#[test]
+fn forward_session_command_validates_set_stream_params_structure() {
+    let state = AppState::new_for_test();
+    let handle = SessionHandle::spawn(UiSessionConfig {
+        connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        tools_only: true,
+        ..Default::default()
+    });
+    let active = ActiveSession::new(303, std::sync::Arc::new(handle), false);
+    let _entry = insert_active_session_for_test(&state, active);
+
+    assert!(forward_session_command_inner(
+        &state,
+        303,
+        SessionCommand::SetStreamParams {
+            width: 0,
+            height: 0,
+            fps: 0,
+        },
+    )
+    .is_err());
+    assert!(forward_session_command_inner(
+        &state,
+        303,
+        SessionCommand::SetStreamParams {
+            width: 1920,
+            height: 0,
+            fps: 60,
+        },
+    )
+    .is_err());
+    assert!(forward_session_command_inner(
+        &state,
+        303,
+        SessionCommand::SetStreamParams {
+            width: 0,
+            height: 1080,
+            fps: 60,
+        },
+    )
+    .is_err());
+
+    // 纯切换帧率 (width=0, height=0, fps>0) 与完整切换分辨率均必须放行。
+    assert!(forward_session_command_inner(
+        &state,
+        303,
+        SessionCommand::SetStreamParams {
+            width: 0,
+            height: 0,
+            fps: 120,
+        },
+    )
+    .is_ok());
+    assert!(forward_session_command_inner(
+        &state,
+        303,
+        SessionCommand::SetStreamParams {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        },
+    )
+    .is_ok());
+}

@@ -15,10 +15,21 @@
     var PRIMARY_RESOLUTION_LIMIT = ns.PRIMARY_RESOLUTION_LIMIT;
     var COMMON_RES_TIERS = ns.COMMON_RES_TIERS;
 
+    function isResolutionControlReady() {
+      if (!IS_TAURI) return true;
+      return Boolean(
+        state.realSessionActive &&
+          state.sessionLifecycleState === 'active' &&
+          (state.seenNegotiated ||
+            state.hasDisplayConfig ||
+            (streamState.width > 0 && streamState.height > 0))
+      );
+    }
+
     function buildFallbackPresets(baseW, baseH) {
       var bw = Math.round(Number(baseW) || 0);
       var bh = Math.round(Number(baseH) || 0);
-      if (!(bw > 0 && bh > 0)) return ns.DEFAULT_MOCK_PRESETS.slice();
+      if (!(bw > 0 && bh > 0)) return IS_TAURI ? [] : ns.DEFAULT_MOCK_PRESETS.slice();
       var scales = [1, 0.85, 0.72, 0.55];
       var seen = Object.create(null);
       var list = [];
@@ -137,6 +148,9 @@
     }
 
     function getMenuPresets() {
+      if (IS_TAURI && !isResolutionControlReady()) {
+        return [];
+      }
       var list = Array.isArray(streamState.presets) ? streamState.presets.slice() : [];
       if (streamState.width > 0 && streamState.height > 0) {
         var hasActive = list.some(isPresetActive);
@@ -321,6 +335,13 @@
     function selectResolutionPreset(w, h) {
       var targetW = Number(w);
       var targetH = Number(h);
+      if (IS_TAURI && !isResolutionControlReady()) {
+        toast('正在等待远端分辨率协商完成…');
+        return;
+      }
+      if (!(isFinite(targetW) && isFinite(targetH) && targetW > 0 && targetH > 0)) {
+        return;
+      }
       var targetFps = Number(streamState.fps || 60);
       var prevWidth = streamState.width;
       var prevHeight = streamState.height;
@@ -520,6 +541,18 @@
         container.removeChild(container.firstChild);
       }
       var presets = getMenuPresets();
+      if (IS_TAURI && (!isResolutionControlReady() || !presets.length)) {
+        var emptyBtn = document.createElement('button');
+        emptyBtn.type = 'button';
+        emptyBtn.className = 'sn-submenu__item';
+        emptyBtn.setAttribute('role', 'menuitem');
+        emptyBtn.disabled = true;
+        emptyBtn.setAttribute('aria-disabled', 'true');
+        emptyBtn.textContent = '等待会话协商…';
+        container.appendChild(emptyBtn);
+        renderMoreResolutionList([], null);
+        return;
+      }
       var recSweetSpot = ctx.fn.selectRecommendedPreset(
         presets,
         streamState.fps,
