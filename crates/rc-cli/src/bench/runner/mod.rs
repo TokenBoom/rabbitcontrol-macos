@@ -216,7 +216,7 @@ fn resolve_bench_target_bin(explicit: Option<&Path>) -> Result<PathBuf, String> 
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(UNIX_EPOCH);
-                if newest.as_ref().map_or(true, |(t, _)| mtime > *t) {
+                if newest.as_ref().is_none_or(|(t, _)| mtime > *t) {
                     newest = Some((mtime, path));
                 }
             }

@@ -628,8 +628,8 @@ pub(super) fn drive_mixed_workflow(
                     });
                 }
             }
-        } else if step % 4 == 0 {
-            let dy = if (step / 4) % 2 == 0 { 1 } else { -1 };
+        } else if step.is_multiple_of(4) {
+            let dy = if (step / 4).is_multiple_of(2) { 1 } else { -1 };
             qloop.push_scroll(dy, false);
         }
 

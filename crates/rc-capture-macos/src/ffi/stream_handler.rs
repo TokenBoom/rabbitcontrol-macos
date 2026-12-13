@@ -387,7 +387,7 @@ define_class!(
                         let s = dirty_rect_stats_from_dict(dict);
                         #[cfg(feature = "bench-metrics")]
                         if bench_debug_enabled() {
-                            log_dirty_rects_debug(dict, s.map_or(true, |st| st.has_change));
+                            log_dirty_rects_debug(dict, s.is_none_or(|st| st.has_change));
                         }
                         s
                     }

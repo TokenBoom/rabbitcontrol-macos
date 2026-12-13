@@ -54,3 +54,7 @@ fn s6_wakeup_breakdown_records_substages_in_note() {
     assert!(note.contains("dec->pres"));
     assert!(note.contains("n=2"));
 }
+
+mod p0_3_static_counts;
+mod p0_4_frame_ledger;
+mod p0_5_wakeup_match;

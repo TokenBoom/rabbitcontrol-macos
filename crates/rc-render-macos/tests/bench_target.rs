@@ -66,6 +66,14 @@ fn main() {
     let mut fps: u32 = 60;
     let mut udp_target: Option<SocketAddr> = None;
 
+    // harness=false 的手动工具没有自动用例。仅响应 nextest 的枚举，避免打开全屏窗口。
+    if std::env::args().skip(1).eq(["--list", "--format", "terse"])
+        || std::env::args()
+            .skip(1)
+            .eq(["--list", "--format", "terse", "--ignored"])
+    {
+        return;
+    }
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {

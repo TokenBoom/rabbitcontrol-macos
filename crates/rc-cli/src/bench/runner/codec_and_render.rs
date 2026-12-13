@@ -827,7 +827,7 @@ pub(super) fn run_single_scenario(
                                 break;
                             }
                             round += 1;
-                            let base_x = if round % 2 == 0 {
+                            let base_x = if round.is_multiple_of(2) {
                                 cx - 140.0
                             } else {
                                 cx + 140.0
@@ -841,8 +841,9 @@ pub(super) fn run_single_scenario(
                                 if inj_stop_inj.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                let x =
-                                    base_x + f64::from(k) * if round % 2 == 0 { 2.0 } else { -2.0 };
+                                let x = base_x
+                                    + f64::from(k)
+                                        * if round.is_multiple_of(2) { 2.0 } else { -2.0 };
                                 let _ = injector.inject(InputEvent::PointerMove { x, y: cy });
                                 std::thread::sleep(Duration::from_micros(8_333));
                             }

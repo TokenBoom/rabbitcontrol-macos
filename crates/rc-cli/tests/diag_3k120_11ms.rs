@@ -17,7 +17,6 @@ use rc_input::{InputCapture, InputEvent, InputInjector};
 use rc_net::quic::{max_media_payload, Identity, QuicEndpoint, QuicTransport, DEFAULT_MTU};
 use rc_net::{NetConfig, NetEvent, NetStats, Role, Transport};
 use rc_pipeline::{DiffMode, PipelineConfig};
-use rc_proto::MediaHeader;
 use rc_render_macos::MetalOffscreenSink;
 use rc_session::proto::{ByeReason, ControlMessage, SessionParams};
 use rc_session::{
@@ -179,14 +178,14 @@ mod ufo_pool {
                                 row[x + 1] = 220;
                             }
                         }
-                    } else if lane >= 18 && lane < 50 {
+                    } else if (18..50).contains(&lane) {
                         // 锐利移动条形图块（模拟 UFO Test 高对比 HUD）
                         let bar_offset = (frame_idx * 32) % 256;
                         for (x, px) in row.iter_mut().enumerate() {
                             let gx = (x + bar_offset) % 256;
-                            if gx < 4 || (gx >= 32 && gx < 64) {
+                            if gx < 4 || (32..64).contains(&gx) {
                                 *px = 235;
-                            } else if gx >= 96 && gx < 112 && ((x + y) & 1) == 0 {
+                            } else if (96..112).contains(&gx) && ((x + y) & 1) == 0 {
                                 *px = 210;
                             }
                         }
@@ -229,14 +228,14 @@ mod ufo_pool {
                     let row = std::slice::from_raw_parts_mut(uv_base.add(y * uv_stride), w & !1);
                     let sy = y * 2 + shift_y;
                     let lane = sy % 240;
-                    if lane >= 18 && lane < 50 {
+                    if (18..50).contains(&lane) {
                         // 彩色 HUD 车道交替（青 / 黄）
                         let (cb, cr) = if ((sy / 240) & 1) == 0 {
                             (170u8, 60u8)
                         } else {
                             (60u8, 180u8)
                         };
-                        for pair in row.chunks_exact_mut(2) {
+                        for pair in row.as_chunks_mut::<2>().0 {
                             pair[0] = cb;
                             pair[1] = cr;
                         }
@@ -327,7 +326,7 @@ impl CaptureBackend for UfoCaptureBackend {
     }
 
     fn display_info(&self) -> DisplayInfo {
-        self.info.clone()
+        self.info
     }
 
     fn poll_invalidation(&mut self) -> Option<InvalidationReason> {
@@ -601,9 +600,8 @@ struct SpySnapshot {
     tx_queued_bytes: usize,
     rx_arrived: u64,
     rx_nacks: u64,
-    idr_retries: u64,
-    acked_idr_seqs: HashSet<u32>,
-    received_idr_seqs: HashSet<u32>,
+    acked_idr_seqs: HashSet<u64>,
+    received_idr_seqs: HashSet<u64>,
 }
 
 struct SpyTransport {
@@ -633,13 +631,6 @@ impl Transport for SpyTransport {
     }
 
     fn send_reliable(&mut self, data: &[u8]) -> RcResult<()> {
-        if self.is_client {
-            if let Ok(ControlMessage::IdrRequest { attempt, .. }) = ControlMessage::decode(data) {
-                if attempt > 1 {
-                    self.snap.lock().unwrap().idr_retries += 1;
-                }
-            }
-        }
         let res = self.inner.send_reliable(data);
         self.update_snap();
         res
@@ -658,14 +649,15 @@ impl Transport for SpyTransport {
             for ev in &evs {
                 match ev {
                     NetEvent::Reliable(b) => {
-                        if let Ok(ControlMessage::IdrAck { seq }) = ControlMessage::decode(b) {
-                            g.acked_idr_seqs.insert(seq);
+                        if let Ok(ControlMessage::IdrAck { frame_seq }) = ControlMessage::decode(b)
+                        {
+                            g.acked_idr_seqs.insert(frame_seq);
                         }
                     }
                     NetEvent::Datagram(b) => {
-                        if let Ok((hdr, _)) = MediaHeader::parse_datagram(b) {
-                            if hdr.frame_kind == rc_types::FrameKind::Idr {
-                                g.received_idr_seqs.insert(hdr.seq.0);
+                        if let Ok(hdr) = rc_pipeline::host::datagram_header(b) {
+                            if hdr.flags.is_idr() {
+                                g.received_idr_seqs.insert(hdr.frame_seq.0);
                             }
                         }
                     }
@@ -752,6 +744,8 @@ fn run_part1_isolated_encoder(bitrate_bps: u32) {
         bitrate_bps,
         gop_len: 0,
         preset: Preset::Balanced,
+        low_latency: true,
+        b_frames: 0,
     };
     let mut enc = rc_encode_vt::new_encoder(cfg).expect("VtEncoder init");
 
@@ -985,7 +979,7 @@ fn run_part2_scenario(label: &str, session_id: u64, bitrate_bps: u32, proxy_cfg:
     let fec_loss = host.fec_smoothed_loss();
 
     // Cross-reference acked IDR seqs against displayed frames to approximate resolved_by_idr
-    let displayed_seqs: HashSet<u32> = obs
+    let displayed_seqs: HashSet<u64> = obs
         .frames
         .iter()
         .filter(|f| f.outcome == Some(Outcome::Displayed))
@@ -1056,10 +1050,9 @@ fn run_part2_scenario(label: &str, session_id: u64, bitrate_bps: u32, proxy_cfg:
         ctrl_trace_sum.unfinished
     );
     println!(
-        "  5. Client IDR Controller: idr_requests_sent={}, idr_acks_received={}, idr_retries={}, resolved_by_idr={}, watchdog_fires={}, host_idr_reqs_received={}",
+        "  5. Client IDR Controller: idr_requests_sent={}, idr_acks_received={}, idr_retries=unavailable, resolved_by_idr_approx={}, watchdog_fires={}, host_idr_reqs_received={}",
         obs.idr_requests,
         obs.idr_acks,
-        c_snap.idr_retries,
         resolved_by_idr,
         obs.watchdog_fires,
         host_idr_reqs

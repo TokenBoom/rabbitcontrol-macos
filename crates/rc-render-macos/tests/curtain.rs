@@ -36,6 +36,14 @@ use std::time::{Duration, Instant};
 fn main() {
     let mut mode = "anim".to_string();
     let mut fps: u32 = 60;
+    // harness=false 的手动工具没有自动用例。仅响应 nextest 的枚举，避免打开全屏窗口。
+    if std::env::args().skip(1).eq(["--list", "--format", "terse"])
+        || std::env::args()
+            .skip(1)
+            .eq(["--list", "--format", "terse", "--ignored"])
+    {
+        return;
+    }
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -149,7 +157,7 @@ fn render_loop(layer_ptr: *mut std::ffi::c_void, size: (u32, u32), mode: &str, f
         let src = &ring[(frame % ring.len() as u64) as usize];
         src.paint_test_pattern(frame).expect("绘制失败");
         r.present(make_frame(src)).expect("present 失败");
-        if frame % (u64::from(fps) * 10) == 0 {
+        if frame.is_multiple_of(u64::from(fps) * 10) {
             eprintln!(
                 "curtain anim: {frame} 帧 / {:.1}s（{}x{} @ {fps}fps）",
                 start.elapsed().as_secs_f64(),

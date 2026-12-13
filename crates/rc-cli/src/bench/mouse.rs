@@ -531,7 +531,11 @@ pub(super) fn drive_mouse_scenario(
             let tick = Duration::from_micros(16_667);
             let mut step = 0u64;
             while !inj_stop.load(Ordering::Relaxed) {
-                let dy = if (step / 90) % 2 == 0 { 2.0 } else { -2.0 };
+                let dy = if (step / 90).is_multiple_of(2) {
+                    2.0
+                } else {
+                    -2.0
+                };
                 let _ = injector.inject(InputEvent::PointerScroll { dx: 0.0, dy });
                 total_scrolls += 1;
                 step += 1;

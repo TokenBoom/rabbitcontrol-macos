@@ -65,6 +65,8 @@ struct SynthUdpDelayProxy {
 
 impl SynthUdpDelayProxy {
     fn spawn(host_addr: SocketAddr, rtt_ms: u64) -> Result<Self, String> {
+        type DelayedPacket = Reverse<(Instant, u64, SocketAddr, Vec<u8>)>;
+
         let one_way = Duration::from_micros(rtt_ms.saturating_mul(500));
         let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("proxy bind: {e}"))?;
         let client_addr = sock.local_addr().map_err(|e| format!("proxy addr: {e}"))?;
@@ -75,8 +77,7 @@ impl SynthUdpDelayProxy {
             .name("synth-udp-delay".into())
             .spawn(move || {
                 let mut peer_client: Option<SocketAddr> = None;
-                let mut heap: BinaryHeap<Reverse<(Instant, u64, SocketAddr, Vec<u8>)>> =
-                    BinaryHeap::new();
+                let mut heap: BinaryHeap<DelayedPacket> = BinaryHeap::new();
                 let mut seq = 0u64;
                 let mut buf = [0u8; 2048];
                 while !stop_bg.load(Ordering::Acquire) {
@@ -316,7 +317,7 @@ mod cv_pool {
                         2 => (96u8, 162u8),
                         _ => (128u8, 128u8),
                     };
-                    for pair in row.chunks_exact_mut(2) {
+                    for pair in row.as_chunks_mut::<2>().0 {
                         pair[0] = cb;
                         pair[1] = cr;
                     }
