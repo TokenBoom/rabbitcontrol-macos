@@ -14,8 +14,34 @@
 
     var postRestartVerifyTimer = 0;
     var remoteUpdateReleaseLookupInFlight = false;
+    var remoteUpdateReleaseLookupGen = 0;
+    var remoteUpdateReleaseLookupOs = '';
     var cancelInFlight = false;
     var remoteUpdateOpGen = 0;
+
+    function normalizeRemoteUpdateOs(os) {
+      var lower = String(os || '').trim().toLowerCase();
+      if (lower === 'macos' || lower === 'darwin') return 'macos';
+      if (lower === 'windows' || lower === 'win' || lower === 'win32') return 'windows';
+      return '';
+    }
+
+    function resolveHostOs(hv) {
+      if (!hv || typeof hv !== 'object') return '';
+      if (!hv.os) return 'macos';
+      return normalizeRemoteUpdateOs(hv.os);
+    }
+
+    function getMatchedRelease(hv) {
+      var rel = remoteUpdateState.latestRelease;
+      if (!rel || !rel.version) return null;
+      var hostOs = resolveHostOs(hv);
+      var relOs = remoteUpdateState.releaseOs
+        ? normalizeRemoteUpdateOs(remoteUpdateState.releaseOs)
+        : 'macos';
+      if (hostOs && relOs && hostOs !== relOs) return null;
+      return rel;
+    }
 
     function cancelPostRestartVerifyTimer() {
       if (postRestartVerifyTimer) {
@@ -26,7 +52,7 @@
 
     function syncRemoteUpdateUi() {
       var hv = remoteUpdateState.hostVersion;
-      var rel = remoteUpdateState.latestRelease;
+      var rel = getMatchedRelease(hv);
       var targetVer = (rel && rel.version) || remoteUpdateState.targetVersion || '';
       /* 安全红线（A3）：非本人自控会话严禁展示任何升级图标与入口 */
       var isOwnerCapable = Boolean(hv && hv.isOwnerSession === true && hv.updateCapable === true);
@@ -85,14 +111,33 @@
       }
     }
 
-    function refreshLatestReleaseForModal() {
-      if (remoteUpdateState.latestRelease && remoteUpdateState.latestRelease.version) return;
-      if (!IS_TAURI || !Bridge || remoteUpdateReleaseLookupInFlight) return;
+    function ensureLatestReleaseForHost(hv, allowRemoteFetch) {
+      var hostOs = resolveHostOs(hv);
+      if (!hostOs) {
+        remoteUpdateState.latestRelease = null;
+        remoteUpdateState.releaseOs = '';
+        syncRemoteUpdateUi();
+        return;
+      }
+      if (getMatchedRelease(hv)) return;
+      if (remoteUpdateState.latestRelease) {
+        remoteUpdateState.latestRelease = null;
+        remoteUpdateState.releaseOs = '';
+      }
+      if (!IS_TAURI || !Bridge) return;
+      if (remoteUpdateReleaseLookupInFlight && remoteUpdateReleaseLookupOs === hostOs) return;
+
+      var myGen = ++remoteUpdateReleaseLookupGen;
       remoteUpdateReleaseLookupInFlight = true;
+      remoteUpdateReleaseLookupOs = hostOs;
 
       function applyRelease(candidate) {
+        if (myGen !== remoteUpdateReleaseLookupGen) return false;
+        var curHostOs = resolveHostOs(remoteUpdateState.hostVersion);
+        if (curHostOs && curHostOs !== hostOs) return false;
         if (!candidate || !candidate.version) return false;
         remoteUpdateState.latestRelease = candidate;
+        remoteUpdateState.releaseOs = hostOs;
         if (!remoteUpdateState.targetVersion) {
           remoteUpdateState.targetVersion = String(candidate.version);
         }
@@ -109,16 +154,24 @@
 
       var cachedPromise =
         typeof Bridge.getCachedRelease === 'function'
-          ? Bridge.getCachedRelease().catch(function () {
+          ? (hostOs === 'macos'
+              ? Bridge.getCachedRelease()
+              : Bridge.getCachedRelease(hostOs)
+            ).catch(function () {
               return null;
             })
           : Promise.resolve(null);
 
       cachedPromise
         .then(function (cached) {
+          if (myGen !== remoteUpdateReleaseLookupGen) return;
           if (applyRelease(cached)) return;
-          if (typeof Bridge.checkForUpdates === 'function') {
-            return Bridge.checkForUpdates()
+          if (allowRemoteFetch !== false && typeof Bridge.checkForUpdates === 'function') {
+            var checkReq =
+              hostOs === 'macos'
+                ? Bridge.checkForUpdates()
+                : Bridge.checkForUpdates(hostOs);
+            return checkReq
               .then(function (res) {
                 if (res && res.release) {
                   applyRelease(res.release);
@@ -129,18 +182,28 @@
         })
         .then(
           function () {
-            remoteUpdateReleaseLookupInFlight = false;
+            if (myGen === remoteUpdateReleaseLookupGen) {
+              remoteUpdateReleaseLookupInFlight = false;
+              remoteUpdateReleaseLookupOs = '';
+            }
           },
           function () {
-            remoteUpdateReleaseLookupInFlight = false;
+            if (myGen === remoteUpdateReleaseLookupGen) {
+              remoteUpdateReleaseLookupInFlight = false;
+              remoteUpdateReleaseLookupOs = '';
+            }
           }
         );
+    }
+
+    function refreshLatestReleaseForModal() {
+      ensureLatestReleaseForHost(remoteUpdateState.hostVersion, true);
     }
 
     function openRemoteUpdateModal() {
       if (!dom.remoteUpdateModalBackdrop) return;
       var hv = remoteUpdateState.hostVersion;
-      var rel = remoteUpdateState.latestRelease;
+      var rel = getMatchedRelease(hv);
       var targetVer = (rel && rel.version) || remoteUpdateState.targetVersion || '';
       if (
         !hv ||
@@ -159,13 +222,20 @@
           ? 'v' + hv.version + ' → v' + targetVer
           : 'v' + hv.version + ' → 最新版';
       }
+      var hostOs = resolveHostOs(hv) || 'macos';
       if (dom.remoteUpdateArch) {
         dom.remoteUpdateArch.textContent = (hv.os || 'macos') + ' · ' + (hv.arch || '');
       }
       if (dom.remoteUpdateDesc) {
-        dom.remoteUpdateDesc.textContent = hv.serviceInstalled
-          ? '升级期间被控端将下载并校验官方签名包，安装完成后会自动重启后台服务并无缝恢复当前远控连接。若被控端直连下载失败，将自动由本机中转推送安装包。'
-          : '升级期间被控端将下载并校验官方签名包，安装完成后会自动重启并尝试恢复连接（若应用目录无写权限，需先在被控端安装系统级后台服务）。';
+        if (hostOs === 'windows') {
+          dom.remoteUpdateDesc.textContent = hv.serviceInstalled
+            ? '升级期间被控端将下载并校验官方安装包，静默升级完成后会自动重启后台服务并无缝恢复当前远控连接。若被控端直连下载失败，将自动由本机中转推送安装包。'
+            : '升级期间被控端将下载并校验官方安装包并静默安装（若非管理员运行，需先在被控端安装系统级后台服务）。';
+        } else {
+          dom.remoteUpdateDesc.textContent = hv.serviceInstalled
+            ? '升级期间被控端将下载并校验官方签名包，安装完成后会自动重启后台服务并无缝恢复当前远控连接。若被控端直连下载失败，将自动由本机中转推送安装包。'
+            : '升级期间被控端将下载并校验官方签名包，安装完成后会自动重启并尝试恢复连接（若应用目录无写权限，需先在被控端安装系统级后台服务）。';
+        }
       }
       setRemoteUpdateNotes(rel && rel.notes);
       if (!rel) {
@@ -341,9 +411,10 @@
           return;
         }
         if (data.version) {
+          var matchedRel = getMatchedRelease(data);
           var expectedTarget =
             remoteUpdateState.targetVersion ||
-            (remoteUpdateState.latestRelease && remoteUpdateState.latestRelease.version) ||
+            (matchedRel && matchedRel.version) ||
             '';
           if (expectedTarget && !ns.isNewerSemver(expectedTarget, data.version)) {
             remoteUpdateState.inProgress = false;
@@ -373,6 +444,9 @@
           }
         }
       }
+      if (data && data.isOwnerSession === true && data.updateCapable === true) {
+        ensureLatestReleaseForHost(data, true);
+      }
       syncRemoteUpdateUi();
     }
 
@@ -381,6 +455,9 @@
       if (!keepIfSwitching) {
         cancelInFlight = false;
         remoteUpdateOpGen += 1;
+        remoteUpdateReleaseLookupGen += 1;
+        remoteUpdateReleaseLookupInFlight = false;
+        remoteUpdateReleaseLookupOs = '';
         cancelPostRestartVerifyTimer();
         remoteUpdateState.inProgress = false;
         remoteUpdateState.stage = 'idle';
@@ -474,7 +551,7 @@
     }
     if (dom.remoteUpdateConfirmBtn) {
       dom.remoteUpdateConfirmBtn.addEventListener('click', function () {
-        var rel = remoteUpdateState.latestRelease;
+        var rel = getMatchedRelease(remoteUpdateState.hostVersion);
         var targetVer = (rel && rel.version) || remoteUpdateState.targetVersion || '';
         if (!Bridge || typeof Bridge.triggerRemoteUpdate !== 'function' || !targetVer) {
           return;
@@ -515,6 +592,7 @@
     ctx.fn.syncRemoteUpdateUi = syncRemoteUpdateUi;
     ctx.fn.closeRemoteUpdateModal = closeRemoteUpdateModal;
     ctx.fn.setRemoteUpdateNotes = setRemoteUpdateNotes;
+    ctx.fn.ensureLatestReleaseForHost = ensureLatestReleaseForHost;
     ctx.fn.refreshLatestReleaseForModal = refreshLatestReleaseForModal;
     ctx.fn.openRemoteUpdateModal = openRemoteUpdateModal;
     ctx.fn.applyRemoteUpdateStatus = applyRemoteUpdateStatus;

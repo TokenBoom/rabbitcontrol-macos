@@ -31,6 +31,62 @@
     return String(bytes || 0) + " B";
   }
 
+  function normalizeRemoteUpdateOs(os) {
+    var lower = String(os || "").trim().toLowerCase();
+    if (lower === "macos" || lower === "darwin") return "macos";
+    if (lower === "windows" || lower === "win" || lower === "win32") return "windows";
+    return "";
+  }
+
+  function isRemoteUpdateSupportedOs(os) {
+    return Boolean(normalizeRemoteUpdateOs(os));
+  }
+
+  function getCachedReleaseForOs(ctx, os) {
+    var norm = normalizeRemoteUpdateOs(os);
+    if (!norm || !ctx || !ctx.runtime) return null;
+    var byOs = ctx.runtime.latestReleasesByOs;
+    if (byOs && byOs[norm] && byOs[norm].version) {
+      return byOs[norm];
+    }
+    if (norm === "macos" && ctx.runtime.latestRelease && ctx.runtime.latestRelease.version) {
+      return ctx.runtime.latestRelease;
+    }
+    return null;
+  }
+
+  function setCachedReleaseForOs(ctx, os, rel) {
+    var norm = normalizeRemoteUpdateOs(os);
+    if (!norm || !ctx || !ctx.runtime || !rel || !rel.version) return;
+    if (!ctx.runtime.latestReleasesByOs) {
+      ctx.runtime.latestReleasesByOs = {};
+    }
+    ctx.runtime.latestReleasesByOs[norm] = rel;
+    if (norm === "macos") {
+      ctx.runtime.latestRelease = rel;
+    }
+  }
+
+  function getDeviceLatestRelease(ctx, device) {
+    if (!device) return null;
+    var rawOs = device.os ? String(device.os) : "macos";
+    return getCachedReleaseForOs(ctx, rawOs);
+  }
+
+  function hasControllableRemoteDeviceForOs(ctx, targetOs) {
+    var norm = normalizeRemoteUpdateOs(targetOs);
+    if (!norm || !ctx || !ctx.state || !Array.isArray(ctx.state.myDevices)) return false;
+    return ctx.state.myDevices.some(function (d) {
+      return Boolean(
+        d &&
+          d.isMine &&
+          !d.isLocal &&
+          d.allowRemoteControl !== false &&
+          normalizeRemoteUpdateOs(d.os) === norm
+      );
+    });
+  }
+
   function hasDeviceUpdate(ctx, device) {
     if (
       !ctx.IS_TAURI ||
@@ -42,9 +98,8 @@
     ) {
       return false;
     }
-    var latestRelease = ctx.runtime.latestRelease;
+    var latestRelease = getDeviceLatestRelease(ctx, device);
     if (!latestRelease || !latestRelease.version) return false;
-    if (device.os && String(device.os).toLowerCase() !== "macos") return false;
     if (!device.appVersion) return false;
     return isNewerSemver(ctx, latestRelease.version, device.appVersion);
   }
@@ -98,46 +153,83 @@
       });
   }
 
-  function runSilentUpdateCheckIfStale(ctx, force) {
-    if (!ctx.IS_TAURI || typeof ctx.Bridge.checkForUpdates !== "function") return;
-    if (ctx.runtime.silentUpdateCheckInFlight) return;
+  function getSilentCheckBucket(ctx, normOs) {
+    if (!ctx.runtime.silentUpdateStateByOs) {
+      ctx.runtime.silentUpdateStateByOs = {};
+    }
+    var bucket = ctx.runtime.silentUpdateStateByOs[normOs];
+    if (!bucket) {
+      bucket =
+        normOs === "macos"
+          ? {
+              inFlight: Boolean(ctx.runtime.silentUpdateCheckInFlight),
+              lastCheckAt: Number(ctx.runtime.lastSilentUpdateCheckAt || 0),
+              lastAttemptAt: Number(ctx.runtime.lastSilentUpdateAttemptAt || 0)
+            }
+          : { inFlight: false, lastCheckAt: 0, lastAttemptAt: 0 };
+      ctx.runtime.silentUpdateStateByOs[normOs] = bucket;
+    }
+    return bucket;
+  }
+
+  function runSilentUpdateCheckForOs(ctx, targetOs, force) {
+    var norm = normalizeRemoteUpdateOs(targetOs || "macos");
+    if (!norm || !ctx.IS_TAURI || typeof ctx.Bridge.checkForUpdates !== "function") return;
+    var bucket = getSilentCheckBucket(ctx, norm);
+    if (bucket.inFlight) return;
     var now = Date.now();
     if (!force) {
-      if (
-        ctx.runtime.lastSilentUpdateCheckAt > 0 &&
-        now - ctx.runtime.lastSilentUpdateCheckAt < SILENT_UPDATE_CHECK_TTL_MS
-      ) {
+      if (bucket.lastCheckAt > 0 && now - bucket.lastCheckAt < SILENT_UPDATE_CHECK_TTL_MS) {
         return;
       }
-      if (
-        ctx.runtime.lastSilentUpdateAttemptAt > 0 &&
-        now - ctx.runtime.lastSilentUpdateAttemptAt < SILENT_UPDATE_RETRY_BACKOFF_MS
-      ) {
+      if (bucket.lastAttemptAt > 0 && now - bucket.lastAttemptAt < SILENT_UPDATE_RETRY_BACKOFF_MS) {
         return;
       }
     }
-    ctx.runtime.silentUpdateCheckInFlight = true;
-    ctx.runtime.lastSilentUpdateAttemptAt = now;
-    ctx.Bridge.checkForUpdates()
+    bucket.inFlight = true;
+    bucket.lastAttemptAt = now;
+    if (norm === "macos") {
+      ctx.runtime.silentUpdateCheckInFlight = true;
+      ctx.runtime.lastSilentUpdateAttemptAt = now;
+    }
+    var checkPromise =
+      norm === "macos" ? ctx.Bridge.checkForUpdates() : ctx.Bridge.checkForUpdates(norm);
+    checkPromise
       .then(function (res) {
-        ctx.runtime.lastSilentUpdateCheckAt = Date.now();
-        if (res && res.currentVersion) {
-          ctx.runtime.localAppVersion = String(res.currentVersion);
+        var doneAt = Date.now();
+        bucket.lastCheckAt = doneAt;
+        if (norm === "macos") {
+          ctx.runtime.lastSilentUpdateCheckAt = doneAt;
+          if (res && res.currentVersion) {
+            ctx.runtime.localAppVersion = String(res.currentVersion);
+          }
         }
         if (res && res.release && res.release.version) {
-          ctx.runtime.latestRelease = res.release;
+          setCachedReleaseForOs(ctx, norm, res.release);
           if (ctx.state.route === "p3") ns.renderP3(ctx);
           if (ctx.state.route === "p1") {
             ns.renderP1(ctx);
             ns.renderTitlebar(ctx);
           }
         }
-        ensureLocalAppVersionThenSync(ctx);
+        if (norm === "macos") {
+          ensureLocalAppVersionThenSync(ctx);
+        }
       })
       .catch(function () {})
       .then(function () {
-        ctx.runtime.silentUpdateCheckInFlight = false;
+        bucket.inFlight = false;
+        if (norm === "macos") {
+          ctx.runtime.silentUpdateCheckInFlight = false;
+        }
       });
+  }
+
+  function runSilentUpdateCheckIfStale(ctx, force) {
+    runSilentUpdateCheckForOs(ctx, "macos", force);
+    if (hasControllableRemoteDeviceForOs(ctx, "windows")) {
+      runSilentUpdateCheckForOs(ctx, "windows", force);
+    }
   }
 
   function runSilentUpdateCheckOnce(ctx) {
@@ -205,6 +297,11 @@
 
   function openMainRemoteUpdateModal(ctx, device) {
     if (!ctx.IS_TAURI || !device || !device.deviceId || device.isLocal) return;
+    var targetOs = normalizeRemoteUpdateOs(device.os || "macos");
+    if (!targetOs) {
+      ns.toast(ctx, "暂不支持远程更新该操作系统设备");
+      return;
+    }
     if (!ns.canEnterDeviceControlPage(device)) {
       if (ns.isRemoteControlDisabled(device)) {
         ns.toast(ctx, "设备「" + device.name + "」未开启允许远程控制，请先在设备端开启");
@@ -259,6 +356,7 @@
 
     var resolvedRelease = null;
     var modalClosed = false;
+    var releaseLoadGen = 0;
 
     function showErr(msg) {
       if (modalClosed) return;
@@ -275,7 +373,7 @@
     function applyRelease(rel) {
       if (modalClosed) return;
       resolvedRelease = rel;
-      ctx.runtime.latestRelease = rel;
+      setCachedReleaseForOs(ctx, targetOs, rel);
       errEl.hidden = true;
       var curLabel = device.appVersion ? "v" + device.appVersion : "当前版本";
       verBadge.textContent = curLabel + " → v" + rel.version;
@@ -305,13 +403,18 @@
 
     function loadLatestRelease() {
       if (modalClosed || typeof ctx.Bridge.checkForUpdates !== "function") return;
+      var myGen = ++releaseLoadGen;
       errEl.hidden = true;
       verBadge.textContent = "正在获取最新版本信息…";
       okBtn.disabled = true;
       okBtn.textContent = "检查中…";
-      ctx.Bridge.checkForUpdates()
+      var req =
+        targetOs === "macos"
+          ? ctx.Bridge.checkForUpdates()
+          : ctx.Bridge.checkForUpdates(targetOs);
+      req
         .then(function (res) {
-          if (modalClosed) return;
+          if (modalClosed || myGen !== releaseLoadGen) return;
           if (res && res.release && res.release.version) {
             applyRelease(res.release);
           } else {
@@ -319,6 +422,7 @@
           }
         })
         .catch(function (err) {
+          if (modalClosed || myGen !== releaseLoadGen) return;
           showErr("检查更新失败：" + String(err));
         });
     }
@@ -548,6 +652,11 @@
           window.clearTimeout(updCtx.waitTimer);
           updCtx.waitTimer = 0;
         }
+        if (hv.os && normalizeRemoteUpdateOs(hv.os) !== targetOs) {
+          cleanupMainRemoteUpdate(ctx, true);
+          showErr("目标设备系统类型与检查结果不一致，请重新打开更新弹窗重试");
+          return;
+        }
         if (!hv.isOwnerSession) {
           cleanupMainRemoteUpdate(ctx, true);
           showErr("安全限制：仅本人同账号自控会话允许远程升级被控端");
@@ -555,7 +664,11 @@
         }
         if (!hv.updateCapable) {
           cleanupMainRemoteUpdate(ctx, true);
-          showErr("目标设备当前环境暂不支持自动安装更新");
+          showErr(
+            targetOs === "windows"
+              ? "目标 Windows 设备当前版本或运行环境暂不支持远程自动升级（请先在该设备手动升级至支持远程更新的版本，并确保已安装系统后台服务）"
+              : "目标设备当前环境暂不支持自动安装更新"
+          );
           return;
         }
         if (hv.version && !isNewerSemver(ctx, targetVer, hv.version)) {
@@ -769,8 +882,9 @@
       onCancel: abortAndCleanupModal
     });
 
-    if (ctx.runtime.latestRelease && ctx.runtime.latestRelease.version) {
-      applyRelease(ctx.runtime.latestRelease);
+    var cachedTargetRelease = getCachedReleaseForOs(ctx, targetOs);
+    if (cachedTargetRelease && cachedTargetRelease.version) {
+      applyRelease(cachedTargetRelease);
     } else {
       loadLatestRelease();
     }
@@ -779,8 +893,15 @@
   ns.isNewerSemver = isNewerSemver;
   ns.isVersionAtLeast = isVersionAtLeast;
   ns.formatBytesHuman = formatBytesHuman;
+  ns.normalizeRemoteUpdateOs = normalizeRemoteUpdateOs;
+  ns.isRemoteUpdateSupportedOs = isRemoteUpdateSupportedOs;
+  ns.getCachedReleaseForOs = getCachedReleaseForOs;
+  ns.setCachedReleaseForOs = setCachedReleaseForOs;
+  ns.getDeviceLatestRelease = getDeviceLatestRelease;
+  ns.hasControllableRemoteDeviceForOs = hasControllableRemoteDeviceForOs;
   ns.hasDeviceUpdate = hasDeviceUpdate;
   ns.updateLocalAppUpdateButton = updateLocalAppUpdateButton;
+  ns.runSilentUpdateCheckForOs = runSilentUpdateCheckForOs;
   ns.runSilentUpdateCheckIfStale = runSilentUpdateCheckIfStale;
   ns.runSilentUpdateCheckOnce = runSilentUpdateCheckOnce;
   ns.cleanupMainRemoteUpdate = cleanupMainRemoteUpdate;

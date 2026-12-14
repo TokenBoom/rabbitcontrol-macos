@@ -298,7 +298,11 @@
       menu.appendChild(transferBtn);
       menu.appendChild(terminalBtn);
       menu.appendChild(portmapBtn);
-      if (String(device.os || "").toLowerCase() === "macos") {
+      var supportsRemoteUpdate =
+        typeof ns.isRemoteUpdateSupportedOs === "function"
+          ? ns.isRemoteUpdateSupportedOs(device.os)
+          : String(device.os || "").toLowerCase() === "macos";
+      if (supportsRemoteUpdate) {
         var updateBtn = ns.el("button", "rc-ctx-menu__item", "检查并更新此设备");
         updateBtn.type = "button";
         updateBtn.disabled = Boolean(device.isLocal || !device.online);

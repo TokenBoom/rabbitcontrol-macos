@@ -68,7 +68,16 @@
     }
 
     function scheduleSessionSwitchRetry() {
-      if (state.sessionSwitchAttempts >= ns.SESSION_SWITCH_DELAYS.length) {
+      var isRemoteUpdateRestart = Boolean(
+        state.remoteUpdateState &&
+          state.remoteUpdateState.inProgress &&
+          state.remoteUpdateState.stage === 'restarting'
+      );
+      var delays =
+        isRemoteUpdateRestart && Array.isArray(ns.REMOTE_UPDATE_SWITCH_DELAYS)
+          ? ns.REMOTE_UPDATE_SWITCH_DELAYS
+          : ns.SESSION_SWITCH_DELAYS;
+      if (state.sessionSwitchAttempts >= delays.length) {
         state.sessionSwitchingPending = false;
         state.sessionLifecycleState = 'ended';
         state.hasHardwareVideo = false;
@@ -77,17 +86,23 @@
         ctx.fn.showStageOverlay(
           'ended',
           '自动重连超时',
-          '远端桌面切换未完成，可点击重新连接或切换连接模式'
+          isRemoteUpdateRestart
+            ? '等待被控端升级重启超时，可点击重新连接确认恢复状态'
+            : '远端桌面切换未完成，可点击重新连接或切换连接模式'
         );
         return;
       }
-      var delay = ns.SESSION_SWITCH_DELAYS[state.sessionSwitchAttempts];
+      var delay = delays[state.sessionSwitchAttempts];
       state.sessionSwitchAttempts += 1;
-      var attemptLabel = state.sessionSwitchAttempts + '/' + ns.SESSION_SWITCH_DELAYS.length;
+      var attemptLabel = state.sessionSwitchAttempts + '/' + delays.length;
       state.sessionLifecycleState = 'reconnecting';
       ctx.fn.showStageOverlay(
         'reconnecting',
-        '远端正在切换系统桌面，自动重连中 (' + attemptLabel + ')…',
+        (isRemoteUpdateRestart
+          ? '被控端正在完成升级并重启，自动重连中 ('
+          : '远端正在切换系统桌面，自动重连中 (') +
+          attemptLabel +
+          ')…',
         ''
       );
       ctx.fn.cancelSessionSwitchTimer();
@@ -1152,30 +1167,13 @@
           .then(function (hv) {
             if (hv) {
               remoteUpdateState.hostVersion = hv;
+              if (typeof ctx.fn.ensureLatestReleaseForHost === 'function') {
+                ctx.fn.ensureLatestReleaseForHost(hv, true);
+              }
               ctx.fn.syncRemoteUpdateUi();
               if (typeof ctx.fn.syncPeerStillRefinementFromHostVersion === 'function') {
                 ctx.fn.syncPeerStillRefinementFromHostVersion(hv);
               }
-            }
-          })
-          .catch(function () {});
-      }
-
-      if (typeof Bridge.getCachedRelease === 'function') {
-        Bridge.getCachedRelease()
-          .then(function (rel) {
-            if (rel && rel.version) {
-              remoteUpdateState.latestRelease = rel;
-              ctx.fn.syncRemoteUpdateUi();
-              return;
-            }
-            if (typeof Bridge.checkForUpdates === 'function') {
-              return Bridge.checkForUpdates().then(function (res) {
-                if (res && res.release && res.release.version) {
-                  remoteUpdateState.latestRelease = res.release;
-                  ctx.fn.syncRemoteUpdateUi();
-                }
-              });
             }
           })
           .catch(function () {});

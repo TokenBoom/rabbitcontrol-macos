@@ -163,8 +163,9 @@ pub struct AppState {
     pub network_monitor: Mutex<Option<rc_ui::network_monitor::NetworkMonitorHandle>>,
     /// 最近一次网络路由变更触发信令快重连 / 自动重连唤醒的单调时间戳（用于 3 秒抖动合并冷却）。
     pub network_reconnect_last_trigger: Mutex<Option<std::time::Instant>>,
-    /// 最近一次拉取到的 GitHub Release 元数据缓存（供检查更新、自更新与远程更新复用）。
-    pub latest_release: Mutex<Option<rc_ui::updater::ReleaseInfo>>,
+    /// 按目标操作系统分桶缓存的最新 GitHub Release 元数据（隔离 macOS 与 Windows 版本号，防跨平台污染）。
+    pub latest_releases:
+        Mutex<HashMap<rc_ui::updater_macos::UpdateTargetPlatform, rc_ui::updater::ReleaseInfo>>,
     /// 当前是否已有本机自更新后台任务在执行（单任务防重入）。
     pub self_update_running: Arc<AtomicBool>,
     /// 本机自更新取消标志。
@@ -341,7 +342,7 @@ impl AppState {
             shortcut_tap_epoch: AtomicU64::new(0),
             network_monitor: Mutex::new(None),
             network_reconnect_last_trigger: Mutex::new(None),
-            latest_release: Mutex::new(None),
+            latest_releases: Mutex::new(HashMap::new()),
             self_update_running: Arc::new(AtomicBool::new(false)),
             self_update_cancel: Arc::new(AtomicBool::new(false)),
             keychain: rc_ui::keychain::KeychainWorker::new(),

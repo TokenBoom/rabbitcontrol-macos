@@ -161,6 +161,10 @@
   };
 
   var SESSION_SWITCH_DELAYS = [1500, 2000, 2500, 3000, 3000, 3000];
+  var REMOTE_UPDATE_SWITCH_DELAYS = [
+    2000, 3000, 3000, 4000, 4000, 5000, 5000, 5000, 5000, 5000, 5000,
+    5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000
+  ];
 
   var CONNECT_PHASE_TEXT = {
     endpoint_creating: '正在初始化连接…',
@@ -592,6 +596,7 @@
       remoteUpdateState: {
         hostVersion: null,
         latestRelease: null,
+        releaseOs: '',
         inProgress: false,
         stage: 'idle',
         targetVersion: '',
@@ -700,6 +705,7 @@
   ns.CODEC_PREF_LABELS = CODEC_PREF_LABELS;
   ns.CODEC_PREF_HINTS = CODEC_PREF_HINTS;
   ns.SESSION_SWITCH_DELAYS = SESSION_SWITCH_DELAYS;
+  ns.REMOTE_UPDATE_SWITCH_DELAYS = REMOTE_UPDATE_SWITCH_DELAYS;
   ns.CONNECT_PHASE_TEXT = CONNECT_PHASE_TEXT;
   ns.createSvgIcon = createSvgIcon;
   ns.normalizeConnectionMode = normalizeConnectionMode;

@@ -602,3 +602,158 @@ fn osascript_install_script_preserves_backup_on_rollback_failure_and_quotes_path
     assert!(script.ends_with("\" with administrator privileges\n"));
     assert!(shell_cmd.contains("Rabbit'\\''s.app"));
 }
+
+#[test]
+fn update_target_platform_normalizes_supported_os_and_rejects_others() {
+    use super::{
+        UpdateTargetPlatform, GITHUB_LATEST_RELEASE_URL, WINDOWS_GITHUB_LATEST_RELEASE_URL,
+    };
+
+    assert_eq!(
+        UpdateTargetPlatform::from_os("macos"),
+        Some(UpdateTargetPlatform::Macos)
+    );
+    assert_eq!(
+        UpdateTargetPlatform::from_os("Darwin"),
+        Some(UpdateTargetPlatform::Macos)
+    );
+    assert_eq!(
+        UpdateTargetPlatform::from_os("windows"),
+        Some(UpdateTargetPlatform::Windows)
+    );
+    assert_eq!(
+        UpdateTargetPlatform::from_os("WIN32"),
+        Some(UpdateTargetPlatform::Windows)
+    );
+    assert_eq!(UpdateTargetPlatform::from_os("android"), None);
+    assert_eq!(UpdateTargetPlatform::from_os("ios"), None);
+    assert_eq!(UpdateTargetPlatform::from_os("linux"), None);
+    assert_eq!(UpdateTargetPlatform::from_os(""), None);
+
+    assert_eq!(
+        UpdateTargetPlatform::from_optional_os(None),
+        Ok(UpdateTargetPlatform::Macos)
+    );
+    assert_eq!(
+        UpdateTargetPlatform::from_optional_os(Some("  ")),
+        Ok(UpdateTargetPlatform::Macos)
+    );
+    assert_eq!(
+        UpdateTargetPlatform::from_optional_os(Some("windows")),
+        Ok(UpdateTargetPlatform::Windows)
+    );
+    assert!(UpdateTargetPlatform::from_optional_os(Some("android")).is_err());
+
+    assert_eq!(
+        UpdateTargetPlatform::Macos.latest_release_api_url(),
+        GITHUB_LATEST_RELEASE_URL
+    );
+    assert_eq!(
+        UpdateTargetPlatform::Windows.latest_release_api_url(),
+        WINDOWS_GITHUB_LATEST_RELEASE_URL
+    );
+    assert_eq!(
+        UpdateTargetPlatform::Macos.sidecar_asset_extension(),
+        ".dmg"
+    );
+    assert_eq!(
+        UpdateTargetPlatform::Windows.sidecar_asset_extension(),
+        ".exe"
+    );
+}
+
+#[test]
+fn select_asset_for_platform_matches_windows_setup_exe_and_rejects_zip_and_wrong_arch() {
+    use super::{select_asset_for_platform, UpdateTargetPlatform};
+    use crate::updater::{ReleaseAsset, ReleaseInfo};
+
+    let release = ReleaseInfo {
+        version: "0.2.20".to_string(),
+        tag: "v0.2.20".to_string(),
+        title: "v0.2.20".to_string(),
+        notes: String::new(),
+        published_at: String::new(),
+        html_url: "https://github.com/TokenBoom/rabbitcontrol-win/releases/tag/v0.2.20".to_string(),
+        assets: vec![
+            ReleaseAsset {
+                name: "rabbitcontrol-win-v0.2.20.zip".to_string(),
+                download_url: "https://github.com/TokenBoom/rabbitcontrol-win/releases/download/v0.2.20/rabbitcontrol-win-v0.2.20.zip".to_string(),
+                size: 100,
+                sha256: Some("a".repeat(64)),
+            },
+            ReleaseAsset {
+                name: "rabbitcontrol-win-v0.2.20-setup.exe".to_string(),
+                download_url: "https://github.com/TokenBoom/rabbitcontrol-win/releases/download/v0.2.20/rabbitcontrol-win-v0.2.20-setup.exe".to_string(),
+                size: 200,
+                sha256: Some("b".repeat(64)),
+            },
+        ],
+    };
+
+    let x64 = select_asset_for_platform(&release, UpdateTargetPlatform::Windows, "x86_64")
+        .expect("x86_64 应匹配 setup.exe");
+    assert_eq!(x64.name, "rabbitcontrol-win-v0.2.20-setup.exe");
+
+    let amd64 = select_asset_for_platform(&release, UpdateTargetPlatform::Windows, "amd64")
+        .expect("amd64 归一化后应匹配 setup.exe");
+    assert_eq!(amd64.name, "rabbitcontrol-win-v0.2.20-setup.exe");
+
+    assert!(
+        select_asset_for_platform(&release, UpdateTargetPlatform::Windows, "aarch64").is_none(),
+        "Windows ARM64 不得错误匹配 x64 安装包"
+    );
+
+    let zip_only = ReleaseInfo {
+        assets: vec![release.assets[0].clone()],
+        ..release.clone()
+    };
+    assert!(
+        select_asset_for_platform(&zip_only, UpdateTargetPlatform::Windows, "x86_64").is_none(),
+        "远程静默更新绝不能回退到 .zip 便携包"
+    );
+
+    let arm_release = ReleaseInfo {
+        assets: vec![
+            release.assets[1].clone(),
+            ReleaseAsset {
+                name: "rabbitcontrol-win-v0.2.20-arm64-setup.exe".to_string(),
+                download_url: "https://github.com/TokenBoom/rabbitcontrol-win/releases/download/v0.2.20/rabbitcontrol-win-v0.2.20-arm64-setup.exe".to_string(),
+                size: 210,
+                sha256: Some("c".repeat(64)),
+            },
+        ],
+        ..release
+    };
+    let arm_picked =
+        select_asset_for_platform(&arm_release, UpdateTargetPlatform::Windows, "arm64")
+            .expect("存在显式 arm64 安装包时应匹配");
+    assert_eq!(arm_picked.name, "rabbitcontrol-win-v0.2.20-arm64-setup.exe");
+}
+
+#[test]
+fn fetch_latest_release_for_url_with_targets_windows_repo_with_mirror_fallback() {
+    use super::{fetch_latest_release_for_url_with, WINDOWS_GITHUB_LATEST_RELEASE_URL};
+
+    let mut seen = Vec::new();
+    let res = fetch_latest_release_for_url_with(
+        WINDOWS_GITHUB_LATEST_RELEASE_URL,
+        "https://mirror.example.com/",
+        |url| {
+            seen.push(url.to_string());
+            if url.starts_with("https://mirror.example.com/") {
+                Err("mirror down".to_string())
+            } else {
+                Ok("win-ok")
+            }
+        },
+    )
+    .expect("镜像失败后应回退 Windows 官方 API");
+    assert_eq!(res, "win-ok");
+    assert_eq!(
+        seen,
+        vec![
+            format!("https://mirror.example.com/{WINDOWS_GITHUB_LATEST_RELEASE_URL}"),
+            WINDOWS_GITHUB_LATEST_RELEASE_URL.to_string(),
+        ]
+    );
+}

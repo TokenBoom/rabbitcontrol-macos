@@ -41,11 +41,15 @@
         titlebarContext.appendChild(verBadge);
       }
 
-      if (ns.hasDeviceUpdate(ctx, device)) {
+      var targetRel =
+        typeof ns.getDeviceLatestRelease === "function"
+          ? ns.getDeviceLatestRelease(ctx, device)
+          : ctx.runtime.latestRelease;
+      if (ns.hasDeviceUpdate(ctx, device) && targetRel && targetRel.version) {
         var updBtn = ns.el(
           "button",
           "titlebar__update-btn",
-          "可升级至 v" + ctx.runtime.latestRelease.version
+          "可升级至 v" + targetRel.version
         );
         updBtn.type = "button";
         updBtn.title = "点击确认后在后台升级此设备（不弹出远控桌面）";
@@ -150,7 +154,11 @@
           ctx.runtime.localAppVersion = String(res.currentVersion);
         }
         if (res.release && res.release.version) {
-          ctx.runtime.latestRelease = res.release;
+          if (typeof ns.setCachedReleaseForOs === "function") {
+            ns.setCachedReleaseForOs(ctx, "macos", res.release);
+          } else {
+            ctx.runtime.latestRelease = res.release;
+          }
         }
         if (typeof ns.updateLocalAppUpdateButton === "function") {
           ns.updateLocalAppUpdateButton(ctx);
@@ -675,6 +683,13 @@
       .then(function (list) {
         ctx.runtime.lastMyDevicesRefreshAt = Date.now();
         applyMyDevices(ctx, list);
+        if (
+          typeof ns.hasControllableRemoteDeviceForOs === "function" &&
+          typeof ns.runSilentUpdateCheckForOs === "function" &&
+          ns.hasControllableRemoteDeviceForOs(ctx, "windows")
+        ) {
+          ns.runSilentUpdateCheckForOs(ctx, "windows", false);
+        }
       })
       .catch(function (err) {
         if (String(err || "").indexOf("登录") !== -1) {

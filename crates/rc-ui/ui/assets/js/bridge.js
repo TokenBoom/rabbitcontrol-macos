@@ -520,11 +520,13 @@
     getAppInfo: function () {
       return invoke("get_app_info");
     },
-    checkForUpdates: function () {
-      return invoke("check_for_updates");
+    checkForUpdates: function (targetOs) {
+      var os = targetOs != null ? String(targetOs).trim() : "";
+      return os ? invoke("check_for_updates", { targetOs: os }) : invoke("check_for_updates");
     },
-    getCachedRelease: function () {
-      return invoke("get_cached_release");
+    getCachedRelease: function (targetOs) {
+      var os = targetOs != null ? String(targetOs).trim() : "";
+      return os ? invoke("get_cached_release", { targetOs: os }) : invoke("get_cached_release");
     },
     startSelfUpdate: function () {
       return invoke("start_self_update");

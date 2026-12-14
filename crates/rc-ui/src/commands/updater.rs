@@ -268,53 +268,84 @@ pub async fn get_app_info(app: AppHandle) -> AppInfo {
     info
 }
 
-/// 构造 `UpdateCheckResult`（计算 `has_update` 与当前架构匹配安装包）。
-fn build_update_check_result(
+/// 构造 `UpdateCheckResult`（macOS 计算本机 `has_update` 与当前架构安装包；Windows 等远端平台仅返回目标 Release 与匹配安装包，不混入本机版本号）。
+fn build_update_check_result_for_platform(
+    platform: rc_ui::updater_macos::UpdateTargetPlatform,
     release: rc_ui::updater::ReleaseInfo,
 ) -> rc_ui::updater::UpdateCheckResult {
-    let current_version = rc_ui::updater_macos::resolve_current_app_version();
-    let arch = rc_ui::updater_macos::current_macos_arch().to_string();
-    let latest_version = release.version.clone();
-    let has_update = rc_ui::updater::is_newer_version(&latest_version, &current_version);
-    let selected_asset = rc_ui::updater::select_asset_for_target(&release, "macos", &arch);
-    rc_ui::updater::UpdateCheckResult {
-        current_version,
-        latest_version,
-        has_update,
-        arch,
-        release,
-        selected_asset,
+    match platform {
+        rc_ui::updater_macos::UpdateTargetPlatform::Macos => {
+            let current_version = rc_ui::updater_macos::resolve_current_app_version();
+            let arch = rc_ui::updater_macos::current_macos_arch().to_string();
+            let latest_version = release.version.clone();
+            let has_update = rc_ui::updater::is_newer_version(&latest_version, &current_version);
+            let selected_asset =
+                rc_ui::updater_macos::select_asset_for_platform(&release, platform, &arch);
+            rc_ui::updater::UpdateCheckResult {
+                current_version,
+                latest_version,
+                has_update,
+                arch,
+                release,
+                selected_asset,
+            }
+        }
+        rc_ui::updater_macos::UpdateTargetPlatform::Windows => {
+            let arch = "x86_64".to_string();
+            let latest_version = release.version.clone();
+            let selected_asset =
+                rc_ui::updater_macos::select_asset_for_platform(&release, platform, &arch);
+            rc_ui::updater::UpdateCheckResult {
+                current_version: String::new(),
+                latest_version,
+                has_update: false,
+                arch,
+                release,
+                selected_asset,
+            }
+        }
     }
 }
 
-/// IPC 命令：检查最新版本（从 GitHub Releases 拉取元数据与 SHA-256 校验值并缓存在 `AppState`）。
+/// IPC 命令：检查指定目标平台（默认 `macos`，支持 `windows`）最新版本并按平台隔离缓存在 `AppState`。
 #[tauri::command]
 pub async fn check_for_updates(
+    target_os: Option<String>,
     app: AppHandle,
 ) -> Result<rc_ui::updater::UpdateCheckResult, String> {
+    let platform =
+        rc_ui::updater_macos::UpdateTargetPlatform::from_optional_os(target_os.as_deref())?;
     let app_for_blocking = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_blocking.state::<AppState>();
         let mirror_url = sync_prefs_from_disk_if_proxy(&state).update_mirror_url;
-        let release = rc_ui::updater_macos::fetch_latest_release(&mirror_url)?;
-        *state
-            .latest_release
+        let release =
+            rc_ui::updater_macos::fetch_latest_release_for_platform(platform, &mirror_url)?;
+        state
+            .latest_releases
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(release.clone());
-        Ok(build_update_check_result(release))
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(platform, release.clone());
+        Ok(build_update_check_result_for_platform(platform, release))
     })
     .await
     .map_err(|e| format!("检查更新任务异常：{e}"))?
 }
 
-/// IPC 命令：读取最近一次缓存的 Release 元数据（若尚未检查则返回 `None`）。
+/// IPC 命令：读取指定目标平台（默认 `macos`，支持 `windows`）最近一次缓存的 Release 元数据。
 #[tauri::command]
-pub fn get_cached_release(state: State<'_, AppState>) -> Option<rc_ui::updater::ReleaseInfo> {
+pub fn get_cached_release(
+    target_os: Option<String>,
+    state: State<'_, AppState>,
+) -> Option<rc_ui::updater::ReleaseInfo> {
+    let platform =
+        rc_ui::updater_macos::UpdateTargetPlatform::from_optional_os(target_os.as_deref()).ok()?;
     state
-        .latest_release
+        .latest_releases
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .get(&platform)
+        .cloned()
 }
 
 /// IPC 命令：读取「设置 → 网络」配置的更新镜像加速前缀（在阻塞线程池执行代理同步读盘）。
@@ -406,16 +437,19 @@ pub async fn start_self_update(app: AppHandle) -> Result<(), String> {
             let st = app_bg.state::<AppState>();
             let mirror_url = sync_prefs_from_disk_if_proxy(&st).update_mirror_url;
             let cached = st
-                .latest_release
+                .latest_releases
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone();
+                .get(&rc_ui::updater_macos::UpdateTargetPlatform::Macos)
+                .cloned();
             let release = match cached {
                 Some(r) => r,
                 None => match rc_ui::updater_macos::fetch_latest_release(&mirror_url) {
                     Ok(r) => {
-                        *st.latest_release.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(r.clone());
+                        st.latest_releases
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(rc_ui::updater_macos::UpdateTargetPlatform::Macos, r.clone());
                         r
                     }
                     Err(err) => {
@@ -777,12 +811,16 @@ pub async fn trigger_remote_update(
             return Err("当前被控端运行环境暂不支持自动安装更新".to_string());
         }
 
+        let target_platform = rc_ui::updater_macos::UpdateTargetPlatform::from_os(&host_ver.os)
+            .ok_or_else(|| format!("暂不支持远程自动更新 {} 平台的被控端", host_ver.os))?;
+
         let mirror_url = sync_prefs_from_disk_if_proxy(&state).update_mirror_url;
         let cached = state
-            .latest_release
+            .latest_releases
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .get(&target_platform)
+            .cloned();
         let wanted = target_version
             .as_deref()
             .map(|s| s.trim().trim_start_matches(['v', 'V']))
@@ -790,11 +828,15 @@ pub async fn trigger_remote_update(
         let release = match cached {
             Some(r) if wanted.is_none_or(|w| w.eq_ignore_ascii_case(&r.version)) => r,
             _ => {
-                let fresh = rc_ui::updater_macos::fetch_latest_release(&mirror_url)?;
-                *state
-                    .latest_release
+                let fresh = rc_ui::updater_macos::fetch_latest_release_for_platform(
+                    target_platform,
+                    &mirror_url,
+                )?;
+                state
+                    .latest_releases
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(target_platform, fresh.clone());
                 fresh
             }
         };
@@ -803,11 +845,14 @@ pub async fn trigger_remote_update(
             return Err(format!("被控端当前已是最新版本（v{}）", host_ver.version));
         }
 
-        let Some(asset) =
-            rc_ui::updater::select_asset_for_target(&release, &host_ver.os, &host_ver.arch)
-        else {
+        let Some(asset) = rc_ui::updater_macos::select_asset_for_platform(
+            &release,
+            target_platform,
+            &host_ver.arch,
+        ) else {
             return Err(format!(
-                "未找到适用于被控端架构（{}）的安装包",
+                "未找到适用于被控端平台与架构（{} / {}）的安装包",
+                target_platform.display_name(),
                 host_ver.arch
             ));
         };

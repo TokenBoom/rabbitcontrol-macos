@@ -46,6 +46,7 @@ use crate::updater::{
 
 mod dmg_and_mount;
 mod install_and_verify;
+mod platform_target;
 
 pub use dmg_and_mount::{
     validate_daemon_dmg_path, validate_daemon_target_app_path, validate_target_app_path,
@@ -55,6 +56,9 @@ pub use install_and_verify::{
     compiled_app_version, format_daemon_update_ipc_error, install_verified_dmg_direct,
     install_verified_dmg_from_daemon, install_verified_update, notify_gui_restart_if_outdated,
     resolve_gui_binary_in_bundle, resolve_installed_version_floor, spawn_detached_relaunch,
+};
+pub use platform_target::{
+    select_asset_for_platform, UpdateTargetPlatform, WINDOWS_GITHUB_LATEST_RELEASE_URL,
 };
 
 /// GitHub 最新 Release API 地址。
@@ -460,9 +464,10 @@ fn curl_get_text(
     String::from_utf8(stdout_buf).map_err(|e| format!("更新元数据不是合法 UTF-8: {e}"))
 }
 
-/// 可注入的拉取并解析最新 Release 元数据辅助函数：配置了非空镜像时优先镜像，
+/// 可注入的拉取并解析指定目标 API URL 的最新 Release 元数据辅助函数：配置了非空镜像时优先镜像，
 /// 无论网络错误还是镜像返回 HTTP 200 非法 HTML/JSON 均自动回退直连 GitHub。
-pub(crate) fn fetch_latest_release_with<T, F>(
+pub(crate) fn fetch_latest_release_for_url_with<T, F>(
+    api_url: &str,
     clean_mirror: &str,
     mut fetch_and_parse: F,
 ) -> Result<T, String>
@@ -470,21 +475,37 @@ where
     F: FnMut(&str) -> Result<T, String>,
 {
     if clean_mirror.is_empty() {
-        return fetch_and_parse(GITHUB_LATEST_RELEASE_URL);
+        return fetch_and_parse(api_url);
     }
-    let mirrored = apply_mirror_prefix(clean_mirror, GITHUB_LATEST_RELEASE_URL)?;
+    let mirrored = apply_mirror_prefix(clean_mirror, api_url)?;
     match fetch_and_parse(&mirrored) {
         Ok(res) => Ok(res),
-        Err(mirror_err) => fetch_and_parse(GITHUB_LATEST_RELEASE_URL).map_err(|direct_err| {
+        Err(mirror_err) => fetch_and_parse(api_url).map_err(|direct_err| {
             format!("镜像与直连均无法获取最新版本信息（镜像: {mirror_err}；直连: {direct_err}）")
         }),
     }
 }
 
-/// 拉取 GitHub 最新 Release 元数据并附带各架构安装包的 SHA-256 校验值。
-pub fn fetch_latest_release(mirror_url: &str) -> Result<ReleaseInfo, String> {
+/// 可注入的拉取并解析 macOS 最新 Release 元数据辅助函数（单测入口）。
+#[cfg(test)]
+pub(crate) fn fetch_latest_release_with<T, F>(
+    clean_mirror: &str,
+    fetch_and_parse: F,
+) -> Result<T, String>
+where
+    F: FnMut(&str) -> Result<T, String>,
+{
+    fetch_latest_release_for_url_with(GITHUB_LATEST_RELEASE_URL, clean_mirror, fetch_and_parse)
+}
+
+/// 拉取指定目标平台（macOS / Windows）的 GitHub 最新 Release 元数据并附带安装包 SHA-256 校验值。
+pub fn fetch_latest_release_for_platform(
+    platform: UpdateTargetPlatform,
+    mirror_url: &str,
+) -> Result<ReleaseInfo, String> {
     let clean_mirror = sanitize_update_mirror_url(mirror_url)?;
-    let mut info = fetch_latest_release_with(&clean_mirror, |url| {
+    let api_url = platform.latest_release_api_url();
+    let mut info = fetch_latest_release_for_url_with(api_url, &clean_mirror, |url| {
         let json = curl_get_text(
             url,
             Some("Accept: application/vnd.github+json"),
@@ -503,19 +524,20 @@ pub fn fetch_latest_release(mirror_url: &str) -> Result<ReleaseInfo, String> {
         }
     }
 
-    // 对尚未附带 SHA-256 的 `.dmg` 资产，回退拉取同名 `.dmg.sha256` sidecar 校验文件。
-    let missing_dmgs: Vec<String> = info
+    // 对尚未附带 SHA-256 的平台安装包资产，回退拉取同名 `.sha256` sidecar 校验文件。
+    let ext = platform.sidecar_asset_extension();
+    let missing_pkgs: Vec<String> = info
         .assets
         .iter()
-        .filter(|a| a.name.to_ascii_lowercase().ends_with(".dmg") && a.sha256.is_none())
+        .filter(|a| a.name.to_ascii_lowercase().ends_with(ext) && a.sha256.is_none())
         .map(|a| a.name.clone())
         .collect();
-    for dmg_name in missing_dmgs {
-        if let Some(sidecar) = find_sidecar_sha256_asset(&info, &dmg_name).cloned() {
+    for pkg_name in missing_pkgs {
+        if let Some(sidecar) = find_sidecar_sha256_asset(&info, &pkg_name).cloned() {
             if let Ok(text) = fetch_text_with_optional_mirror(&clean_mirror, &sidecar.download_url)
             {
                 if let Some(hash) = parse_single_sha256_sidecar(&text) {
-                    if let Some(target) = info.assets.iter_mut().find(|a| a.name == dmg_name) {
+                    if let Some(target) = info.assets.iter_mut().find(|a| a.name == pkg_name) {
                         target.sha256 = Some(hash);
                     }
                 }
@@ -524,6 +546,11 @@ pub fn fetch_latest_release(mirror_url: &str) -> Result<ReleaseInfo, String> {
     }
 
     Ok(info)
+}
+
+/// 拉取 macOS GitHub 最新 Release 元数据并附带各架构安装包的 SHA-256 校验值。
+pub fn fetch_latest_release(mirror_url: &str) -> Result<ReleaseInfo, String> {
+    fetch_latest_release_for_platform(UpdateTargetPlatform::Macos, mirror_url)
 }
 
 fn fetch_text_with_optional_mirror(clean_mirror: &str, raw_url: &str) -> Result<String, String> {
