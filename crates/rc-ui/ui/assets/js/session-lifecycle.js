@@ -164,11 +164,7 @@
         ctx.fn.syncStillRefinementUi();
       }
       state.pendingUserResTarget = null;
-      state.pendingUserCodecTarget = null;
-      state.userPinnedCodec = null;
-      state.codecChoiceState = null;
-      state.codecReprobePending = false;
-      state.lastCodecChoiceFeedbackKey = '';
+      ctx.fn.resetCodecChoiceRuntimeState(true, false);
       state.cursorShapeState = {
         visible: true,
         hasCustomShape: false,
@@ -336,27 +332,7 @@
       if (!streamState.adaptiveReason) {
         state.lastAdaptiveNoticeKey = '';
       }
-      var cfgCodec = ns.normalizeCodec(data.codec);
-      var ccSnap = state.codecChoiceState;
-      var holdRenderedDuringPendingFrame = Boolean(
-        ccSnap &&
-          ccSnap.v1_active &&
-          ccSnap.switch_state === 'pending_frame' &&
-          ccSnap.client_rendered_codec
-      );
-      if (holdRenderedDuringPendingFrame) {
-        streamState.codec = ns.normalizeCodec(ccSnap.client_rendered_codec) || cfgCodec;
-      } else {
-        streamState.codec = cfgCodec;
-      }
-      streamState.supportedCodecs = Array.isArray(data.supported_codecs)
-        ? data.supported_codecs.slice()
-        : [];
-      if (typeof data.client_supports_hevc === 'boolean') {
-        streamState.clientSupportsHevc = data.client_supports_hevc;
-      }
-      streamState.clientSupportsAv1 =
-        typeof data.client_supports_av1 === 'boolean' ? data.client_supports_av1 : false;
+      var cfgCodec = ctx.fn.applyDisplayConfigCodecFields(data);
       if (typeof data.peer_supports_still_refinement === 'boolean') {
         state.peerSupportsStillRefinement = data.peer_supports_still_refinement;
       } else if (typeof data.still_refinement_supported === 'boolean') {
@@ -413,14 +389,7 @@
           }
         }
       }
-      if (state.pendingUserCodecTarget && !(state.codecChoiceState && state.codecChoiceState.v1_active)) {
-        var wantedCodec = state.pendingUserCodecTarget;
-        var authoritativeCodec = cfgCodec || 'h264';
-        state.pendingUserCodecTarget = null;
-        if (authoritativeCodec !== wantedCodec) {
-          toast('被控端保持 ' + ns.formatCodecLabel(authoritativeCodec) + ' 编码');
-        }
-      }
+      ctx.fn.notifyLegacyPendingCodecFallback(cfgCodec);
       if (state.pendingUserResTarget && hasValidCfgDims) {
         var matchedStreamTarget =
           Math.abs(cfgW - state.pendingUserResTarget.width) <= 2 &&
@@ -478,11 +447,7 @@
     function clearAdaptiveAndLimitsOnDisconnect() {
       state.streamConfigVersion += 1;
       state.lastAdaptiveNoticeKey = '';
-      state.pendingUserCodecTarget = null;
-      state.userPinnedCodec = null;
-      state.codecChoiceState = null;
-      state.codecReprobePending = false;
-      state.lastCodecChoiceFeedbackKey = '';
+      ctx.fn.resetCodecChoiceRuntimeState(true, false);
       streamState.maxFps = 0;
       streamState.adaptiveReason = null;
       streamState.requestedWidth = null;
@@ -722,9 +687,7 @@
         state.sessionLifecycleState = 'reconnecting';
         state.seenNegotiated = false;
         state.hasHardwareVideo = false;
-        state.codecChoiceState = null;
-        state.codecReprobePending = false;
-        state.lastCodecChoiceFeedbackKey = '';
+        ctx.fn.resetCodecChoiceRuntimeState(false, false);
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
         ctx.fn.syncCodecMenuUi();
@@ -770,10 +733,7 @@
           resetSessionControlsForNewSession(state.hostScreenStateReceivedWhilePending);
         } else {
           // 传输升级或原位重新协商时清除上一连接的编解码证据快照，避免旧加速标签污染新链路
-          state.codecChoiceState = null;
-          state.codecReprobePending = false;
-          state.lastCodecChoiceFeedbackKey = '';
-          ctx.fn.syncCodecMenuUi();
+          ctx.fn.resetCodecChoiceRuntimeState(false, true);
         }
         state.hostScreenStateReceivedWhilePending = false;
         state.sessionLifecycleState = 'active';
@@ -949,12 +909,7 @@
         state.sessionLifecycleState = 'reconnecting';
         state.realSessionActive = false;
         state.seenNegotiated = false;
-        state.pendingUserCodecTarget = null;
-        state.userPinnedCodec = null;
-        state.codecChoiceState = null;
-        state.codecReprobePending = false;
-        state.lastCodecChoiceFeedbackKey = '';
-        ctx.fn.syncCodecMenuUi();
+        ctx.fn.resetCodecChoiceRuntimeState(true, true);
         ctx.fn.renderAllResolutionLists();
         ctx.fn.showStageOverlay(
           'reconnecting',

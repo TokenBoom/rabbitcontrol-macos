@@ -362,8 +362,60 @@
       });
     }
 
+    function resetCodecChoiceRuntimeState(clearPinned, syncUi) {
+      if (clearPinned) {
+        state.pendingUserCodecTarget = null;
+        state.userPinnedCodec = null;
+      }
+      state.codecChoiceState = null;
+      state.codecReprobePending = false;
+      state.lastCodecChoiceFeedbackKey = '';
+      if (syncUi) {
+        syncCodecMenuUi();
+      }
+    }
+
+    function applyDisplayConfigCodecFields(data) {
+      var cfgCodec = ns.normalizeCodec(data.codec);
+      var ccSnap = state.codecChoiceState;
+      var holdRenderedDuringPendingFrame = Boolean(
+        ccSnap &&
+          ccSnap.v1_active &&
+          ccSnap.switch_state === 'pending_frame' &&
+          ccSnap.client_rendered_codec
+      );
+      if (holdRenderedDuringPendingFrame) {
+        streamState.codec = ns.normalizeCodec(ccSnap.client_rendered_codec) || cfgCodec;
+      } else {
+        streamState.codec = cfgCodec;
+      }
+      streamState.supportedCodecs = Array.isArray(data.supported_codecs)
+        ? data.supported_codecs.slice()
+        : [];
+      if (typeof data.client_supports_hevc === 'boolean') {
+        streamState.clientSupportsHevc = data.client_supports_hevc;
+      }
+      streamState.clientSupportsAv1 =
+        typeof data.client_supports_av1 === 'boolean' ? data.client_supports_av1 : false;
+      return cfgCodec;
+    }
+
+    function notifyLegacyPendingCodecFallback(cfgCodec) {
+      if (state.pendingUserCodecTarget && !(state.codecChoiceState && state.codecChoiceState.v1_active)) {
+        var wantedCodec = state.pendingUserCodecTarget;
+        var authoritativeCodec = cfgCodec || 'h264';
+        state.pendingUserCodecTarget = null;
+        if (authoritativeCodec !== wantedCodec) {
+          toast('被控端保持 ' + ns.formatCodecLabel(authoritativeCodec) + ' 编码');
+        }
+      }
+    }
+
     ctx.fn.applyCodecChoiceState = applyCodecChoiceState;
     ctx.fn.syncCodecMenuUi = syncCodecMenuUi;
+    ctx.fn.resetCodecChoiceRuntimeState = resetCodecChoiceRuntimeState;
+    ctx.fn.applyDisplayConfigCodecFields = applyDisplayConfigCodecFields;
+    ctx.fn.notifyLegacyPendingCodecFallback = notifyLegacyPendingCodecFallback;
     syncCodecMenuUi();
   }
 
