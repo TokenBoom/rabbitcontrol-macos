@@ -722,6 +722,35 @@ impl AgentCoordinator {
         ServiceResponse::Ok
     }
 
+    /// IPC：`ReloadHardwareCaps` —— 严格仅在当前无任何活跃被控会话时从磁盘重载硬件编解码能力缓存；
+    /// 避免在流媒体活跃期重置 VT 探针缓存或抢占硬件编码资源。
+    /// 若磁盘缓存重载成功，立即回写 `rc_encode_vt` 进程内探针快照防止退回未探测态；
+    /// 若磁盘缓存缺失/失效且处于空闲态，则在后台线程异步触发强制重检。
+    pub(crate) fn handle_reload_hardware_caps(self: &Arc<Self>) -> ServiceResponse {
+        let is_idle = {
+            let guard = self.agent.lock().unwrap_or_else(|e| e.into_inner());
+            !self.is_stopping()
+                && guard.active_controllers.is_empty()
+                && guard
+                    .host
+                    .as_ref()
+                    .is_none_or(|h| h.active_controllers().is_empty())
+        };
+        if !is_idle {
+            return ServiceResponse::Ok;
+        }
+        let reloaded = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
+        if reloaded {
+            let hevc_hw = rc_client_core::codec_selector::cached_or_platform_encode_caps(true)
+                .iter()
+                .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware);
+            rc_platform_macos::sync_hardware_hevc_encode_probe_cache(hevc_hw);
+        } else {
+            let _ = rc_client_core::codec_selector::trigger_forced_default_hardware_caps_probe();
+        }
+        ServiceResponse::Ok
+    }
+
     /// IPC：`TriggerPermissionCheck` —— 锁外 preflight 权限，短锁更新状态，需启动 Host 时异步单飞触发。
     pub(crate) fn handle_trigger_permission_check(self: &Arc<Self>) -> ServiceResponse {
         let perms = permissions::check_permissions();

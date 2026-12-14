@@ -242,6 +242,9 @@ pub fn session_snapshot(
     if let Some(ref dc) = aux.display_config {
         emit_router::emit_session_update_to_window(&app, target_label, sid, dc, Some(av1_hw));
     }
+    if let Some(ref cc) = aux.codec_choice_state {
+        emit_router::emit_session_update_to_window(&app, target_label, sid, cc, Some(av1_hw));
+    }
     for cached in [
         aux.network_diagnostics.as_ref(),
         aux.privacy_state.as_ref(),
@@ -388,6 +391,12 @@ pub(super) fn forward_session_command_inner(
     let Some(entry) = state.get_session_entry(sid) else {
         return Err("当前无活动远控会话".to_string());
     };
+    let is_reprobe = matches!(cmd, SessionCommand::TriggerCodecReprobe);
+    let rev_before = if is_reprobe {
+        rc_client_core::codec_selector::default_hardware_caps_revision()
+    } else {
+        0
+    };
     let mut emit_active_state_info: Option<ActiveSessionInfo> = None;
     let (watch_only, audio_sync) = {
         let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,12 +467,64 @@ pub(super) fn forward_session_command_inner(
         }
         (watch_only, audio_sync)
     };
+    if is_reprobe && state.is_service_proxy() {
+        notify_host_agent_reload_hardware_caps_async(rev_before);
+    }
     if let Some((handle, muted)) = audio_sync {
         crate::window_mode::commands::sync_window_mode_audio_from_desktop_mute(
             state, sid, &handle, watch_only, muted,
         );
     }
     Ok(emit_active_state_info)
+}
+
+/// 单飞异步通知后台 `rc-host-agent` 在本机前台重检落盘后重载硬件编解码能力缓存（防并发点击风暴、绝不阻塞 IPC）。
+fn notify_host_agent_reload_hardware_caps_async(rev_before: u64) {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawn_res = std::thread::Builder::new()
+        .name("rc-reprobe-ipc".to_string())
+        .spawn(move || {
+            struct ResetGuard;
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetGuard;
+            // 阶段 1：等待异步 session_loop 消费 TriggerCodecReprobe 并进入探测（或 revision 已推进）。
+            let start_deadline = Instant::now() + Duration::from_millis(600);
+            while !rc_client_core::codec_selector::is_default_hardware_caps_probe_in_flight()
+                && rc_client_core::codec_selector::default_hardware_caps_revision() == rev_before
+                && Instant::now() < start_deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // 阶段 2：等待前台探测写盘完成（与 Core 20s 租约上限对齐）。
+            let probe_deadline = Instant::now() + Duration::from_secs(20);
+            while rc_client_core::codec_selector::is_default_hardware_caps_probe_in_flight()
+                && Instant::now() < probe_deadline
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = rc_ui::service_ipc::IpcClient::call(
+                &rc_client_core::config_paths::agent_socket_path(),
+                &rc_client_core::config_paths::ipc_secret_path(),
+                rc_ui::service_ipc::ServiceRequest::ReloadHardwareCaps,
+                Duration::from_millis(350),
+            );
+        });
+    if spawn_res.is_err() {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 /// IPC 命令：转发低频控制命令（`Disconnect` / `SetBitrate` / `StageRect` /

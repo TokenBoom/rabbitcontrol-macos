@@ -248,25 +248,48 @@
       s.indexOf('降级') !== -1 ||
       s.indexOf('openh264') !== -1 ||
       s.indexOf('software') !== -1 ||
-      s.indexOf('sw') !== -1
+      s.indexOf('-sw') !== -1 ||
+      s.indexOf('_sw') !== -1 ||
+      s === 'sw' ||
+      s.indexOf('cpu') !== -1
     ) {
       return false;
     }
+    // 仅明确硬件厂商后端才可由旧字符串推断硬解；绝不把通用 videotoolbox / metal / d3d11 渲染名直接判为硬解。
     if (
-      s.indexOf('videotoolbox') !== -1 ||
-      s.indexOf('metal') !== -1 ||
-      s.indexOf('mediacodec') !== -1 ||
       s.indexOf('nvdec') !== -1 ||
+      s.indexOf('onevpl') !== -1 ||
+      s.indexOf('amf') !== -1 ||
       s.indexOf('vaapi') !== -1 ||
-      s.indexOf('d3d11') !== -1 ||
-      s.indexOf('hw') !== -1
+      s.indexOf('-hw') !== -1
     ) {
       return true;
     }
     return null;
   }
 
-  function formatHwCodecLabel(encoderHardware, backend) {
+  function formatAccelerationPart(accel, isEncode) {
+    var k = typeof accel === 'string' ? accel.trim().toLowerCase() : '';
+    if (k === 'verified_hardware') {
+      return isEncode ? '硬编' : '硬解';
+    }
+    if (k === 'software') {
+      return isEncode ? '软编' : '软解';
+    }
+    if (k === 'declared_hardware' || k === 'unverified') {
+      return isEncode ? '编码未确认' : '解码未确认';
+    }
+    return null;
+  }
+
+  function formatHwCodecLabel(encoderHardware, backend, codecChoice) {
+    if (codecChoice && typeof codecChoice === 'object') {
+      var encPart = formatAccelerationPart(codecChoice.host_acceleration, true);
+      var decPart = formatAccelerationPart(codecChoice.client_acceleration, false);
+      if (encPart && decPart) return encPart + '/' + decPart;
+      if (encPart) return encPart + '/--';
+      if (decPart) return '--/' + decPart;
+    }
     var enc =
       encoderHardware === true ? '硬编' : encoderHardware === false ? '软编' : null;
     var decHw = inferDecoderHardware(backend);
@@ -412,10 +435,21 @@
         dom.netDetailClientOsEl.textContent = formatClientOs(state.clientAppInfo);
       }
       if (dom.netDetailHwCodecEl) {
+        var cc = state.codecChoiceState;
         dom.netDetailHwCodecEl.textContent = formatHwCodecLabel(
           nd.encoderHardware,
-          nd.backend
+          nd.backend,
+          cc
         );
+        if (cc && (cc.host_backend || cc.client_backend)) {
+          dom.netDetailHwCodecEl.title =
+            '编码后端: ' +
+            (cc.host_backend || '--') +
+            ' / 解码后端: ' +
+            (cc.client_backend || '--');
+        } else {
+          dom.netDetailHwCodecEl.title = '';
+        }
       }
       if (dom.netDetailCodecEl) {
         dom.netDetailCodecEl.textContent = formatNetDetailCodec(state.streamState.codec);

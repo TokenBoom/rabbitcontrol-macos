@@ -14,6 +14,7 @@ fn touched_session_and_terminal_scripts_contain_zero_innerhtml() {
         "terminal.js",
         "session-state.js",
         "session-quality.js",
+        "session-codec-choice.js",
         "session-resolution.js",
         "session-lifecycle.js",
         "session-hud.js",

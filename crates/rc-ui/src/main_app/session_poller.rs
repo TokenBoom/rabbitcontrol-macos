@@ -23,10 +23,7 @@ use crate::{commands, window};
 use super::emit_router;
 use super::layer_attach::{attach_layer_on_main_thread, MainThreadLeaseGuard};
 use super::poller::{is_cacheable_session_snapshot, sync_network_diagnostics_cache};
-use super::proxy_sync::{
-    local_client_supports_hardware_av1_decode, resolve_disconnect_terminal_info,
-    resolve_ended_terminal_outcome,
-};
+use super::proxy_sync::{resolve_disconnect_terminal_info, resolve_ended_terminal_outcome};
 
 /// 单 tick 单路会话最大排空预算，防止某路高吞吐会话（如持续刷屏终端）阻塞其余并发会话与宿主轮询。
 const MAX_UPDATES_PER_TICK: usize = 64;
@@ -146,6 +143,7 @@ pub(super) fn poll_single_session_entry(
                     active.meta.transport = Some(transport.clone());
                     active.meta.mtls_active = mtls_active;
                     active.meta.peer_cert_fingerprint = peer_cert_fingerprint.clone();
+                    active.last_codec_choice_state = None;
                     entry.auto_reconnect_attempts.store(0, Ordering::Release);
                     clear_auto_reconnect_status = true;
                     clear_terminal_error = true;
@@ -244,6 +242,7 @@ pub(super) fn poll_single_session_entry(
                     active.meta.phase = "reconnecting".to_string();
                     active.meta.connected = false;
                     active.last_negotiated = None;
+                    active.last_codec_choice_state = None;
                     active.terminal_auto_unlock_in_flight = false;
                     active.terminal_unlock_seq = entry.next_terminal_unlock_seq();
                     active.clear_pending_terminal_remember();
@@ -307,6 +306,9 @@ pub(super) fn poll_single_session_entry(
                 }
                 ref upd_cache @ SessionUpdate::CursorShapeState { .. } => {
                     active.cache_cursor_shape_state(upd_cache.clone());
+                }
+                ref upd_cache @ SessionUpdate::CodecChoiceState(_) => {
+                    active.last_codec_choice_state = Some(upd_cache.clone());
                 }
                 SessionUpdate::Wallpaper { data_url } => {
                     if !active.meta.device_key.is_empty() {
@@ -677,7 +679,6 @@ pub(super) fn dispatch_polled_session_batch(
             .entry
             .resolve_update_emit(handle_gen, batch.open_epoch_at_poll, batch.saw_ended);
     if should_emit {
-        let client_supports_av1 = local_client_supports_hardware_av1_decode();
         let mut security_dirty = false;
         let mut wm_state_dirty = false;
         let update_cache_if_live =
@@ -835,7 +836,7 @@ pub(super) fn dispatch_polled_session_batch(
                     crate::window_mode::events::forward_cursor_shape_to_proxies(st, sid, &upd);
                 }
             }
-            emit_router::emit_session_update(app, sid, &upd, Some(client_supports_av1));
+            emit_router::emit_session_update(app, sid, &upd, None);
         }
         if security_dirty
             && batch.entry.open_epoch.load(Ordering::Acquire) == batch.open_epoch_at_poll

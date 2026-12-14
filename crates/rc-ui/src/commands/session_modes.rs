@@ -308,11 +308,12 @@ pub async fn set_session_connection_mode(
     Ok(connection_mode_label(parsed_mode).to_string())
 }
 
-/// 校验、持久化编解码画质偏好并向全部活跃未断开会话同步下发 `SetCodecPref`（P1-1）。
-pub(super) fn save_and_apply_codec_pref_to_path(
+/// 校验、持久化编解码画质偏好并向指定 `target_sid`（或全部活跃未断开会话）同步下发 `SetCodecPref`（P1-1）。
+pub(super) fn save_and_apply_codec_pref_to_path_scoped(
     state: &AppState,
     pref: &str,
     path: &Path,
+    target_sid: Option<u64>,
 ) -> Result<String, String> {
     let parsed_pref = app_prefs::parse_user_codec_pref(pref).ok_or_else(|| {
         format!("无效的编解码画质偏好：{pref}（仅支持 auto / office_clear / ultra_low_latency）")
@@ -321,20 +322,41 @@ pub(super) fn save_and_apply_codec_pref_to_path(
         prefs.codec_selection_pref = parsed_pref;
     })?;
     notify_background_services_reload(state, false);
-    for entry in state.all_session_entries() {
-        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) {
-            active.handle.set_codec_pref(parsed_pref);
+    if let Some(sid) = target_sid {
+        if let Some(entry) = state.get_session_entry(sid) {
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) {
+                active.handle.set_codec_pref(parsed_pref);
+            }
+        }
+    } else {
+        for entry in state.all_session_entries() {
+            let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = slot.active.as_ref().filter(|a| !a.disconnecting) {
+                active.handle.set_codec_pref(parsed_pref);
+            }
         }
     }
     Ok(parsed_pref.as_user_mode_str().to_string())
 }
 
-/// IPC 命令：切换并持久化编解码画质偏好，向所有活跃会话同步生效。
+/// 校验、持久化编解码画质偏好并向全部活跃未断开会话同步下发 `SetCodecPref`（保留供既有单测调用）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn save_and_apply_codec_pref_to_path(
+    state: &AppState,
+    pref: &str,
+    path: &Path,
+) -> Result<String, String> {
+    save_and_apply_codec_pref_to_path_scoped(state, pref, path, None)
+}
+
+/// IPC 命令：切换并持久化编解码画质偏好；从会话窗口调用时仅作用于当前会话 `sid`，不误改其他并发会话。
 #[tauri::command]
 pub async fn set_session_codec_pref(
     pref: String,
+    session_id: Option<u64>,
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     state.require_unlocked()?;
@@ -342,10 +364,16 @@ pub async fn set_session_codec_pref(
     app_prefs::parse_user_codec_pref(&pref).ok_or_else(|| {
         format!("无效的编解码画质偏好：{pref}（仅支持 auto / office_clear / ultra_low_latency）")
     })?;
+    let target_sid = Some(resolve_command_session_id(&window, session_id)?);
     let app_for_blocking = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_for_blocking.state::<AppState>();
-        save_and_apply_codec_pref_to_path(&st, &pref, &app_prefs::default_prefs_path())
+        save_and_apply_codec_pref_to_path_scoped(
+            &st,
+            &pref,
+            &app_prefs::default_prefs_path(),
+            target_sid,
+        )
     })
     .await
     .map_err(|e| format!("保存编解码画质偏好任务异常：{e}"))?
@@ -358,7 +386,18 @@ pub async fn save_codec_selection_pref(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    set_session_codec_pref(pref, app, state).await
+    state.require_unlocked()?;
+    state.require_authenticated()?;
+    app_prefs::parse_user_codec_pref(&pref).ok_or_else(|| {
+        format!("无效的编解码画质偏好：{pref}（仅支持 auto / office_clear / ultra_low_latency）")
+    })?;
+    let app_for_blocking = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_blocking.state::<AppState>();
+        save_and_apply_codec_pref_to_path_scoped(&st, &pref, &app_prefs::default_prefs_path(), None)
+    })
+    .await
+    .map_err(|e| format!("保存编解码画质偏好任务异常：{e}"))?
 }
 
 /// IPC 命令：无会话持久化默认连接路由模式（不强制断连当前活跃会话）。

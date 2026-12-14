@@ -557,6 +557,7 @@ impl SessionEntry {
             negotiated: active.last_negotiated.clone(),
             network_diagnostics: active.last_network_diagnostics.clone(),
             display_config: active.last_display_config.clone(),
+            codec_choice_state: active.last_codec_choice_state.clone(),
             privacy_state: active.last_privacy_state.clone(),
             host_mute_state: active.last_host_mute_state.clone(),
             mouse_mode_state: active.last_mouse_mode_state.clone(),

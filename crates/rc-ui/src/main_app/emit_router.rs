@@ -102,7 +102,8 @@ pub(crate) fn emit_session_update(
         | SessionUpdate::CursorShapeState { .. }
         | SessionUpdate::HostScreenState { .. }
         | SessionUpdate::DesktopUnlockResult { .. }
-        | SessionUpdate::VirtualDisplayError { .. } => {
+        | SessionUpdate::VirtualDisplayError { .. }
+        | SessionUpdate::CodecChoiceState(_) => {
             send_to(&session_label);
         }
         _ => {

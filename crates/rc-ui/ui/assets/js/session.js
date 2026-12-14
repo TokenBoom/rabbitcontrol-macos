@@ -44,6 +44,9 @@
       ns.initNetPopover(ctx);
     }
     ns.initQuality(ctx);
+    if (typeof ns.initCodecChoice === 'function') {
+      ns.initCodecChoice(ctx);
+    }
     ns.initResolution(ctx);
     ns.initSecurity(ctx);
     ns.initRemoteUpdate(ctx);

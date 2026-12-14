@@ -6,10 +6,13 @@ use rc_encode::Encoder;
 #[cfg(target_os = "macos")]
 use rc_encode::{BitstreamFormat, Codec};
 #[cfg(target_os = "macos")]
-use rc_pipeline::{ChromaSubsampling, LatencyTier};
 use rc_pipeline::{
-    CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability,
-    WindowCaptureConfig,
+    ChromaSubsampling, CodecAccelerationEvidence, CodecDirection, CodecEvidence,
+    CodecRestrictionReason, CodecSupportState, LatencyTier,
+};
+use rc_pipeline::{
+    CodecAttemptPolicy, CodecCapability, CodecEvidenceSnapshot, CreatedDecoder, CreatedEncoder,
+    PipelineConfig, PlatformMediaProvider, RefinementCapability, WindowCaptureConfig,
 };
 use rc_render::Renderer;
 #[cfg(target_os = "macos")]
@@ -93,18 +96,43 @@ impl PlatformMediaProvider for MacosMediaProvider {
     }
 
     fn create_encoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
+        let created = self.create_encoder_for_attempt(cfg, &CodecAttemptPolicy::auto(true))?;
+        Ok((created.encoder, created.label))
+    }
+
+    fn create_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
         #[cfg(target_os = "macos")]
         {
             match cfg.codec {
-                Codec::Hevc if !rc_encode_vt::supports_hardware_hevc_encode() => {
-                    Err(rc_types::Error::Encoder(
-                        "当前 macOS 设备不支持 VideoToolbox HEVC 硬件编码".into(),
-                    ))
-                }
-                Codec::H264 | Codec::Hevc => {
+                Codec::Hevc => {
+                    if !policy.bypass_soft_probe_cache
+                        && !rc_encode_vt::supports_hardware_hevc_encode()
+                    {
+                        return Err(rc_types::Error::Encoder(
+                            "当前 macOS 设备不支持 VideoToolbox HEVC 硬件编码".into(),
+                        ));
+                    }
                     let enc_cfg = rc_pipeline::default_encoder_config(cfg);
                     let enc = rc_encode_vt::VtEncoder::new(enc_cfg)?;
-                    Ok((Box::new(enc), "videotoolbox"))
+                    rc_encode_vt::record_hardware_hevc_encode_probe_result(true);
+                    Ok(CreatedEncoder {
+                        encoder: Box::new(enc),
+                        label: "videotoolbox",
+                        acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                    })
+                }
+                Codec::H264 => {
+                    let enc_cfg = rc_pipeline::default_encoder_config(cfg);
+                    let enc = rc_encode_vt::VtEncoder::new(enc_cfg)?;
+                    Ok(CreatedEncoder {
+                        encoder: Box::new(enc),
+                        label: "videotoolbox",
+                        acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                    })
                 }
                 Codec::Av1 => Err(rc_types::Error::InvalidConfig(
                     "macOS VideoToolbox 不支持 AV1 硬件编码（仅支持 H.264 与 HEVC/H.265）".into(),
@@ -113,7 +141,7 @@ impl PlatformMediaProvider for MacosMediaProvider {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = cfg;
+            let _ = (cfg, policy);
             Err(rc_types::Error::InvalidConfig(
                 "VideoToolbox encoder is only supported on macOS".into(),
             ))
@@ -152,20 +180,68 @@ impl PlatformMediaProvider for MacosMediaProvider {
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
+        let created = self.create_decoder_for_attempt(cfg, &CodecAttemptPolicy::auto(false))?;
+        Ok((created.decoder, created.label))
+    }
+
+    fn create_decoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedDecoder> {
         #[cfg(target_os = "macos")]
         {
-            let (bitstream_format, min_max_res) = match cfg.codec {
-                Codec::H264 => (BitstreamFormat::AnnexB, Resolution::new(4096, 4096)),
-                Codec::Hevc => (BitstreamFormat::AnnexB, Resolution::new(5120, 4096)),
+            let (bitstream_format, min_max_res, hw_eligible, acceleration) = match cfg.codec {
+                Codec::H264 => {
+                    let hw_declared = rc_decode_vt::supports_hardware_decode(Codec::H264);
+                    // VideoToolbox H.264 会话未强制 RequireHardwareAcceleratedVideoDecoder，允许系统软解兜底；
+                    // 静态声明不充当本次会话硬解证据，诚实上报 Unverified / Software。
+                    let accel = if hw_declared {
+                        CodecAccelerationEvidence::Unverified
+                    } else {
+                        CodecAccelerationEvidence::Software
+                    };
+                    (
+                        BitstreamFormat::AnnexB,
+                        Resolution::new(4096, 4096),
+                        hw_declared,
+                        accel,
+                    )
+                }
+                Codec::Hevc => {
+                    let hw_declared = rc_decode_vt::supports_hardware_decode(Codec::Hevc);
+                    let accel = if hw_declared {
+                        CodecAccelerationEvidence::Unverified
+                    } else {
+                        CodecAccelerationEvidence::Software
+                    };
+                    (
+                        BitstreamFormat::AnnexB,
+                        Resolution::new(5120, 4096),
+                        hw_declared,
+                        accel,
+                    )
+                }
                 Codec::Av1 => {
                     if !rc_decode_vt::supports_hardware_av1_decode() {
                         return Err(rc_types::Error::Decoder(
                             "macOS VideoToolbox 当前设备不支持 AV1 硬件解码".into(),
                         ));
                     }
-                    (BitstreamFormat::Obu, Resolution::new(5120, 4096))
+                    (
+                        BitstreamFormat::Obu,
+                        Resolution::new(5120, 4096),
+                        true,
+                        CodecAccelerationEvidence::VerifiedHardware,
+                    )
                 }
             };
+            if policy.require_hardware && !hw_eligible {
+                return Err(rc_types::Error::Decoder(format!(
+                    "当前尝试策略要求 {} 硬件解码，但本机 macOS VideoToolbox 无对应硬件解码支持",
+                    cfg.codec.as_str()
+                )));
+            }
             let dec = rc_decode_vt::new_decoder(rc_decode_vt::VtDecoderConfig {
                 codec: cfg.codec,
                 bitstream_format,
@@ -173,12 +249,20 @@ impl PlatformMediaProvider for MacosMediaProvider {
                     cfg.resolution.width.max(min_max_res.width),
                     cfg.resolution.height.max(min_max_res.height),
                 ),
+            })
+            .map_err(|e| match e {
+                rc_types::Error::Decoder(msg) => rc_types::Error::Decoder(msg),
+                other => rc_types::Error::Decoder(format!("vt decoder init: {other}")),
             })?;
-            Ok((Box::new(dec), "videotoolbox"))
+            Ok(CreatedDecoder {
+                decoder: Box::new(dec),
+                label: "videotoolbox",
+                acceleration,
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = cfg;
+            let _ = (cfg, policy);
             Err(rc_types::Error::InvalidConfig(
                 "VideoToolbox decoder is only supported on macOS".into(),
             ))
@@ -194,6 +278,124 @@ impl PlatformMediaProvider for MacosMediaProvider {
         {
             false
         }
+    }
+
+    fn supports_hevc_encode(&self) -> bool {
+        self.supports_hevc()
+    }
+
+    fn supports_hevc_decode(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            rc_decode_vt::supports_hardware_decode(Codec::Hevc)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn prepare_forced_reprobe(&self) {
+        rc_encode_vt::reset_hardware_hevc_encode_probe_cache();
+    }
+
+    fn codec_evidence_snapshot(&self) -> CodecEvidenceSnapshot {
+        #[cfg(target_os = "macos")]
+        {
+            const REV: u64 = 1;
+            let hevc_max = rc_encode_vt::max_resolution_for(Codec::Hevc);
+            let h264_max = rc_encode_vt::max_resolution_for(Codec::H264);
+            let hevc_enc = if rc_encode_vt::supports_hardware_hevc_encode() {
+                CodecEvidence::supported(
+                    CodecDirection::Encode,
+                    Codec::Hevc,
+                    CodecAccelerationEvidence::VerifiedHardware,
+                    REV,
+                )
+                .with_confirmed_max_dims(hevc_max.width, hevc_max.height)
+            } else {
+                // 首次探针未通过或瞬时失败时标记 Unknown 且保留 has_candidate=true，
+                // 允许用户手动重试真实 VtEncoder::new（带 bypass_soft_probe_cache）。
+                CodecEvidence {
+                    direction: CodecDirection::Encode,
+                    codec: Codec::Hevc,
+                    support: CodecSupportState::Unknown,
+                    has_candidate: true,
+                    acceleration: CodecAccelerationEvidence::Unverified,
+                    max_width: Some(hevc_max.width),
+                    max_height: Some(hevc_max.height),
+                    reason: CodecRestrictionReason::UnknownCapability,
+                    revision: REV,
+                }
+            };
+            let h264_enc = CodecEvidence::supported(
+                CodecDirection::Encode,
+                Codec::H264,
+                CodecAccelerationEvidence::VerifiedHardware,
+                REV,
+            )
+            .with_confirmed_max_dims(h264_max.width, h264_max.height);
+            let av1_enc = CodecEvidence::unsupported(
+                CodecDirection::Encode,
+                Codec::Av1,
+                CodecRestrictionReason::NoImplementation,
+                REV,
+            );
+
+            let av1_dec = if rc_decode_vt::supports_hardware_av1_decode() {
+                CodecEvidence::supported(
+                    CodecDirection::Decode,
+                    Codec::Av1,
+                    CodecAccelerationEvidence::VerifiedHardware,
+                    REV,
+                )
+            } else {
+                CodecEvidence::unsupported(
+                    CodecDirection::Decode,
+                    Codec::Av1,
+                    CodecRestrictionReason::NoImplementation,
+                    REV,
+                )
+            };
+            let hevc_dec = CodecEvidence::supported(
+                CodecDirection::Decode,
+                Codec::Hevc,
+                if rc_decode_vt::supports_hardware_decode(Codec::Hevc) {
+                    CodecAccelerationEvidence::DeclaredHardware
+                } else {
+                    CodecAccelerationEvidence::Software
+                },
+                REV,
+            );
+            let h264_dec = CodecEvidence::supported(
+                CodecDirection::Decode,
+                Codec::H264,
+                if rc_decode_vt::supports_hardware_decode(Codec::H264) {
+                    CodecAccelerationEvidence::DeclaredHardware
+                } else {
+                    CodecAccelerationEvidence::Software
+                },
+                REV,
+            );
+
+            CodecEvidenceSnapshot {
+                encode: vec![av1_enc, hevc_enc, h264_enc],
+                decode: vec![av1_dec, hevc_dec, h264_dec],
+                revision: REV,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            CodecEvidenceSnapshot::default()
+        }
+    }
+
+    fn codec_evidence_snapshot_with_caps(
+        &self,
+        _encode_caps: &[CodecCapability],
+        _decode_caps: &[CodecCapability],
+    ) -> CodecEvidenceSnapshot {
+        self.codec_evidence_snapshot()
     }
 
     fn encode_capabilities(&self) -> Vec<CodecCapability> {
@@ -249,7 +451,7 @@ impl PlatformMediaProvider for MacosMediaProvider {
             }
             caps.push(CodecCapability {
                 codec: Codec::Hevc,
-                hardware: true,
+                hardware: rc_decode_vt::supports_hardware_decode(Codec::Hevc),
                 max_width: 5120,
                 max_height: 2880,
                 max_pixel_rate: 750_000_000,
@@ -259,7 +461,7 @@ impl PlatformMediaProvider for MacosMediaProvider {
             });
             caps.push(CodecCapability {
                 codec: Codec::H264,
-                hardware: true,
+                hardware: rc_decode_vt::supports_hardware_decode(Codec::H264),
                 max_width: 4096,
                 max_height: 2304,
                 max_pixel_rate: 280_000_000,

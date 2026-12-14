@@ -348,7 +348,6 @@
       var prevDisplayWidth = streamState.displayWidth;
       var prevDisplayHeight = streamState.displayHeight;
       var prevDisplayHidpi = streamState.displayHidpi;
-      var prevRawCodec = streamState.codec;
       var prevPreferred = state.preferredResolution;
       var prevAdaptiveReason = streamState.adaptiveReason;
       var prevRequestedWidth = streamState.requestedWidth;
@@ -375,13 +374,6 @@
       streamState.requestedHeight = null;
       streamState.requestedFps = null;
       state.lastAdaptiveNoticeKey = '';
-      if (feedback.autoHevc) {
-        streamState.codec = 'hevc';
-        ctx.fn.syncCodecMenuUi();
-        if (typeof ctx.fn.renderNetDetailPopover === 'function') {
-          ctx.fn.renderNetDetailPopover();
-        }
-      }
       renderAllResolutionLists();
       ctx.fn.syncAdvisoryHints();
       if (dom.hudRows.length >= 8) {
@@ -417,7 +409,6 @@
           streamState.displayWidth = prevDisplayWidth;
           streamState.displayHeight = prevDisplayHeight;
           streamState.displayHidpi = prevDisplayHidpi;
-          streamState.codec = prevRawCodec;
           streamState.adaptiveReason = prevAdaptiveReason;
           streamState.requestedWidth = prevRequestedWidth;
           streamState.requestedHeight = prevRequestedHeight;

@@ -590,8 +590,11 @@
         withSessionId({ mode: String(mode || "auto") }, sessionId)
       );
     },
-    setSessionCodecPref: function (pref) {
-      return invoke("set_session_codec_pref", { pref: String(pref || "auto") });
+    setSessionCodecPref: function (pref, sessionId) {
+      return invoke(
+        "set_session_codec_pref",
+        withSessionId({ pref: String(pref || "auto") }, sessionId)
+      );
     },
     saveCodecSelectionPref: function (pref) {
       return invoke("save_codec_selection_pref", { pref: String(pref || "auto") });

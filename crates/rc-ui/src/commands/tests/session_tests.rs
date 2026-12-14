@@ -1218,3 +1218,25 @@ fn forward_session_command_validates_set_stream_params_structure() {
     )
     .is_ok());
 }
+
+#[test]
+fn codec_choice_state_is_not_cacheable_as_top_level_session_snapshot() {
+    let snap = rc_ui::session_bridge::CodecChoiceSnapshot {
+        v1_active: true,
+        probing: false,
+        desired_mode: rc_ui::display_ctrl::CodecChoiceMode::Auto,
+        desired_codec: None,
+        host_actual_codec: rc_ui::display_ctrl::StreamCodec::H264,
+        client_rendered_codec: Some(rc_ui::display_ctrl::StreamCodec::H264),
+        host_acceleration: rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+        host_backend: Some("videotoolbox".to_string()),
+        client_acceleration: rc_pipeline::CodecAccelerationEvidence::Unverified,
+        client_backend: Some("videotoolbox".to_string()),
+        switch_state: rc_ui::session_bridge::CodecChoiceUiState::Idle,
+        last_reason: rc_pipeline::CodecRestrictionReason::None,
+        options: Vec::new(),
+    };
+    assert!(!crate::is_cacheable_session_snapshot(
+        &SessionUpdate::CodecChoiceState(snap),
+    ));
+}

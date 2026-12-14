@@ -394,6 +394,8 @@ pub struct ActiveSession<H = Arc<SessionHandle>> {
     pub last_network_diagnostics: Option<SessionUpdate>,
     /// 最近一次被控端显示器/编码能力配置（M1：供 S1 晚挂载重放，防快速局域网连接丢 HiDPI/HEVC/AV1 能力）。
     pub last_display_config: Option<SessionUpdate>,
+    /// 最近一次 `codec_choice_v1` 编解码能力与切换状态快照（供 S1 晚挂载重放）。
+    pub last_codec_choice_state: Option<SessionUpdate>,
     /// 最近一次被控端隐私遮罩状态（供 S1 晚挂载重放）。
     pub last_privacy_state: Option<SessionUpdate>,
     /// 最近一次被控端静音状态（供 S1 晚挂载重放）。
@@ -446,6 +448,7 @@ impl<H> ActiveSession<H> {
             last_negotiated: None,
             last_network_diagnostics: None,
             last_display_config: None,
+            last_codec_choice_state: None,
             last_privacy_state: None,
             last_host_mute_state: None,
             last_mouse_mode_state: None,
@@ -1062,6 +1065,8 @@ pub struct CachedSessionAuxUpdates {
     pub network_diagnostics: Option<SessionUpdate>,
     /// 最近一次被控端显示器/编码能力配置。
     pub display_config: Option<SessionUpdate>,
+    /// 最近一次 `codec_choice_v1` 编解码能力与切换状态快照。
+    pub codec_choice_state: Option<SessionUpdate>,
     /// 最近一次被控端隐私遮罩状态。
     pub privacy_state: Option<SessionUpdate>,
     /// 最近一次被控端静音状态。
@@ -1080,6 +1085,7 @@ impl CachedSessionAuxUpdates {
         self.screen_state.is_some()
             || self.negotiated.is_some()
             || self.display_config.is_some()
+            || self.codec_choice_state.is_some()
             || self.network_diagnostics.is_some()
             || self.privacy_state.is_some()
             || self.host_mute_state.is_some()
@@ -1117,6 +1123,7 @@ pub fn current_session_snapshot_and_aux<H>(
         negotiated: active.last_negotiated.clone(),
         network_diagnostics: active.last_network_diagnostics.clone(),
         display_config: active.last_display_config.clone(),
+        codec_choice_state: active.last_codec_choice_state.clone(),
         privacy_state: active.last_privacy_state.clone(),
         host_mute_state: active.last_host_mute_state.clone(),
         mouse_mode_state: active.last_mouse_mode_state.clone(),

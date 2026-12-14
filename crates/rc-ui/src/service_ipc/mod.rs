@@ -294,6 +294,8 @@ pub enum ServiceRequest {
     ShowControlledPanel,
     /// 查询后台守护服务（`rc-daemon`）当前更新安装状态（用于在 120s IPC 超时后对账真实结果，消除状态分叉）。
     GetInstallUpdateStatus,
+    /// 通知后台 `rc-host-agent` 非阻塞重载磁盘硬件编解码能力缓存（空闲且磁盘缺失时异步重检，绝不阻塞热路径）。
+    ReloadHardwareCaps,
 }
 
 impl std::fmt::Debug for ServiceRequest {
@@ -329,6 +331,7 @@ impl std::fmt::Debug for ServiceRequest {
             Self::DisconnectClient => f.write_str("DisconnectClient"),
             Self::RefreshAuthAndCerts => f.write_str("RefreshAuthAndCerts"),
             Self::ReloadPrefs => f.write_str("ReloadPrefs"),
+            Self::ReloadHardwareCaps => f.write_str("ReloadHardwareCaps"),
             Self::OpenMainGui => f.write_str("OpenMainGui"),
             Self::RequestConnect {
                 target_id,

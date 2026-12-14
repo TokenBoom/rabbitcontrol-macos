@@ -247,6 +247,7 @@ fn bind_daemon_ipc_server(
                 proxy::set_global_proxy_config(latest_prefs.proxy);
                 ServiceResponse::Ok
             }
+            ServiceRequest::ReloadHardwareCaps => ServiceResponse::Ok,
             ServiceRequest::EnsureAccessToken { failed_token } => {
                 let _sync = rt_ipc
                     .auth_sync_lock

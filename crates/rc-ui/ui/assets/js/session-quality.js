@@ -424,36 +424,8 @@
     }
 
     function syncCodecMenuUi() {
-      var cur = effectiveCodec();
-      var av1Visible = cur === 'av1' || hostSupportsAv1();
-      var av1Allowed = cur === 'av1' || canUseAv1();
-      if (dom.codecAv1Btn) {
-        var isAv1 = cur === 'av1';
-        dom.codecAv1Btn.hidden = !av1Visible;
-        dom.codecAv1Btn.setAttribute('aria-checked', isAv1 ? 'true' : 'false');
-        dom.codecAv1Btn.setAttribute('aria-disabled', av1Allowed ? 'false' : 'true');
-        dom.codecAv1Btn.title = av1Allowed
-          ? 'AV1 硬件编解码：高压缩率与屏幕内容锐化，适合办公与弱网/中继'
-          : '当前主机或本机解码端不支持 AV1 硬件编解码';
-        var av1c = dom.codecAv1Btn.querySelector('.sn-check');
-        if (av1c) av1c.hidden = !isAv1;
-      }
-      var hevcAllowed = !IS_TAURI || !state.hasDisplayConfig || canUseHevc();
-      if (dom.codecHevcBtn) {
-        var isHevc = cur === 'hevc';
-        dom.codecHevcBtn.setAttribute('aria-checked', isHevc ? 'true' : 'false');
-        dom.codecHevcBtn.setAttribute('aria-disabled', hevcAllowed ? 'false' : 'true');
-        dom.codecHevcBtn.title = hevcAllowed
-          ? 'HEVC (H.265) 硬件编码：高分辨率与 120Hz+ 高刷推荐'
-          : '当前主机或本机解码端不支持 HEVC 硬件编解码';
-        var hc = dom.codecHevcBtn.querySelector('.sn-check');
-        if (hc) hc.hidden = !isHevc;
-      }
-      if (dom.codecH264Btn) {
-        var isH264 = cur === 'h264';
-        dom.codecH264Btn.setAttribute('aria-checked', isH264 ? 'true' : 'false');
-        var ac = dom.codecH264Btn.querySelector('.sn-check');
-        if (ac) ac.hidden = !isH264;
+      if (typeof ctx.fn.syncCodecMenuUi === 'function' && ctx.fn.syncCodecMenuUi !== syncCodecMenuUi) {
+        ctx.fn.syncCodecMenuUi();
       }
     }
 
@@ -671,20 +643,9 @@
     }
 
     function buildHighRefreshSwitchToast(targetW, targetH, targetFps, prevCodec, actionLabel) {
-      var autoUpgradedHevc =
-        prevCodec === 'h264' &&
-        state.userPinnedCodec !== 'h264' &&
-        canUseHevc() &&
-        !isWithinHighRefreshSweetSpot(targetW, targetH, targetFps, 'h264');
-      var nextCodec = autoUpgradedHevc ? 'hevc' : prevCodec;
-      var adv = evaluateHighRefreshAdvisoryLocal(targetW, targetH, targetFps, nextCodec);
+      // 严禁在调帧率/分辨率时乐观篡改编码器或提前提示「已自动开启 HEVC」；真实编码切换仅以权威回执与出画为准。
+      var adv = evaluateHighRefreshAdvisoryLocal(targetW, targetH, targetFps, prevCodec);
       var recText = formatRecommendedTarget(adv);
-      if (autoUpgradedHevc) {
-        return {
-          autoHevc: true,
-          text: actionLabel + '，已自动开启 HEVC 以保障高刷流畅度'
-        };
-      }
       if (adv.level === 'above_sweet_spot' && adv.reason === 'h264_no_hevc') {
         return {
           autoHevc: false,
@@ -702,7 +663,6 @@
       var fpsNum = Number(val);
       if (!isFinite(fpsNum) || fpsNum <= 0) return;
       var prevFpsVal = streamState.fps;
-      var prevFpsRawCodec = streamState.codec;
       var prevAdaptiveReason = streamState.adaptiveReason;
       var prevRequestedWidth = streamState.requestedWidth;
       var prevRequestedHeight = streamState.requestedHeight;
@@ -725,16 +685,6 @@
         prevCodec,
         '已切换目标帧率至 ' + val + ' fps'
       );
-      if (fpsFeedback.autoHevc) {
-        streamState.codec = 'hevc';
-        syncCodecMenuUi();
-        if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-          applyHudResolutionRows(streamState.width + 'x' + streamState.height);
-        }
-        if (typeof ctx.fn.renderNetDetailPopover === 'function') {
-          ctx.fn.renderNetDetailPopover();
-        }
-      }
       ctx.fn.renderAllResolutionLists();
       if (IS_TAURI) {
         if (typeof Bridge.saveStreamPrefs === 'function') {
@@ -751,7 +701,6 @@
             return;
           }
           streamState.fps = prevFpsVal;
-          streamState.codec = prevFpsRawCodec;
           streamState.adaptiveReason = prevAdaptiveReason;
           streamState.requestedWidth = prevRequestedWidth;
           streamState.requestedHeight = prevRequestedHeight;
@@ -829,7 +778,8 @@
       var options = Array.prototype.slice
         .call(dom.qualityEl.querySelectorAll('.sn-submenu__item[data-group]'))
         .filter(function (opt) {
-          return opt.getAttribute('data-group') !== 'fps';
+          var g = opt.getAttribute('data-group');
+          return g !== 'fps' && g !== 'codec';
         });
       options.forEach(function (opt) {
         opt.addEventListener('click', function () {
@@ -837,11 +787,6 @@
           var val = opt.getAttribute('data-value');
           if (!group) return;
           if (opt.getAttribute('aria-disabled') === 'true') {
-            if (group === 'codec' && val === 'hevc') {
-              toast('当前主机或本机解码端暂不支持 HEVC 硬件编解码');
-            } else if (group === 'codec' && val === 'av1') {
-              toast('当前主机或本机解码端暂不支持 AV1 硬件编解码');
-            }
             return;
           }
           options.forEach(function (other) {
@@ -851,64 +796,6 @@
             var check = other.querySelector('.sn-check');
             if (check) check.hidden = !checked;
           });
-          if (group === 'codec') {
-            var targetCodec = ns.normalizeCodec(val) || 'h264';
-            if (state.hasDisplayConfig && ns.normalizeCodec(streamState.codec) === targetCodec) {
-              syncCodecMenuUi();
-              return;
-            }
-            var prevRawCodecChoice = streamState.codec;
-            var prevPinnedCodec = state.userPinnedCodec;
-            state.userPinnedCodec = targetCodec;
-            streamState.codec = targetCodec;
-            syncCodecMenuUi();
-            ctx.fn.renderAllResolutionLists();
-            if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-              applyHudResolutionRows(streamState.width + 'x' + streamState.height);
-            }
-            if (typeof ctx.fn.renderNetDetailPopover === 'function') {
-              ctx.fn.renderNetDetailPopover();
-            }
-            if (IS_TAURI) {
-              state.pendingUserCodecTarget = targetCodec;
-              Bridge.sessionCommand({
-                type: 'set_codec',
-                codec: targetCodec
-              }).catch(function (err) {
-                state.pendingUserCodecTarget = null;
-                streamState.codec = prevRawCodecChoice;
-                state.userPinnedCodec = prevPinnedCodec;
-                syncCodecMenuUi();
-                ctx.fn.renderAllResolutionLists();
-                if (dom.hudRows.length >= 8 && streamState.width > 0 && streamState.height > 0) {
-                  applyHudResolutionRows(streamState.width + 'x' + streamState.height);
-                }
-                if (typeof ctx.fn.renderNetDetailPopover === 'function') {
-                  ctx.fn.renderNetDetailPopover();
-                }
-                toast('切换编码器失败：' + String(err || '未知错误'));
-              });
-            }
-            var advAfterCodec = evaluateHighRefreshAdvisoryLocal(
-              streamState.width,
-              streamState.height,
-              streamState.fps,
-              targetCodec
-            );
-            var codecLabel = ns.formatCodecLabel(targetCodec);
-            if (targetCodec === 'h264' && advAfterCodec.level !== 'optimal') {
-              toast(
-                advAfterCodec.can_enable_hevc
-                  ? '已切换至 H.264；当前高分高刷可能受硬编限制，满帧建议开启 HEVC 或切至 ' +
-                      formatRecommendedTarget(advAfterCodec)
-                  : '已切换至 H.264；当前高分高刷可能受硬编限制，满帧建议切至 ' +
-                      formatRecommendedTarget(advAfterCodec)
-              );
-            } else {
-              toast('已切换视频编码器至 ' + codecLabel);
-            }
-            return;
-          }
           if (group === 'bitrate') {
             var prevPreset = state.currentBitratePreset || 'auto';
             var prevAutoBps = state.lastAutoBitrateSentBps || 0;
@@ -1022,7 +909,7 @@
     ctx.fn.formatHudResolutionLines = formatHudResolutionLines;
     ctx.fn.formatHudResolution = formatHudResolution;
     ctx.fn.applyHudResolutionRows = applyHudResolutionRows;
-    ctx.fn.syncCodecMenuUi = syncCodecMenuUi;
+    ctx.fn.syncCodecMenuUi = ctx.fn.syncCodecMenuUi || syncCodecMenuUi;
     ctx.fn.syncStillRefinementUi = syncStillRefinementUi;
     ctx.fn.syncPeerStillRefinementFromHostVersion = syncPeerStillRefinementFromHostVersion;
     ctx.fn.applyStillRefinementEnabled = applyStillRefinementEnabled;

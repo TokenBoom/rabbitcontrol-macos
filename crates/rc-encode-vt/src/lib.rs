@@ -47,7 +47,10 @@ pub(crate) mod annexb;
 pub(crate) mod ffi;
 
 mod probe;
-pub use probe::supports_hardware_hevc_encode;
+pub use probe::{
+    record_hardware_hevc_encode_probe_result, reset_hardware_hevc_encode_probe_cache,
+    supports_hardware_hevc_encode,
+};
 mod rate_control;
 #[cfg(target_os = "macos")]
 pub use rate_control::uses_low_latency_rate_control;

@@ -556,6 +556,7 @@ pub(crate) fn handle_ipc_request(
         }
         ServiceRequest::RefreshAuthAndCerts => coordinator.handle_refresh_auth_and_certs(),
         ServiceRequest::ReloadPrefs => coordinator.handle_reload_prefs(),
+        ServiceRequest::ReloadHardwareCaps => coordinator.handle_reload_hardware_caps(),
         ServiceRequest::TriggerPermissionCheck => coordinator.handle_trigger_permission_check(),
         ServiceRequest::OpenMainGui => {
             launch_main_gui();

@@ -102,6 +102,7 @@ fn net_signal_popover_and_hud_split_dom_behavior() {
         "session-menus.js",
         "session-net-popover.js",
         "session-quality.js",
+        "session-codec-choice.js",
         "session-resolution.js",
         "session-security.js",
         "session-remote-update.js",
@@ -454,9 +455,89 @@ async function flush() {{
   assert.strictEqual(netDetailDirectDiag.title, "信令 42ms → UDP P2P 180ms");
   assert.strictEqual(netDetailClientVer.textContent, "macOS v0.2.36");
   assert.strictEqual(netDetailClientOs.textContent, "macOS (aarch64)");
-  assert.strictEqual(netDetailHwCodec.textContent, "硬编/硬解");
+  // 未收到 codec_choice_state 结构化加速证据前，不拿 videotoolbox+metal 字符串伪报硬解
+  assert.strictEqual(netDetailHwCodec.textContent, "硬编/--");
   assert.strictEqual(netDetailCodec.textContent, "H265");
   assert.strictEqual(netDetailCapture.textContent, "SCK");
+
+  // 2.5) 收到 codec_choice_state 后按结构化证据如实展示硬编/硬解、软解与未确认，以及真实后端提示
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true,
+      probing: false,
+      desired_mode: "auto",
+      host_actual_codec: "hevc",
+      client_rendered_codec: "hevc",
+      host_acceleration: "verified_hardware",
+      host_backend: "videotoolbox",
+      client_acceleration: "declared_hardware",
+      client_backend: "videotoolbox",
+      switch_state: "confirmed",
+      last_reason: "none",
+      options: [],
+    }},
+  }});
+  assert.strictEqual(netDetailHwCodec.textContent, "硬编/解码未确认");
+  assert.strictEqual(netDetailHwCodec.title, "编码后端: videotoolbox / 解码后端: videotoolbox");
+
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true,
+      probing: false,
+      desired_mode: "auto",
+      host_actual_codec: "av1",
+      client_rendered_codec: "av1",
+      host_acceleration: "verified_hardware",
+      host_backend: "nvenc",
+      client_acceleration: "verified_hardware",
+      client_backend: "videotoolbox",
+      switch_state: "confirmed",
+      last_reason: "none",
+      options: [],
+    }},
+  }});
+  assert.strictEqual(netDetailHwCodec.textContent, "硬编/硬解");
+  assert.strictEqual(netDetailHwCodec.title, "编码后端: nvenc / 解码后端: videotoolbox");
+
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true,
+      probing: false,
+      desired_mode: "auto",
+      host_actual_codec: "h264",
+      client_rendered_codec: "h264",
+      host_acceleration: "verified_hardware",
+      host_backend: "videotoolbox",
+      client_acceleration: "software",
+      client_backend: "openh264",
+      switch_state: "confirmed",
+      last_reason: "none",
+      options: [],
+    }},
+  }});
+  assert.strictEqual(netDetailHwCodec.textContent, "硬编/软解");
+
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true,
+      probing: false,
+      desired_mode: "auto",
+      host_actual_codec: "hevc",
+      client_rendered_codec: "hevc",
+      host_acceleration: "verified_hardware",
+      host_backend: "videotoolbox",
+      client_acceleration: "declared_hardware",
+      client_backend: "videotoolbox",
+      switch_state: "confirmed",
+      last_reason: "none",
+      options: [],
+    }},
+  }});
+  assert.strictEqual(netDetailHwCodec.textContent, "硬编/解码未确认");
 
   // 3) 信号 3 档颜色切换：warn / poor / good
   sessionUpdateCb({{
@@ -913,6 +994,7 @@ fn late_mount_interleaved_diagnostics_before_connecting_preserved() {
         "session-menus.js",
         "session-net-popover.js",
         "session-quality.js",
+        "session-codec-choice.js",
         "session-resolution.js",
         "session-security.js",
         "session-remote-update.js",

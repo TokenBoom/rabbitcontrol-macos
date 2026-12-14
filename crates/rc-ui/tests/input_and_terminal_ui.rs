@@ -17,6 +17,7 @@ fn session_input_keyup_tracking_prevents_stuck_keys_across_blur_popover_modal_wa
         "session-menus.js",
         "session-net-popover.js",
         "session-quality.js",
+        "session-codec-choice.js",
         "session-resolution.js",
         "session-security.js",
         "session-remote-update.js",

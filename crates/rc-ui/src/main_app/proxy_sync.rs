@@ -1,4 +1,3 @@
-use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -305,15 +304,26 @@ fn sync_proxy_state_and_emit(
 
 /// 查询当前进程已注册平台是否具备 AV1 硬件解码能力（M3/M4 为 `true`，M1/M2 为 `false`）。
 ///
-/// 使用 [`OnceLock`] 缓存探测结果：视频流期间 `rc-ui-poller` 每 20ms 轮询都可能序列化
-/// `SessionUpdate`，避免在热路径上反复枚举本机 VideoToolbox 硬件能力。
+/// 按 `default_hardware_caps_revision()` 做无锁原子缓存（绝不使用 `OnceLock` 永久钉死，
+/// 也不在 20ms 轮询热路径反复获取 `RwLock` 与深拷贝 `HardwareCapsCacheEntry`），
+/// 强制重检递增 revision 后即时刷新。
 pub(crate) fn local_client_supports_hardware_av1_decode() -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        rc_pipeline::platform_decode_capabilities()
-            .iter()
-            .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware)
-    })
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 单原子字打包 `((rev.wrapping_add(1)) << 1) | supported`，`0` 为未初始化哨兵，零撕裂读。
+    static CACHED_AV1: AtomicU64 = AtomicU64::new(0);
+
+    let rev = rc_client_core::codec_selector::default_hardware_caps_revision();
+    let tag = rev.wrapping_add(1) << 1;
+    let packed = CACHED_AV1.load(Ordering::Acquire);
+    if packed != 0 && (packed & !1u64) == tag {
+        return (packed & 1u64) != 0;
+    }
+    let supported = rc_client_core::codec_selector::cached_or_platform_decode_caps(true)
+        .iter()
+        .any(|c| c.codec == rc_encode::Codec::Av1 && c.hardware);
+    CACHED_AV1.store(tag | u64::from(supported), Ordering::Release);
+    supported
 }
 
 /// 将 `SessionUpdate` 序列化为发往前端 `"session://update"` 的 JSON 载荷。
