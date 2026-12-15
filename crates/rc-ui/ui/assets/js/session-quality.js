@@ -1026,9 +1026,49 @@
     ctx.fn.formatHudResolution = formatHudResolution;
     ctx.fn.applyHudResolutionRows = applyHudResolutionRows;
     ctx.fn.syncCodecMenuUi = ctx.fn.syncCodecMenuUi || syncCodecMenuUi;
+    function resetStillRefinementForNewSession(isInPlaceReconnect) {
+      if (
+        !state.prefsLoaded ||
+        state.stillRefinementUserOverride ||
+        state.currentBitratePreset !== 'auto'
+      ) {
+        return;
+      }
+      state.stillRefinementOpSeq += 1;
+      if (isInPlaceReconnect) {
+        state.stillRefinementNeedsResync = true;
+      } else {
+        state.stillRefinementEnabled = true;
+        state.stillRefinementNeedsResync = false;
+        syncStillRefinementUi();
+      }
+    }
+
+    function hydrateStillRefinementFromPrefs(prefs) {
+      if (state.stillRefinementOpSeq !== 0) return;
+      state.stillRefinementUserOverride =
+        typeof prefs.stillRefinementUserOverride === 'boolean'
+          ? prefs.stillRefinementUserOverride
+          : prefs.stillRefinementEnabled === false;
+      state.stillRefinementEnabled = prefs.stillRefinementEnabled !== false;
+      syncStillRefinementUi();
+    }
+
+    function onStillRefinementPrefChanged(enabled) {
+      if (typeof enabled !== 'boolean') return;
+      state.stillRefinementOpSeq += 1;
+      state.stillRefinementUserOverride = true;
+      state.stillRefinementNeedsResync = false;
+      state.stillRefinementEnabled = enabled;
+      syncStillRefinementUi();
+    }
+
     ctx.fn.syncStillRefinementUi = syncStillRefinementUi;
     ctx.fn.syncPeerStillRefinementFromHostVersion = syncPeerStillRefinementFromHostVersion;
     ctx.fn.applyStillRefinementEnabled = applyStillRefinementEnabled;
+    ctx.fn.resetStillRefinementForNewSession = resetStillRefinementForNewSession;
+    ctx.fn.hydrateStillRefinementFromPrefs = hydrateStillRefinementFromPrefs;
+    ctx.fn.onStillRefinementPrefChanged = onStillRefinementPrefChanged;
     ctx.fn.syncAdvisoryHints = syncAdvisoryHints;
     ctx.fn.buildHighRefreshSwitchToast = buildHighRefreshSwitchToast;
   }

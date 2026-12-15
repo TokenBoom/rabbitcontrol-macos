@@ -185,21 +185,8 @@
       state.prevDisplayWidth = 0;
       state.prevDisplayHeight = 0;
       state.lastAutoBitrateSentBps = 0;
-      if (
-        state.prefsLoaded &&
-        !state.stillRefinementUserOverride &&
-        state.currentBitratePreset === 'auto'
-      ) {
-        state.stillRefinementOpSeq += 1;
-        if (isInPlaceReconnect) {
-          state.stillRefinementNeedsResync = true;
-        } else {
-          state.stillRefinementEnabled = true;
-          state.stillRefinementNeedsResync = false;
-          if (typeof ctx.fn.syncStillRefinementUi === 'function') {
-            ctx.fn.syncStillRefinementUi();
-          }
-        }
+      if (typeof ctx.fn.resetStillRefinementForNewSession === 'function') {
+        ctx.fn.resetStillRefinementForNewSession(Boolean(isInPlaceReconnect));
       }
       ctx.fn.syncConnectionModeUi(state.currentConnectionMode);
       streamState.width = 0;
@@ -995,15 +982,8 @@
           } else {
             ctx.fn.syncBitrateMenuUi('auto');
           }
-          if (state.stillRefinementOpSeq === 0) {
-            state.stillRefinementUserOverride =
-              typeof prefs.stillRefinementUserOverride === 'boolean'
-                ? prefs.stillRefinementUserOverride
-                : prefs.stillRefinementEnabled === false;
-            state.stillRefinementEnabled = prefs.stillRefinementEnabled !== false;
-            if (typeof ctx.fn.syncStillRefinementUi === 'function') {
-              ctx.fn.syncStillRefinementUi();
-            }
+          if (typeof ctx.fn.hydrateStillRefinementFromPrefs === 'function') {
+            ctx.fn.hydrateStillRefinementFromPrefs(prefs);
           }
           if (typeof ctx.fn.syncCodecPrefUi === 'function') {
             ctx.fn.syncCodecPrefUi(prefs.codecSelectionPref || 'auto');
@@ -1174,14 +1154,8 @@
 
       if (typeof Bridge.onStillRefinementPref === 'function') {
         Bridge.onStillRefinementPref(function (enabled) {
-          if (typeof enabled === 'boolean') {
-            state.stillRefinementOpSeq += 1;
-            state.stillRefinementUserOverride = true;
-            state.stillRefinementNeedsResync = false;
-            state.stillRefinementEnabled = enabled;
-            if (typeof ctx.fn.syncStillRefinementUi === 'function') {
-              ctx.fn.syncStillRefinementUi();
-            }
+          if (typeof ctx.fn.onStillRefinementPrefChanged === 'function') {
+            ctx.fn.onStillRefinementPrefChanged(enabled);
           }
         });
       }
