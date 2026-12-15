@@ -6,14 +6,14 @@
 
 ## 基线版本与上游契约
 
-> 2026-12-15 更新。macOS `v0.2.72` 升级锁定 Core `v0.2.83` 与 Apple Media `v0.2.75`，落地 **30 Mbps 码率阈值默认文字锐化策略**（目标码率 `< 30 Mbps` 默认开启静止画面无损文字锐化、`>= 30 Mbps` 默认关闭，避免高码率静态桌面反复清层闪烁；用户显式切换写入 `stillRefinementUserOverride = true` 后始终优先尊重用户选择，码率联动仅回刷 W1 设置窗口不跨会话覆盖并发/自动高刷会话；同时补齐 `Resumed` 重连与暂停升级场景的幂等 `StillRefineConfig` 同步）。完整继承 `v0.2.71` 视频编解码 `AV1 > HEVC > H.264` 自动选路与 `v0.2.70`–`v0.2.66` 全部能力。
+> 2026-12-16 更新。macOS `v0.2.73` 升级锁定 Core `v0.2.84` 与 Apple Media `v0.2.76`，彻底根治 macOS 远控失焦、多会话切焦、只读/锁屏/断线及系统快捷键拦截全链卡键问题：`SystemShortcutTap` 重构为单叶锁 `Mutex<TapState>` + 权威会话归属 `owner_sid`/`target_sid` + 8 槽位精确左右修饰键（修复 Ctrl/Shift 位错位与右 ⌘ 误合成左 ⌘）+ `Cmd+W` 拦截与变体例外继承；`AppState` 新增单调 `focus_epoch` 消除过期 `win.is_focused()` 快照吞掉本机快捷键的黑洞竞态；`ActiveInputTarget` 与 `HeldInputTracker` 抽离至 `state/held_input.rs` 并在叶锁内串行化 DOM 与原生快捷键按压记账/释放（所有失焦/销毁/只读/锁屏/断开路径均先于关门前完成释放）；新增 `set_session_shortcut_tap_suspended` IPC 令 S1 弹窗/菜单/输入框期间暂停拦截并去重同步；前端 `session-input.js` 修复错过 `⌘` 按下边沿的组合键漏放、串行化 `sendKeyCombo` 并补齐 `SHORTCUT_CATALOG`（`⌘W`、`⌘\``、`⌃↓`）；被控端 `CgPoster` 完整追踪并释放鼠标按键/普通主键/修饰键，配合 Core `HostSession` 在 `Detached`/刷新/停机/Drop 自动调用 `InputInjector::release_all_held()`。完整继承 `v0.2.72` 30 Mbps 文字锐化默认策略与 `v0.2.71`–`v0.2.66` 全部能力。
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.72`（锁定 `core v0.2.83` 与 `apple-media v0.2.75`；静止画面无损文字锐化按 `30 Mbps` 阈值自动默认：`< 30M` 默认开启、`>= 30M` 默认关闭，用户显式切换持久化 `stillRefinementUserOverride` 且不再被码率切换覆盖，码率自动切换仅单会话下发并只刷新 W1 设置页；完整继承 `v0.2.71` `AV1 > HEVC > H.264` 自动选路及 `v0.2.70`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.83`（新增 `STILL_REFINE_DEFAULT_OFF_BITRATE_BPS = 30_000_000` / `default_still_refinement_for_bitrate` / `AppPrefs.still_refinement_user_override` 与旧版配置无损迁移；`session_bridge` 补齐 `Resumed` 重连幂等补发与暂停升级 `StillRefineConfig` 同步；包含静态屏 IDR 退避加固；完整继承 `v0.2.82`–`v0.2.80` 全部能力） | 18 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.73`（锁定 `core v0.2.84` 与 `apple-media v0.2.76`；全链路输入防卡键与系统快捷键重构：`SystemShortcutTap` 单叶锁会话归属 + 8 槽位左右修饰键 + `Cmd+W` + `focus_epoch` 单一焦点真源 + `set_session_shortcut_tap_suspended` IPC + `state/held_input.rs` 线性化按压账本 + `CgPoster` 全量鼠键释放 + 前端漏 `⌘` 组合键补放与 `sendKeyCombo` 串行化；完整继承 `v0.2.72`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.84`（`rc_input::InputInjector` 新增向后兼容默认方法 `release_all_held()`；`rc_session::HostSession` 在 `on_disconnected` 进 `Detached`、`check_refresh` 刷新、`stop_with` 停机及 `Drop` 兜底自动释放被控端残留按压态；完整继承 `v0.2.83`–`v0.2.80` 全部能力） | 18 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | `main` (`950b199`，仅同步 `docs/02-protocol-and-api.md` Stream A `codec_choice_v1` 契约，服务端运行代码无变更，基于 `v0.1.14`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.75` | 升级锁定 `core v0.2.83`，`OpenRequest` / `ConnectReq` 新增可选 `still_refinement_enabled: Option<bool>` 并按 `30 Mbps` 阈值自动推导默认开关；完整继承 `v0.2.74`–`v0.2.72` 全部能力 |
+| `rabbitcontrol-apple-media` | Tag `v0.2.76` | 升级锁定 `core v0.2.84`；完整继承 `v0.2.75`–`v0.2.72` 全部能力 |
 | `rabbitcontrol-spec` | Tag `v1.0.2` | 统一错误目录（**119 个规范错误码、132 个线协议别名**，新增 `codec.encoder_init_failed` 区分硬编初始化失败与系统录屏权限缺失，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
@@ -244,10 +244,10 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **151 个 IPC 命令**（`#[tauri::
      - `使用被控端鼠标（remote）`：被控端保留画面内鼠标，隐藏主控端本地 DOM 光标（`is-remote-cursor`），适合全屏游戏等 3D 指针锁定场景；
      - `使用主控端鼠标（local）`：被控端隐藏鼠标，主控端始终显示本地系统 DOM 指针，不受远端 `CursorShapeState` 隐藏提示影响。
 2. **键盘与快捷键映射**
-   - 无粘滞修饰键注入（完整跟踪并释放 `Shift`/`Option`/`Control`/`Command`）；
+   - 无粘滞修饰键与全链路防卡键注入（精确区分 8 槽位左右 `Shift`/`Option`/`Control`/`Command`，控制端在 `state/held_input.rs` 叶锁内将 DOM 与 `SystemShortcutTap` 原生按键线性化记账并在失焦/销毁/多会话切焦/切只读/锁屏/断开前先释放，前端 `session-input.js` 补全错过 `⌘` 按下边沿的组合键释放，被控端 `CgPoster` 在 `Detached`/刷新/停机/Drop 自动释放全部按住的鼠标键、普通键与修饰键）；
    - **跨平台 CapsLock 边沿脉冲统一与锁定态自动同步（`core#54`）**：全屏桌面（`session-input.js` + `CgCapture`）与单应用 Dock 代理（`rc-dock-proxy-macos`）均对 macOS 中文输入法短按噪声去重并统一输出 `[Key(0x3A, true), Key(0x3A, false)]` 边沿翻转脉冲；被控端经 `IOHIDSystem` (`IokitCapsLockBackend`) 翻转硬件态并在全屏 Private `CGEventSource` 与单应用 `CGEventPostToPid` 路径自动叠加 `AlphaShift`（锁屏密码注入强制隔离为 `AlphaShift=0`，`Drop` 不改动宿主机 CapsLock）；建连/重连/媒体恢复（非纯工具无头）、S1 窗口获焦、Dock 代理窗获焦及退出 `watch_only` 时通过控制面 `SetLockState`/`HostLockState` 自动对齐远端大写状态；
-   - 支持**「发送系统快捷键到被控端」**开关 + 自定义快捷键配置弹窗；
-   - 控制中心**常用系统组合键一键发送**：`Spotlight (⌘Space)`、`切换应用 (⌘Tab)`、`强制退出应用 (⌥⌘Esc)`、`截屏 (⇧⌘3)`、`锁定屏幕 (⌃⌘Q)`。
+   - 支持**「发送系统快捷键到被控端」**开关 + 自定义例外配置弹窗（覆盖 `⌘Tab`/`⇧⌘Tab`、`⌘Space`、`⌘\``/`⇧⌘\``、`⌘W`、`⌘Q`、`⌘H`/`⌥⌘H`、`⌘M`、`⇧⌘3/4/5`、`⌥⌘Esc`、`⌃↑/↓/←/→` 及变体例外继承；S1 弹窗/菜单/输入框期间经 `set_session_shortcut_tap_suspended` 自动释放并暂停拦截）；
+   - 控制中心**常用系统组合键一键发送**（Promise 严格串行保序发送）：`Spotlight (⌘Space)`、`切换应用 (⌘Tab)`、`强制退出应用 (⌥⌘Esc)`、`截屏 (⇧⌘3)`、`锁定屏幕 (⌃⌘Q)`。
 3. **会话级安全与被控端防窥模式**
    - **观看模式（`set_session_watch_only`，严格硬化）**：控制端只看不注入输入；活动会话处于 `watch_only` 时，后端明确拒绝 `set_session_privacy_mode`、`set_session_host_mute`、`set_session_peripherals` 与 `LockRemoteScreen`（返回 `Err` 供前端回滚而不污染 `prefs`），且断开观看会话时绝不触发 `lock_on_exit` 锁定被控端屏幕；
    - **立即锁定被控端屏幕（`⌃⌘Q`）** 与 **远程结束后自动锁屏**；

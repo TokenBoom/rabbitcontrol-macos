@@ -22,7 +22,7 @@ use super::session::{
     activate_session_with_cfg, cancel_entry_auto_reconnect, resolve_session_initial_bitrate_bps,
     teardown_session_and_wait, ConnectingEpochGuard, DEFAULT_SESSION_HEIGHT, DEFAULT_SESSION_WIDTH,
 };
-use super::session_controls::sync_shortcut_tap_runtime;
+use super::session_controls::{clear_shortcut_tap_focus_if_sid, sync_shortcut_tap_runtime};
 use super::session_routing::{
     build_session_mtls_bundle, connection_mode_label, effective_target_for_mode,
     prepare_session_security, resolve_endpoint_and_grant, resolve_session_target_meta,
@@ -172,6 +172,8 @@ pub async fn set_session_connection_mode(
         slot.host_version = None;
         slot.active.take()
     };
+    clear_shortcut_tap_focus_if_sid(&state, sid);
+    state.release_session_inputs(sid);
     state.clear_active_input_if_sid(sid);
     if let Some(old) = previous {
         let _ = old.handle.tools().detach_all_terminals();
@@ -459,7 +461,8 @@ pub async fn set_session_watch_only(
         state.require_authenticated()?;
         let sid = resolve_command_session_id(&window, session_id)?;
         if enabled {
-            // 仅释放本路会话按住的键鼠，绝不误放其他正在操作的会话键鼠。
+            // 切入只读前先定向释放本路系统快捷键合成态与常规按压键鼠，绝不误放其他并发会话。
+            clear_shortcut_tap_focus_if_sid(&state, sid);
             state.release_session_inputs(sid);
         }
         sid
@@ -664,6 +667,8 @@ pub async fn set_session_mtls_mode(
         slot.host_version = None;
         slot.active.take()
     };
+    clear_shortcut_tap_focus_if_sid(&state, sid);
+    state.release_session_inputs(sid);
     state.clear_active_input_if_sid(sid);
     if let Some(old) = previous {
         let _ = old.handle.tools().detach_all_terminals();

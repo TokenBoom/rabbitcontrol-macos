@@ -6,14 +6,17 @@
 //!
 //! 严格锁序 DAG（严禁反向嵌套或持表锁期间锁 `entry.state`）：
 //! `Level 0 (io/mutation locks)` → `Level 1 (prefs/server/host)` → `Level 2 (sessions)`
-//! → `Level 3 (entry.state)` → `Level 4 (input_targets / window_mode.cache)` → `Level 5 (shortcut_tap)`。
+//! → `Level 3 (entry.state)` → `Level 4 (shortcut_tap)` → `Level 5 (input_targets / window_mode.cache)`
+//! → `Leaf (ActiveInputTarget::held → BoundedInputQueue)`。
 
 #![deny(unsafe_code)]
 
+mod held_input;
 pub(crate) mod registry;
 mod runtime;
 mod session_sync;
 
+pub use held_input::*;
 pub use registry::*;
 pub use runtime::*;
 pub use session_sync::*;
@@ -105,6 +108,8 @@ pub struct AppState {
     pub input_targets: RwLock<HashMap<u64, ActiveInputTarget>>,
     /// 当前获焦 S1 会话窗口的 `sid`（`0` 表示当前无获焦 S1 窗口，供全局系统快捷键拦截与剪贴板门控路由）。
     pub focused_session_id: AtomicU64,
+    /// S1 窗口焦点变更单调代次（用于淘汰后台 `sync_shortcut_tap` 期间过期焦点快照，杜绝本机快捷键黑洞）。
+    pub focus_epoch: AtomicU64,
     /// 最近一次获焦 S1 会话窗口的 `sid`（`0` 表示无历史记录，用于非严格只读兜底）。
     pub last_focused_session_id: AtomicU64,
     /// 出站剪贴板焦点归属（Level 5 叶锁，严禁在持锁期间获取 Level 0–4 锁）。
@@ -312,6 +317,7 @@ impl AppState {
             sessions: RwLock::new(SessionRegistry::new()),
             input_targets: RwLock::new(HashMap::new()),
             focused_session_id: AtomicU64::new(0),
+            focus_epoch: AtomicU64::new(0),
             last_focused_session_id: AtomicU64::new(0),
             clipboard_focus: Mutex::new(ClipboardFocusOwner::None),
             clipboard_broker: Arc::new(ClipboardOutboundBroker::new()),
@@ -495,15 +501,35 @@ impl AppState {
         }
     }
 
-    /// 更新 macOS 系统锁屏/休眠状态，非破坏性冻结/恢复代理写门禁（零主线程阻塞，P0-1 / SEC-P0-3）。
+    /// 更新 macOS 系统锁屏/休眠状态，非破坏性冻结/恢复代理写门禁并收口系统快捷键与按压态（零主线程阻塞，P0-1 / SEC-P0-3）。
     pub fn set_os_screen_locked(&self, locked: bool) {
         if locked {
+            // 先释放并暂停系统快捷键拦截器与已按住键鼠，再置 os_screen_locked，避免释放事件被锁门禁拦截。
+            #[cfg(target_os = "macos")]
+            if let Some(tap) = self
+                .shortcut_tap
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                tap.set_focused_session(0);
+            }
             self.release_active_inputs();
             self.clear_clipboard_focus();
         }
         self.os_screen_locked.store(locked, Ordering::Release);
         self.dock_proxies
             .set_write_gate_locked(self.is_client_locked());
+        if !locked && !self.is_client_locked() {
+            #[cfg(target_os = "macos")]
+            {
+                let slot = self.shortcut_tap.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tap) = slot.as_ref() {
+                    let target_sid = self.resolve_focused_controllable_sid_fast();
+                    tap.set_focused_session(target_sid);
+                }
+            }
+        }
     }
 
     /// 判断是否已触发完全退出（关闭窗口不应再隐藏到菜单栏）。
@@ -540,9 +566,10 @@ impl AppState {
         self.focused_session_id.load(Ordering::Acquire)
     }
 
-    /// 标记指定 `sid` 的 S1 会话窗口成为当前获焦会话，并在叶锁内串行同步全部出站剪贴板门控。
+    /// 标记指定 `sid` 的 S1 会话窗口成为当前获焦会话，递增 `focus_epoch`，并在叶锁内串行同步全部出站剪贴板门控。
     pub fn set_focused_session(&self, sid: u64) {
         self.focused_session_id.store(sid, Ordering::Release);
+        self.focus_epoch.fetch_add(1, Ordering::AcqRel);
         if sid != 0 {
             self.last_focused_session_id.store(sid, Ordering::Release);
         }
@@ -559,12 +586,15 @@ impl AppState {
         Self::apply_clipboard_focus_gates(&entries, *owner);
     }
 
-    /// 若当前获焦 S1 会话仍是 `sid` 则原子归零并返回 `true`，同时仅当剪贴板归属仍为 `SessionWindow(sid)` 时释放门控（绝不误伤已抢先获焦的新 S1 窗或 Dock 代理窗）。
+    /// 若当前获焦 S1 会话仍是 `sid` 则原子归零并递增 `focus_epoch` 返回 `true`，同时仅当剪贴板归属仍为 `SessionWindow(sid)` 时释放门控（绝不误伤已抢先获焦的新 S1 窗或 Dock 代理窗）。
     pub fn clear_focused_session_if_sid(&self, sid: u64) -> bool {
         let cleared = self
             .focused_session_id
             .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
+        if cleared {
+            self.focus_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let entries = self.all_session_entries();
         let mut owner = self
             .clipboard_focus
@@ -575,6 +605,27 @@ impl AppState {
         }
         Self::apply_clipboard_focus_gates(&entries, *owner);
         cleared
+    }
+
+    /// 无粗锁快速判定指定 `sid` 的输入快路径目标是否存活且非只读（仅短持 Level 5 `input_targets.read()`）。
+    pub fn is_input_target_controllable(&self, sid: u64) -> bool {
+        if sid == 0 || self.is_client_locked() {
+            return false;
+        }
+        let guard = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&sid)
+            .is_some_and(ActiveInputTarget::is_controllable)
+    }
+
+    /// 无粗锁读取当前获焦且可控的 S1 会话 ID（作为 `SystemShortcutTap` 唯一焦点真源，仅短持 Level 5 `input_targets.read()`）。
+    pub fn resolve_focused_controllable_sid_fast(&self) -> u64 {
+        let sid = self.focused_session_id();
+        if self.is_input_target_controllable(sid) {
+            sid
+        } else {
+            0
+        }
     }
 
     /// 标记指定 `sid` 的单应用 Dock 代理窗口持有出站剪贴板焦点（供 `FocusWindow` 与 `BeforePasteShortcut` 调用）。
@@ -889,11 +940,9 @@ impl AppState {
         let Some(target) = target else {
             return Ok(());
         };
-        let unmapped_key = target.input.send_ui_input(ev, target.video_size());
+        let unmapped_key = target.send_ui_input_tracked(ev);
         if unmapped_key {
             let _ = self.record_dropped_key();
-        } else {
-            target.record_ui_input(ev);
         }
         Ok(())
     }

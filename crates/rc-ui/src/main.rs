@@ -443,7 +443,7 @@ fn main() {
                                 .as_ref()
                                 .is_some_and(|a| !a.disconnecting && !a.watch_only)
                         });
-                        commands::notify_session_window_focus(&st, controllable);
+                        commands::notify_session_window_focus(&st, if controllable { sid } else { 0 });
                         #[cfg(target_os = "macos")]
                         if controllable {
                             if let Some(caps_on) = st.sync_local_caps_lock_to_session(sid, false) {
@@ -455,11 +455,10 @@ fn main() {
                             }
                         }
                     } else {
-                        let cleared = st.clear_focused_session_if_sid(sid);
+                        let _ = st.clear_focused_session_if_sid(sid);
+                        // 无论 CAS 是否命中（例如多会话 B 抢先获焦），均定向释放可能仍归属于 sid 的合成快捷键与按压态。
+                        commands::clear_shortcut_tap_focus_if_sid(&st, sid);
                         st.release_session_inputs(sid);
-                        if cleared {
-                            commands::notify_session_window_focus(&st, false);
-                        }
                     }
                 }
             }
@@ -470,9 +469,8 @@ fn main() {
                         let ah = win.app_handle();
                         let st = ah.state::<AppState>();
                         st.clear_session_window_fullscreen(sid);
-                        if st.clear_focused_session_if_sid(sid) {
-                            commands::notify_session_window_focus(&st, false);
-                        }
+                        let _ = st.clear_focused_session_if_sid(sid);
+                        commands::clear_shortcut_tap_focus_if_sid(&st, sid);
                         st.release_session_inputs(sid);
                         let has_other_for_sid =
                             crate::window::labels::has_other_windows_for_session(
@@ -805,6 +803,7 @@ fn main() {
             commands::session_controls::set_session_privacy_mode,
             commands::session_controls::set_session_host_mute,
             commands::session_controls::set_session_peripherals,
+            commands::session_controls::set_session_shortcut_tap_suspended,
             commands::session_controls::list_session_displays,
             commands::session_controls::switch_session_display,
             commands::session_controls::create_session_virtual_display,

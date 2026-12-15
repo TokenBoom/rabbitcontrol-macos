@@ -230,6 +230,12 @@ impl<P: EventPoster + Send> InputInjector for InputBridge<P> {
             scroll_lock: false,
         }))
     }
+
+    fn release_all_held(&mut self) -> Result<()> {
+        self.injector
+            .release_all_held()
+            .map_err(|e| Error::InvalidConfig(format!("macOS release_all_held failed: {e}")))
+    }
 }
 
 #[cfg(test)]

@@ -279,10 +279,18 @@
       root.document.removeEventListener("keydown", activeModalKeyHandler);
       activeModalKeyHandler = null;
     }
+    var hadModal = Boolean(activeModalBackdrop);
     if (activeModalBackdrop && activeModalBackdrop.parentNode) {
       activeModalBackdrop.parentNode.removeChild(activeModalBackdrop);
     }
     activeModalBackdrop = null;
+    if (hadModal && root.document && typeof root.document.dispatchEvent === "function") {
+      try {
+        root.document.dispatchEvent(new CustomEvent("rc-modal-close"));
+      } catch (e) {
+        /* ignore */
+      }
+    }
     var toRestore = previousModalFocus;
     previousModalFocus = null;
     if (

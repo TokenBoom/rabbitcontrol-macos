@@ -232,10 +232,16 @@
       privacyState.draftCustomDataUrl = privacyState.customDataUrl || '';
       syncPrivacyModalUi();
       if (dom.privacyModalBackdrop) dom.privacyModalBackdrop.hidden = false;
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
+      }
     }
 
     function closePrivacyModal() {
       if (dom.privacyModalBackdrop) dom.privacyModalBackdrop.hidden = true;
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
+      }
     }
 
     function openPrivacyPreview() {
@@ -263,10 +269,16 @@
         }
       }
       dom.privacyPreviewOverlay.hidden = false;
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
+      }
     }
 
     function closePrivacyPreview() {
       if (dom.privacyPreviewOverlay) dom.privacyPreviewOverlay.hidden = true;
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
+      }
     }
 
     function compressImageFileToDataUrl(file, cb) {

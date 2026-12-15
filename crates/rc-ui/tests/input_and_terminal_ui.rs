@@ -112,6 +112,7 @@ getEl("screen-name").parentNode = getEl("screen-tab");
 
 const sentInputs = [];
 let watchOnlyCalls = [];
+const tapSuspendCalls = [];
 
 const documentObj = {{
   readyState: "complete",
@@ -164,6 +165,10 @@ const windowObj = {{
     onCapsLockBaseline: (cb) => {{
       windowObj.__capsBaselineCb = cb;
       return Promise.resolve(() => {{}});
+    }},
+    setSessionShortcutTapSuspended: (suspended) => {{
+      tapSuspendCalls.push(Boolean(suspended));
+      return Promise.resolve();
     }},
   }},
   RCErrorDisplay: {{
@@ -350,7 +355,48 @@ assert.strictEqual(sentInputs[1].pressed, false);
 fireDoc("keyup", {{ code: "CapsLock", key: "CapsLock" }});
 assert.strictEqual(sentInputs.length, 2);
 
-console.log("OK");
+// 7) 错过 Meta keydown 边沿（按住 ⌘ 切入窗口后触发 ⌘C 再松 ⌘）：keyup(MetaLeft) 仍必须释放 KeyC
+sentInputs.length = 0;
+fireDoc("keydown", {{ code: "KeyC", key: "c", metaKey: true }});
+assert.strictEqual(sentInputs.length, 1);
+assert.strictEqual(sentInputs[0].code, "KeyC");
+assert.strictEqual(sentInputs[0].pressed, true);
+fireDoc("keyup", {{ code: "MetaLeft", key: "Meta", metaKey: false }});
+assert.strictEqual(sentInputs.length, 2, "错过 Meta down 时松开 MetaLeft 仍必须补发 KeyC up");
+assert.strictEqual(sentInputs[1].code, "KeyC");
+assert.strictEqual(sentInputs[1].pressed, false);
+assert.strictEqual(sentInputs[1].meta, false);
+
+// 8) 弹窗/菜单打开与关闭对 setSessionShortcutTapSuspended 去重同步（零 IPC 风暴）
+tapSuspendCalls.length = 0;
+ctx.fn.openPopover(getEl("sn-menu"), getEl("btn-ctrl"), "right");
+ctx.fn.syncShortcutTapSuspended();
+assert.deepStrictEqual(tapSuspendCalls, [true], "打开菜单仅发送一次 suspend=true");
+ctx.fn.closePopover();
+ctx.fn.syncShortcutTapSuspended();
+assert.deepStrictEqual(tapSuspendCalls, [true, false], "关闭菜单仅发送一次 suspend=false");
+
+// 9) sendKeyCombo 严格串行顺序发送（mods down -> key down -> key up -> mods up）
+sentInputs.length = 0;
+assert.strictEqual(ctx.fn.sendKeyCombo(["AltLeft", "MetaLeft"], "Escape"), true);
+Promise.resolve().then(() => new Promise((r) => setImmediate(r))).then(() => {{
+  assert.strictEqual(sentInputs.length, 6, "⌥⌘Esc 必须串行发出 6 条按键事件");
+  assert.deepStrictEqual(
+    sentInputs.map((ev) => [ev.code, ev.pressed]),
+    [
+      ["AltLeft", true],
+      ["MetaLeft", true],
+      ["Escape", true],
+      ["Escape", false],
+      ["MetaLeft", false],
+      ["AltLeft", false],
+    ]
+  );
+  console.log("OK");
+}}).catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
 "##
     );
 

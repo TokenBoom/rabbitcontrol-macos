@@ -93,6 +93,9 @@
         remoteUpdateState.lastError = '';
       }
       dom.remoteUpdateModalBackdrop.hidden = true;
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
+      }
     }
 
     function setRemoteUpdateNotes(notes) {
@@ -263,6 +266,9 @@
         }
       }
       dom.remoteUpdateModalBackdrop.hidden = false;
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
+      }
     }
 
     function applyRemoteUpdateStatus(data) {

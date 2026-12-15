@@ -27,7 +27,7 @@ use super::error::{
 };
 use super::host::local_controller_identity;
 use super::service_lifecycle::show_and_focus_main_window;
-use super::session_controls::stop_shortcut_tap_runtime;
+use super::session_controls::{clear_shortcut_tap_focus_if_sid, stop_shortcut_tap_runtime};
 use super::session_routing::{
     effective_target_for_mode, prepare_session_security, resolve_connection_mode_for_target,
     resolve_endpoint_and_grant, resolve_session_target_meta,
@@ -86,6 +86,9 @@ fn disconnect_session_inner(
         slot.host_version = None;
         (slot.active.take(), new_epoch)
     };
+    // 先在 input_targets 仍有效时定向释放本路系统快捷键与常规按压键鼠，再清快路径与焦点。
+    clear_shortcut_tap_focus_if_sid(&state, sid);
+    state.release_session_inputs(sid);
     state.clear_active_input_if_sid(sid);
     state.clear_focused_session_if_sid(sid);
     state.clear_proxy_clipboard_focus_if_sid(sid);
@@ -158,6 +161,9 @@ fn disconnect_all_sessions_inner(
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .drain_all();
+    // 全量断开前先停用并释放系统快捷键拦截器与全部会话按压键鼠，避免释放事件因 input_targets/焦点已清空而丢失。
+    stop_shortcut_tap_runtime(&state);
+    state.release_active_inputs();
     state.clear_all_active_inputs();
     state.set_focused_session(0);
 
@@ -734,6 +740,11 @@ pub async fn open_session(
                 .map(metal_attach::MainThreadMetalLayer::into_render_surface);
                 let (pref_still, pref_override) = still_refinement_pref_snapshot(&state);
                 let wm_audio_enabled = state.window_mode.is_audio_enabled_for_session(sid);
+                if cfg.watch_only {
+                    // 复用升级切换为只读前先释放残留系统快捷键与常规键鼠，早于 `handle.set_watch_only(true)` 关门。
+                    clear_shortcut_tap_focus_if_sid(&state, sid);
+                    state.release_session_inputs(sid);
+                }
                 let upgrade_result = {
                     let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(active) = slot.active.as_mut().filter(|a| {
@@ -903,6 +914,8 @@ pub async fn open_session(
         slot.host_version = None;
         slot.active.take()
     };
+    clear_shortcut_tap_focus_if_sid(&state, sid);
+    state.release_session_inputs(sid);
     state.clear_active_input_if_sid(sid);
     {
         let app_wm = app.clone();

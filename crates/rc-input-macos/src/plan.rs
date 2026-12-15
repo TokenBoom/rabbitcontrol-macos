@@ -170,6 +170,13 @@ pub trait EventPoster {
     fn sync_caps_lock(&mut self, _enabled: Option<bool>) -> Result<Option<bool>, InputError> {
         Ok(None)
     }
+
+    /// 可选释放本投递器当前保持按下的全部鼠标键、普通键与瞬时修饰键（绝不重置 `CapsLock`）。
+    ///
+    /// 默认空实现供离线假投递器沿用。
+    fn release_all_held(&mut self) -> Result<(), InputError> {
+        Ok(())
+    }
 }
 
 /// 翻译一条输入事件（纯函数）。

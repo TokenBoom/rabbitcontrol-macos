@@ -139,6 +139,7 @@ commands.allow = [
   "set_session_privacy_mode",
   "set_session_host_mute",
   "set_session_peripherals",
+  "set_session_shortcut_tap_suspended",
   "list_session_displays",
   "switch_session_display",
   "create_session_virtual_display",

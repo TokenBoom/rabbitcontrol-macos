@@ -1148,3 +1148,62 @@ fn network_diagnostics_cached_in_aux_and_suppressed_when_disconnecting() {
     assert!(snap2.is_none());
     assert!(aux2.network_diagnostics.is_none());
 }
+
+#[test]
+fn held_input_tracker_drains_native_keys_normal_first_then_modifiers_and_ignores_caps_lock() {
+    use rc_input::batch::modifier_bits;
+
+    let mut tracker = HeldInputTracker::default();
+    tracker.record_native_key(0xE05C, true); // RightCommand
+    tracker.record_native_key(0x002A, true); // LeftShift
+    tracker.record_native_key(0x000F, true); // Tab
+    tracker.record_native_key(rc_input::KEY_SCANCODE_CAPS_LOCK, true); // CapsLock 不入账
+
+    let released = tracker.drain_release_native_events();
+    assert_eq!(released.len(), 3);
+    assert_eq!(
+        released[0],
+        rc_input::InputEvent::Key {
+            scancode: 0x000F,
+            pressed: false,
+            modifiers: modifier_bits::RIGHT_GUI | modifier_bits::LEFT_SHIFT,
+        }
+    );
+    assert_eq!(
+        released[1],
+        rc_input::InputEvent::Key {
+            scancode: 0x002A,
+            pressed: false,
+            modifiers: modifier_bits::RIGHT_GUI,
+        }
+    );
+    assert_eq!(
+        released[2],
+        rc_input::InputEvent::Key {
+            scancode: 0xE05C,
+            pressed: false,
+            modifiers: 0,
+        }
+    );
+    assert!(tracker.drain_release_native_events().is_empty());
+}
+
+#[test]
+fn focus_epoch_advances_monotonically_on_focus_gain_and_clear() {
+    let state = AppState::new_for_test();
+    let e0 = state.focus_epoch.load(Ordering::Acquire);
+    state.set_focused_session(1);
+    let e1 = state.focus_epoch.load(Ordering::Acquire);
+    assert!(e1 > e0);
+
+    // 非匹配 sid 的 clear 不递增 epoch、不覆写焦点
+    assert!(!state.clear_focused_session_if_sid(2));
+    assert_eq!(state.focus_epoch.load(Ordering::Acquire), e1);
+    assert_eq!(state.focused_session_id(), 1);
+
+    // 匹配 sid 的 clear 归零焦点并递增 epoch，淘汰并发过期快照
+    assert!(state.clear_focused_session_if_sid(1));
+    let e2 = state.focus_epoch.load(Ordering::Acquire);
+    assert!(e2 > e1);
+    assert_eq!(state.focused_session_id(), 0);
+}

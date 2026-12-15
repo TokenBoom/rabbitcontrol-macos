@@ -421,8 +421,9 @@ pub async fn set_session_host_mute(
 
 /// 卸载并释放当前运行的 macOS 系统快捷键拦截器（关闭 S1 / 断线 / 锁定 / 停机时调用，不留常驻全局钩子）。
 ///
-/// 先递增 `shortcut_tap_epoch` 淘汰任何在途 `SystemShortcutTap::spawn`，再立即原子停用拦截并释放合成修饰键，
-/// 最后将 `SystemShortcutTap::drop`（含最长 80ms 线程 join）交由阻塞池回收，避免阻塞主线程。
+/// 先递增 `shortcut_tap_epoch` 淘汰任何在途 `SystemShortcutTap::spawn`，再立即原子停用拦截并向原归属会话
+/// 定向释放合成修饰键与被吞主键，最后将 `SystemShortcutTap::drop`（含最长 80ms 线程 join）交由阻塞池回收，
+/// 避免阻塞主线程。
 pub(crate) fn stop_shortcut_tap_runtime(state: &AppState) {
     #[cfg(target_os = "macos")]
     {
@@ -447,10 +448,38 @@ pub(crate) fn stop_shortcut_tap_runtime(state: &AppState) {
     }
 }
 
+/// 在持 `shortcut_tap` 锁内解析当前应绑定至拦截器的权威可控会话 ID：
+/// - 优先采用 `AppState::focused_session_id` + `input_targets` 作为单一焦点真源；
+/// - 仅当 `focused_session_id == 0` 且 `focus_epoch` 未变化（例如已聚焦 S1 窗内点击重连恢复连接）时，
+///   才采纳经 `focus_epoch` 守卫的 `fallback_focused_sid` 并 CAS 回填 `focused_session_id`，
+///   绝不用过期的 `win.is_focused()` 快照覆写已发生的 `WindowEvent::Focused(false)`。
+#[cfg(target_os = "macos")]
+fn resolve_authoritative_tap_sid(
+    state: &AppState,
+    focus_epoch_before: u64,
+    fallback_focused_sid: u64,
+) -> u64 {
+    let live = state.resolve_focused_controllable_sid_fast();
+    if live != 0 {
+        return live;
+    }
+    if fallback_focused_sid != 0
+        && state.focus_epoch.load(Ordering::Acquire) == focus_epoch_before
+        && state.is_input_target_controllable(fallback_focused_sid)
+        && state
+            .focused_session_id
+            .compare_exchange(0, fallback_focused_sid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        return fallback_focused_sid;
+    }
+    0
+}
+
 /// 按显式 `(enabled, exceptions)` 同步 macOS 主动系统快捷键拦截器；关闭时直接卸载释放钩子线程。
 ///
 /// 绝不在持有 `shortcut_tap` 锁期间执行 `SystemShortcutTap::spawn`（最长 3s 等待）或调用 `is_focused()`，
-/// 防止阻塞主线程 `WindowEvent::Focused` / `Destroyed`；安装前复查 `shortcut_tap_epoch` 与会话窗口状态消除竞态残留。
+/// 防止阻塞主线程 `WindowEvent::Focused` / `Destroyed`；安装前复查 `shortcut_tap_epoch` 与 `focus_epoch` 消除竞态残留。
 #[cfg(target_os = "macos")]
 pub(crate) fn sync_shortcut_tap_with_params(
     app: &AppHandle,
@@ -466,20 +495,25 @@ pub(crate) fn sync_shortcut_tap_with_params(
                 .is_some_and(|active| !active.disconnecting && !active.watch_only)
         })
     };
-    let check_ready_and_focused = || -> (bool, bool) {
+    let check_ready_and_fallback = || -> (bool, u64, u64) {
+        let focus_epoch_before = state.focus_epoch.load(Ordering::Acquire);
+        let live_focused = state.resolve_focused_controllable_sid_fast();
         let mut any_ready = false;
-        let mut any_focused = false;
+        let mut fallback_focused_sid = 0u64;
         for (sid, win) in open_session_windows(app) {
             if is_controllable_sid(sid) {
                 any_ready = true;
-                if win.is_focused().unwrap_or(false) {
-                    any_focused = true;
+                if live_focused == 0
+                    && fallback_focused_sid == 0
+                    && win.is_focused().unwrap_or(false)
+                {
+                    fallback_focused_sid = sid;
                 }
             }
         }
-        (any_ready, any_focused)
+        (any_ready, focus_epoch_before, fallback_focused_sid)
     };
-    let (ready, session_focused) = check_ready_and_focused();
+    let (ready, focus_epoch_before, fallback_sid) = check_ready_and_fallback();
     if !enabled || !ready {
         stop_shortcut_tap_runtime(state);
         return Ok(());
@@ -492,22 +526,24 @@ pub(crate) fn sync_shortcut_tap_with_params(
             return Ok(());
         }
         if let Some(tap) = slot.as_ref() {
+            let target_sid = resolve_authoritative_tap_sid(state, focus_epoch_before, fallback_sid);
             tap.set_enabled(true);
             tap.set_exceptions(exceptions);
-            tap.set_window_focused(session_focused);
+            tap.set_focused_session(target_sid);
             return Ok(());
         }
     }
 
     let app_cb = app.clone();
     let on_event = Arc::new(move |ev: rc_input_macos::InterceptedShortcutEvent| {
-        // 仅读取无锁 `focused_session_id` + 共享读锁 `input_targets.read()`，
-        // 绝不触碰 `sessions` / `entry.state` 粗锁，杜绝 `kCGEventTapDisabledByTimeout`。
+        // 严格按 `ev.target_sid`（由拦截器在按下时锁定归属）+ 共享读锁 `input_targets.read()` 定向投递，
+        // 绝不读取易变 `focused_session_id` 路由释放事件，也绝不触碰 `sessions` / `entry.state` 粗锁，
+        // 杜绝多会话串台、失焦丢释放与 `kCGEventTapDisabledByTimeout`。
         let st = app_cb.state::<AppState>();
-        if st.is_client_locked() {
+        if ev.pressed && st.is_client_locked() {
             return;
         }
-        let sid = st.focused_session_id.load(Ordering::Acquire);
+        let sid = ev.target_sid;
         if sid == 0 {
             return;
         }
@@ -522,7 +558,7 @@ pub(crate) fn sync_shortcut_tap_with_params(
     });
 
     let tap = rc_input_macos::SystemShortcutTap::spawn(true, exceptions, on_event)?;
-    let (still_ready, focused_now) = check_ready_and_focused();
+    let (still_ready, focus_epoch_after, fallback_sid_after) = check_ready_and_fallback();
 
     let redundant = {
         let mut slot = state.shortcut_tap.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,16 +566,20 @@ pub(crate) fn sync_shortcut_tap_with_params(
         if !epoch_current || !still_ready {
             tap.set_enabled(false);
             Some(tap)
-        } else if let Some(existing) = slot.as_ref() {
-            existing.set_enabled(true);
-            existing.set_exceptions(exceptions);
-            existing.set_window_focused(focused_now);
-            tap.set_enabled(false);
-            Some(tap)
         } else {
-            tap.set_window_focused(focused_now);
-            *slot = Some(tap);
-            None
+            let target_sid =
+                resolve_authoritative_tap_sid(state, focus_epoch_after, fallback_sid_after);
+            if let Some(existing) = slot.as_ref() {
+                existing.set_enabled(true);
+                existing.set_exceptions(exceptions);
+                existing.set_focused_session(target_sid);
+                tap.set_enabled(false);
+                Some(tap)
+            } else {
+                tap.set_focused_session(target_sid);
+                *slot = Some(tap);
+                None
+            }
         }
     };
     if let Some(extra) = redundant {
@@ -573,8 +613,8 @@ pub(crate) fn sync_shortcut_tap_runtime(_app: &AppHandle, _state: &AppState) -> 
     Ok(())
 }
 
-/// 更新 S1 远控窗口焦点变化至系统快捷键拦截器。
-pub(crate) fn notify_session_window_focus(state: &AppState, focused: bool) {
+/// 更新 S1 远控窗口获焦的可控会话 ID 至系统快捷键拦截器（`0` 表示失焦或不可控；先向原归属会话定向释放）。
+pub(crate) fn notify_session_window_focus(state: &AppState, sid: u64) {
     #[cfg(target_os = "macos")]
     {
         if let Some(tap) = state
@@ -583,12 +623,58 @@ pub(crate) fn notify_session_window_focus(state: &AppState, focused: bool) {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            tap.set_window_focused(focused);
+            tap.set_focused_session(sid);
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (state, focused);
+        let _ = (state, sid);
+    }
+}
+
+/// 当指定 `sid` 失焦、销毁、切入只读或断开前，先定向释放其残留系统快捷键按压态并按需清零焦点（绝不误伤已获焦的新会话）。
+pub(crate) fn clear_shortcut_tap_focus_if_sid(state: &AppState, sid: u64) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(tap) = state
+            .shortcut_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            tap.clear_focused_session_if_sid(sid);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, sid);
+    }
+}
+
+/// IPC 命令：S1 窗口内打开菜单/弹窗或聚焦输入框时暂停/恢复该会话的 macOS 系统快捷键拦截（零阻塞叶操作）。
+#[tauri::command]
+pub fn set_session_shortcut_tap_suspended(
+    suspended: bool,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) {
+    let Some(sid) = crate::window::labels::parse_session_window_sid_fast(window.label()) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(tap) = state
+            .shortcut_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            tap.set_overlay_suspended(sid, suspended);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (sid, suspended, state);
     }
 }
 

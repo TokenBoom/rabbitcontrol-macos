@@ -770,6 +770,11 @@
         )
       );
     },
+    setSessionShortcutTapSuspended: function (suspended) {
+      return invoke("set_session_shortcut_tap_suspended", {
+        suspended: Boolean(suspended)
+      });
+    },
     listSessionDisplays: function (sessionId) {
       return invoke("list_session_displays", withSessionId({}, sessionId));
     },

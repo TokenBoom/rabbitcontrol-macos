@@ -1,14 +1,18 @@
 //! macOS 系统快捷键主动拦截器（Active `CGEventTap`）。
 //!
 //! 当控制端 S1 远控窗口处于前台焦点且「发送系统快捷键到被控端」开关打开时，
-//! 拦截 macOS 系统级快捷键（如 `Cmd+Tab`、`Cmd+Space`、`Cmd+H`、`Cmd+M`、`Cmd+Q`、
+//! 拦截 macOS 系统级快捷键（如 `Cmd+Tab`、`Cmd+Space`、`Cmd+W`、`Cmd+H`、`Cmd+M`、`Cmd+Q`、
 //! `Cmd+Shift+3/4/5`、`Ctrl+Arrow` 等），避开用户配置的例外列表，
-//! 在本地吞掉事件并立即通过回调转发给远端被控端。
+//! 在本地吞掉事件并立即通过回调定向转发给该按键归属会话的被控端。
 //!
 //! # 安全与稳定性约束
-//! - 仅在 `enabled && window_focused` 同时为 `true` 时拦截；任何时候窗口失焦或开关关闭
-//!   均原样放行（`return event`），绝不卡死本机键盘；
-//! - 遇到 `kCGEventTapDisabledByTimeout` / `kCGEventTapDisabledByUserInput` 立即恢复启用；
+//! - 全部拦截状态（`enabled`、`focused_sid`、`suspended_sid`、`owner_sid`、被吞键集合、
+//!   8 槽位左右合成修饰键与例外列表）统一由单一叶锁 `Mutex<TapState>` 串行保护，并在持锁期间
+//!   顺序触发非阻塞 `on_event`（调用方严禁在 `on_event` 内反向调用 `SystemShortcutTap`
+//!   或获取粗锁），彻底消除跨线程 TOCTOU、乱序释放与修饰位写复活；
+//! - 每次按下事件都记录权威 `owner_sid`，失焦、切会话、只读、锁屏或超时恢复时的补发抬起事件
+//!   均显式携带 `target_sid = owner_sid`，绝不依赖易变的全局焦点态，杜绝多会话串台或丢释放；
+//! - 遇到 `kCGEventTapDisabledByTimeout` / `kCGEventTapDisabledByUserInput` 立即恢复启用并释放残留态；
 //! - 未授辅助功能/输入监控权限时优雅返回 `Err`，不影响常规 WebView 键盘输入。
 
 #![allow(unsafe_code)]
@@ -16,7 +20,7 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -29,7 +33,12 @@ use core_foundation_sys::runloop::{
     kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoopSourceInvalidate,
 };
 use core_graphics::event::{CGEventFlags, CGEventType, EventField};
+use rc_input::batch::modifier_bits;
 
+use super::{
+    NX_DEVICELALTKEYMASK, NX_DEVICELCMDKEYMASK, NX_DEVICELCTLKEYMASK, NX_DEVICELSHIFTKEYMASK,
+    NX_DEVICERALTKEYMASK, NX_DEVICERCMDKEYMASK, NX_DEVICERCTLKEYMASK, NX_DEVICERSHIFTKEYMASK,
+};
 use crate::keymap::Key;
 use crate::scancode::set1_scancode;
 
@@ -46,16 +55,16 @@ const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
-const MOD_BIT_SHIFT: u8 = 1 << 0;
-const MOD_BIT_CTRL: u8 = 1 << 1;
-const MOD_BIT_ALT: u8 = 1 << 2;
-const MOD_BIT_META: u8 = 1 << 3;
-
-const MOD_SCANCODE_TABLE: [(u8, u16); 4] = [
-    (MOD_BIT_CTRL, 0x001D),
-    (MOD_BIT_ALT, 0x0038),
-    (MOD_BIT_SHIFT, 0x002A),
-    (MOD_BIT_META, 0xE05B),
+/// 8 槽位左右修饰键表（位定义逐位对齐 `rc_input::batch::modifier_bits` 与 Set-1 扫描码）。
+const MOD_SCANCODE_TABLE: [(u8, u16); 8] = [
+    (modifier_bits::LEFT_CTRL, 0x001D),
+    (modifier_bits::RIGHT_CTRL, 0xE01D),
+    (modifier_bits::LEFT_ALT, 0x0038),
+    (modifier_bits::RIGHT_ALT, 0xE038),
+    (modifier_bits::LEFT_SHIFT, 0x002A),
+    (modifier_bits::RIGHT_SHIFT, 0x0036),
+    (modifier_bits::LEFT_GUI, 0xE05B),
+    (modifier_bits::RIGHT_GUI, 0xE05C),
 ];
 
 type RawTapCallback = unsafe extern "C" fn(
@@ -83,19 +92,21 @@ extern "C" {
 /// 被拦截的系统快捷键转发载荷（纯值，供上层直发 `rc_input::InputEvent::Key`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterceptedShortcutEvent {
-    /// 目标主键的 Set-1 扫描码。
+    /// 权威归属会话 ID（按下与配对释放始终绑定同一会话，绝不串台或因失焦归零丢失）。
+    pub target_sid: u64,
+    /// 目标主键或修饰键的 Set-1 扫描码。
     pub scancode: u16,
     /// `true` = 按下，`false` = 抬起。
     pub pressed: bool,
-    /// 修饰键快照位（对齐 `rc_input::batch::modifier_bits`）。
+    /// 8 位左右修饰键快照位（严格对齐 `rc_input::batch::modifier_bits`）。
     pub modifiers: u8,
-    /// 是否按下 Cmd（左 Meta）。
+    /// 是否按下 Cmd（左或右 Meta）。
     pub meta: bool,
-    /// 是否按下 Ctrl。
+    /// 是否按下 Ctrl（左或右）。
     pub ctrl: bool,
-    /// 是否按下 Alt/Option。
+    /// 是否按下 Alt/Option（左或右）。
     pub alt: bool,
-    /// 是否按下 Shift。
+    /// 是否按下 Shift（左或右）。
     pub shift: bool,
 }
 
@@ -131,10 +142,11 @@ pub(crate) fn classify_system_shortcut(vk: u16, flags: u64) -> Option<(Key, Stri
 
     let (key, name) = mac_vk_to_key_and_name(vk)?;
     let is_sys = match (cmd, ctrl, alt, shift, name) {
-        // Cmd+Tab / Cmd+Shift+Tab / Cmd+Space / Cmd+` / Cmd+H / Cmd+Opt+H / Cmd+M / Cmd+Q / Cmd+Opt+Esc
+        // Cmd+Tab / Cmd+Shift+Tab / Cmd+Space / Cmd+` / Cmd+W / Cmd+H / Cmd+Opt+H / Cmd+M / Cmd+Q / Cmd+Opt+Esc
         (true, false, false, _, "tab") => true,
         (true, false, false, false, "space") => true,
         (true, false, false, _, "`") => true,
+        (true, false, false, false, "w") => true,
         (true, false, _, false, "h") => true,
         (true, false, false, false, "m") => true,
         (true, false, false, false, "q") => true,
@@ -163,6 +175,19 @@ pub(crate) fn classify_system_shortcut(vk: u16, flags: u64) -> Option<(Key, Stri
     }
     parts.push(name);
     Some((key, parts.join("+")))
+}
+
+/// 判断规范化后的组合键是否命中例外列表（支持反向/变体继承：如勾选 `cmd+tab` 同时放行 `shift+cmd+tab`）。
+pub(crate) fn is_shortcut_excepted(exceptions: &HashSet<String>, combo_id: &str) -> bool {
+    if exceptions.contains(combo_id) {
+        return true;
+    }
+    match combo_id {
+        "shift+cmd+tab" => exceptions.contains("cmd+tab"),
+        "alt+cmd+h" => exceptions.contains("cmd+h"),
+        "shift+cmd+`" => exceptions.contains("cmd+`"),
+        _ => false,
+    }
 }
 
 /// 将用户输入的例外快捷键字符串规范化为小写（如 `"⌘Tab"` / `"Cmd+Tab"` → `"cmd+tab"`）。
@@ -212,44 +237,66 @@ pub fn normalize_shortcut_id(raw: &str) -> String {
     parts.join("+")
 }
 
+struct TapState {
+    enabled: bool,
+    /// 当前获焦且可控的 S1 会话 ID（0 表示当前无获焦可控会话）。
+    focused_sid: u64,
+    /// 当前因弹窗/菜单/输入框而暂停系统快捷键拦截的会话 ID（0 表示未暂停）。
+    suspended_sid: u64,
+    /// 当前持有 `active_swallowed_vks` / `synthetic_mods_held` 的权威归属会话 ID。
+    owner_sid: u64,
+    /// 通过快捷键拦截合成发送给 `owner_sid`、当前仍处于按下态的 8 位左右修饰键位掩码。
+    synthetic_mods_held: u8,
+    /// 记录被拦截按下但尚未抬起的按键（按压序保序去重，释放时确定性逆序抬起）。
+    active_swallowed_vks: Vec<u16>,
+    exceptions: HashSet<String>,
+}
+
 struct TapShared {
-    enabled: AtomicBool,
-    window_focused: AtomicBool,
     stop: AtomicBool,
     tap_port: AtomicUsize,
-    /// 通过快捷键拦截合成发送给远端、当前仍处于按下态的修饰键位掩码（`FlagsChanged` 释放或失焦时自动配对抬起）。
-    synthetic_mods_held: AtomicU8,
-    exceptions: Mutex<HashSet<String>>,
-    /// 记录被拦截按下但尚未抬起的按键（保证 keyup 也同步吞掉并发送抬起）。
-    active_swallowed_vks: Mutex<HashSet<u16>>,
+    state: Mutex<TapState>,
     on_event: Arc<dyn Fn(InterceptedShortcutEvent) + Send + Sync>,
 }
 
-fn emit_mod_bit(shared: &TapShared, scancode: u16, pressed: bool, modifiers: u8) {
-    (shared.on_event)(InterceptedShortcutEvent {
+fn emit_key_event(
+    on_event: &(dyn Fn(InterceptedShortcutEvent) + Send + Sync),
+    target_sid: u64,
+    scancode: u16,
+    pressed: bool,
+    modifiers: u8,
+) {
+    if target_sid == 0 {
+        return;
+    }
+    on_event(InterceptedShortcutEvent {
+        target_sid,
         scancode,
         pressed,
         modifiers,
-        meta: (modifiers & MOD_BIT_META) != 0,
-        ctrl: (modifiers & MOD_BIT_CTRL) != 0,
-        alt: (modifiers & MOD_BIT_ALT) != 0,
-        shift: (modifiers & MOD_BIT_SHIFT) != 0,
+        meta: (modifiers & (modifier_bits::LEFT_GUI | modifier_bits::RIGHT_GUI)) != 0,
+        ctrl: (modifiers & (modifier_bits::LEFT_CTRL | modifier_bits::RIGHT_CTRL)) != 0,
+        alt: (modifiers & (modifier_bits::LEFT_ALT | modifier_bits::RIGHT_ALT)) != 0,
+        shift: (modifiers & (modifier_bits::LEFT_SHIFT | modifier_bits::RIGHT_SHIFT)) != 0,
     });
 }
 
-fn release_all_synthetic_state(shared: &TapShared) {
-    let stale_vks: Vec<u16> = {
-        let mut active = shared
-            .active_swallowed_vks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        active.drain().collect()
-    };
-    let held_mods = shared.synthetic_mods_held.swap(0, Ordering::AcqRel);
-    for vk in stale_vks {
+fn release_all_synthetic_locked(
+    state: &mut TapState,
+    on_event: &(dyn Fn(InterceptedShortcutEvent) + Send + Sync),
+) {
+    let owner_sid = state.owner_sid;
+    let stale_vks = std::mem::take(&mut state.active_swallowed_vks);
+    let held_mods = state.synthetic_mods_held;
+    state.synthetic_mods_held = 0;
+    state.owner_sid = 0;
+    if owner_sid == 0 {
+        return;
+    }
+    for vk in stale_vks.into_iter().rev() {
         if let Some((key, _)) = mac_vk_to_key_and_name(vk) {
             if let Some(scancode) = set1_scancode(key) {
-                emit_mod_bit(shared, scancode, false, held_mods);
+                emit_key_event(on_event, owner_sid, scancode, false, held_mods);
             }
         }
     }
@@ -258,32 +305,185 @@ fn release_all_synthetic_state(shared: &TapShared) {
         for &(bit, sc) in MOD_SCANCODE_TABLE.iter().rev() {
             if (remaining & bit) != 0 {
                 remaining &= !bit;
-                emit_mod_bit(shared, sc, false, remaining);
+                emit_key_event(on_event, owner_sid, sc, false, remaining);
             }
         }
     }
 }
 
-fn modifier_bits_from_flags(flags: u64) -> (u8, bool, bool, bool, bool) {
+/// 解析 `CGEventFlags` 的 8 位精确左右修饰键掩码（对齐 `rc_input::batch::modifier_bits`）。
+///
+/// 当事件携带真实硬件左右设备位（`NX_DEVICE*KEYMASK`）时精确区分左右键，避免按右 Command 误合成左 Command；
+/// 仅在合成事件只置通用标志位未置设备位时安全回退至对应左侧位。
+pub(crate) fn modifier_bits_from_flags(flags: u64) -> u8 {
     let f = CGEventFlags::from_bits_truncate(flags);
-    let shift = f.contains(CGEventFlags::CGEventFlagShift);
-    let ctrl = f.contains(CGEventFlags::CGEventFlagControl);
-    let alt = f.contains(CGEventFlags::CGEventFlagAlternate);
-    let meta = f.contains(CGEventFlags::CGEventFlagCommand);
     let mut bits = 0u8;
-    if shift {
-        bits |= MOD_BIT_SHIFT;
+
+    if f.contains(CGEventFlags::CGEventFlagControl) {
+        let mut any = false;
+        if (flags & NX_DEVICELCTLKEYMASK) != 0 {
+            bits |= modifier_bits::LEFT_CTRL;
+            any = true;
+        }
+        if (flags & NX_DEVICERCTLKEYMASK) != 0 {
+            bits |= modifier_bits::RIGHT_CTRL;
+            any = true;
+        }
+        if !any {
+            bits |= modifier_bits::LEFT_CTRL;
+        }
     }
-    if ctrl {
-        bits |= MOD_BIT_CTRL;
+    if f.contains(CGEventFlags::CGEventFlagShift) {
+        let mut any = false;
+        if (flags & NX_DEVICELSHIFTKEYMASK) != 0 {
+            bits |= modifier_bits::LEFT_SHIFT;
+            any = true;
+        }
+        if (flags & NX_DEVICERSHIFTKEYMASK) != 0 {
+            bits |= modifier_bits::RIGHT_SHIFT;
+            any = true;
+        }
+        if !any {
+            bits |= modifier_bits::LEFT_SHIFT;
+        }
     }
-    if alt {
-        bits |= MOD_BIT_ALT;
+    if f.contains(CGEventFlags::CGEventFlagAlternate) {
+        let mut any = false;
+        if (flags & NX_DEVICELALTKEYMASK) != 0 {
+            bits |= modifier_bits::LEFT_ALT;
+            any = true;
+        }
+        if (flags & NX_DEVICERALTKEYMASK) != 0 {
+            bits |= modifier_bits::RIGHT_ALT;
+            any = true;
+        }
+        if !any {
+            bits |= modifier_bits::LEFT_ALT;
+        }
     }
-    if meta {
-        bits |= MOD_BIT_META;
+    if f.contains(CGEventFlags::CGEventFlagCommand) {
+        let mut any = false;
+        if (flags & NX_DEVICELCMDKEYMASK) != 0 {
+            bits |= modifier_bits::LEFT_GUI;
+            any = true;
+        }
+        if (flags & NX_DEVICERCMDKEYMASK) != 0 {
+            bits |= modifier_bits::RIGHT_GUI;
+            any = true;
+        }
+        if !any {
+            bits |= modifier_bits::LEFT_GUI;
+        }
     }
-    (bits, meta, ctrl, alt, shift)
+    bits
+}
+
+/// 纯逻辑处理单条 `KeyDown` / `KeyUp` / `FlagsChanged` 事件（便于离线全路径并发与多会话测试）。
+///
+/// 返回 `true` 表示应吞掉该事件（回调返回 `NULL`），`false` 表示原样放行。
+fn handle_tap_input_event(shared: &TapShared, ty: u32, vk: u16, flags: u64) -> bool {
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+
+    if ty == K_CG_EVENT_FLAGS_CHANGED {
+        let held = state.synthetic_mods_held;
+        if held != 0 && state.owner_sid != 0 {
+            let cur_mods = modifier_bits_from_flags(flags);
+            let released = held & !cur_mods;
+            if released != 0 {
+                let owner_sid = state.owner_sid;
+                let mut remaining = held;
+                state.synthetic_mods_held = held & cur_mods;
+                if state.synthetic_mods_held == 0 && state.active_swallowed_vks.is_empty() {
+                    state.owner_sid = 0;
+                }
+                for &(bit, sc) in MOD_SCANCODE_TABLE.iter().rev() {
+                    if (released & bit) != 0 {
+                        remaining &= !bit;
+                        emit_key_event(shared.on_event.as_ref(), owner_sid, sc, false, remaining);
+                    }
+                }
+            }
+        }
+        // `FlagsChanged` 本身始终放行给本机系统，绝不破坏本地修饰键状态。
+        return false;
+    }
+
+    if ty == K_CG_EVENT_KEY_UP {
+        if let Some(pos) = state.active_swallowed_vks.iter().position(|&k| k == vk) {
+            state.active_swallowed_vks.remove(pos);
+            let owner_sid = state.owner_sid;
+            if state.active_swallowed_vks.is_empty() && state.synthetic_mods_held == 0 {
+                state.owner_sid = 0;
+            }
+            if owner_sid != 0 {
+                if let Some((key, _)) = mac_vk_to_key_and_name(vk) {
+                    if let Some(scancode) = set1_scancode(key) {
+                        let modifiers = modifier_bits_from_flags(flags);
+                        emit_key_event(
+                            shared.on_event.as_ref(),
+                            owner_sid,
+                            scancode,
+                            false,
+                            modifiers,
+                        );
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if ty != K_CG_EVENT_KEY_DOWN {
+        return false;
+    }
+
+    if !state.enabled || state.focused_sid == 0 || state.suspended_sid == state.focused_sid {
+        return false;
+    }
+
+    let Some((key, combo_id)) = classify_system_shortcut(vk, flags) else {
+        return false;
+    };
+
+    if is_shortcut_excepted(&state.exceptions, &combo_id) {
+        return false;
+    }
+
+    let Some(scancode) = set1_scancode(key) else {
+        return false;
+    };
+
+    let target_sid = state.focused_sid;
+    if state.owner_sid != 0 && state.owner_sid != target_sid {
+        release_all_synthetic_locked(&mut state, shared.on_event.as_ref());
+    }
+    state.owner_sid = target_sid;
+    if !state.active_swallowed_vks.contains(&vk) {
+        state.active_swallowed_vks.push(vk);
+    }
+
+    let modifiers = modifier_bits_from_flags(flags);
+    let prev_held = state.synthetic_mods_held;
+    let newly_pressed = modifiers & !prev_held;
+    if newly_pressed != 0 {
+        let mut cur_held = prev_held;
+        state.synthetic_mods_held = prev_held | modifiers;
+        for &(bit, sc) in &MOD_SCANCODE_TABLE {
+            if (newly_pressed & bit) != 0 {
+                cur_held |= bit;
+                emit_key_event(shared.on_event.as_ref(), target_sid, sc, true, cur_held);
+            }
+        }
+    }
+    emit_key_event(
+        shared.on_event.as_ref(),
+        target_sid,
+        scancode,
+        true,
+        modifiers,
+    );
+    true
 }
 
 unsafe extern "C" fn shortcut_tap_callback(
@@ -307,7 +507,8 @@ unsafe extern "C" fn shortcut_tap_callback(
         }
         // 禁用窗口期内的 KeyUp / FlagsChanged 会绕过本 tap，恢复后立即释放残留吞键与合成修饰键，
         // 防止被控端卡键及下次正常 KeyUp 被误吞。
-        release_all_synthetic_state(shared);
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        release_all_synthetic_locked(&mut state, shared.on_event.as_ref());
         return event;
     }
 
@@ -315,115 +516,25 @@ unsafe extern "C" fn shortcut_tap_callback(
         return event;
     }
 
+    if ty != K_CG_EVENT_FLAGS_CHANGED && ty != K_CG_EVENT_KEY_DOWN && ty != K_CG_EVENT_KEY_UP {
+        return event;
+    }
+
     // SAFETY: `event` 非空且由 CoreGraphics 回调传入。
     let flags = unsafe { CGEventGetFlags(event) };
-
-    if ty == K_CG_EVENT_FLAGS_CHANGED {
-        let held = shared.synthetic_mods_held.load(Ordering::Acquire);
-        if held != 0 {
-            let (cur_mods, _, _, _, _) = modifier_bits_from_flags(flags);
-            let released = held & !cur_mods;
-            if released != 0 {
-                let remaining = held & cur_mods;
-                shared
-                    .synthetic_mods_held
-                    .store(remaining, Ordering::Release);
-                for &(bit, sc) in MOD_SCANCODE_TABLE.iter().rev() {
-                    if (released & bit) != 0 {
-                        emit_mod_bit(shared, sc, false, remaining);
-                    }
-                }
-            }
-        }
-        // `FlagsChanged` 本身始终放行给本机系统，绝不破坏本地修饰键状态。
-        return event;
-    }
-
-    if ty != K_CG_EVENT_KEY_DOWN && ty != K_CG_EVENT_KEY_UP {
-        return event;
-    }
-
-    // SAFETY: `event` 非空且由 CoreGraphics 回调传入。
-    let vk = unsafe { CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE) }
-        .clamp(0, u16::MAX as i64) as u16;
-
-    let pressed = ty == K_CG_EVENT_KEY_DOWN;
-    if !pressed {
-        let was_swallowed = shared
-            .active_swallowed_vks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&vk);
-        if was_swallowed {
-            if let Some((key, _)) = mac_vk_to_key_and_name(vk) {
-                if let Some(scancode) = set1_scancode(key) {
-                    let (modifiers, meta, ctrl, alt, shift) = modifier_bits_from_flags(flags);
-                    (shared.on_event)(InterceptedShortcutEvent {
-                        scancode,
-                        pressed: false,
-                        modifiers,
-                        meta,
-                        ctrl,
-                        alt,
-                        shift,
-                    });
-                }
-            }
-            return std::ptr::null_mut();
-        }
-        return event;
-    }
-
-    if !shared.enabled.load(Ordering::Acquire) || !shared.window_focused.load(Ordering::Acquire) {
-        return event;
-    }
-
-    let Some((key, combo_id)) = classify_system_shortcut(vk, flags) else {
-        return event;
+    let vk = if ty == K_CG_EVENT_KEY_DOWN || ty == K_CG_EVENT_KEY_UP {
+        // SAFETY: `event` 非空且为键盘事件。
+        unsafe { CGEventGetIntegerValueField(event, EventField::KEYBOARD_EVENT_KEYCODE) }
+            .clamp(0, u16::MAX as i64) as u16
+    } else {
+        0
     };
 
-    let is_excepted = shared
-        .exceptions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&combo_id);
-    if is_excepted {
-        return event;
+    if handle_tap_input_event(shared, ty, vk, flags) {
+        std::ptr::null_mut()
+    } else {
+        event
     }
-
-    let Some(scancode) = set1_scancode(key) else {
-        return event;
-    };
-
-    shared
-        .active_swallowed_vks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(vk);
-    let (modifiers, meta, ctrl, alt, shift) = modifier_bits_from_flags(flags);
-    let prev_held = shared.synthetic_mods_held.load(Ordering::Acquire);
-    let newly_pressed = modifiers & !prev_held;
-    if newly_pressed != 0 {
-        shared
-            .synthetic_mods_held
-            .store(prev_held | modifiers, Ordering::Release);
-        for &(bit, sc) in &MOD_SCANCODE_TABLE {
-            if (newly_pressed & bit) != 0 {
-                emit_mod_bit(shared, sc, true, prev_held | modifiers);
-            }
-        }
-    }
-    (shared.on_event)(InterceptedShortcutEvent {
-        scancode,
-        pressed: true,
-        modifiers,
-        meta,
-        ctrl,
-        alt,
-        shift,
-    });
-    // 返回 NULL 在本地吞掉该系统快捷键，防止被本机 macOS 抢走焦点。
-    std::ptr::null_mut()
 }
 
 /// 控制端 macOS 系统快捷键拦截器句柄（`Drop` 自动停止线程并卸载 EventTap）。
@@ -433,7 +544,7 @@ pub struct SystemShortcutTap {
 }
 
 impl SystemShortcutTap {
-    /// 启动后台系统快捷键拦截器（默认未激活，待同时开启 `set_enabled(true)` 与 `set_window_focused(true)` 后生效）。
+    /// 启动后台系统快捷键拦截器（默认未聚焦 `focused_sid = 0`，待同时开启 `enabled` 且绑定非零 `focused_sid` 后生效）。
     pub fn spawn(
         enabled: bool,
         exceptions: &[String],
@@ -448,13 +559,17 @@ impl SystemShortcutTap {
             .filter(|s| !s.is_empty())
             .collect();
         let shared = Arc::new(TapShared {
-            enabled: AtomicBool::new(enabled),
-            window_focused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             tap_port: AtomicUsize::new(0),
-            synthetic_mods_held: AtomicU8::new(0),
-            exceptions: Mutex::new(exc_set),
-            active_swallowed_vks: Mutex::new(HashSet::new()),
+            state: Mutex::new(TapState {
+                enabled,
+                focused_sid: 0,
+                suspended_sid: 0,
+                owner_sid: 0,
+                synthetic_mods_held: 0,
+                active_swallowed_vks: Vec::new(),
+                exceptions: exc_set,
+            }),
             on_event,
         });
 
@@ -542,34 +657,85 @@ impl SystemShortcutTap {
         }
     }
 
-    /// 实时更新是否启用系统快捷键发送；关闭时自动释放所有合成按下的远端修饰键与卡键状态。
+    /// 实时更新是否启用系统快捷键发送；关闭时自动向原 `owner_sid` 释放全部残留吞键与合成修饰键。
     pub fn set_enabled(&self, enabled: bool) {
-        self.shared.enabled.store(enabled, Ordering::Release);
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.enabled = enabled;
         if !enabled {
-            release_all_synthetic_state(&self.shared);
+            release_all_synthetic_locked(&mut state, self.shared.on_event.as_ref());
         }
     }
 
-    /// 实时更新 S1 远控窗口是否拥有前台输入焦点；失焦时自动释放所有合成按下的远端修饰键与卡键状态。
-    pub fn set_window_focused(&self, focused: bool) {
-        self.shared.window_focused.store(focused, Ordering::Release);
-        if !focused {
-            release_all_synthetic_state(&self.shared);
+    /// 实时更新当前获焦且可控的 S1 会话 ID（`0` 表示失焦或不可控）。
+    ///
+    /// 若此前已有另一 `owner_sid` 持有未释放合成键，先原子定向释放给原 `owner_sid` 再切换焦点，
+    /// 彻底消除多会话切焦串台与失焦漏放。
+    pub fn set_focused_session(&self, sid: u64) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner_sid != 0 && state.owner_sid != sid {
+            release_all_synthetic_locked(&mut state, self.shared.on_event.as_ref());
+        }
+        if state.focused_sid != sid {
+            state.suspended_sid = 0;
+        }
+        state.focused_sid = sid;
+        if sid == 0 {
+            release_all_synthetic_locked(&mut state, self.shared.on_event.as_ref());
+        }
+    }
+
+    /// 当指定 `sid` 失焦、销毁或断开时调用：若 `owner_sid == sid` 立即定向释放；
+    /// 仅当 `focused_sid == sid` 时清零焦点（绝不误伤已抢先获焦的新会话）。
+    pub fn clear_focused_session_if_sid(&self, sid: u64) {
+        if sid == 0 {
+            return;
+        }
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner_sid == sid {
+            release_all_synthetic_locked(&mut state, self.shared.on_event.as_ref());
+        }
+        if state.focused_sid == sid {
+            state.focused_sid = 0;
+            state.suspended_sid = 0;
+        }
+    }
+
+    /// 显式释放指定 `sid`（或 `sid == 0` 时任意当前 `owner_sid`）持有的残留吞键与合成修饰键
+    /// （供切入 `watch_only`、锁屏或断开前收口使用）。
+    pub fn release_for_session(&self, sid: u64) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if sid == 0 || state.owner_sid == sid {
+            release_all_synthetic_locked(&mut state, self.shared.on_event.as_ref());
+        }
+    }
+
+    /// 在 S1 窗口内打开弹窗/菜单或聚焦输入框时暂停/恢复该会话的系统快捷键拦截；
+    /// 暂停时立即向该 `sid` 释放可能残留的合成按键。
+    pub fn set_overlay_suspended(&self, sid: u64, suspended: bool) {
+        if sid == 0 {
+            return;
+        }
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if suspended {
+            if state.owner_sid == sid {
+                release_all_synthetic_locked(&mut state, self.shared.on_event.as_ref());
+            }
+            if state.focused_sid == sid {
+                state.suspended_sid = sid;
+            }
+        } else if state.suspended_sid == sid {
+            state.suspended_sid = 0;
         }
     }
 
     /// 实时更新本地保留不转发的例外快捷键列表。
     pub fn set_exceptions(&self, exceptions: &[String]) {
-        let mut guard = self
-            .shared
-            .exceptions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.exceptions.clear();
         for s in exceptions {
             let norm = normalize_shortcut_id(s);
             if !norm.is_empty() {
-                guard.insert(norm);
+                state.exceptions.insert(norm);
             }
         }
     }
@@ -582,7 +748,8 @@ impl Drop for SystemShortcutTap {
             let _ = h.join();
         }
         // 线程已完全退出，无并发回调；兜底排空可能尚未释放的合成键状态（已释放时为空操作）。
-        release_all_synthetic_state(&self.shared);
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        release_all_synthetic_locked(&mut state, self.shared.on_event.as_ref());
     }
 }
 

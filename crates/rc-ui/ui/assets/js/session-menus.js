@@ -125,6 +125,9 @@
       }
       closeSubmenu();
       state.openPopover = null;
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
+      }
     }
 
     function openPopover(el, anchor, align) {
@@ -141,6 +144,9 @@
       place(el, anchor, align);
       if (anchor && anchor.setAttribute) {
         anchor.setAttribute('aria-expanded', 'true');
+      }
+      if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
+        ctx.fn.syncShortcutTapSuspended();
       }
     }
 

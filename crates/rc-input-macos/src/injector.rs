@@ -110,6 +110,11 @@ impl<P: EventPoster> Injector<P> {
     pub fn sync_caps_lock(&mut self, enabled: Option<bool>) -> Result<Option<bool>, InputError> {
         self.poster.sync_caps_lock(enabled)
     }
+
+    /// 释放当前保持按下的全部鼠标键、普通键与瞬时修饰键（绝不重置 `CapsLock`）。
+    pub fn release_all_held(&mut self) -> Result<(), InputError> {
+        self.poster.release_all_held()
+    }
 }
 
 #[cfg(test)]

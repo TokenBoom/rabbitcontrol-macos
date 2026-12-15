@@ -118,16 +118,19 @@
   ];
 
   var SHORTCUT_CATALOG = [
-    { id: 'cmd+tab', label: '切换应用程序', key: '⌘Tab' },
+    { id: 'cmd+tab', label: '切换应用程序（含 ⇧⌘Tab）', key: '⌘Tab' },
     { id: 'cmd+space', label: '聚焦搜索 (Spotlight)', key: '⌘Space' },
+    { id: 'cmd+`', label: '切换同应用窗口（含 ⇧⌘`）', key: '⌘`' },
+    { id: 'cmd+w', label: '关闭当前窗口/标签页', key: '⌘W' },
     { id: 'cmd+q', label: '退出当前应用', key: '⌘Q' },
-    { id: 'cmd+h', label: '隐藏当前窗口', key: '⌘H' },
+    { id: 'cmd+h', label: '隐藏当前窗口（含 ⌥⌘H）', key: '⌘H' },
     { id: 'cmd+m', label: '最小化当前窗口', key: '⌘M' },
     { id: 'shift+cmd+3', label: '全屏截图', key: '⇧⌘3' },
     { id: 'shift+cmd+4', label: '区域截图', key: '⇧⌘4' },
     { id: 'shift+cmd+5', label: '录屏与截屏面板', key: '⇧⌘5' },
     { id: 'alt+cmd+esc', label: '强制退出应用', key: '⌥⌘Esc' },
     { id: 'ctrl+up', label: '调度中心 (Mission Control)', key: '⌃↑' },
+    { id: 'ctrl+down', label: '应用窗口 (App Exposé)', key: '⌃↓' },
     { id: 'ctrl+left', label: '切换左侧桌面空间', key: '⌃←' },
     { id: 'ctrl+right', label: '切换右侧桌面空间', key: '⌃→' }
   ];

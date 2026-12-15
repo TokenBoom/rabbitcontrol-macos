@@ -543,6 +543,8 @@ pub fn session_command(
     let cmd = cmd.0;
     match cmd {
         SessionCommand::Disconnect => {
+            super::session_controls::clear_shortcut_tap_focus_if_sid(&state, sid);
+            state.release_session_inputs(sid);
             let lock_on_exit = state
                 .prefs
                 .lock()
@@ -551,9 +553,7 @@ pub fn session_command(
             match prepare_disconnect_command(&state, sid, lock_on_exit) {
                 DisconnectCommandOutcome::EmptySlot(slot_info) => {
                     state.clear_active_input_if_sid(sid);
-                    if state.clear_focused_session_if_sid(sid) {
-                        super::session_controls::notify_session_window_focus(&state, false);
-                    }
+                    let _ = state.clear_focused_session_if_sid(sid);
                     if let Some((entry, new_epoch, claim_seq)) = slot_info {
                         let app_wm = app.clone();
                         tauri::async_runtime::spawn_blocking(move || {

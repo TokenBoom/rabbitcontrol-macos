@@ -872,6 +872,8 @@ pub async fn reconnect_last_session(
         slot.host_version = None;
         slot.active.take()
     };
+    super::session_controls::clear_shortcut_tap_focus_if_sid(&state, sid);
+    state.release_session_inputs(sid);
     state.clear_active_input_if_sid(sid);
     if let Some(old) = previous {
         let _ = old.handle.tools().detach_all_terminals();

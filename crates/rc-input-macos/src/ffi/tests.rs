@@ -679,7 +679,7 @@ fn cg_poster_caps_lock_edge_toggle_alpha_shift_sync_fallback_and_forced_off() {
     assert!(!poster.sync_caps_lock_state(Some(false)).unwrap());
     assert_eq!(backend.set_calls(), vec![true, false]);
 
-    // 6) Drop 释放瞬时修饰键时绝不重置 CapsLock
+    // 6) Drop 释放按住的普通键与瞬时修饰键时绝不重置 CapsLock（KeyA 此前按下未松，先放 KeyA 再放 LeftShift）
     assert!(poster.sync_caps_lock_state(Some(true)).unwrap());
     poster
         .build_cg_event(&PlannedEvent::Key {
@@ -689,9 +689,19 @@ fn cg_poster_caps_lock_edge_toggle_alpha_shift_sync_fallback_and_forced_off() {
         .unwrap()
         .expect("shift");
     let releases = poster.drain_drop_release_events().unwrap();
-    assert_eq!(releases.len(), 1);
-    assert_eq!(releases[0].get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
+    assert_eq!(releases.len(), 2);
+    assert_eq!(releases[0].get_type() as u32, CGEventType::KeyUp as u32);
+    assert_eq!(
+        releases[0].get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+        0x00
+    );
     assert_eq!(releases[0].get_flags().bits() & alpha, alpha);
+    assert_eq!(
+        releases[1].get_type() as u32,
+        CGEventType::FlagsChanged as u32
+    );
+    assert_eq!(releases[1].get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
+    assert_eq!(releases[1].get_flags().bits() & alpha, alpha);
     assert!(backend.state());
 
     // 7) IOKit 写失败时降级发出 FlagsChanged(0x39) 并更新软件 AlphaShift，不崩溃
@@ -724,4 +734,73 @@ fn cg_poster_caps_lock_edge_toggle_alpha_shift_sync_fallback_and_forced_off() {
         .unwrap()
         .expect("pw_a");
     assert_eq!(pw_a.get_flags().bits() & alpha, 0);
+}
+
+#[test]
+fn cg_poster_drain_releases_mouse_normal_keys_and_modifiers_in_order() {
+    let mut poster =
+        CgPoster::with_caps_lock_backend(Box::new(caps_lock::FakeCapsLockBackend::new(false)))
+            .expect("poster");
+
+    // 按住 LeftCommand + RightShift + Tab + KeyA + 鼠标左键
+    poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 55, // LeftCommand
+            pressed: true,
+        })
+        .unwrap();
+    poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 60, // RightShift
+            pressed: true,
+        })
+        .unwrap();
+    poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 0x30, // Tab
+            pressed: true,
+        })
+        .unwrap();
+    poster
+        .build_cg_event(&PlannedEvent::Key {
+            keycode: 0x00, // KeyA
+            pressed: true,
+        })
+        .unwrap();
+    poster
+        .build_cg_event(&PlannedEvent::Mouse {
+            kind: PlannedMouseKind::Down,
+            button: PointerButtonKind::Left,
+            x: 120.0,
+            y: 240.0,
+        })
+        .unwrap();
+
+    let evs = poster.drain_drop_release_events().unwrap();
+    assert_eq!(evs.len(), 5, "应按序释放 1 鼠标键 + 2 普通键 + 2 修饰键");
+
+    // 1. 鼠标左键抬起在最近坐标 (120, 240)
+    assert_eq!(evs[0].get_type() as u32, CGEventType::LeftMouseUp as u32);
+    assert_eq!(evs[0].location().x, 120.0);
+    assert_eq!(evs[0].location().y, 240.0);
+
+    // 2. 普通键逆序抬起：KeyA(0x00) 然后 Tab(0x30)
+    assert_eq!(evs[1].get_type() as u32, CGEventType::KeyUp as u32);
+    assert_eq!(
+        evs[1].get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+        0x00
+    );
+    assert_eq!(evs[2].get_type() as u32, CGEventType::KeyUp as u32);
+    assert_eq!(
+        evs[2].get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+        0x30
+    );
+
+    // 3. 修饰键 FlagsChanged 释放至归零
+    assert_eq!(evs[3].get_type() as u32, CGEventType::FlagsChanged as u32);
+    assert_eq!(evs[4].get_type() as u32, CGEventType::FlagsChanged as u32);
+    assert_eq!(evs[4].get_flags().bits() & TRACKED_MODIFIER_MASK, 0);
+
+    // 4. 再次排空幂等为空
+    assert!(poster.drain_drop_release_events().unwrap().is_empty());
 }

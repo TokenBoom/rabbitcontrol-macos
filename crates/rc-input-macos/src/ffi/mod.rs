@@ -233,6 +233,26 @@ impl ClickTracker {
             None
         }
     }
+
+    /// 当前是否没有任何鼠标按键处于按住状态。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pressed_mask == 0
+    }
+
+    /// 按确定顺序返回当前所有仍处于按下状态的鼠标按键（用于断线/退出全量兜底抬起）。
+    pub(crate) fn held_buttons(&self) -> Vec<PointerButtonKind> {
+        let mut out = Vec::with_capacity(3);
+        if (self.pressed_mask & 1) != 0 {
+            out.push(PointerButtonKind::Left);
+        }
+        if (self.pressed_mask & 2) != 0 {
+            out.push(PointerButtonKind::Right);
+        }
+        if (self.pressed_mask & 4) != 0 {
+            out.push(PointerButtonKind::Middle);
+        }
+        out
+    }
 }
 
 /// `IOKit/hidsystem/IOLLEvent.h` 中定义的左右修饰键设备相关掩码位。
@@ -417,6 +437,9 @@ fn new_flags_changed_event(
     Ok(event)
 }
 
+/// 被控端 `CgPoster` 最多同时追踪的普通按键数上限（防止异常注入无界增长）。
+const MAX_HELD_KEYS: usize = 32;
+
 /// [`EventPoster`] 的 CGEvent 生产实现：持有私有事件源，把 [`PlannedEvent`]
 /// 构造成 `CGEvent` 并 `CGEventPost` 到 HID 层事件 tap。
 ///
@@ -427,11 +450,15 @@ pub struct CgPoster {
     source: CGEventSource,
     clicks: ClickTracker,
     modifiers: ModifierTracker,
+    /// 当前由远端按下、尚未抬起的非修饰普通键（排除 `CapsLock`），用于断线/Detached/Drop 兜底释放。
+    held_keys: Vec<u16>,
     caps_lock_backend: Box<dyn CapsLockBackend>,
     caps_lock_on: bool,
     caps_lock_last_set_at: Option<Instant>,
     force_alpha_shift_off: bool,
     origin: Instant,
+    /// 最近一次鼠标事件的逻辑坐标（供断线释放按住鼠标键时定位抬起坐标）。
+    last_mouse_pos: Option<(f64, f64)>,
     /// 最近一次鼠标事件的整点量化坐标（用于计算 `MOUSE_EVENT_DELTA_X/Y`，避免亚像素慢速拖拽连续四舍五入归零）。
     last_delta_pos: Option<(i64, i64)>,
 }
@@ -493,11 +520,13 @@ impl CgPoster {
             source,
             clicks: ClickTracker::new(),
             modifiers: ModifierTracker::new(),
+            held_keys: Vec::new(),
             caps_lock_backend,
             caps_lock_on,
             caps_lock_last_set_at: force_alpha_shift_off.then(Instant::now),
             force_alpha_shift_off,
             origin: Instant::now(),
+            last_mouse_pos: None,
             last_delta_pos: None,
         })
     }
@@ -555,6 +584,7 @@ impl CgPoster {
     ) -> Result<Option<CGEvent>, InputError> {
         match planned {
             PlannedEvent::Mouse { kind, button, x, y } => {
+                self.last_mouse_pos = Some((*x, *y));
                 let qx = x.round() as i64;
                 let qy = y.round() as i64;
                 let (delta_x, delta_y) = match self.last_delta_pos {
@@ -720,6 +750,14 @@ impl CgPoster {
                     )
                     .map(Some)
                 } else {
+                    if *pressed {
+                        if !self.held_keys.contains(keycode) && self.held_keys.len() < MAX_HELD_KEYS
+                        {
+                            self.held_keys.push(*keycode);
+                        }
+                    } else {
+                        self.held_keys.retain(|&k| k != *keycode);
+                    }
                     let event =
                         CGEvent::new_keyboard_event(self.source.clone(), *keycode, *pressed)
                             .map_err(|_| InputError::EventCreateFailed("keyboard"))?;
@@ -730,10 +768,36 @@ impl CgPoster {
         }
     }
 
-    /// 排空仍处于按住状态的瞬时修饰键，依次生成 `FlagsChanged` 释放事件（绝不重置 `CapsLock`）。
+    /// 排空仍处于按住状态的鼠标按键、普通按键与瞬时修饰键（顺序：鼠标键 → 普通键逆序 → 修饰键），
+    /// 绝不重置 `CapsLock`；重复调用幂等返回空列表。
     pub(crate) fn drain_drop_release_events(&mut self) -> Result<Vec<CGEvent>, InputError> {
         let caps_on = self.caps_lock_on;
         let mut events = Vec::new();
+        let held_buttons = self.clicks.held_buttons();
+        if !held_buttons.is_empty() {
+            let (x, y) = self
+                .last_mouse_pos
+                .or_else(|| self.current_cursor_position())
+                .unwrap_or((0.0, 0.0));
+            for button in held_buttons {
+                if let Some(ev) = self.build_cg_event(&PlannedEvent::Mouse {
+                    kind: PlannedMouseKind::Up,
+                    button,
+                    x,
+                    y,
+                })? {
+                    events.push(ev);
+                }
+            }
+        }
+        let held_keys = std::mem::take(&mut self.held_keys);
+        let mod_flags = self.modifiers.cg_flags();
+        for keycode in held_keys.into_iter().rev() {
+            let event = CGEvent::new_keyboard_event(self.source.clone(), keycode, false)
+                .map_err(|_| InputError::EventCreateFailed("keyboard_release"))?;
+            apply_modifier_flags(&event, mod_flags, caps_on);
+            events.push(event);
+        }
         while let Some((keycode, remaining_flags)) = self.modifiers.pop_held() {
             events.push(new_flags_changed_event(
                 self.source.clone(),
@@ -745,11 +809,15 @@ impl CgPoster {
         }
         Ok(events)
     }
+
+    fn has_any_held_inputs(&self) -> bool {
+        !self.clicks.is_empty() || !self.held_keys.is_empty() || !self.modifiers.is_empty()
+    }
 }
 
 impl Drop for CgPoster {
     fn drop(&mut self) {
-        if self.modifiers.is_empty() {
+        if !self.has_any_held_inputs() {
             return;
         }
         if let Ok(events) = self.drain_drop_release_events() {
@@ -770,6 +838,17 @@ impl EventPoster for CgPoster {
 
     fn sync_caps_lock(&mut self, enabled: Option<bool>) -> Result<Option<bool>, InputError> {
         self.sync_caps_lock_state(enabled).map(Some)
+    }
+
+    fn release_all_held(&mut self) -> Result<(), InputError> {
+        if !self.has_any_held_inputs() {
+            return Ok(());
+        }
+        let events = self.drain_drop_release_events()?;
+        for event in events {
+            event.post(CGEventTapLocation::HID);
+        }
+        Ok(())
     }
 
     fn post_unicode_utf16_chunk(&mut self, utf16_chunk: &[u16]) -> Result<(), InputError> {

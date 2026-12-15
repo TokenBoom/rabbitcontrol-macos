@@ -175,10 +175,12 @@
         dom.shortcutsListEl.appendChild(row);
       });
       dom.shortcutsModalBackdrop.hidden = false;
+      syncShortcutTapSuspended();
     }
 
     function closeShortcutsModal() {
       if (dom.shortcutsModalBackdrop) dom.shortcutsModalBackdrop.hidden = true;
+      syncShortcutTapSuspended();
     }
 
     function sendKeyCombo(modCodes, keyCode) {
@@ -198,8 +200,10 @@
         if (code === 'AltLeft' || code === 'AltRight') flags.alt = on;
         if (code === 'MetaLeft' || code === 'MetaRight') flags.meta = on;
       }
-      function sendKey(code, pressed) {
-        Bridge.sendInputEvent({
+      /* 严格串行化组合键 IPC 派发，杜绝并发 Promise 乱序导致抬起先于按下。 */
+      var payloads = [];
+      function queueKey(code, pressed) {
+        payloads.push({
           kind: 'key',
           code: code,
           pressed: pressed,
@@ -207,18 +211,24 @@
           shift: flags.shift,
           alt: flags.alt,
           meta: flags.meta
-        }).catch(function () {});
+        });
       }
       mods.forEach(function (mc) {
         setFlag(mc, true);
-        sendKey(mc, true);
+        queueKey(mc, true);
       });
-      sendKey(keyCode, true);
-      sendKey(keyCode, false);
+      queueKey(keyCode, true);
+      queueKey(keyCode, false);
       for (var i = mods.length - 1; i >= 0; i--) {
         setFlag(mods[i], false);
-        sendKey(mods[i], false);
+        queueKey(mods[i], false);
       }
+      var chain = Promise.resolve();
+      payloads.forEach(function (payload) {
+        chain = chain.then(function () {
+          return Bridge.sendInputEvent(payload).catch(function () {});
+        });
+      });
       return true;
     }
 
@@ -356,6 +366,26 @@
     /** 最近一次在当前窗口观测到的本机 CapsLock 锁定态（null 表示尚未建立基线，失焦/切只读后重置）。 */
     var lastObservedCapsLock = null;
     var releasePointerButtonsFn = null;
+    var lastSentTapSuspended = false;
+
+    function syncShortcutTapSuspended(forceSuspended) {
+      if (!IS_TAURI || !Bridge || typeof Bridge.setSessionShortcutTapSuspended !== 'function') {
+        return;
+      }
+      var nextSuspended =
+        typeof forceSuspended === 'boolean'
+          ? forceSuspended
+          : Boolean(
+              state.openPopover ||
+                ns.isAnySessionModalOpen(ctx) ||
+                isTypingTarget(document.activeElement)
+            );
+      if (nextSuspended === lastSentTapSuspended) {
+        return;
+      }
+      lastSentTapSuspended = nextSuspended;
+      Bridge.setSessionShortcutTapSuspended(nextSuspended).catch(function () {});
+    }
 
     function observeCapsLockState(e) {
       if (e && typeof e.getModifierState === 'function') {
@@ -522,12 +552,14 @@
           e.preventDefault();
           swallowEscapeKeyup = true;
           ctx.fn.closePrivacyPreview();
+          syncShortcutTapSuspended();
           return;
         }
         if (dom.privacyModalBackdrop && !dom.privacyModalBackdrop.hidden) {
           e.preventDefault();
           swallowEscapeKeyup = true;
           ctx.fn.closePrivacyModal();
+          syncShortcutTapSuspended();
           return;
         }
         if (dom.shortcutsModalBackdrop && !dom.shortcutsModalBackdrop.hidden) {
@@ -540,12 +572,14 @@
           e.preventDefault();
           swallowEscapeKeyup = true;
           ErrorDisplay.closeModal();
+          syncShortcutTapSuspended();
           return;
         }
         if (dom.remoteUpdateModalBackdrop && !dom.remoteUpdateModalBackdrop.hidden) {
           e.preventDefault();
           swallowEscapeKeyup = true;
           ctx.fn.closeRemoteUpdateModal();
+          syncShortcutTapSuspended();
           return;
         }
         /* Esc 仅在有打开的菜单/气泡时逐级关闭并吞掉按压与抬起事件；否则透传给被控端 */
@@ -626,6 +660,34 @@
         },
         true
       );
+      function flushMetaChordKeys(e) {
+        if (
+          !state.realSessionActive ||
+          forwardedPressedKeys.has('MetaLeft') ||
+          forwardedPressedKeys.has('MetaRight')
+        ) {
+          return;
+        }
+        var metaStale = [];
+        forwardedPressedKeys.forEach(function (metaInfo, heldCode) {
+          if (metaInfo && metaInfo.pressedUnderMeta && !isModifierKeyCode(heldCode)) {
+            metaStale.push(heldCode);
+          }
+        });
+        for (var s = 0; s < metaStale.length; s++) {
+          forwardedPressedKeys.delete(metaStale[s]);
+          Bridge.sendInputEvent({
+            kind: 'key',
+            code: metaStale[s],
+            pressed: false,
+            ctrl: e.ctrlKey,
+            shift: e.shiftKey,
+            alt: e.altKey,
+            meta: false
+          }).catch(function () {});
+        }
+      }
+
       document.addEventListener('keyup', function (e) {
         var code = e.code || '';
         var typing = isTypingTarget(e.target);
@@ -656,32 +718,17 @@
 
             /* macOS WKWebView 在按住 Meta(⌘) 期间不会对非修饰键派发 keyup；
              * 当双侧 Meta 全部抬起时，补发所有在 Meta 按住期间压下的非修饰键释放事件。 */
-            if (
-              (code === 'MetaLeft' || code === 'MetaRight') &&
-              !forwardedPressedKeys.has('MetaLeft') &&
-              !forwardedPressedKeys.has('MetaRight')
-            ) {
-              var metaStale = [];
-              forwardedPressedKeys.forEach(function (metaInfo, heldCode) {
-                if (metaInfo && metaInfo.pressedUnderMeta && !isModifierKeyCode(heldCode)) {
-                  metaStale.push(heldCode);
-                }
-              });
-              for (var s = 0; s < metaStale.length; s++) {
-                forwardedPressedKeys.delete(metaStale[s]);
-                Bridge.sendInputEvent({
-                  kind: 'key',
-                  code: metaStale[s],
-                  pressed: false,
-                  ctrl: e.ctrlKey,
-                  shift: e.shiftKey,
-                  alt: e.altKey,
-                  meta: false
-                }).catch(function () {});
-              }
+            if (code === 'MetaLeft' || code === 'MetaRight') {
+              flushMetaChordKeys(e);
             }
           }
           return;
+        }
+
+        /* 即使此前错过了 Meta 按下边沿（例如按住 ⌘ 切入 S1 窗口后触发 ⌘C 再松 ⌘），
+         * 仍须在 Meta 抬起时补发按住 Meta 期间压下的非修饰键释放事件，杜绝卡键。 */
+        if (code === 'MetaLeft' || code === 'MetaRight') {
+          flushMetaChordKeys(e);
         }
 
         if (e.key === 'Escape' && swallowEscapeKeyup) {
@@ -712,7 +759,20 @@
       document.addEventListener('focusin', function (e) {
         if (isTypingTarget(e.target)) {
           releaseForwardedKeys(true);
+          syncShortcutTapSuspended(true);
+        } else {
+          syncShortcutTapSuspended();
         }
+      });
+
+      document.addEventListener('focusout', function (e) {
+        syncShortcutTapSuspended(
+          Boolean(
+            state.openPopover ||
+              ns.isAnySessionModalOpen(ctx) ||
+              isTypingTarget(e && e.relatedTarget)
+          )
+        );
       });
 
       document.addEventListener('visibilitychange', function () {
@@ -723,6 +783,11 @@
 
       document.addEventListener('rc-modal-open', function () {
         releaseActiveInputs(true);
+        syncShortcutTapSuspended(true);
+      });
+
+      document.addEventListener('rc-modal-close', function () {
+        syncShortcutTapSuspended();
       });
 
       /* Stage ResizeObserver → Rust stage_rect（CSS 像素，由 Rust 乘以 scale_factor） */
@@ -1089,6 +1154,10 @@
       window.addEventListener('blur', function () {
         releaseActiveInputs(true);
         flushAllStageInputBatches();
+        lastSentTapSuspended = false;
+      });
+      window.addEventListener('focus', function () {
+        syncShortcutTapSuspended();
       });
 
       dom.stage.addEventListener(
@@ -1148,6 +1217,7 @@
     ctx.fn.releaseForwardedKeys = releaseForwardedKeys;
     ctx.fn.releaseActiveInputs = releaseActiveInputs;
     ctx.fn.seedCapsLockState = seedCapsLockState;
+    ctx.fn.syncShortcutTapSuspended = syncShortcutTapSuspended;
   }
 
   ns.initInput = initInput;

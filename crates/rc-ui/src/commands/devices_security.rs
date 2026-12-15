@@ -816,6 +816,9 @@ pub async fn lock_client(
                 next.client_lock_enabled = true;
                 app_prefs::save_to_path(&prefs_path, &next)?;
                 *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                // 在置 client_locked = true 关死输入门禁前，先停止系统快捷键拦截器并释放全部按住键鼠。
+                stop_shortcut_tap_runtime(&state);
+                state.release_active_inputs();
                 state.client_locked.store(true, Ordering::Release);
                 false
             }
