@@ -256,11 +256,17 @@ pub(crate) fn emit_lock_on_exit_pref_to_sessions(app: &AppHandle, enabled: bool)
     }
 }
 
-/// 向所有当前打开的 `session-*` 窗口（及 W1 设置窗口）同步 `still_refinement_enabled` 偏好变更。
+/// 向所有当前打开的 `session-*` 窗口（及 W1 设置窗口）同步用户显式切换的 `still_refinement_enabled` 偏好变更。
 pub(crate) fn emit_still_refinement_pref_to_sessions(app: &AppHandle, enabled: bool) {
     for (_, win) in open_session_windows(app) {
         let _ = app.emit_to(win.label(), "session://still-refinement-pref", enabled);
     }
+    emit_still_refinement_pref_to_settings(app, enabled);
+}
+
+/// 仅向 W1 设置窗口同步因码率阈值联动而变化的 `still_refinement_enabled` 默认值，
+/// 避免广播覆盖其他并发会话或 `"auto"` 高分高刷会话各自的运行期状态。
+pub(crate) fn emit_still_refinement_pref_to_settings(app: &AppHandle, enabled: bool) {
     if app.get_webview_window("settings").is_some() {
         let _ = app.emit_to("settings", "session://still-refinement-pref", enabled);
     }

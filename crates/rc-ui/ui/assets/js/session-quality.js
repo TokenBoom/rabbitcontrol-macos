@@ -13,6 +13,12 @@
     var toast = ns.toast;
     var BITRATE_BPS = ns.BITRATE_BPS;
 
+    var STILL_REFINE_DEFAULT_OFF_BITRATE_BPS = 30000000;
+
+    function defaultStillRefinementForBitrate(bps) {
+      return Number(bps) < STILL_REFINE_DEFAULT_OFF_BITRATE_BPS;
+    }
+
     function recommendedAutoBitrateBps(w, h, fps) {
       var wn = Math.max(640, Math.round(Number(w) || 0));
       var hn = Math.max(360, Math.round(Number(h) || 0));
@@ -44,9 +50,41 @@
       );
       if (bps === state.lastAutoBitrateSentBps) return;
       state.lastAutoBitrateSentBps = bps;
-      Bridge.sessionCommand({ type: 'set_bitrate', bps: bps }).catch(function () {
+      var prevStill = Boolean(state.stillRefinementEnabled);
+      var syncStill = !state.stillRefinementUserOverride;
+      var nextStill = syncStill ? defaultStillRefinementForBitrate(bps) : prevStill;
+      var forceResync = syncStill && Boolean(state.stillRefinementNeedsResync);
+      var stillChanged = syncStill && nextStill !== prevStill;
+      var shouldSendStill = stillChanged || forceResync;
+      var opSeq = state.stillRefinementOpSeq;
+      var ops = [Bridge.sessionCommand({ type: 'set_bitrate', bps: bps })];
+      if (syncStill) {
+        state.stillRefinementOpSeq += 1;
+        opSeq = state.stillRefinementOpSeq;
+      }
+      if (shouldSendStill) {
+        state.stillRefinementEnabled = nextStill;
+        state.stillRefinementNeedsResync = false;
+        syncStillRefinementUi();
+        ops.push(
+          Bridge.sessionCommand({
+            type: 'set_still_refinement_enabled',
+            enabled: nextStill
+          })
+        );
+      }
+      Promise.all(ops).catch(function () {
         if (state.lastAutoBitrateSentBps === bps) {
           state.lastAutoBitrateSentBps = 0;
+        }
+        if (
+          shouldSendStill &&
+          !state.stillRefinementUserOverride &&
+          state.stillRefinementOpSeq === opSeq
+        ) {
+          state.stillRefinementEnabled = prevStill;
+          state.stillRefinementNeedsResync = forceResync;
+          syncStillRefinementUi();
         }
       });
     }
@@ -524,8 +562,15 @@
 
     function applyStillRefinementEnabled(enabled, persist, showToast) {
       var prev = Boolean(state.stillRefinementEnabled);
+      var prevOverride = Boolean(state.stillRefinementUserOverride);
       var next = Boolean(enabled);
+      state.stillRefinementOpSeq += 1;
+      var opSeq = state.stillRefinementOpSeq;
       state.stillRefinementEnabled = next;
+      state.stillRefinementNeedsResync = false;
+      if (persist !== false) {
+        state.stillRefinementUserOverride = true;
+      }
       syncStillRefinementUi();
       if (IS_TAURI) {
         var ops = [];
@@ -559,8 +604,13 @@
               }
             })
             .catch(function (err) {
-              state.stillRefinementEnabled = prev;
-              syncStillRefinementUi();
+              if (state.stillRefinementOpSeq === opSeq) {
+                state.stillRefinementEnabled = prev;
+                if (persist !== false) {
+                  state.stillRefinementUserOverride = prevOverride;
+                }
+                syncStillRefinementUi();
+              }
               toast('设置静止画面文字锐化失败：' + String(err || '未知错误'));
             });
           return;
@@ -799,6 +849,8 @@
           if (group === 'bitrate') {
             var prevPreset = state.currentBitratePreset || 'auto';
             var prevAutoBps = state.lastAutoBitrateSentBps || 0;
+            var prevStill = Boolean(state.stillRefinementEnabled);
+            var syncStill = !state.stillRefinementUserOverride;
             if (val === 'auto') {
               state.currentBitratePreset = 'auto';
               var autoBps =
@@ -810,12 +862,32 @@
                     )
                   : 14000000;
               if (IS_TAURI) {
+                var nextAutoStill = syncStill
+                  ? defaultStillRefinementForBitrate(autoBps)
+                  : prevStill;
+                var autoStillChanged = syncStill && (nextAutoStill !== prevStill || Boolean(state.stillRefinementNeedsResync));
+                var prevAutoNeedsResync = Boolean(state.stillRefinementNeedsResync);
+                var autoOpSeq = state.stillRefinementOpSeq;
+                if (syncStill) {
+                  state.stillRefinementOpSeq += 1;
+                  autoOpSeq = state.stillRefinementOpSeq;
+                  state.stillRefinementNeedsResync = false;
+                }
                 state.lastAutoBitrateSentBps = autoBps;
                 var revertAuto = function (err) {
                   if (state.currentBitratePreset === 'auto') {
                     syncBitrateMenuUi(prevPreset);
                   }
                   state.lastAutoBitrateSentBps = prevAutoBps;
+                  if (
+                    autoStillChanged &&
+                    !state.stillRefinementUserOverride &&
+                    state.stillRefinementOpSeq === autoOpSeq
+                  ) {
+                    state.stillRefinementEnabled = prevStill;
+                    state.stillRefinementNeedsResync = prevAutoNeedsResync;
+                    syncStillRefinementUi();
+                  }
                   toast('切换码率失败：' + String(err || '未知错误'));
                 };
                 var opsAuto = [];
@@ -829,6 +901,18 @@
                 }
                 if (state.realSessionActive && state.sessionLifecycleState === 'active') {
                   opsAuto.push(Bridge.sessionCommand({ type: 'set_bitrate', bps: autoBps }));
+                  if (autoStillChanged) {
+                    opsAuto.push(
+                      Bridge.sessionCommand({
+                        type: 'set_still_refinement_enabled',
+                        enabled: nextAutoStill
+                      })
+                    );
+                  }
+                }
+                if (autoStillChanged) {
+                  state.stillRefinementEnabled = nextAutoStill;
+                  syncStillRefinementUi();
                 }
                 if (opsAuto.length > 0) {
                   Promise.all(opsAuto)
@@ -846,11 +930,31 @@
               state.lastAutoBitrateSentBps = 0;
               if (IS_TAURI) {
                 var targetBps = BITRATE_BPS[val];
+                var nextFixedStill = syncStill
+                  ? defaultStillRefinementForBitrate(targetBps)
+                  : prevStill;
+                var fixedStillChanged = syncStill && (nextFixedStill !== prevStill || Boolean(state.stillRefinementNeedsResync));
+                var prevFixedNeedsResync = Boolean(state.stillRefinementNeedsResync);
+                var fixedOpSeq = state.stillRefinementOpSeq;
+                if (syncStill) {
+                  state.stillRefinementOpSeq += 1;
+                  fixedOpSeq = state.stillRefinementOpSeq;
+                  state.stillRefinementNeedsResync = false;
+                }
                 var revertFixed = function (err) {
                   if (state.currentBitratePreset === val) {
                     syncBitrateMenuUi(prevPreset);
                   }
                   state.lastAutoBitrateSentBps = prevAutoBps;
+                  if (
+                    fixedStillChanged &&
+                    !state.stillRefinementUserOverride &&
+                    state.stillRefinementOpSeq === fixedOpSeq
+                  ) {
+                    state.stillRefinementEnabled = prevStill;
+                    state.stillRefinementNeedsResync = prevFixedNeedsResync;
+                    syncStillRefinementUi();
+                  }
                   toast('切换码率失败：' + String(err || '未知错误'));
                 };
                 var opsFixed = [];
@@ -864,6 +968,18 @@
                 }
                 if (state.realSessionActive && state.sessionLifecycleState === 'active') {
                   opsFixed.push(Bridge.sessionCommand({ type: 'set_bitrate', bps: targetBps }));
+                  if (fixedStillChanged) {
+                    opsFixed.push(
+                      Bridge.sessionCommand({
+                        type: 'set_still_refinement_enabled',
+                        enabled: nextFixedStill
+                      })
+                    );
+                  }
+                }
+                if (fixedStillChanged) {
+                  state.stillRefinementEnabled = nextFixedStill;
+                  syncStillRefinementUi();
                 }
                 if (opsFixed.length > 0) {
                   Promise.all(opsFixed)

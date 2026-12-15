@@ -777,9 +777,8 @@ async fn focus_session_window_for_sid(app: AppHandle, sid: u64) -> Result<(), St
     } else {
         None
     };
-    let still_refine_cmd = needs_upgrade
-        .then(|| crate::commands::still_refinement_command_for_desktop_open(&st, false))
-        .flatten();
+    let still_pref_snap =
+        needs_upgrade.then(|| crate::commands::still_refinement_pref_snapshot(&st));
     let wm_audio_enabled = st.window_mode.is_audio_enabled_for_session(sid);
     let (attach_req, upgraded) = {
         let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -790,8 +789,14 @@ async fn focus_session_window_for_sid(app: AppHandle, sid: u64) -> Result<(), St
         {
             let mut did_upgrade = false;
             if needs_upgrade && !active.meta.media_active {
-                if let Some(cmd) = still_refine_cmd {
-                    active.handle.send(cmd);
+                if let Some((pref_still, pref_override)) = still_pref_snap {
+                    let still_enabled =
+                        crate::commands::resolve_still_refinement_for_desktop_upgrade(
+                            pref_still,
+                            pref_override,
+                            active.meta.bitrate_bps,
+                        );
+                    active.handle.set_still_refinement_enabled(still_enabled);
                 }
                 active.handle.upgrade_to_desktop(preallocated_surface);
                 // AUDIO-P0-1：从单应用无头会话升级桌面时尊重单应用静音偏好，避免静音后被盲目解静音。

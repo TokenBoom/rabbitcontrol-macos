@@ -264,7 +264,34 @@ pub fn parse_connect_target(target: String) -> Result<String, String> {
 
 pub(crate) use super::session_teardown::preallocate_metal_layer_for_session;
 
-/// 根据 `AppPrefs.still_refinement_enabled` 计算开启/升级桌面会话时是否需要下发关闭补帧指令。
+/// 读取用于桌面升级的文字锐化偏好快照 `(still_refinement_enabled, still_refinement_user_override)`，
+/// 须在获取 `entry.state` 锁之前调用以维持全局锁序。
+pub(crate) fn still_refinement_pref_snapshot(state: &AppState) -> (bool, bool) {
+    let p = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+    (p.still_refinement_enabled, p.still_refinement_user_override)
+}
+
+/// 结合偏好快照与活跃会话当前码率计算升级桌面时应下发的文字锐化开关，
+/// 避免此前已切至 `>= 30 Mbps` 的自动会话从窗口模式恢复桌面时出现 `false -> true -> false` 瞬态抖动。
+pub(crate) fn resolve_still_refinement_for_desktop_upgrade(
+    pref_still: bool,
+    pref_override: bool,
+    active_bitrate_bps: u32,
+) -> bool {
+    if pref_override {
+        pref_still
+    } else if active_bitrate_bps > 0 {
+        app_prefs::default_still_refinement_for_bitrate(active_bitrate_bps)
+    } else {
+        pref_still
+    }
+}
+
+/// 根据 `AppPrefs.still_refinement_enabled` 计算升级桌面会话时应下发的文字锐化同步指令。
+///
+/// 无条件返回 `Some(SetStillRefinementEnabled { enabled })`（非纯工具态），
+/// 避免纯工具态启动时为 `false`、升级前被切换为 `true` 时遗漏正向同步。
+#[cfg(test)]
 pub(crate) fn still_refinement_command_for_desktop_open(
     state: &AppState,
     tools_only: bool,
@@ -277,7 +304,7 @@ pub(crate) fn still_refinement_command_for_desktop_open(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .still_refinement_enabled;
-    (!enabled).then_some(SessionCommand::SetStillRefinementEnabled { enabled: false })
+    Some(SessionCommand::SetStillRefinementEnabled { enabled })
 }
 
 /// 解析新开/重连会话的初始请求码率（bps）。
@@ -319,9 +346,13 @@ pub(super) async fn activate_session_with_cfg(
     }
 
     // 锁顺序约定：在获取 `sessions` / `entry.state` 锁之前读取 `state.prefs`。
-    let still_refine_cmd = still_refinement_command_for_desktop_open(state, ui_cfg.tools_only);
     let (pref_lock_on_exit, pref_restore_audio, pref_privacy_preset, pref_window_display_scheme) = {
         let p = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        ui_cfg.still_refinement_enabled = if p.still_refinement_user_override {
+            p.still_refinement_enabled
+        } else {
+            app_prefs::default_still_refinement_for_bitrate(ui_cfg.bitrate_bps)
+        };
         (
             p.lock_on_exit,
             p.host_restore_audio_on_exit,
@@ -390,9 +421,6 @@ pub(super) async fn activate_session_with_cfg(
         slot.last_session_update = None;
         slot.host_version = None;
         slot.pending_portmap_conflicts.clear();
-        if let Some(cmd) = still_refine_cmd {
-            handle.send(cmd);
-        }
         let handle_gen = state.next_handle_gen();
         let mut active =
             ActiveSession::with_handle_gen(sid, handle_gen, handle.clone(), watch_only);
@@ -704,7 +732,7 @@ pub async fn open_session(
                 .ok()
                 .flatten()
                 .map(metal_attach::MainThreadMetalLayer::into_render_surface);
-                let still_refine_cmd = still_refinement_command_for_desktop_open(&state, false);
+                let (pref_still, pref_override) = still_refinement_pref_snapshot(&state);
                 let wm_audio_enabled = state.window_mode.is_audio_enabled_for_session(sid);
                 let upgrade_result = {
                     let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -717,9 +745,16 @@ pub async fn open_session(
                             active.handle.set_watch_only(cfg.watch_only);
                         }
                         let tools_to_detach = cfg.watch_only.then(|| active.handle.tools());
-                        if let Some(cmd) = still_refine_cmd {
-                            active.handle.send(cmd);
-                        }
+                        let still_enabled = resolve_still_refinement_for_desktop_upgrade(
+                            pref_still,
+                            pref_override,
+                            active.meta.bitrate_bps,
+                        );
+                        active
+                            .handle
+                            .send(SessionCommand::SetStillRefinementEnabled {
+                                enabled: still_enabled,
+                            });
                         active.handle.upgrade_to_desktop(preallocated);
                         let effective_audio_enabled = active.meta.audio_enabled && wm_audio_enabled;
                         active.meta.audio_enabled = effective_audio_enabled;

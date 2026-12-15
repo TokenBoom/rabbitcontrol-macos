@@ -323,18 +323,19 @@ fn session_command_arg_accepts_type_and_kind_tags() {
 #[test]
 fn still_refinement_command_respects_app_prefs_and_tools_only_mode() {
     let state = AppState::new_for_test();
-    // 默认偏好为 true：开启桌面会话时不下发关闭指令。
+    // 默认偏好为 true：升级桌面会话时无条件同步 SetStillRefinementEnabled { enabled: true }；
+    // 纯工具无头会话保持 None（待后续升级桌面时再下发）。
     assert!(state.prefs.lock().unwrap().still_refinement_enabled);
     assert_eq!(
         still_refinement_command_for_desktop_open(&state, false),
-        None
+        Some(SessionCommand::SetStillRefinementEnabled { enabled: true })
     );
     assert_eq!(
         still_refinement_command_for_desktop_open(&state, true),
         None
     );
 
-    // 用户偏好关闭时：开启/升级桌面会话下发 SetStillRefinementEnabled { enabled: false }；
+    // 用户偏好关闭时：升级桌面会话下发 SetStillRefinementEnabled { enabled: false }；
     // 纯工具无头会话保持 None（待后续升级桌面时再下发）。
     state.prefs.lock().unwrap().still_refinement_enabled = false;
     assert_eq!(

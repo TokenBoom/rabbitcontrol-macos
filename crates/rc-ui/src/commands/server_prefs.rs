@@ -588,6 +588,15 @@ pub(super) fn save_stream_prefs_to_path(
     patch: StreamPrefsPatch,
     path: &Path,
 ) -> Result<AppPrefs, String> {
+    save_stream_prefs_to_path_with_prev(state, patch, path).map(|(_, next)| next)
+}
+
+/// 校验并持久化远控流与 HUD 偏好，在文件锁内同步返回写入前的 `still_refinement_enabled`。
+pub(super) fn save_stream_prefs_to_path_with_prev(
+    state: &AppState,
+    patch: StreamPrefsPatch,
+    path: &Path,
+) -> Result<(bool, AppPrefs), String> {
     let _io = state
         .prefs_io_lock
         .lock()
@@ -602,11 +611,12 @@ pub(super) fn save_stream_prefs_to_path(
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     };
+    let before_still = next.still_refinement_enabled;
     next.apply_stream_patch(patch)?;
     app_prefs::save_to_path(path, &next)?;
     *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
     notify_background_services_reload(state, false);
-    Ok(next)
+    Ok((before_still, next))
 }
 
 pub(super) fn save_terminal_prefs_to_path(
@@ -686,10 +696,10 @@ pub async fn save_stream_prefs(
     let still_refine_patch = patch.still_refinement_enabled;
     let lock_on_exit_patch = patch.lock_on_exit;
     let app_for_blocking = app.clone();
-    let saved = tauri::async_runtime::spawn_blocking(move || {
+    let (before_still, saved) = tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_blocking.state::<AppState>();
-        save_stream_prefs_to_path(&state, patch, &app_prefs::default_prefs_path())
-            .map(sanitize_app_prefs_for_ui)
+        save_stream_prefs_to_path_with_prev(&state, patch, &app_prefs::default_prefs_path())
+            .map(|(prev, next)| (prev, sanitize_app_prefs_for_ui(next)))
     })
     .await
     .map_err(|e| format!("保存偏好设置任务异常：{e}"))??;
@@ -697,6 +707,11 @@ pub async fn save_stream_prefs(
         let st = app.state::<AppState>();
         let _ = sync_live_still_refinement(&st, enabled);
         crate::main_app::emit_router::emit_still_refinement_pref_to_sessions(&app, enabled);
+    } else if saved.still_refinement_enabled != before_still {
+        crate::main_app::emit_router::emit_still_refinement_pref_to_settings(
+            &app,
+            saved.still_refinement_enabled,
+        );
     }
     if lock_on_exit_patch.is_some() {
         let st = app.state::<AppState>();

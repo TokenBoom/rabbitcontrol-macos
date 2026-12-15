@@ -1019,15 +1019,25 @@ for (const s of sessionScripts) {
   const autoBrOpt = brOpts.find((el) => el.getAttribute("data-value") === "auto");
   const m4BrOpt = brOpts.find((el) => el.getAttribute("data-value") === "4m");
   const m14BrOpt = brOpts.find((el) => el.getAttribute("data-value") === "14m");
+  const lastBitrateBps = () => {
+    const c = [...sentCommands].reverse().find((x) => x.type === "set_bitrate");
+    return c ? c.bps : undefined;
+  };
+  const lastStillRefine = () => {
+    const c = [...sentCommands].reverse().find((x) => x.type === "set_still_refinement_enabled");
+    return c ? c.enabled : undefined;
+  };
   m4BrOpt.dispatchEvent({ type: "click" });
-  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 4000000);
+  assert.strictEqual(lastBitrateBps(), 4000000);
+  assert.strictEqual(lastStillRefine(), true);
   m14BrOpt.dispatchEvent({ type: "click" });
-  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 14000000);
+  assert.strictEqual(lastBitrateBps(), 14000000);
   autoBrOpt.dispatchEvent({ type: "click" });
   const lastSavedPref = savedPrefs[savedPrefs.length - 1];
   assert.strictEqual(lastSavedPref.bitratePreset, "auto");
   assert.strictEqual(lastSavedPref.bitrateBps, 36000000);
-  assert.strictEqual(sentCommands[sentCommands.length - 1].bps, 36000000);
+  assert.strictEqual(lastBitrateBps(), 36000000);
+  assert.strictEqual(lastStillRefine(), false);
 
   // 8) 非 HiDPI 或逻辑尺寸与流像素一致时保持简洁单分辨率，不重复拼接
   sessionUpdateCb({

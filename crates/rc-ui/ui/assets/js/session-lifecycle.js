@@ -125,7 +125,7 @@
       return reason === '用户主动断开' || reason === '已主动断开远控会话';
     }
 
-    function resetSessionControlsForNewSession(preserveHostScreenState) {
+    function resetSessionControlsForNewSession(preserveHostScreenState, isInPlaceReconnect) {
       pendingDisconnectFlags.preempted = false;
       pendingDisconnectFlags.busyControlled = false;
       ctx.fn.syncStageEndedPanelVariant('normal');
@@ -185,6 +185,22 @@
       state.prevDisplayWidth = 0;
       state.prevDisplayHeight = 0;
       state.lastAutoBitrateSentBps = 0;
+      if (
+        state.prefsLoaded &&
+        !state.stillRefinementUserOverride &&
+        state.currentBitratePreset === 'auto'
+      ) {
+        state.stillRefinementOpSeq += 1;
+        if (isInPlaceReconnect) {
+          state.stillRefinementNeedsResync = true;
+        } else {
+          state.stillRefinementEnabled = true;
+          state.stillRefinementNeedsResync = false;
+          if (typeof ctx.fn.syncStillRefinementUi === 'function') {
+            ctx.fn.syncStillRefinementUi();
+          }
+        }
+      }
       ctx.fn.syncConnectionModeUi(state.currentConnectionMode);
       streamState.width = 0;
       streamState.height = 0;
@@ -730,7 +746,10 @@
       }
       if (upd.kind === 'negotiated') {
         if (state.sessionLifecycleState === 'ended' || state.sessionLifecycleState === 'reconnecting') {
-          resetSessionControlsForNewSession(state.hostScreenStateReceivedWhilePending);
+          resetSessionControlsForNewSession(
+            state.hostScreenStateReceivedWhilePending,
+            state.sessionLifecycleState === 'reconnecting'
+          );
         } else {
           // 传输升级或原位重新协商时清除上一连接的编解码证据快照，避免旧加速标签污染新链路
           ctx.fn.resetCodecChoiceRuntimeState(false, true);
@@ -971,16 +990,23 @@
           if (!prefs || typeof prefs !== 'object') return;
           ctx.fn.applyHudVisibility(prefs.showHud !== false, false);
           ctx.fn.applyLockOnExit(Boolean(prefs.lockOnExit), false, false);
-          if (typeof ctx.fn.applyStillRefinementEnabled === 'function') {
-            ctx.fn.applyStillRefinementEnabled(prefs.stillRefinementEnabled !== false, false, false);
-          }
-          if (typeof ctx.fn.syncCodecPrefUi === 'function') {
-            ctx.fn.syncCodecPrefUi(prefs.codecSelectionPref || 'auto');
-          }
           if (prefs.bitratePreset || prefs.bitrateBps) {
             ctx.fn.syncBitrateMenuUi(prefs.bitratePreset || prefs.bitrateBps);
           } else {
             ctx.fn.syncBitrateMenuUi('auto');
+          }
+          if (state.stillRefinementOpSeq === 0) {
+            state.stillRefinementUserOverride =
+              typeof prefs.stillRefinementUserOverride === 'boolean'
+                ? prefs.stillRefinementUserOverride
+                : prefs.stillRefinementEnabled === false;
+            state.stillRefinementEnabled = prefs.stillRefinementEnabled !== false;
+            if (typeof ctx.fn.syncStillRefinementUi === 'function') {
+              ctx.fn.syncStillRefinementUi();
+            }
+          }
+          if (typeof ctx.fn.syncCodecPrefUi === 'function') {
+            ctx.fn.syncCodecPrefUi(prefs.codecSelectionPref || 'auto');
           }
           var savedFps = Number(prefs.fps);
           if (
@@ -1148,10 +1174,10 @@
 
       if (typeof Bridge.onStillRefinementPref === 'function') {
         Bridge.onStillRefinementPref(function (enabled) {
-          if (
-            typeof enabled === 'boolean' &&
-            typeof ctx.fn.applyStillRefinementEnabled === 'function'
-          ) {
+          if (typeof enabled === 'boolean') {
+            state.stillRefinementOpSeq += 1;
+            state.stillRefinementUserOverride = true;
+            state.stillRefinementNeedsResync = false;
             state.stillRefinementEnabled = enabled;
             if (typeof ctx.fn.syncStillRefinementUi === 'function') {
               ctx.fn.syncStillRefinementUi();

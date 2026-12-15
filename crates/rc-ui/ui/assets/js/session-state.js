@@ -670,6 +670,9 @@
         rgbaB64: null
       },
       stillRefinementEnabled: true,
+      stillRefinementUserOverride: false,
+      stillRefinementOpSeq: 0,
+      stillRefinementNeedsResync: false,
       peerSupportsStillRefinement: null,
       codecSelectionPref: 'auto',
       codecPrefBusy: false,

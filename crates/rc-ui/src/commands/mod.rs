@@ -49,8 +49,8 @@ pub(crate) use service_lifecycle::{
 pub(crate) use session::{
     cancel_entry_auto_reconnect, detach_terminals_for_session, disconnect_all_sessions_blocking,
     disconnect_session_if_unchanged, disconnect_session_with_lock,
-    preallocate_metal_layer_for_session, still_refinement_command_for_desktop_open,
-    teardown_session,
+    preallocate_metal_layer_for_session, resolve_still_refinement_for_desktop_upgrade,
+    still_refinement_pref_snapshot, teardown_session,
 };
 pub(crate) use session_controls::{notify_session_window_focus, sync_shortcut_tap_runtime};
 pub(crate) use session_routing::{
