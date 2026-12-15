@@ -551,15 +551,14 @@ pub(super) fn check_status(status: OSStatus, label: &str) -> Result<(), String> 
     Err(format!("设置 {label} 失败: OSStatus {status}{hint}"))
 }
 
-/// 构造编码器规格字典：`RequireHardwareAcceleratedVideoEncoder = true` +
-/// `EnableLowLatencyRateControl = true`。
+/// 构造编码器规格字典（`RequireHardwareAcceleratedVideoEncoder` + `EnableLowLatencyRateControl`）。
 ///
-/// 显式要求硬件编码器（传 null 规格时 VT 只是「优先」硬件，个别系统状态
-/// 下仍可能静默落回软件编码器——落回时延迟特征完全不同），并开启
-/// VideoToolbox 低延迟码控模式（Apple `VTCompressionProperties.h` 官方
-/// 超低延迟 4 件套的第 1 项，必须在 `VTCompressionSessionCreate` 的
-/// `encoderSpecification` 中传入）。常量缺失（安装损坏）返回 `Err`。
-pub(super) fn encoder_specification_dictionary(
+/// 当 `require_hardware == true` 时强制要求硬件编码器（传 null 规格时 VT 只是「优先」硬件，
+/// 个别系统状态下仍可能静默落回软件编码器；显式设置可保证硬件不可用即构造失败）；
+/// 仅当 H.264 末位软件兼容兜底传入 `require_hardware == false` 时，省略强制硬件键以允许系统软件编码器。
+/// 当 `low_latency_rc == true` 时同时开启 VideoToolbox 低延迟码控模式。常量缺失（安装损坏）返回 `Err`。
+pub(super) fn encoder_specification_dictionary_with_hw(
+    require_hardware: bool,
     low_latency_rc: bool,
 ) -> Result<CFRetained<CFDictionary>, String> {
     // SAFETY: 只对 extern static 做一次读取（拿 CFString 引用，不写）；
@@ -570,16 +569,34 @@ pub(super) fn encoder_specification_dictionary(
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
         )
     };
-    let req_hw_key = req_hw_key.ok_or_else(|| {
-        "VideoToolbox SDK 常量缺失: kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder"
-            .to_string()
-    })?;
     let low_latency_key = low_latency_key.ok_or_else(|| {
         "VideoToolbox SDK 常量缺失: kVTVideoEncoderSpecification_EnableLowLatencyRateControl"
             .to_string()
     })?;
-    let hw = CFBoolean::new(true);
     let llrc = CFBoolean::new(low_latency_rc);
+    if !require_hardware {
+        let keys = [low_latency_key as *const CFString as *const c_void];
+        let values = [llrc as *const CFBoolean as *const c_void];
+        // SAFETY: keys/values 指向栈上数组的 1 个合法指针；key 为静态 SDK CFString，
+        // value 为不可变单例 CFBoolean，CFDictionary 回调正确且长度为 1。
+        let dict = unsafe {
+            CFDictionary::new(
+                None,
+                keys.as_ptr() as *mut *const c_void,
+                values.as_ptr() as *mut *const c_void,
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            )
+        };
+        return dict
+            .ok_or_else(|| "创建编码器规格字典（EnableLowLatencyRateControl）失败".to_string());
+    }
+    let req_hw_key = req_hw_key.ok_or_else(|| {
+        "VideoToolbox SDK 常量缺失: kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder"
+            .to_string()
+    })?;
+    let hw = CFBoolean::new(true);
     let keys = [
         req_hw_key as *const CFString as *const c_void,
         low_latency_key as *const CFString as *const c_void,

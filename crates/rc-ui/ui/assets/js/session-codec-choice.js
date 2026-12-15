@@ -1,17 +1,16 @@
-/* session-codec-choice.js —— 视频编码器选择菜单、codec_choice_v1 两阶段确认与硬件能力重检 */
+/* session-codec-choice.js —— 视频编码器选择菜单（无自动项、按 AV1 > HEVC > H.264 排序并沉底禁选非硬件项）、codec_choice_v1 两阶段确认与硬件能力重检 */
 (() => {
   'use strict';
 
   var ns = (globalThis.__rcSession = globalThis.__rcSession || {});
 
   var CODEC_REASON_LABELS = Object.assign(Object.create(null), {
-    no_implementation: '缺少硬件实现',
+    no_implementation: '不支持硬编/硬解',
     hardware_disabled: '已关闭硬件加速',
     protocol_unsupported: '对端版本不支持',
     resolution_exceeded: '超出硬件分辨率上限',
-    probing: '正在检测能力…',
-    unknown_capability: '可尝试',
-    low_performance: '性能评分偏低（可尝试）',
+    probing: '正在检测硬件能力…',
+    unknown_capability: '硬件能力未确认',
     runtime_failed: '上次运行失败（可重试）',
     encoder_init_failed: '被控端编码初始化失败',
     decoder_init_failed: '本机解码初始化失败',
@@ -22,15 +21,23 @@
     peer_legacy: '对端为旧版本'
   });
 
+  function isHwSideReady(support, accel) {
+    return (
+      support === 'supported' &&
+      (accel === 'verified_hardware' || accel === 'declared_hardware')
+    );
+  }
+
   function formatCodecRestrictionReason(reason, opt) {
     var key = typeof reason === 'string' ? reason.trim().toLowerCase() : '';
+    if (key === 'low_performance') return '';
     if (key === 'no_implementation' && opt && typeof opt === 'object') {
-      if (opt.host_support === 'unsupported' && opt.client_support !== 'unsupported') {
-        return '被控端缺少硬编';
-      }
-      if (opt.client_support === 'unsupported' && opt.host_support !== 'unsupported') {
-        return '本机缺少硬解';
-      }
+      var hostHw = isHwSideReady(opt.host_support, opt.host_acceleration);
+      var clientHw = isHwSideReady(opt.client_support, opt.client_acceleration);
+      if (!hostHw && clientHw) return '被控端不支持硬编';
+      if (hostHw && !clientHw) return '本机不支持硬解';
+      if (!hostHw && !clientHw) return '双端不支持硬编/硬解';
+      return '不支持硬编/硬解';
     }
     if (Object.prototype.hasOwnProperty.call(CODEC_REASON_LABELS, key)) {
       return CODEC_REASON_LABELS[key];
@@ -40,32 +47,23 @@
 
   function formatCodecOptionBadge(codec, opt) {
     var defaultBadge =
-      codec === 'av1' ? '高清省流' : codec === 'hevc' ? '高刷推荐' : '兼容优先';
+      codec === 'av1' ? '优先推荐' : codec === 'hevc' ? '高效编码' : '通用兼容';
     if (!opt || typeof opt !== 'object') return defaultBadge;
     if (!opt.selectable) {
-      return formatCodecRestrictionReason(opt.reason, opt) || '当前不可用';
+      return formatCodecRestrictionReason(opt.reason, opt) || '不支持硬编/硬解';
     }
     if (opt.reason === 'runtime_failed') return '上次失败 · 可重试';
-    if (opt.reason === 'low_performance') return '性能偏低 · 可尝试';
-    if (opt.reason === 'probing') return '检测中 · 可尝试';
-    if (opt.reason === 'unknown_capability') return '可尝试';
-    var isHw =
-      (opt.host_acceleration === 'verified_hardware' ||
-        opt.host_acceleration === 'declared_hardware') &&
-      (opt.client_acceleration === 'verified_hardware' ||
-        opt.client_acceleration === 'declared_hardware');
-    if (isHw && opt.recommended) return '硬件加速 · 推荐';
-    if (isHw) return '硬件加速';
+    var bothHw =
+      isHwSideReady(opt.host_support, opt.host_acceleration) &&
+      isHwSideReady(opt.client_support, opt.client_acceleration);
+    if (bothHw) return '硬件加速';
     return defaultBadge;
   }
 
   function formatCodecChoiceStatusHint(snap) {
     if (!snap || typeof snap !== 'object') return '';
     var actual = ns.formatCodecLabel(snap.client_rendered_codec || snap.host_actual_codec);
-    var desiredLabel =
-      snap.desired_mode === 'manual' && snap.desired_codec
-        ? ns.formatCodecLabel(snap.desired_codec)
-        : '自动选择';
+    var desiredLabel = snap.desired_codec ? ns.formatCodecLabel(snap.desired_codec) : actual;
     // 先判断切换状态与失败/回退原因，避免后台 probing 状态遮蔽真实错误或回退提示。
     if (snap.switch_state === 'pending_host') {
       return '正在请求被控端切换至 ' + desiredLabel + '…';
@@ -74,8 +72,10 @@
       return '被控端已切换至 ' + ns.formatCodecLabel(snap.host_actual_codec) + '，等待本机出画确认…';
     }
     if (snap.switch_state === 'fallback') {
+      // 回退 IDR 尚未出画前 client_rendered_codec 仍指向旧失败格式，目标格式必须取 host_actual_codec。
+      var fallbackTarget = ns.formatCodecLabel(snap.host_actual_codec);
       var fbReason = formatCodecRestrictionReason(snap.last_reason);
-      return '已自动回退至 ' + actual + (fbReason ? '（' + fbReason + '）' : '');
+      return '已回退至 ' + fallbackTarget + (fbReason ? '（' + fbReason + '）' : '');
     }
     if (snap.switch_state === 'rejected') {
       var rejReason = formatCodecRestrictionReason(snap.last_reason);
@@ -88,6 +88,19 @@
     if (snap.probing) {
       return '正在后台检测硬件编解码能力…（当前 ' + actual + '）';
     }
+    var allDisabled =
+      Array.isArray(snap.options) &&
+      snap.options.length > 0 &&
+      snap.options.every(function (o) {
+        return !o || !o.selectable;
+      });
+    if (
+      allDisabled ||
+      snap.host_acceleration === 'software' ||
+      snap.client_acceleration === 'software'
+    ) {
+      return '当前使用 ' + actual + '（软件兼容模式）';
+    }
     return '';
   }
 
@@ -99,6 +112,18 @@
     var IS_TAURI = ctx.IS_TAURI;
     var toast = ns.toast;
 
+    function buildOptMap(snap) {
+      var optMap = Object.create(null);
+      if (snap && Array.isArray(snap.options)) {
+        for (var i = 0; i < snap.options.length; i += 1) {
+          var o = snap.options[i];
+          var k = o && ns.normalizeCodec(o.codec);
+          if (k) optMap[k] = o;
+        }
+      }
+      return optMap;
+    }
+
     function applyCodecChoiceState(snap) {
       if (!snap || typeof snap !== 'object') return;
       state.codecChoiceState = snap;
@@ -106,9 +131,11 @@
         state.codecReprobePending = Boolean(snap.probing);
       }
       var activeCodec =
-        snap.switch_state === 'pending_frame' && snap.client_rendered_codec
-          ? ns.normalizeCodec(snap.client_rendered_codec)
-          : ns.normalizeCodec(snap.client_rendered_codec || snap.host_actual_codec);
+        snap.switch_state === 'pending_frame'
+          ? ns.normalizeCodec(snap.client_rendered_codec) || ''
+          : snap.switch_state === 'fallback'
+            ? ns.normalizeCodec(snap.host_actual_codec || snap.client_rendered_codec)
+            : ns.normalizeCodec(snap.client_rendered_codec || snap.host_actual_codec);
       if (activeCodec) {
         streamState.codec = activeCodec;
       }
@@ -142,27 +169,31 @@
         ctx.fn.renderNetDetailPopover();
       }
 
+      // Fallback 去重键仅绑定权威回退目标与原因，防止 desired_mode/client_rendered_codec 追平时连弹两次 Toast。
       var feedbackKey =
-        String(snap.switch_state || '') +
-        '|' +
-        String(snap.desired_mode || '') +
-        '|' +
-        String(snap.desired_codec || '') +
-        '|' +
-        String(snap.host_actual_codec || '') +
-        '|' +
-        String(snap.client_rendered_codec || '') +
-        '|' +
-        String(snap.last_reason || '');
+        snap.switch_state === 'fallback'
+          ? 'fallback|' +
+            String(snap.host_actual_codec || '') +
+            '|' +
+            String(snap.last_reason || '')
+          : String(snap.switch_state || '') +
+            '|' +
+            String(snap.desired_mode || '') +
+            '|' +
+            String(snap.desired_codec || '') +
+            '|' +
+            String(snap.host_actual_codec || '') +
+            '|' +
+            String(snap.client_rendered_codec || '') +
+            '|' +
+            String(snap.last_reason || '');
       if (feedbackKey !== state.lastCodecChoiceFeedbackKey) {
         state.lastCodecChoiceFeedbackKey = feedbackKey;
         if (snap.switch_state === 'confirmed') {
-          var confirmedLabel = ns.formatCodecLabel(
-            snap.client_rendered_codec || snap.host_actual_codec
-          );
-          if (snap.desired_mode === 'auto') {
-            toast('已切回自动选择（当前 ' + confirmedLabel + '）');
-          } else {
+          if (snap.desired_mode === 'manual') {
+            var confirmedLabel = ns.formatCodecLabel(
+              snap.client_rendered_codec || snap.host_actual_codec
+            );
             toast('已确认切换至 ' + confirmedLabel);
           }
         } else if (
@@ -179,54 +210,54 @@
     function syncCodecMenuUi() {
       var snap = state.codecChoiceState;
       var cur = typeof ctx.fn.effectiveCodec === 'function' ? ctx.fn.effectiveCodec() : 'h264';
-      var optMap = Object.create(null);
-      if (snap && Array.isArray(snap.options)) {
-        for (var i = 0; i < snap.options.length; i += 1) {
-          var o = snap.options[i];
-          var k = o && ns.normalizeCodec(o.codec);
-          if (k) optMap[k] = o;
-        }
-      }
-      var isAutoSelected = snap ? snap.desired_mode === 'auto' : !state.userPinnedCodec;
-      var selectedCodec = snap
-        ? snap.desired_mode === 'manual'
-          ? ns.normalizeCodec(snap.desired_codec) || cur
-          : ''
-        : state.userPinnedCodec
-          ? cur
-          : '';
+      var optMap = buildOptMap(snap);
 
-      if (dom.codecAutoBtn) {
-        dom.codecAutoBtn.hidden = false;
-        dom.codecAutoBtn.setAttribute('aria-checked', isAutoSelected ? 'true' : 'false');
-        dom.codecAutoBtn.setAttribute('aria-disabled', 'false');
-        var autoCheck = dom.codecAutoBtn.querySelector('.sn-check');
-        if (autoCheck) autoCheck.hidden = !isAutoSelected;
-        if (dom.codecAutoBadgeEl) {
-          dom.codecAutoBadgeEl.textContent = cur ? '当前 ' + ns.formatCodecHudTag(cur) : '自动';
+      // 自动到哪项就勾选哪项；PendingFrame 严守已出画格式（v1 首帧未上屏不回退 cur），Fallback 指向回退目标，Unavailable 全不勾。
+      var checkedTarget = '';
+      if (snap) {
+        if (snap.switch_state === 'unavailable') {
+          checkedTarget = '';
+        } else if (snap.switch_state === 'pending_frame') {
+          checkedTarget = snap.v1_active
+            ? ns.normalizeCodec(snap.client_rendered_codec) || ''
+            : ns.normalizeCodec(snap.client_rendered_codec) || cur;
+        } else if (snap.switch_state === 'fallback') {
+          checkedTarget =
+            ns.normalizeCodec(snap.host_actual_codec || snap.client_rendered_codec) || cur;
+        } else {
+          checkedTarget =
+            ns.normalizeCodec(snap.client_rendered_codec || snap.host_actual_codec) || cur;
         }
+      } else {
+        checkedTarget = cur;
       }
 
-      var canUseHevcFn = typeof ctx.fn.canUseHevc === 'function' ? ctx.fn.canUseHevc : function () { return false; };
-      var canUseAv1Fn = typeof ctx.fn.canUseAv1 === 'function' ? ctx.fn.canUseAv1 : function () { return false; };
+      var canUseHevcFn =
+        typeof ctx.fn.canUseHevc === 'function' ? ctx.fn.canUseHevc : function () { return false; };
+      var canUseAv1Fn =
+        typeof ctx.fn.canUseAv1 === 'function' ? ctx.fn.canUseAv1 : function () { return false; };
 
-      var entries = [
+      var baseEntries = [
         { codec: 'av1', btn: dom.codecAv1Btn, badge: dom.codecAv1BadgeEl },
         { codec: 'hevc', btn: dom.codecHevcBtn, badge: dom.codecHevcBadgeEl },
         { codec: 'h264', btn: dom.codecH264Btn, badge: dom.codecH264BadgeEl }
       ];
-      entries.forEach(function (entry) {
+
+      var enabledEntries = [];
+      var disabledEntries = [];
+
+      baseEntries.forEach(function (entry) {
         if (!entry.btn) return;
         var opt = optMap[entry.codec] || null;
-        var checked = !isAutoSelected && selectedCodec === entry.codec;
         var allowed = opt
           ? Boolean(opt.selectable)
           : entry.codec === 'h264'
             ? true
             : entry.codec === 'hevc'
-              ? !IS_TAURI || !state.hasDisplayConfig || canUseHevcFn()
+              ? !IS_TAURI || canUseHevcFn()
               : cur === 'av1' || canUseAv1Fn();
-        // 固定展示全部三种编码格式，永不隐藏 AV1 / HEVC / H.264
+        var checked = allowed && checkedTarget === entry.codec;
+
         entry.btn.hidden = false;
         entry.btn.setAttribute('aria-checked', checked ? 'true' : 'false');
         entry.btn.setAttribute('aria-disabled', allowed ? 'false' : 'true');
@@ -235,7 +266,7 @@
           ? formatCodecOptionBadge(entry.codec, opt)
           : allowed
             ? formatCodecOptionBadge(entry.codec, null)
-            : '当前不可用';
+            : '不支持硬编/硬解';
         if (entry.badge) {
           entry.badge.textContent = badgeText;
         }
@@ -244,7 +275,45 @@
           : ns.formatCodecLabel(entry.codec) + ' 暂不可用：' + badgeText;
         var ck = entry.btn.querySelector('.sn-check');
         if (ck) ck.hidden = !checked;
+
+        if (allowed) {
+          enabledEntries.push(entry);
+        } else {
+          disabledEntries.push(entry);
+        }
       });
+
+      // 稳定分区重排：可用项在前（AV1 > HEVC > H.264），不支持硬编/硬解的禁用项移到末尾（组内保持 AV1 > HEVC > H.264）。
+      var ordered = enabledEntries.concat(disabledEntries);
+      var container = dom.codecOptionListEl;
+      if (container && ordered.length > 0) {
+        var curChildren = Array.prototype.slice.call(container.children || []);
+        var needReorder = curChildren.length !== ordered.length;
+        if (!needReorder) {
+          for (var j = 0; j < ordered.length; j += 1) {
+            if (curChildren[j] !== ordered[j].btn) {
+              needReorder = true;
+              break;
+            }
+          }
+        }
+        if (needReorder) {
+          var prevFocused = document.activeElement;
+          var shouldRestoreFocus = Boolean(
+            prevFocused && typeof container.contains === 'function' && container.contains(prevFocused)
+          );
+          ordered.forEach(function (entry) {
+            container.appendChild(entry.btn);
+          });
+          if (
+            shouldRestoreFocus &&
+            document.activeElement !== prevFocused &&
+            typeof prevFocused.focus === 'function'
+          ) {
+            prevFocused.focus();
+          }
+        }
+      }
 
       if (dom.codecReprobeBtn) {
         var isProbing = Boolean((snap && snap.probing) || state.codecReprobePending);
@@ -297,43 +366,42 @@
       codecButtons.forEach(function (opt) {
         opt.addEventListener('click', function () {
           var val = opt.getAttribute('data-value');
-          if (opt.getAttribute('aria-disabled') === 'true') {
+          var targetCodec = ns.normalizeCodec(val);
+          if (!targetCodec) return;
+          var optMap = buildOptMap(state.codecChoiceState);
+          var latestOpt = optMap[targetCodec] || null;
+          if (
+            opt.getAttribute('aria-disabled') === 'true' ||
+            (latestOpt && !latestOpt.selectable)
+          ) {
             var reasonBadge = opt.querySelector('.sn-res-badge');
             var reasonMsg =
-              reasonBadge && reasonBadge.textContent ? reasonBadge.textContent : '当前不可用';
-            toast(ns.formatCodecLabel(val) + ' 暂不可用：' + reasonMsg);
+              (latestOpt && formatCodecRestrictionReason(latestOpt.reason, latestOpt)) ||
+              (reasonBadge && reasonBadge.textContent) ||
+              '不支持硬编/硬解';
+            toast(ns.formatCodecLabel(targetCodec) + ' 暂不可用：' + reasonMsg);
             return;
           }
-          var isAuto = val === 'auto';
-          var targetCodec = isAuto ? null : ns.normalizeCodec(val) || 'h264';
           if (IS_TAURI && typeof Bridge.sessionCommand === 'function') {
             // 绝不在尚未收到后端/出画确认前篡改 streamState.codec 或伪报切换成功
             state.pendingUserCodecTarget = targetCodec;
-            var cmdPayload = isAuto
-              ? { type: 'set_codec_choice', mode: 'auto' }
-              : { type: 'set_codec_choice', mode: 'manual', codec: targetCodec };
-            Bridge.sessionCommand(cmdPayload)
+            state.lastCodecChoiceFeedbackKey = '';
+            Bridge.sessionCommand({ type: 'set_codec_choice', mode: 'manual', codec: targetCodec })
               .then(function () {
-                toast(
-                  isAuto
-                    ? '正在切回自动选择视频编码…'
-                    : '正在尝试切换至 ' + ns.formatCodecLabel(targetCodec) + '…'
-                );
+                toast('正在尝试切换至 ' + ns.formatCodecLabel(targetCodec) + '…');
               })
               .catch(function (err) {
-                state.pendingUserCodecTarget = null;
+                if (state.pendingUserCodecTarget === targetCodec) {
+                  state.pendingUserCodecTarget = null;
+                }
                 syncCodecMenuUi();
                 toast('切换编码器失败：' + String(err || '未知错误'));
               });
           } else {
             state.userPinnedCodec = targetCodec;
-            if (targetCodec) streamState.codec = targetCodec;
+            streamState.codec = targetCodec;
             syncCodecMenuUi();
-            toast(
-              isAuto
-                ? '已切回自动选择视频编码'
-                : '已切换视频编码器至 ' + ns.formatCodecLabel(targetCodec)
-            );
+            toast('已切换视频编码器至 ' + ns.formatCodecLabel(targetCodec));
           }
         });
       });
@@ -379,13 +447,12 @@
       var cfgCodec = ns.normalizeCodec(data.codec);
       var ccSnap = state.codecChoiceState;
       var holdRenderedDuringPendingFrame = Boolean(
-        ccSnap &&
-          ccSnap.v1_active &&
-          ccSnap.switch_state === 'pending_frame' &&
-          ccSnap.client_rendered_codec
+        ccSnap && ccSnap.v1_active && ccSnap.switch_state === 'pending_frame'
       );
       if (holdRenderedDuringPendingFrame) {
-        streamState.codec = ns.normalizeCodec(ccSnap.client_rendered_codec) || cfgCodec;
+        if (ccSnap.client_rendered_codec) {
+          streamState.codec = ns.normalizeCodec(ccSnap.client_rendered_codec) || streamState.codec;
+        }
       } else {
         streamState.codec = cfgCodec;
       }
@@ -401,7 +468,10 @@
     }
 
     function notifyLegacyPendingCodecFallback(cfgCodec) {
-      if (state.pendingUserCodecTarget && !(state.codecChoiceState && state.codecChoiceState.v1_active)) {
+      if (
+        state.pendingUserCodecTarget &&
+        !(state.codecChoiceState && state.codecChoiceState.v1_active)
+      ) {
         var wantedCodec = state.pendingUserCodecTarget;
         var authoritativeCodec = cfgCodec || 'h264';
         state.pendingUserCodecTarget = null;

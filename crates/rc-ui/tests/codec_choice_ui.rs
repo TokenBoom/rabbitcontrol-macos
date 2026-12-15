@@ -22,6 +22,14 @@ fn session_codec_choice_script_contains_zero_innerhtml_and_wired_in_html() {
         "session.html must contain #btn-codec-reprobe"
     );
     assert!(
+        html.contains("id=\"codec-option-list\""),
+        "session.html must contain #codec-option-list"
+    );
+    assert!(
+        !html.contains("id=\"opt-codec-auto\""),
+        "session.html must NOT contain removed #opt-codec-auto option"
+    );
+    assert!(
         !js.contains(".innerHTML") && !js.contains(".insertAdjacentHTML"),
         "session-codec-choice.js must not use .innerHTML or .insertAdjacentHTML"
     );
@@ -98,7 +106,19 @@ function makeEl(id, tag = "div", attrs = {{}}) {{
     textContent: "",
     title: "",
     focus() {{ activeEl = el; }},
-    appendChild(c) {{ c.parentNode = el; children.push(c); return c; }},
+    appendChild(c) {{
+      if (c.parentNode && c.parentNode.children) {{
+        const oldIdx = c.parentNode.children.indexOf(c);
+        if (oldIdx >= 0) {{
+          c.parentNode.children.splice(oldIdx, 1);
+          // 模拟 WKWebView 对已聚焦节点 detach+reattach 造成的失焦，验证 UI 重排能主动恢复焦点
+          if (activeEl === c) activeEl = null;
+        }}
+      }}
+      c.parentNode = el;
+      children.push(c);
+      return c;
+    }},
     replaceChildren(...cs) {{ children.length = 0; cs.forEach((c) => {{ c.parentNode = el; children.push(c); }}); }},
     removeChild(c) {{ const i = children.indexOf(c); if (i >= 0) children.splice(i, 1); return c; }},
     contains(other) {{
@@ -158,6 +178,8 @@ const byId = new Map();
 function reg(el) {{ if (el.id) byId.set(el.id, el); return el; }}
 
 const qualityEl = reg(makeEl("quality-menu", "div"));
+const codecListEl = reg(makeEl("codec-option-list", "div"));
+qualityEl.appendChild(codecListEl);
 function makeCodecItem(id, val, badgeId) {{
   const item = reg(makeEl(id, "button", {{ role: "menuitemradio", "data-group": "codec", "data-value": val }}));
   item.classList.add("sn-submenu__item");
@@ -165,10 +187,9 @@ function makeCodecItem(id, val, badgeId) {{
   const badge = reg(makeEl(badgeId, "span")); badge.classList.add("sn-res-badge");
   item.appendChild(ck);
   item.appendChild(badge);
-  qualityEl.appendChild(item);
+  codecListEl.appendChild(item);
   return {{ item, badge }};
 }}
-const autoOpt = makeCodecItem("opt-codec-auto", "auto", "badge-codec-auto");
 const av1Opt = makeCodecItem("opt-codec-av1", "av1", "badge-codec-av1");
 const hevcOpt = makeCodecItem("opt-codec-hevc", "hevc", "badge-codec-hevc");
 const h264Opt = makeCodecItem("opt-codec-h264", "h264", "badge-codec-h264");
@@ -260,9 +281,9 @@ for (const p of scripts) {{
       switch_state: "idle",
       last_reason: "none",
       options: [
-        {{ codec: "av1", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "supported" }},
-        {{ codec: "hevc", selectable: true, recommended: true, reason: "none", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
-        {{ codec: "h264", selectable: true, recommended: false, reason: "none", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "hevc", selectable: true, recommended: true, reason: "none", host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, recommended: false, reason: "none", host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "av1", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "supported", host_acceleration: "unverified", client_acceleration: "verified_hardware" }},
       ],
     }},
   }});
@@ -270,11 +291,25 @@ for (const p of scripts) {{
   pendingSnapshotResolve({{ kind: "negotiated", data: {{ width: 1920, height: 1080, fps: 60, transport: "UDP LAN", backend: "videotoolbox+metal" }} }});
   await new Promise((r) => setImmediate(r));
 
+  // Verify no auto option, H.264 is checked directly, and unsupported AV1 is sunk to bottom & disabled
+  assert.deepStrictEqual(
+    codecListEl.children.map((el) => el.getAttribute("data-value")),
+    ["hevc", "h264", "av1"],
+    "selectable items must appear first (HEVC > H.264) and unsupported AV1 must sink to bottom"
+  );
+  assert.strictEqual(h264Opt.item.getAttribute("aria-checked"), "true", "auto-selected H.264 must be checked directly");
+  assert.strictEqual(hevcOpt.item.getAttribute("aria-checked"), "false");
   assert.strictEqual(av1Opt.item.hidden, false, "AV1 must stay visible even when unsupported");
   assert.strictEqual(av1Opt.item.getAttribute("aria-disabled"), "true");
-  assert.strictEqual(av1Opt.badge.textContent, "被控端缺少硬编");
-  assert.strictEqual(hevcOpt.badge.textContent, "硬件加速 · 推荐");
+  assert.strictEqual(av1Opt.badge.textContent, "被控端不支持硬编");
+  assert.strictEqual(hevcOpt.badge.textContent, "硬件加速");
   assert.strictEqual(netDetailHwCodec.textContent, "硬编/解码未确认");
+
+  // Clicking disabled AV1 must NOT dispatch set_codec_choice
+  const cmdsBeforeDisabledClick = sentCommands.length;
+  av1Opt.item.click();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(sentCommands.length, cmdsBeforeDisabledClick, "disabled codec click must be blocked");
 
   // 2) Manual HEVC click: must NOT prematurely mutate streamState.codec before confirmation
   hevcOpt.item.click();
@@ -293,30 +328,124 @@ for (const p of scripts) {{
     data: {{
       v1_active: true, probing: false, desired_mode: "manual", desired_codec: "hevc",
       host_actual_codec: "hevc", client_rendered_codec: "h264",
-      switch_state: "pending_frame", last_reason: "none", options: [],
+      switch_state: "pending_frame", last_reason: "none",
+      options: [
+        {{ codec: "hevc", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "av1", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "supported", host_acceleration: "unverified", client_acceleration: "verified_hardware" }},
+      ],
     }},
   }});
   sessionUpdateCb({{ kind: "display_config", data: {{ width: 1920, height: 1080, fps: 60, codec: "hevc", supported_codecs: ["h264", "hevc"], encoder_hardware: true }} }});
   assert.strictEqual(netDetailCodec.textContent, "H264", "pending_frame must keep rendered H264 until IDR confirms");
+  assert.strictEqual(h264Opt.item.getAttribute("aria-checked"), "true", "pending_frame must keep check on rendered H264");
+  assert.strictEqual(hevcOpt.item.getAttribute("aria-checked"), "false");
 
-  // 3) Failure during probing: fallback reason must NOT be masked by probing text
+  // pending_frame with null client_rendered_codec must NOT pre-check host_actual_codec
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true, probing: false, desired_mode: "manual", desired_codec: "hevc",
+      host_actual_codec: "hevc", client_rendered_codec: null,
+      switch_state: "pending_frame", last_reason: "none",
+      options: [
+        {{ codec: "hevc", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "av1", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "supported", host_acceleration: "unverified", client_acceleration: "verified_hardware" }},
+      ],
+    }},
+  }});
+  assert.strictEqual(hevcOpt.item.getAttribute("aria-checked"), "false");
+  assert.strictEqual(h264Opt.item.getAttribute("aria-checked"), "false");
+
+  // unavailable must clear all checks
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true, probing: false, desired_mode: "auto",
+      host_actual_codec: "h264", client_rendered_codec: null,
+      switch_state: "unavailable", last_reason: "encoder_init_failed",
+      options: [
+        {{ codec: "hevc", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+      ],
+    }},
+  }});
+  assert.strictEqual(hevcOpt.item.getAttribute("aria-checked"), "false");
+  assert.strictEqual(h264Opt.item.getAttribute("aria-checked"), "false");
+
+  // 3) Failure during probing: fallback target must be host_actual_codec (H.264) even while rendered is still HEVC,
+  //    check must follow fallback target H.264, and IDR catchup must NOT emit duplicate toast.
+  toastEl.textContent = "";
   sessionUpdateCb({{
     kind: "codec_choice_state",
     data: {{
       v1_active: true, probing: true, desired_mode: "manual", desired_codec: "hevc",
-      host_actual_codec: "h264", client_rendered_codec: "h264",
-      switch_state: "fallback", last_reason: "decoder_init_failed", options: [],
+      host_actual_codec: "h264", client_rendered_codec: "hevc",
+      switch_state: "fallback", last_reason: "decoder_init_failed",
+      options: [
+        {{ codec: "hevc", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "av1", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "supported", host_acceleration: "unverified", client_acceleration: "verified_hardware" }},
+      ],
     }},
   }});
+  assert.ok(codecHintEl.textContent.includes("H.264"), "fallback hint must report host_actual_codec H.264");
   assert.ok(codecHintEl.textContent.includes("本机解码初始化失败"), "fallback error must outrank probing hint");
-
-  // 4) Reprobe optimistic guard prevents double-fire before probing=true arrives
+  assert.strictEqual(h264Opt.item.getAttribute("aria-checked"), "true", "fallback check must point to fallback target H.264");
+  assert.strictEqual(hevcOpt.item.getAttribute("aria-checked"), "false");
+  toastEl.textContent = "";
   sessionUpdateCb({{
     kind: "codec_choice_state",
     data: {{
       v1_active: true, probing: false, desired_mode: "auto",
       host_actual_codec: "h264", client_rendered_codec: "h264",
-      switch_state: "idle", last_reason: "none", options: [],
+      switch_state: "fallback", last_reason: "decoder_init_failed", options: [],
+    }},
+  }});
+  assert.strictEqual(toastEl.textContent, "", "fallback IDR catchup must NOT emit duplicate toast");
+  assert.ok(codecHintEl.textContent.includes("H.264"));
+
+  // Focus preservation across dynamic DOM reorder (AV1/HEVC/H264 all disabled -> HEVC/H264 enabled + AV1 sunk)
+  hevcOpt.item.focus();
+  // 4) All-disabled H.264 software fallback: all 3 options disabled & unchecked, hint shows software compat mode
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true, probing: false, desired_mode: "auto",
+      host_actual_codec: "h264", client_rendered_codec: "h264",
+      host_acceleration: "software", client_acceleration: "software",
+      switch_state: "idle", last_reason: "none",
+      options: [
+        {{ codec: "av1", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "unsupported", host_acceleration: "software", client_acceleration: "software" }},
+        {{ codec: "hevc", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "unsupported", host_acceleration: "software", client_acceleration: "software" }},
+        {{ codec: "h264", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "unsupported", host_acceleration: "software", client_acceleration: "software" }},
+      ],
+    }},
+  }});
+  assert.strictEqual(document.activeElement, hevcOpt.item, "dynamic DOM reorder must restore keyboard focus");
+  assert.deepStrictEqual(
+    codecListEl.children.map((el) => el.getAttribute("data-value")),
+    ["av1", "hevc", "h264"],
+    "all-disabled options must keep AV1 > HEVC > H.264 order"
+  );
+  assert.strictEqual(h264Opt.item.getAttribute("aria-disabled"), "true");
+  assert.strictEqual(h264Opt.item.getAttribute("aria-checked"), "false");
+  assert.strictEqual(codecHintEl.textContent, "当前使用 H.264（软件兼容模式）");
+
+  // Restore HEVC + H.264 selectable order for keyboard navigation & reprobe check
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true, probing: false, desired_mode: "auto",
+      host_actual_codec: "hevc", client_rendered_codec: "hevc",
+      host_acceleration: "verified_hardware", client_acceleration: "declared_hardware",
+      switch_state: "idle", last_reason: "none",
+      options: [
+        {{ codec: "hevc", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "av1", selectable: false, reason: "no_implementation", host_support: "unsupported", client_support: "supported", host_acceleration: "unverified", client_acceleration: "verified_hardware" }},
+      ],
     }},
   }});
   const countBefore = sentCommands.length;
@@ -326,12 +455,14 @@ for (const p of scripts) {{
   assert.strictEqual(sentCommands.length, countBefore + 1, "double click on reprobe must be single-flight");
   assert.deepStrictEqual(sentCommands[countBefore], {{ type: "trigger_codec_reprobe" }});
 
-  // 5) Keyboard ArrowDown/ArrowUp moves focus through quality menu items
-  autoOpt.item.focus();
+  // 5) Keyboard ArrowDown/ArrowUp follows dynamically reordered DOM: HEVC -> H.264 -> AV1
+  hevcOpt.item.focus();
   qualityEl.dispatchEvent({{ type: "keydown", key: "ArrowDown", preventDefault() {{}} }});
-  assert.strictEqual(document.activeElement, av1Opt.item, "ArrowDown should move focus to AV1");
+  assert.strictEqual(document.activeElement, h264Opt.item, "ArrowDown from HEVC should move focus to H.264");
+  qualityEl.dispatchEvent({{ type: "keydown", key: "ArrowDown", preventDefault() {{}} }});
+  assert.strictEqual(document.activeElement, av1Opt.item, "ArrowDown from H.264 should move focus to sunk AV1");
   qualityEl.dispatchEvent({{ type: "keydown", key: "ArrowUp", preventDefault() {{}} }});
-  assert.strictEqual(document.activeElement, autoOpt.item, "ArrowUp should move focus back to Auto");
+  assert.strictEqual(document.activeElement, h264Opt.item, "ArrowUp should move focus back to H.264");
 
   // 6) Ended clears codecChoiceState and codec hint
   sessionUpdateCb({{ kind: "ended", data: {{ reason: "peer closed" }} }});

@@ -741,10 +741,14 @@ impl AgentCoordinator {
         }
         let reloaded = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
         if reloaded {
-            let hevc_hw = rc_client_core::codec_selector::cached_or_platform_encode_caps(true)
+            let caps = rc_client_core::codec_selector::cached_or_platform_encode_caps(true);
+            let hevc_hw = caps
                 .iter()
                 .any(|c| c.codec == rc_encode::Codec::Hevc && c.hardware);
-            rc_platform_macos::sync_hardware_hevc_encode_probe_cache(hevc_hw);
+            let h264_hw = caps
+                .iter()
+                .any(|c| c.codec == rc_encode::Codec::H264 && c.hardware);
+            rc_platform_macos::sync_hardware_encode_probe_caches(hevc_hw, h264_hw);
         } else {
             let _ = rc_client_core::codec_selector::trigger_forced_default_hardware_caps_probe();
         }

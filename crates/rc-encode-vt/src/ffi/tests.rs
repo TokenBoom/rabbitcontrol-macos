@@ -693,6 +693,7 @@ fn optional_open_gop_hevc_session_initializes() {
         gop_len: 0,
         speed_over_quality: true,
         is_window_stream: false,
+        require_hardware: true,
     });
     assert!(
         hevc_sess.is_ok(),

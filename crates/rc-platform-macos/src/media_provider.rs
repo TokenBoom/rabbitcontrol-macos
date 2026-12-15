@@ -8,7 +8,7 @@ use rc_encode::{BitstreamFormat, Codec};
 #[cfg(target_os = "macos")]
 use rc_pipeline::{
     ChromaSubsampling, CodecAccelerationEvidence, CodecDirection, CodecEvidence,
-    CodecRestrictionReason, CodecSupportState, LatencyTier,
+    CodecRestrictionReason, LatencyTier,
 };
 use rc_pipeline::{
     CodecAttemptPolicy, CodecCapability, CodecEvidenceSnapshot, CreatedDecoder, CreatedEncoder,
@@ -127,12 +127,37 @@ impl PlatformMediaProvider for MacosMediaProvider {
                 }
                 Codec::H264 => {
                     let enc_cfg = rc_pipeline::default_encoder_config(cfg);
-                    let enc = rc_encode_vt::VtEncoder::new(enc_cfg)?;
-                    Ok(CreatedEncoder {
-                        encoder: Box::new(enc),
-                        label: "videotoolbox",
-                        acceleration: CodecAccelerationEvidence::VerifiedHardware,
-                    })
+                    if policy.require_hardware {
+                        let enc = rc_encode_vt::VtEncoder::new(enc_cfg)?;
+                        rc_encode_vt::record_hardware_h264_encode_probe_result(true);
+                        Ok(CreatedEncoder {
+                            encoder: Box::new(enc),
+                            label: "videotoolbox",
+                            acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                        })
+                    } else {
+                        // 末位 H.264 兼容兜底：优先尝试硬编，若当前无硬件编码器则平滑落回系统 H.264 软编。
+                        match rc_encode_vt::VtEncoder::new(enc_cfg) {
+                            Ok(enc) => {
+                                rc_encode_vt::record_hardware_h264_encode_probe_result(true);
+                                Ok(CreatedEncoder {
+                                    encoder: Box::new(enc),
+                                    label: "videotoolbox",
+                                    acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                                })
+                            }
+                            Err(_) => {
+                                let enc = rc_encode_vt::VtEncoder::new_with_hardware_policy(
+                                    enc_cfg, false,
+                                )?;
+                                Ok(CreatedEncoder {
+                                    encoder: Box::new(enc),
+                                    label: "videotoolbox-sw",
+                                    acceleration: CodecAccelerationEvidence::Software,
+                                })
+                            }
+                        }
+                    }
                 }
                 Codec::Av1 => Err(rc_types::Error::InvalidConfig(
                     "macOS VideoToolbox 不支持 AV1 硬件编码（仅支持 H.264 与 HEVC/H.265）".into(),
@@ -296,7 +321,7 @@ impl PlatformMediaProvider for MacosMediaProvider {
     }
 
     fn prepare_forced_reprobe(&self) {
-        rc_encode_vt::reset_hardware_hevc_encode_probe_cache();
+        rc_encode_vt::reset_hardware_encode_probe_caches();
     }
 
     fn codec_evidence_snapshot(&self) -> CodecEvidenceSnapshot {
@@ -305,6 +330,8 @@ impl PlatformMediaProvider for MacosMediaProvider {
             const REV: u64 = 1;
             let hevc_max = rc_encode_vt::max_resolution_for(Codec::Hevc);
             let h264_max = rc_encode_vt::max_resolution_for(Codec::H264);
+            // 严格硬编判定：零帧探针（含 LLRC=true/false 双复核）确认不支持时直接上报 Unsupported，
+            // 禁止以 Unknown/Software 放行；H.264 同样走真机零帧探针消除虚拟机假阳性。
             let hevc_enc = if rc_encode_vt::supports_hardware_hevc_encode() {
                 CodecEvidence::supported(
                     CodecDirection::Encode,
@@ -314,27 +341,29 @@ impl PlatformMediaProvider for MacosMediaProvider {
                 )
                 .with_confirmed_max_dims(hevc_max.width, hevc_max.height)
             } else {
-                // 首次探针未通过或瞬时失败时标记 Unknown 且保留 has_candidate=true，
-                // 允许用户手动重试真实 VtEncoder::new（带 bypass_soft_probe_cache）。
-                CodecEvidence {
-                    direction: CodecDirection::Encode,
-                    codec: Codec::Hevc,
-                    support: CodecSupportState::Unknown,
-                    has_candidate: true,
-                    acceleration: CodecAccelerationEvidence::Unverified,
-                    max_width: Some(hevc_max.width),
-                    max_height: Some(hevc_max.height),
-                    reason: CodecRestrictionReason::UnknownCapability,
-                    revision: REV,
-                }
+                CodecEvidence::unsupported(
+                    CodecDirection::Encode,
+                    Codec::Hevc,
+                    CodecRestrictionReason::NoImplementation,
+                    REV,
+                )
             };
-            let h264_enc = CodecEvidence::supported(
-                CodecDirection::Encode,
-                Codec::H264,
-                CodecAccelerationEvidence::VerifiedHardware,
-                REV,
-            )
-            .with_confirmed_max_dims(h264_max.width, h264_max.height);
+            let h264_enc = if rc_encode_vt::supports_hardware_h264_encode() {
+                CodecEvidence::supported(
+                    CodecDirection::Encode,
+                    Codec::H264,
+                    CodecAccelerationEvidence::VerifiedHardware,
+                    REV,
+                )
+                .with_confirmed_max_dims(h264_max.width, h264_max.height)
+            } else {
+                CodecEvidence::unsupported(
+                    CodecDirection::Encode,
+                    Codec::H264,
+                    CodecRestrictionReason::NoImplementation,
+                    REV,
+                )
+            };
             let av1_enc = CodecEvidence::unsupported(
                 CodecDirection::Encode,
                 Codec::Av1,
@@ -342,6 +371,8 @@ impl PlatformMediaProvider for MacosMediaProvider {
                 REV,
             );
 
+            // 严格硬解判定：统一以 VTIsHardwareDecodeSupported(fourcc) 为准，
+            // 不支持硬解时直接上报 Unsupported，绝不以 Software 放行（H.264 软兜底由 Core 末位兜底承接）。
             let av1_dec = if rc_decode_vt::supports_hardware_av1_decode() {
                 CodecEvidence::supported(
                     CodecDirection::Decode,
@@ -357,26 +388,36 @@ impl PlatformMediaProvider for MacosMediaProvider {
                     REV,
                 )
             };
-            let hevc_dec = CodecEvidence::supported(
-                CodecDirection::Decode,
-                Codec::Hevc,
-                if rc_decode_vt::supports_hardware_decode(Codec::Hevc) {
-                    CodecAccelerationEvidence::DeclaredHardware
-                } else {
-                    CodecAccelerationEvidence::Software
-                },
-                REV,
-            );
-            let h264_dec = CodecEvidence::supported(
-                CodecDirection::Decode,
-                Codec::H264,
-                if rc_decode_vt::supports_hardware_decode(Codec::H264) {
-                    CodecAccelerationEvidence::DeclaredHardware
-                } else {
-                    CodecAccelerationEvidence::Software
-                },
-                REV,
-            );
+            let hevc_dec = if rc_decode_vt::supports_hardware_decode(Codec::Hevc) {
+                CodecEvidence::supported(
+                    CodecDirection::Decode,
+                    Codec::Hevc,
+                    CodecAccelerationEvidence::DeclaredHardware,
+                    REV,
+                )
+            } else {
+                CodecEvidence::unsupported(
+                    CodecDirection::Decode,
+                    Codec::Hevc,
+                    CodecRestrictionReason::NoImplementation,
+                    REV,
+                )
+            };
+            let h264_dec = if rc_decode_vt::supports_hardware_decode(Codec::H264) {
+                CodecEvidence::supported(
+                    CodecDirection::Decode,
+                    Codec::H264,
+                    CodecAccelerationEvidence::DeclaredHardware,
+                    REV,
+                )
+            } else {
+                CodecEvidence::unsupported(
+                    CodecDirection::Decode,
+                    Codec::H264,
+                    CodecRestrictionReason::NoImplementation,
+                    REV,
+                )
+            };
 
             CodecEvidenceSnapshot {
                 encode: vec![av1_enc, hevc_enc, h264_enc],
@@ -401,7 +442,7 @@ impl PlatformMediaProvider for MacosMediaProvider {
     fn encode_capabilities(&self) -> Vec<CodecCapability> {
         #[cfg(target_os = "macos")]
         {
-            // Apple VideoToolbox 仅在真机探针确认支持 HEVC 硬编时才上报 HEVC；绝不虚报 AV1 或不支持设备的 HEVC。
+            // Apple VideoToolbox 仅在零帧探针确认硬件编码支持时才上报对应格式；绝不虚报 AV1 或无硬件设备。
             let mut caps = Vec::with_capacity(2);
             if rc_encode_vt::supports_hardware_hevc_encode() {
                 caps.push(CodecCapability {
@@ -415,16 +456,18 @@ impl PlatformMediaProvider for MacosMediaProvider {
                     latency_tier: LatencyTier::UltraLow,
                 });
             }
-            caps.push(CodecCapability {
-                codec: Codec::H264,
-                hardware: true,
-                max_width: 4096,
-                max_height: 2304,
-                max_pixel_rate: 280_000_000,
-                screen_content_tools: false,
-                chroma: ChromaSubsampling::Yuv420,
-                latency_tier: LatencyTier::UltraLow,
-            });
+            if rc_encode_vt::supports_hardware_h264_encode() {
+                caps.push(CodecCapability {
+                    codec: Codec::H264,
+                    hardware: true,
+                    max_width: 4096,
+                    max_height: 2304,
+                    max_pixel_rate: 280_000_000,
+                    screen_content_tools: false,
+                    chroma: ChromaSubsampling::Yuv420,
+                    latency_tier: LatencyTier::UltraLow,
+                });
+            }
             caps
         }
         #[cfg(not(target_os = "macos"))]
@@ -449,26 +492,30 @@ impl PlatformMediaProvider for MacosMediaProvider {
                     latency_tier: LatencyTier::Low,
                 });
             }
-            caps.push(CodecCapability {
-                codec: Codec::Hevc,
-                hardware: rc_decode_vt::supports_hardware_decode(Codec::Hevc),
-                max_width: 5120,
-                max_height: 2880,
-                max_pixel_rate: 750_000_000,
-                screen_content_tools: false,
-                chroma: ChromaSubsampling::Yuv420,
-                latency_tier: LatencyTier::UltraLow,
-            });
-            caps.push(CodecCapability {
-                codec: Codec::H264,
-                hardware: rc_decode_vt::supports_hardware_decode(Codec::H264),
-                max_width: 4096,
-                max_height: 2304,
-                max_pixel_rate: 280_000_000,
-                screen_content_tools: false,
-                chroma: ChromaSubsampling::Yuv420,
-                latency_tier: LatencyTier::UltraLow,
-            });
+            if rc_decode_vt::supports_hardware_decode(Codec::Hevc) {
+                caps.push(CodecCapability {
+                    codec: Codec::Hevc,
+                    hardware: true,
+                    max_width: 5120,
+                    max_height: 2880,
+                    max_pixel_rate: 750_000_000,
+                    screen_content_tools: false,
+                    chroma: ChromaSubsampling::Yuv420,
+                    latency_tier: LatencyTier::UltraLow,
+                });
+            }
+            if rc_decode_vt::supports_hardware_decode(Codec::H264) {
+                caps.push(CodecCapability {
+                    codec: Codec::H264,
+                    hardware: true,
+                    max_width: 4096,
+                    max_height: 2304,
+                    max_pixel_rate: 280_000_000,
+                    screen_content_tools: false,
+                    chroma: ChromaSubsampling::Yuv420,
+                    latency_tier: LatencyTier::UltraLow,
+                });
+            }
             caps
         }
         #[cfg(not(target_os = "macos"))]

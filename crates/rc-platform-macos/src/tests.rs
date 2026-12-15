@@ -46,25 +46,45 @@ fn asymmetric_capabilities_match_platform_hardware_support() {
             );
         }
 
-        let enc_h264 = enc_caps
-            .iter()
-            .find(|c| c.codec == Codec::H264)
-            .expect("macOS 编码能力必须包含 H.264");
-        assert!(enc_h264.hardware);
-        assert_eq!(enc_h264.max_pixel_rate, 280_000_000);
+        let hw_h264_enc = rc_encode_vt::supports_hardware_h264_encode();
+        let enc_h264 = enc_caps.iter().find(|c| c.codec == Codec::H264);
+        if hw_h264_enc {
+            let cap = enc_h264.expect("本机支持 H.264 硬编时 encode_capabilities 必须包含 H.264");
+            assert!(cap.hardware);
+            assert_eq!(cap.max_pixel_rate, 280_000_000);
+        } else {
+            assert!(
+                enc_h264.is_none(),
+                "本机不支持 H.264 硬编时 encode_capabilities 不得虚报 H.264"
+            );
+        }
 
-        let dec_hevc = dec_caps
-            .iter()
-            .find(|c| c.codec == Codec::Hevc)
-            .expect("macOS 解码能力必须包含 HEVC 硬解");
-        assert!(dec_hevc.hardware);
-        assert_eq!(dec_hevc.max_pixel_rate, 750_000_000);
-        assert!(
-            dec_caps
-                .iter()
-                .any(|c| c.codec == Codec::H264 && c.hardware),
-            "macOS 解码能力必须包含 H.264 硬解"
-        );
+        let hw_hevc_dec = rc_decode_vt::supports_hardware_decode(Codec::Hevc);
+        let dec_hevc = dec_caps.iter().find(|c| c.codec == Codec::Hevc);
+        if hw_hevc_dec {
+            let cap = dec_hevc.expect("本机支持 HEVC 硬解时 decode_capabilities 必须包含 HEVC");
+            assert!(cap.hardware);
+            assert_eq!(cap.max_pixel_rate, 750_000_000);
+        } else {
+            assert!(
+                dec_hevc.is_none(),
+                "本机不支持 HEVC 硬解时不得将软解冒充硬件能力上报"
+            );
+        }
+
+        let hw_h264_dec = rc_decode_vt::supports_hardware_decode(Codec::H264);
+        let dec_h264 = dec_caps.iter().find(|c| c.codec == Codec::H264);
+        if hw_h264_dec {
+            assert!(
+                dec_h264.is_some_and(|c| c.hardware),
+                "本机支持 H.264 硬解时 decode_capabilities 必须包含 H.264 硬解"
+            );
+        } else {
+            assert!(
+                dec_h264.is_none(),
+                "本机不支持 H.264 硬解时不得将软解冒充硬件能力上报"
+            );
+        }
 
         let hw_av1 = rc_decode_vt::supports_hardware_av1_decode();
         let dec_av1 = dec_caps.iter().find(|c| c.codec == Codec::Av1);

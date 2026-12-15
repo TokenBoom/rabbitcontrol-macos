@@ -494,26 +494,23 @@
     </div>
     <div class="sn-menu__sep" role="separator" aria-hidden="true"></div>
     <div class="sn-submenu__title">视频编码器</div>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="auto" id="opt-codec-auto" aria-checked="true">
-      <span class="sn-check"><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span class="sn-res-label">自动选择</span>
-      <span class="sn-res-badge" id="badge-codec-auto">自动</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="av1" id="opt-codec-av1" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span class="sn-res-label">AV1</span>
-      <span class="sn-res-badge" id="badge-codec-av1">高清省流</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="hevc" id="opt-codec-hevc" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span class="sn-res-label">HEVC (H.265)</span>
-      <span class="sn-res-badge" id="badge-codec-hevc">高刷推荐</span>
-    </button>
-    <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="h264" id="opt-codec-h264" aria-checked="false">
-      <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
-      <span class="sn-res-label">H.264</span>
-      <span class="sn-res-badge" id="badge-codec-h264">兼容优先</span>
-    </button>
+    <div id="codec-option-list" role="group" aria-label="视频编码器">
+      <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="av1" id="opt-codec-av1" aria-checked="false">
+        <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
+        <span class="sn-res-label">AV1</span>
+        <span class="sn-res-badge" id="badge-codec-av1">优先推荐</span>
+      </button>
+      <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="hevc" id="opt-codec-hevc" aria-checked="false">
+        <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
+        <span class="sn-res-label">HEVC (H.265)</span>
+        <span class="sn-res-badge" id="badge-codec-hevc">高效编码</span>
+      </button>
+      <button type="button" class="sn-submenu__item" role="menuitemradio" data-group="codec" data-value="h264" id="opt-codec-h264" aria-checked="false">
+        <span class="sn-check" hidden><svg class="sn-ico" width="14" height="14" aria-hidden="true"><use href="#i-check" /></svg></span>
+        <span class="sn-res-label">H.264</span>
+        <span class="sn-res-badge" id="badge-codec-h264">通用兼容</span>
+      </button>
+    </div>
     <button type="button" class="sn-submenu__item" role="menuitem" id="btn-codec-reprobe" title="重新检测本机硬件编解码能力（不中断当前连接）">
       <span class="sn-check" hidden></span>
       <span class="sn-res-label">重新检测硬件能力</span>

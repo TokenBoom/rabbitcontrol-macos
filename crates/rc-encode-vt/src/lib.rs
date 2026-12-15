@@ -48,8 +48,9 @@ pub(crate) mod ffi;
 
 mod probe;
 pub use probe::{
-    record_hardware_hevc_encode_probe_result, reset_hardware_hevc_encode_probe_cache,
-    supports_hardware_hevc_encode,
+    record_hardware_h264_encode_probe_result, record_hardware_hevc_encode_probe_result,
+    reset_hardware_encode_probe_caches, reset_hardware_hevc_encode_probe_cache,
+    supports_hardware_h264_encode, supports_hardware_hevc_encode,
 };
 mod rate_control;
 #[cfg(target_os = "macos")]
@@ -184,6 +185,8 @@ pub struct VtEncoder {
     first_frame_pending: bool,
     /// 是否允许动态窗口分辨率自适应重建（仅 [`VtEncoder::new_for_window`] 为 `true`，全屏路径恒为 `false`）。
     dynamic_window_resolution: bool,
+    /// 是否强制要求硬件编码器（`false` 仅用于 H.264 末位软件兼容兜底）。
+    require_hardware: bool,
     /// 动态窗口分辨率切换前从旧会话排空/取消的在途输出，优先于新会话经 [`Encoder::recv_encoded`] 归还管线。
     drained_before_reconfig: VecDeque<(u64, Result<EncodedFrame>)>,
 }
@@ -346,6 +349,7 @@ impl VtEncoder {
     fn create_session_from_cfg(
         cfg: &EncoderConfig,
         is_window_stream: bool,
+        require_hardware: bool,
     ) -> Result<ffi::CompressionSession> {
         let speed_over_quality = speed_over_quality_for(cfg);
         ffi::CompressionSession::new(&ffi::SessionParams {
@@ -357,6 +361,7 @@ impl VtEncoder {
             gop_len: cfg.gop_len,
             speed_over_quality,
             is_window_stream,
+            require_hardware,
         })
         .map_err(Error::Encoder)
     }
@@ -449,7 +454,11 @@ impl VtEncoder {
             next_cfg.bitrate_bps = p.bps;
         }
         // 先成功创建新会话，再提交任何 pending/cfg/rate_ctrl/motion_qp 状态变更，防止失败时状态与旧硬件会话脱节。
-        let mut fresh = Self::create_session_from_cfg(&next_cfg, self.dynamic_window_resolution)?;
+        let mut fresh = Self::create_session_from_cfg(
+            &next_cfg,
+            self.dynamic_window_resolution,
+            self.require_hardware,
+        )?;
         let (ceiling_bps, avg_bps, target_qp) = if let Some(p) = pending {
             if p.manual {
                 (
@@ -509,8 +518,19 @@ impl VtEncoder {
     ///
     /// 任何一步失败都返回 `Err`（花屏问题在构造期暴露，而不是运行期）。
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
+        Self::new_with_hardware_policy(cfg, true)
+    }
+
+    /// 按显式硬件策略创建编码器（`require_hardware = false` 仅允许 H.264 末位软件兼容兜底）。
+    pub fn new_with_hardware_policy(cfg: EncoderConfig, require_hardware: bool) -> Result<Self> {
         validate_supported(&cfg)?;
-        let session = Self::create_session_from_cfg(&cfg, false)?;
+        if !require_hardware && cfg.codec != rc_encode::Codec::H264 {
+            return Err(Error::InvalidConfig(format!(
+                "rc-encode-vt 仅允许 H.264 软件兼容兜底（不支持 {:?} 软编）",
+                cfg.codec
+            )));
+        }
+        let session = Self::create_session_from_cfg(&cfg, false, require_hardware)?;
         let rate_ctrl = ContentAdaptiveRateController::new(&cfg);
         let motion_qp = MotionAdaptiveQpController::new(&cfg);
         let mut encoder = Self {
@@ -524,12 +544,18 @@ impl VtEncoder {
             idr_requested: false,
             first_frame_pending: true,
             dynamic_window_resolution: false,
+            require_hardware,
             drained_before_reconfig: VecDeque::new(),
         };
-        let cache_key = e6_cache_key(&cfg);
-        if !e6_cache_contains(cache_key) {
+        if require_hardware {
+            let cache_key = e6_cache_key(&cfg);
+            if !e6_cache_contains(cache_key) {
+                encoder.self_check()?;
+                e6_cache_insert(cache_key);
+            }
+        } else {
+            // 软件兜底不污染全屏硬件 E6 缓存，仍执行一次自检防花屏。
             encoder.self_check()?;
-            e6_cache_insert(cache_key);
         }
         Ok(encoder)
     }
@@ -544,7 +570,7 @@ impl VtEncoder {
     /// 重建硬件会话，避免动态 Resize / 阴影裁剪 / `<128×128` 弹窗触发 `InvalidFrame` 永久断流。
     pub fn new_for_window(cfg: EncoderConfig) -> Result<Self> {
         validate_supported(&cfg)?;
-        let session = Self::create_session_from_cfg(&cfg, true)?;
+        let session = Self::create_session_from_cfg(&cfg, true, true)?;
         let rate_ctrl = ContentAdaptiveRateController::new(&cfg);
         let motion_qp = MotionAdaptiveQpController::new_for_window(&cfg);
         let mut encoder = Self {
@@ -558,6 +584,7 @@ impl VtEncoder {
             idr_requested: false,
             first_frame_pending: true,
             dynamic_window_resolution: true,
+            require_hardware: true,
             drained_before_reconfig: VecDeque::new(),
         };
         let profile_key = e6_profile_key(&cfg);
@@ -704,7 +731,11 @@ impl VtEncoder {
         if let Some(p) = pending {
             next_cfg.bitrate_bps = p.bps;
         }
-        let mut fresh = Self::create_session_from_cfg(&next_cfg, self.dynamic_window_resolution)?;
+        let mut fresh = Self::create_session_from_cfg(
+            &next_cfg,
+            self.dynamic_window_resolution,
+            self.require_hardware,
+        )?;
         let profile_key = e6_profile_key(&next_cfg);
         if !e6_window_profile_verified(profile_key) {
             Self::self_check_session(next_cfg.codec, next_cfg.resolution, &mut fresh)?;
@@ -985,7 +1016,9 @@ impl Encoder for VtEncoder {
     }
 
     fn capabilities(&self) -> EncoderCaps {
-        caps_for(&self.cfg)
+        let mut caps = caps_for(&self.cfg);
+        caps.hardware = caps.hardware && self.require_hardware;
+        caps
     }
 
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {

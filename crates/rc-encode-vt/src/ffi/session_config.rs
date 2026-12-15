@@ -17,9 +17,9 @@ use objc2_core_video::{
 };
 
 use super::raw::{
-    self, check_status, encoder_specification_dictionary, force_keyframe_dictionary,
-    vt_output_callback, CallbackState, OSStatus, Shared, SharedState, VtKey,
-    K_CM_VIDEO_CODEC_TYPE_H264, K_CM_VIDEO_CODEC_TYPE_HEVC, K_VT_PROPERTY_NOT_SUPPORTED_ERR,
+    self, check_status, force_keyframe_dictionary, vt_output_callback, CallbackState, OSStatus,
+    Shared, SharedState, VtKey, K_CM_VIDEO_CODEC_TYPE_H264, K_CM_VIDEO_CODEC_TYPE_HEVC,
+    K_VT_PROPERTY_NOT_SUPPORTED_ERR,
 };
 use super::{CompressionSession, EncodeError, EncodedOutput, InFlightMeta};
 
@@ -230,6 +230,8 @@ pub(crate) struct SessionParams {
     pub speed_over_quality: bool,
     /// 是否为单应用窗口流（仅影响像素密度感知 `MinAllowedFrameQP`，不动 `ExpectedFrameRate` / LLRC）。
     pub is_window_stream: bool,
+    /// 是否强制要求硬件编码器（默认 `true`；仅 H.264 末位软件兼容兜底传 `false`）。
+    pub require_hardware: bool,
 }
 
 /// 启用 VideoToolbox `EnableLowLatencyRateControl` 的像素上限（2.6M 像素）。
@@ -472,11 +474,12 @@ impl CompressionSession {
         // 显式 true 把落回变成构造失败（E6 前就能暴露）；1080p/1200p@60fps 及以下维持 Apple
         // 低延迟 4 件套，90fps+ 或 >2.6M px 高分流关闭 LLRC 避免媒体引擎限速（见 use_low_latency_rate_control）。
         // dict 在 Create 同步返回前存活。
-        let low_latency_rc = use_low_latency_rate_control(params.width, params.height, params.fps);
-        let encoder_spec = encoder_specification_dictionary(low_latency_rc)?;
-        // SAFETY: 出参 session_out 合法；encoder_spec 指向栈上存活的
-        // CFDictionary（Create 同步读取）；其余可空参数传 null = 系统默认；
-        // refcon 指向 shared 的稳定堆分配。
+        let mut low_latency_rc =
+            use_low_latency_rate_control(params.width, params.height, params.fps);
+        if !params.require_hardware {
+            // 软件兼容兜底模式不强制 LLRC，避免部分系统软件 H.264 编码器拒绝 LLRC 规格。
+            low_latency_rc = false;
+        }
         let (is_hevc, codec_type) = match params.codec {
             rc_encode::Codec::Hevc => (true, K_CM_VIDEO_CODEC_TYPE_HEVC),
             rc_encode::Codec::H264 => (false, K_CM_VIDEO_CODEC_TYPE_H264),
@@ -484,22 +487,33 @@ impl CompressionSession {
                 return Err("VideoToolbox 不支持 AV1 硬件编码".to_string());
             }
         };
-        // SAFETY: `encoder_spec` 指向本栈上存活的 CFDictionary，`shared` 堆地址由 Arc 保活，
-        // `session_out` 为本栈帧合法出参。
-        let status = unsafe {
-            raw::VTCompressionSessionCreate(
-                std::ptr::null(),
-                params.width as i32,
-                params.height as i32,
-                codec_type,
-                &*encoder_spec as *const CFDictionary as *const c_void,
-                std::ptr::null(),
-                std::ptr::null(),
-                Some(vt_output_callback),
-                Arc::as_ptr(&shared) as *mut c_void,
-                std::ptr::addr_of_mut!(session_out),
-            )
+        let create_raw = |llrc: bool, out: &mut *mut c_void| -> Result<OSStatus, String> {
+            let encoder_spec =
+                raw::encoder_specification_dictionary_with_hw(params.require_hardware, llrc)?;
+            // SAFETY: `encoder_spec` 指向本栈上存活的 CFDictionary，`shared` 堆地址由 Arc 保活，
+            // `out` 为本栈帧合法出参。
+            Ok(unsafe {
+                raw::VTCompressionSessionCreate(
+                    std::ptr::null(),
+                    params.width as i32,
+                    params.height as i32,
+                    codec_type,
+                    &*encoder_spec as *const CFDictionary as *const c_void,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(vt_output_callback),
+                    Arc::as_ptr(&shared) as *mut c_void,
+                    out as *mut *mut c_void,
+                )
+            })
         };
+        let mut status = create_raw(low_latency_rc, &mut session_out)?;
+        // 与零帧硬编探针对齐：若旧款 Intel Mac 支持硬编但不支持 LLRC，自动回退一次 (RequireHardware=true, LLRC=false)。
+        if status != 0 && params.require_hardware && low_latency_rc {
+            session_out = std::ptr::null_mut();
+            low_latency_rc = false;
+            status = create_raw(false, &mut session_out)?;
+        }
         if status != 0 {
             return Err(format!(
                 "VTCompressionSessionCreate({:?} {}x{}) 失败: OSStatus {status}",
@@ -616,7 +630,9 @@ impl CompressionSession {
             let _ = s.try_set_optional_bool(raw::optional_allow_open_gop_key(), false);
         }
         let nominal_fps_i32 = params.fps.clamp(1, i32::MAX as u32) as i32;
-        let applied_expected_fps = if !low_latency_rc {
+        // 仅硬件编码器非 LLRC 档才启用 Apple AVE 高时钟阶梯；软件兼容兜底严格使用真实 nominal_fps。
+        let use_ave_boost = params.require_hardware && !low_latency_rc;
+        let applied_expected_fps = if use_ave_boost {
             let mut chosen = None;
             for &cand in VT_AVE_BOOST_EXPECTED_FPS_LADDER {
                 if cand <= nominal_fps_i32 {
@@ -647,10 +663,10 @@ impl CompressionSession {
             )?;
             nominal_fps_i32
         };
-        s.boost_refresh_frame_limit = if low_latency_rc {
-            None
-        } else {
+        s.boost_refresh_frame_limit = if use_ave_boost {
             boost_refresh_frame_limit(applied_expected_fps, params.fps)
+        } else {
+            None
         };
         // H.264 统一启用 High Profile（CABAC + 8×8 DCT），相比 Baseline 在同码率下显著提升桌面文本清晰度并降低码率；
         // HEVC 启用 Main AutoLevel。
@@ -945,16 +961,18 @@ impl CompressionSession {
     }
 }
 
-/// 轻量只读真机探针：检测当前 macOS 设备是否支持与真实全屏管线一致的 VideoToolbox HEVC 硬件编码。
+/// 轻量只读真机探针：检测当前 macOS 设备是否支持与真实全屏管线一致的 VideoToolbox
+/// HEVC / H.264 硬件编码。
 ///
 /// 使用 `1920×1080@60` + `RequireHardwareAcceleratedVideoEncoder = true` +
-/// `EnableLowLatencyRateControl = true` + `RealTime = true` + `AllowFrameReordering = false` +
-/// `HEVC_Main_AutoLevel` + `VTCompressionSessionPrepareToEncodeFrames` 一次性验证：
+/// 可选 `EnableLowLatencyRateControl`（`low_latency_rc`）+ `RealTime = true` +
+/// `AllowFrameReordering = false` + 对应档位（`HEVC_Main_AutoLevel` / `H264_High_AutoLevel`）+
+/// `VTCompressionSessionPrepareToEncodeFrames` 一次性验证：
 /// - 从未调用 `VTCompressionSessionEncodeFrame`，零帧在途，绝无回调/死锁风险；
 /// - 经 RAII 守卫直接同步 `VTCompressionSessionInvalidate` + `CFRelease`，**不触碰**
 ///   `global_vt_teardown_pool()`（零常驻销毁线程副作用）；
 /// - 零 ScreenCaptureKit 依赖、零 TCC 权限弹窗，可安全在 `LoginWindow` / CLI / CI 运行。
-pub(crate) fn probe_hardware_hevc_encode_raw() -> bool {
+fn probe_hardware_encode_once(codec: rc_encode::Codec, low_latency_rc: bool) -> bool {
     struct ProbeSessionGuard(NonNull<c_void>);
 
     impl Drop for ProbeSessionGuard {
@@ -968,7 +986,20 @@ pub(crate) fn probe_hardware_hevc_encode_raw() -> bool {
         }
     }
 
-    let Ok(encoder_spec) = encoder_specification_dictionary(true) else {
+    let (codec_type, profile_key) = match codec {
+        rc_encode::Codec::Hevc => (
+            K_CM_VIDEO_CODEC_TYPE_HEVC,
+            VtKey::ProfileLevelHevcMainAutoLevel,
+        ),
+        rc_encode::Codec::H264 => (
+            K_CM_VIDEO_CODEC_TYPE_H264,
+            VtKey::ProfileLevelH264HighAutoLevel,
+        ),
+        rc_encode::Codec::Av1 => return false,
+    };
+
+    let Ok(encoder_spec) = raw::encoder_specification_dictionary_with_hw(true, low_latency_rc)
+    else {
         return false;
     };
     let mut session_out: *mut c_void = std::ptr::null_mut();
@@ -979,7 +1010,7 @@ pub(crate) fn probe_hardware_hevc_encode_raw() -> bool {
             std::ptr::null(),
             1920,
             1080,
-            K_CM_VIDEO_CODEC_TYPE_HEVC,
+            codec_type,
             &*encoder_spec as *const CFDictionary as *const c_void,
             std::ptr::null(),
             std::ptr::null(),
@@ -1016,7 +1047,7 @@ pub(crate) fn probe_hardware_hevc_encode_raw() -> bool {
     ) {
         return false;
     }
-    let Ok(profile) = VtKey::ProfileLevelHevcMainAutoLevel.get() else {
+    let Ok(profile) = profile_key.get() else {
         return false;
     };
     if !set_prop(
@@ -1030,4 +1061,12 @@ pub(crate) fn probe_hardware_hevc_encode_raw() -> bool {
     let prepare_status =
         unsafe { raw::VTCompressionSessionPrepareToEncodeFrames(guard.0.as_ptr()) };
     prepare_status == 0
+}
+
+/// 零帧硬件编码能力探针（支持 HEVC 与 H.264；AV1 恒返回 `false`）。
+///
+/// 先尝试 `(RequireHardware=true, LLRC=true)`，失败后复核 `(RequireHardware=true, LLRC=false)`，
+/// 避免支持硬编但不支持 LLRC 的旧款 Intel Mac 产生假阴性；同时杜绝虚拟机等无硬件环境的假阳性。
+pub(crate) fn probe_hardware_encode_raw(codec: rc_encode::Codec) -> bool {
+    probe_hardware_encode_once(codec, true) || probe_hardware_encode_once(codec, false)
 }

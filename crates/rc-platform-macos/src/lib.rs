@@ -45,6 +45,12 @@ pub fn sync_hardware_hevc_encode_probe_cache(supported: bool) {
     rc_encode_vt::record_hardware_hevc_encode_probe_result(supported);
 }
 
+/// 同步更新进程内 VideoToolbox HEVC 与 H.264 硬件编码探针缓存（避免磁盘重载后 H.264 退回未探测态）。
+pub fn sync_hardware_encode_probe_caches(hevc_hw: bool, h264_hw: bool) {
+    rc_encode_vt::record_hardware_hevc_encode_probe_result(hevc_hw);
+    rc_encode_vt::record_hardware_h264_encode_probe_result(h264_hw);
+}
+
 /// 幂等注册全部 macOS 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。
 pub fn register_all() {
     let _ = rc_pipeline::register_platform_provider(Arc::new(MacosMediaProvider));
