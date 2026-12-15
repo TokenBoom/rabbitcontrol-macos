@@ -24,16 +24,11 @@
     );
 
     /* 在舞台区提前阻断鼠标右键默认行为，防止 macOS WebKit 启动原生右键跟踪 */
-    dom.stage.addEventListener('mousedown', function (e) {
-      if (e.button === 2) {
-        e.preventDefault();
-      }
-    });
-    dom.stage.addEventListener('pointerdown', function (e) {
-      if (e.button === 2) {
-        e.preventDefault();
-      }
-    });
+    function preventRightBtn(e) {
+      if (e.button === 2) e.preventDefault();
+    }
+    dom.stage.addEventListener('mousedown', preventRightBtn);
+    dom.stage.addEventListener('pointerdown', preventRightBtn);
 
     function syncPeripheralsUi() {
       if (dom.optSendSysShortcutsBtn) {
@@ -548,58 +543,36 @@
       var typing = isTypingTarget(e.target);
 
       if (e.key === 'Escape') {
-        if (dom.privacyPreviewOverlay && !dom.privacyPreviewOverlay.hidden) {
+        var escHandled = function (closeFn, syncTap) {
           e.preventDefault();
           swallowEscapeKeyup = true;
-          ctx.fn.closePrivacyPreview();
-          syncShortcutTapSuspended();
-          return;
+          closeFn();
+          if (syncTap) syncShortcutTapSuspended();
+        };
+        if (dom.privacyPreviewOverlay && !dom.privacyPreviewOverlay.hidden) {
+          return escHandled(ctx.fn.closePrivacyPreview, true);
         }
         if (dom.privacyModalBackdrop && !dom.privacyModalBackdrop.hidden) {
-          e.preventDefault();
-          swallowEscapeKeyup = true;
-          ctx.fn.closePrivacyModal();
-          syncShortcutTapSuspended();
-          return;
+          return escHandled(ctx.fn.closePrivacyModal, true);
         }
         if (dom.shortcutsModalBackdrop && !dom.shortcutsModalBackdrop.hidden) {
-          e.preventDefault();
-          swallowEscapeKeyup = true;
-          closeShortcutsModal();
-          return;
+          return escHandled(closeShortcutsModal, false);
         }
         if (ErrorDisplay && typeof ErrorDisplay.isModalOpen === 'function' && ErrorDisplay.isModalOpen()) {
-          e.preventDefault();
-          swallowEscapeKeyup = true;
-          ErrorDisplay.closeModal();
-          syncShortcutTapSuspended();
-          return;
+          return escHandled(ErrorDisplay.closeModal, true);
         }
         if (dom.remoteUpdateModalBackdrop && !dom.remoteUpdateModalBackdrop.hidden) {
-          e.preventDefault();
-          swallowEscapeKeyup = true;
-          ctx.fn.closeRemoteUpdateModal();
-          syncShortcutTapSuspended();
-          return;
+          return escHandled(ctx.fn.closeRemoteUpdateModal, true);
         }
         /* Esc 仅在有打开的菜单/气泡时逐级关闭并吞掉按压与抬起事件；否则透传给被控端 */
         if (state.activeNestedEl && !state.activeNestedEl.hidden) {
-          e.preventDefault();
-          swallowEscapeKeyup = true;
-          ctx.fn.closeNestedMenu();
-          return;
+          return escHandled(ctx.fn.closeNestedMenu, false);
         }
         if (state.activeSubmenuEl && !state.activeSubmenuEl.hidden) {
-          e.preventDefault();
-          swallowEscapeKeyup = true;
-          ctx.fn.closeSubmenu();
-          return;
+          return escHandled(ctx.fn.closeSubmenu, false);
         }
         if (state.openPopover) {
-          e.preventDefault();
-          swallowEscapeKeyup = true;
-          ctx.fn.closePopover();
-          return;
+          return escHandled(ctx.fn.closePopover, false);
         }
       }
 
@@ -906,14 +879,14 @@
         lastEmitMs: null
       };
 
-      function cancelPointerMoveSchedule() {
-        if (moveBatch.rafId && typeof window.cancelAnimationFrame === 'function') {
-          window.cancelAnimationFrame(moveBatch.rafId);
+      function cancelBatchSchedule(batch) {
+        if (batch.rafId && typeof window.cancelAnimationFrame === 'function') {
+          window.cancelAnimationFrame(batch.rafId);
         }
-        moveBatch.rafId = 0;
-        if (moveBatch.timerId) {
-          window.clearTimeout(moveBatch.timerId);
-          moveBatch.timerId = 0;
+        batch.rafId = 0;
+        if (batch.timerId) {
+          window.clearTimeout(batch.timerId);
+          batch.timerId = 0;
         }
       }
 
@@ -930,7 +903,7 @@
       }
 
       function flushPointerMoveBatch() {
-        cancelPointerMoveSchedule();
+        cancelBatchSchedule(moveBatch);
         if (!moveBatch.pending) return;
         var x = moveBatch.x;
         var y = moveBatch.y;
@@ -951,7 +924,7 @@
       ctx.fn.flushStagePointerMove = flushPointerMoveBatch;
 
       function sendStagePointerMoveNow(e) {
-        cancelPointerMoveSchedule();
+        cancelBatchSchedule(moveBatch);
         moveBatch.pending = false;
         var r = getStageRectFast();
         if (!(r.width > 0 && r.height > 0)) return;
@@ -1002,19 +975,8 @@
         }).catch(function () {});
       }
 
-      function cancelWheelSchedule() {
-        if (wheelBatch.rafId && typeof window.cancelAnimationFrame === 'function') {
-          window.cancelAnimationFrame(wheelBatch.rafId);
-        }
-        wheelBatch.rafId = 0;
-        if (wheelBatch.timerId) {
-          window.clearTimeout(wheelBatch.timerId);
-          wheelBatch.timerId = 0;
-        }
-      }
-
       function flushWheelBatch() {
-        cancelWheelSchedule();
+        cancelBatchSchedule(wheelBatch);
         if (!wheelBatch.active) return;
         var dx = wheelBatch.dx;
         var dy = wheelBatch.dy;
