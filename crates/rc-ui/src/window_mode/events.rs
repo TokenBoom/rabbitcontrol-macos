@@ -677,9 +677,16 @@ pub(crate) fn apply_window_mode_capabilities_state(
         cache.capabilities_received = true;
         if !caps.supports_window_mode {
             cache.replayed_for_handle_gen = None;
+            cache.auto_list_apps_requested_for_gen = None;
         }
         let _ = super::reconcile_auto_display_scheme(cache, watch_only);
-        caps.supports_window_mode && cache.apps.is_empty()
+        let should_auto = caps.supports_window_mode
+            && cache.apps.is_empty()
+            && cache.auto_list_apps_requested_for_gen != Some((sid, handle_gen));
+        if should_auto {
+            cache.auto_list_apps_requested_for_gen = Some((sid, handle_gen));
+        }
+        should_auto
     };
     if caps.supports_window_mode {
         st.dock_proxies

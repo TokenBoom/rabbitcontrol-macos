@@ -594,7 +594,10 @@ pub fn window_mode_set_display_scheme(
                     && c.capabilities.supports_window_virtual_display == Some(false)
             })
         {
-            return Err("当前被控端暂不支持虚拟屏隔离".to_string());
+            return Err(
+                "当前被控端虚拟屏未就绪（Windows 需开启后台服务并安装 Parsec VDD 驱动后刷新列表）"
+                    .to_string(),
+            );
         }
         active
             .handle

@@ -31,7 +31,7 @@
     transportLabel: "", peerFingerprint: "",
     hostDisplayHidpi: null,
     dismissed1xHintKey: "",
-    settingsOpen: false, lastError: "", bannerError: "", bannerKind: "error", bannerAction: null
+    settingsOpen: false, lastError: "", bannerError: "", bannerKind: "error", bannerTag: "", bannerAction: null
   };
 
   var pickerGen = 0;
@@ -121,6 +121,7 @@
     var options = opts || {};
     pickerState.bannerError = text;
     pickerState.bannerKind = options.kind === "notice" ? "notice" : "error";
+    pickerState.bannerTag = options.tag ? String(options.tag) : "";
     pickerState.bannerAction = options.action || null;
     if (!options.silentToast) {
       ns.toast(ctx, text);
@@ -137,6 +138,7 @@
   function clearBannerFields() {
     pickerState.bannerError = "";
     pickerState.bannerKind = "error";
+    pickerState.bannerTag = "";
     pickerState.bannerAction = null;
   }
 
@@ -555,7 +557,7 @@
       hasReadyConnection(ctx, currentDeviceForPicker(ctx))
     );
     if (blocked) {
-      if (blocked === "unsupported") ns.toast(ctx, "当前被控端暂不支持虚拟屏隔离");
+      if (blocked === "unsupported") ns.toast(ctx, multi().VD_UNAVAILABLE_SHORT_ERROR);
       renderIfAvailable(ctx);
       return;
     }
@@ -1168,6 +1170,9 @@
     handleOpenAppClick: handleOpenAppClick, handleFocusWindowClick: handleFocusWindowClick,
     handleCloseAppClick: handleCloseAppClick, syncAudioConfig: syncAudioConfig,
     syncDisplayScheme: syncDisplayScheme, currentHintKey: currentHintKey,
+    showVdUnavailableHint: function (ctx) {
+      showBannerMessage(ctx, multi().VD_UNAVAILABLE_HINT_TEXT, { kind: "notice", silentToast: true, tag: "vd_unavailable" });
+    },
     dismiss1xHiDpiHint: dismiss1xHiDpiHint, getActiveAppWindowCountForDevice: getActiveAppWindowCountForDevice
   };
 

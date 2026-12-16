@@ -249,6 +249,8 @@ pub(crate) struct WindowModeCache {
     ///（用于区分窗口模式隔离虚拟屏失败与全屏桌面自建虚拟屏失败，防止全屏错误误回滚窗口偏好）。
     pub(crate) window_mode_vd_requested: bool,
     pub(crate) replayed_for_handle_gen: Option<(u64, u64)>,
+    /// 本活跃 `(sid, handle_gen)` 是否已因能力上线自动下发过一次 `WindowListAppsReq`（防二次 `Capabilities` 刷新引发冗余/乒乓拉取）。
+    pub(crate) auto_list_apps_requested_for_gen: Option<(u64, u64)>,
     pub(crate) cursor_kind_by_shape_id: HashMap<u64, &'static str>,
     pub(crate) last_forwarded_cursor_kind: Option<&'static str>,
     pub(crate) host_screen_locked: bool,
@@ -290,6 +292,7 @@ impl Default for WindowModeCache {
             vd_auto_suppressed: false,
             window_mode_vd_requested: false,
             replayed_for_handle_gen: None,
+            auto_list_apps_requested_for_gen: None,
             cursor_kind_by_shape_id: HashMap::new(),
             last_forwarded_cursor_kind: None,
             host_screen_locked: false,
@@ -839,6 +842,7 @@ impl WindowModeRuntime {
         cache.window_mode_vd_requested = false;
         cache.vd_auto_suppressed = false;
         cache.replayed_for_handle_gen = None;
+        cache.auto_list_apps_requested_for_gen = None;
         cache.topology.clear();
         cache.detached_window_ids.clear();
         cache.cursor_kind_by_shape_id.clear();

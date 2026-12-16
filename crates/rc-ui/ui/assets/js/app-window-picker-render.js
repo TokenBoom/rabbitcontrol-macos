@@ -290,6 +290,13 @@
     schemeGroup.appendChild(btnVirtual);
     ctrlActions.appendChild(schemeGroup);
 
+    var vdUnavailableHint = makeBtn("app-picker__vd-hint", "仅物理屏", function () {
+      if (activePickerCtx) core().showVdUnavailableHint(activePickerCtx);
+    });
+    vdUnavailableHint.title = ns._pickerMulti.VD_UNAVAILABLE_HINT_TEXT;
+    vdUnavailableHint.hidden = true;
+    ctrlActions.appendChild(vdUnavailableHint);
+
     var btnRescue = makeBtn(
       "rc-btn rc-btn--secondary app-picker__rescue-btn",
       "移回主屏",
@@ -371,6 +378,7 @@
 
     refs.searchInput = searchInput;
     refs.schemeGroup = schemeGroup;
+    refs.vdUnavailableHint = vdUnavailableHint;
     refs.btnSettings = btnSettings;
     refs.btnRescue = btnRescue;
     refs.settingsPanel = panel;
@@ -432,6 +440,16 @@
     }
     if (refs.schemeGroup) {
       refs.schemeGroup.hidden = hideSchemeSwitch;
+    }
+    if (refs.vdUnavailableHint) {
+      refs.vdUnavailableHint.hidden = !ns._pickerMulti.shouldShowVdUnavailableHint({
+        tauriWindowModeReady: tauriWindowModeReady,
+        unsupported: unsupported,
+        hostLocked: hostLocked,
+        readOnly: readOnly,
+        connecting: st.connecting,
+        supportsVirtualDisplay: supportsVirtualDisplay
+      });
     }
     refs.btnSettings.disabled = Boolean(st.connecting);
     refs.btnSettings.setAttribute("aria-expanded", st.settingsOpen ? "true" : "false");
@@ -523,54 +541,10 @@
     return Number(app.window_count || 0);
   }
 
-  function collectActiveWindowEntries() {
-    var c = core();
-    var st = c.state;
-    var entries = [];
-    var seenApps = {};
-
-    if (Array.isArray(st.topology)) {
-      for (var i = 0; i < st.topology.length; i += 1) {
-        var item = st.topology[i];
-        if (!item || !item.app_id) continue;
-        if (item.is_overlay_preview || item.kind === "popover" || item.kind === "menu") continue;
-        var app = c.findAppById(item.app_id);
-        var appName = (app && app.name) || item.app_id;
-        var title = String(item.title || "").trim() || appName;
-        if (item.state === "minimized") {
-          title += " (已最小化)";
-        }
-        seenApps[item.app_id] = true;
-        entries.push({
-          key: item.app_id + ":" + String(item.window_id),
-          appId: item.app_id,
-          windowId: typeof item.window_id === "number" ? item.window_id : null,
-          title: title,
-          appName: appName
-        });
-      }
-    }
-
-    for (var j = 0; j < st.activeApps.length; j += 1) {
-      var aid = st.activeApps[j];
-      if (!aid || seenApps[aid]) continue;
-      var found = c.findAppById(aid);
-      var label = (found && found.name) || aid;
-      entries.push({
-        key: aid + ":app",
-        appId: aid,
-        windowId: null,
-        title: label,
-        appName: label
-      });
-    }
-    return entries;
-  }
-
   function patchActiveWindowsBar(ctx, activeSlot) {
     var c = core();
     var st = c.state;
-    var entries = collectActiveWindowEntries();
+    var entries = ns._pickerMulti.collectActiveWindowEntries(st, c.findAppById);
     if (entries.length === 0 || st.connecting || st.lastError) {
       if (renderedActiveSig !== "") {
         clearNode(activeSlot);
@@ -945,19 +919,6 @@
     mainSlot.appendChild(grid);
   }
 
-  function hasActive1xNormalWindow(topology) {
-    if (!Array.isArray(topology) || topology.length === 0) return false;
-    for (var i = 0; i < topology.length; i += 1) {
-      var w = topology[i];
-      if (!w || typeof w !== "object") continue;
-      if (String(w.state || "").toLowerCase() !== "normal") continue;
-      if (typeof w.scale_factor === "number" && w.scale_factor > 0 && w.scale_factor <= 110) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   function patchHiDpiHintSlot(ctx, slot) {
     if (!slot) return;
     var c = core();
@@ -966,7 +927,7 @@
     var dpr = Number(window.devicePixelRatio || 1);
     var hintKey = c.currentHintKey(st);
     var isHost1xDisplay =
-      st.hostDisplayHidpi === false || hasActive1xNormalWindow(st.topology);
+      st.hostDisplayHidpi === false || ns._pickerMulti.hasActive1xNormalWindow(st.topology);
     var supportsWindowMode =
       !ctx.IS_TAURI ||
       Boolean(st.capabilitiesReceived && st.capabilities && st.capabilities.supports_window_mode);

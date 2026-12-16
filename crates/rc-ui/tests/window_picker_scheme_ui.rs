@@ -166,6 +166,8 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 
+const toasts = [];
+
 // 提供最小 helper，与 app.js / app-window-picker* 契约一致。
 sandbox.__rcApp = {
   el(tag, cls, text) {
@@ -179,7 +181,7 @@ sandbox.__rcApp = {
     e.setAttribute("data-icon", name);
     return e;
   },
-  toast() {},
+  toast(_ctx, msg) { toasts.push(String(msg || "")); },
   guardRemoteControlTarget() { return true; },
   findDevice(ctx, id) {
     return (ctx.state.devices || []).find((d) => d.id === id) || null;
@@ -333,7 +335,8 @@ const ctx = {
   await new Promise((r) => setTimeout(r, 10));
   assert.strictEqual(ns._picker.state.displayScheme, "virtual_display", "过期回包不得覆盖更新切换");
 
-  // 4) Windows 被控端（supports_window_virtual_display === false）：隐藏首屏切换开关与 1x 横幅，且禁止切虚拟屏。
+  // 4) Windows 被控端（supports_window_virtual_display === false）：隐藏首屏切换开关与 1x 横幅，
+  //    显示「仅物理屏」只读提示徽标（点击展示安装/刷新引导 notice 且不重复弹 toast），且禁止切虚拟屏。
   ns._picker.state.capabilities = ns._pickerMulti.normalizeCaps({
     supports_window_mode: true,
     max_window_streams: 8,
@@ -343,16 +346,69 @@ const ctx = {
   ns._picker.state.displaySchemeAuto = false;
   ns._picker.state.hostDisplayHidpi = false;
   ns._pickerRender.renderPicker(ctx);
+  const vdHint2 = controlsRow2.querySelector(".app-picker__vd-hint");
+  assert(vdHint2, "必须存在 .app-picker__vd-hint 只读提示徽标");
   assert.strictEqual(schemeGroup2.hidden, true, "Windows(false) 必须隐藏首屏虚拟屏切换组");
   assert.strictEqual(rescueBtn2.hidden, true, "Windows(false) 必须隐藏移回主屏按钮");
   assert.strictEqual(hidpiSlot2.hidden, true, "Windows(false) 绝不显示 1x 虚拟屏引导横幅");
+  assert.strictEqual(vdHint2.hidden, false, "Windows(false) 应显示仅物理屏只读提示徽标");
+
+  const toastsBeforeHint = toasts.length;
+  const errSlot2 = rootOverlay.querySelector(".app-picker__error-slot");
+  assert(errSlot2, "必须存在 .app-picker__error-slot 容器");
+  vdHint2.click();
+  assert.strictEqual(ns._picker.state.bannerKind, "notice");
+  assert.strictEqual(ns._picker.state.bannerTag, "vd_unavailable");
+  assert(ns._picker.state.bannerError.includes("Parsec VDD"), "引导文案须说明 Windows 安装 Parsec VDD 与刷新列表");
+  assert.strictEqual(toasts.length, toastsBeforeHint, "点击只读提示徽标应 silentToast 避免双弹窗");
+  assert.strictEqual(errSlot2.hidden, false, "点击只读提示徽标后 DOM 横幅槽位必须可见");
+  assert(errSlot2.childElementCount > 0, "点击只读提示徽标后 DOM 横幅槽位必须已渲染内容");
+
+  // watchOnly 或 connecting 态必须隐藏 vdUnavailableHint。
+  ns._picker.state.watchOnly = true;
+  ns._pickerRender.renderPicker(ctx);
+  assert.strictEqual(vdHint2.hidden, true, "watchOnly 态必须隐藏仅物理屏提示徽标");
+  ns._picker.state.watchOnly = false;
+  ns._picker.state.connecting = true;
+  ns._pickerRender.renderPicker(ctx);
+  assert.strictEqual(vdHint2.hidden, true, "connecting 态必须隐藏仅物理屏提示徽标");
+  ns._picker.state.connecting = false;
+  ns._pickerRender.renderPicker(ctx);
+  assert.strictEqual(vdHint2.hidden, false);
+
+  // 模拟被控端装完驱动后会话内动态推送 Capabilities(supports_window_virtual_display=true)：
+  // 必须自动清除 vd_unavailable 引导横幅、隐藏 vdHint2 并立即显示 schemeGroup2。
+  ns._pickerMulti.mergeSnapshotFields(ns._picker.state, {
+    sessionId: 7,
+    capabilitiesReceived: true,
+    capabilities: {
+      supports_window_mode: true,
+      max_window_streams: 8,
+      supports_window_virtual_display: true,
+    },
+  });
+  ns._pickerRender.renderPicker(ctx);
+  assert.strictEqual(ns._picker.state.bannerTag, "", "虚拟屏恢复就绪后必须自动清除 vd_unavailable 标记");
+  assert.strictEqual(ns._picker.state.bannerError, "", "虚拟屏恢复就绪后必须自动清除引导横幅");
+  assert.strictEqual(errSlot2.hidden, true, "虚拟屏恢复就绪后 DOM 横幅槽位必须重新隐藏");
+  assert.strictEqual(errSlot2.childElementCount, 0, "虚拟屏恢复就绪后 DOM 横幅槽位必须清空子节点");
+  assert.strictEqual(vdHint2.hidden, true, "虚拟屏就绪后必须隐藏仅物理屏只读提示徽标");
+  assert.strictEqual(schemeGroup2.hidden, false, "虚拟屏就绪后必须立即展示首屏切换组");
+
+  // 恢复 false 继续校验前端拦截。
+  ns._picker.state.capabilities = ns._pickerMulti.normalizeCaps({
+    supports_window_mode: true,
+    max_window_streams: 8,
+    supports_window_virtual_display: false,
+  });
+  ns._pickerRender.renderPicker(ctx);
 
   const prevCalls = setSchemeCalls.length;
   ns._picker.syncDisplayScheme(ctx, "virtual_display", "err:");
   assert.strictEqual(setSchemeCalls.length, prevCalls, "Windows(false) 必须前端拦截 virtual_display 切换");
 
   // 5) Defect 1/2/3/4 回归：
-  // 5a) capabilitiesReceived=false 或 lastError 时，首屏切换必须隐藏且禁止触发切换（杜绝 Windows 闪烁与未就绪误点）。
+  // 5a) capabilitiesReceived=false 或 lastError 时，首屏切换与仅物理屏提示必须隐藏且禁止触发切换（杜绝闪烁与未就绪误点）。
   ns._picker.state.capabilities = ns._pickerMulti.normalizeCaps({
     supports_window_mode: true,
     max_window_streams: 8,
@@ -361,6 +417,7 @@ const ctx = {
   ns._picker.state.capabilitiesReceived = false;
   ns._pickerRender.renderPicker(ctx);
   assert.strictEqual(schemeGroup2.hidden, true, "capabilitiesReceived=false 时必须隐藏首屏切换组");
+  assert.strictEqual(vdHint2.hidden, true, "capabilitiesReceived=false 时必须隐藏仅物理屏提示徽标");
   const beforePreCapCalls = setSchemeCalls.length;
   ns._picker.syncDisplayScheme(ctx, "virtual_display", "err:");
   assert.strictEqual(setSchemeCalls.length, beforePreCapCalls, "capabilitiesReceived=false 时不得发切换 IPC");
@@ -434,10 +491,12 @@ const ctx = {
   });
   assert.strictEqual(ns._picker.state.displayScheme, "physical_screen", "vdFallback 后的旧 rev 状态事件不得翻回 virtual_display");
 
-  // 6) 校验 CSS 存在 .app-picker__scheme-group[hidden] { display: none; } 防 inline-flex 覆盖 hidden。
+  // 6) 校验 CSS 存在 .app-picker__scheme-group[hidden] 与 .app-picker__vd-hint[hidden] { display: none; } 防 inline-flex 覆盖 hidden。
   const css = fs.readFileSync(path.join(uiDir, "assets/css/app-window-picker.css"), "utf8");
   assert(/\.app-picker__scheme-group\[hidden\]\s*\{\s*display:\s*none;\s*\}/.test(css),
     "CSS 必须显式声明 .app-picker__scheme-group[hidden] { display: none; }");
+  assert(/\.app-picker__vd-hint\[hidden\]\s*\{\s*display:\s*none;\s*\}/.test(css),
+    "CSS 必须显式声明 .app-picker__vd-hint[hidden] { display: none; }");
 
   console.log("window_picker_scheme_ui: ALL PASS");
 })().catch((e) => {

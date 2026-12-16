@@ -476,6 +476,10 @@
     pickerState.confirmedDisplayScheme = "physical_screen";
     pickerState.confirmedDisplaySchemeAuto = false;
     pickerState.dismissed1xHintKey = "";
+    pickerState.bannerError = "";
+    pickerState.bannerKind = "error";
+    pickerState.bannerTag = "";
+    pickerState.bannerAction = null;
   }
 
   function syncSessionForPlaceholder(ctx, requestedSid, isStillCurrent, onMissing) {
@@ -565,6 +569,16 @@
     } else if (snap.hostDisplayHidpi === null) {
       pickerState.hostDisplayHidpi = null;
     }
+    if (
+      pickerState.bannerTag === "vd_unavailable" &&
+      pickerState.capabilities &&
+      pickerState.capabilities.supports_window_virtual_display !== false
+    ) {
+      pickerState.bannerError = "";
+      pickerState.bannerKind = "error";
+      pickerState.bannerTag = "";
+      pickerState.bannerAction = null;
+    }
   }
 
   function applyDisplaySchemeFallback(pickerState, errObj, hintKey) {
@@ -595,6 +609,74 @@
       pickerState.displayScheme = pickerState.confirmedDisplayScheme || "physical_screen";
       pickerState.displaySchemeAuto = Boolean(pickerState.confirmedDisplaySchemeAuto);
     }
+  }
+
+  var VD_UNAVAILABLE_HINT_TEXT =
+    "当前被控端虚拟屏未就绪（若为 Windows 被控端，请升级至最新版、开启后台服务并在「设置 → 常规 → 虚拟显示器驱动」安装 Parsec VDD 后点击「刷新列表」）";
+  var VD_UNAVAILABLE_SHORT_ERROR =
+    "当前被控端虚拟屏未就绪（Windows 需开启后台服务并安装 Parsec VDD 驱动后刷新列表）";
+
+  function hasActive1xNormalWindow(topology) {
+    if (!Array.isArray(topology) || topology.length === 0) return false;
+    for (var i = 0; i < topology.length; i += 1) {
+      var w = topology[i];
+      if (!w || typeof w !== "object") continue;
+      if (String(w.state || "").toLowerCase() !== "normal") continue;
+      if (typeof w.scale_factor === "number" && w.scale_factor > 0 && w.scale_factor <= 110) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function collectActiveWindowEntries(st, findAppById) {
+    var entries = [];
+    var seenApps = {};
+    if (Array.isArray(st.topology)) {
+      for (var i = 0; i < st.topology.length; i += 1) {
+        var item = st.topology[i];
+        if (!item || !item.app_id) continue;
+        if (item.is_overlay_preview || item.kind === "popover" || item.kind === "menu") continue;
+        var app = findAppById(item.app_id);
+        var appName = (app && app.name) || item.app_id;
+        var title = String(item.title || "").trim() || appName;
+        if (item.state === "minimized") title += " (已最小化)";
+        seenApps[item.app_id] = true;
+        entries.push({
+          key: item.app_id + ":" + String(item.window_id),
+          appId: item.app_id,
+          windowId: typeof item.window_id === "number" ? item.window_id : null,
+          title: title,
+          appName: appName
+        });
+      }
+    }
+    for (var j = 0; j < st.activeApps.length; j += 1) {
+      var aid = st.activeApps[j];
+      if (!aid || seenApps[aid]) continue;
+      var found = findAppById(aid);
+      var label = (found && found.name) || aid;
+      entries.push({
+        key: aid + ":app",
+        appId: aid,
+        windowId: null,
+        title: label,
+        appName: label
+      });
+    }
+    return entries;
+  }
+
+  function shouldShowVdUnavailableHint(opts) {
+    return Boolean(
+      opts &&
+        opts.tauriWindowModeReady &&
+        !opts.unsupported &&
+        !opts.hostLocked &&
+        !opts.readOnly &&
+        !opts.connecting &&
+        opts.supportsVirtualDisplay === false
+    );
   }
 
   function isDisplaySchemeSwitchBlocked(ctx, pickerState, scheme, ready) {
@@ -630,6 +712,11 @@
     applyDisplaySchemeFallback: applyDisplaySchemeFallback,
     applyDisplaySchemeRollback: applyDisplaySchemeRollback,
     isDisplaySchemeSwitchBlocked: isDisplaySchemeSwitchBlocked,
+    VD_UNAVAILABLE_HINT_TEXT: VD_UNAVAILABLE_HINT_TEXT,
+    VD_UNAVAILABLE_SHORT_ERROR: VD_UNAVAILABLE_SHORT_ERROR,
+    hasActive1xNormalWindow: hasActive1xNormalWindow,
+    collectActiveWindowEntries: collectActiveWindowEntries,
+    shouldShowVdUnavailableHint: shouldShowVdUnavailableHint,
     normalizeDeviceKey: normalizeDeviceKey,
     sameDeviceKey: sameDeviceKey,
     parsePositiveSid: parsePositiveSid,

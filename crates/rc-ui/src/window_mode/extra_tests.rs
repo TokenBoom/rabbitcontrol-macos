@@ -257,6 +257,66 @@ fn p1_4_capabilities_false_resets_replayed_for_handle_gen_for_same_sid_replay() 
 }
 
 #[test]
+fn second_capabilities_in_same_gen_does_not_retrigger_auto_list_apps() {
+    let state = AppState::new_for_test();
+    let caps_vd_false = WindowModeCapabilities {
+        supports_window_mode: true,
+        max_window_streams: 4,
+        supports_window_virtual_display: Some(false),
+        ..WindowModeCapabilities::default()
+    };
+    let caps_vd_true = WindowModeCapabilities {
+        supports_window_virtual_display: Some(true),
+        ..caps_vd_false
+    };
+
+    // 首次能力上线且 apps 为空 -> 自动发一次 WindowListAppsReq。
+    assert!(apply_window_mode_capabilities_state(
+        &state,
+        81,
+        1,
+        Some("win-1".to_string()),
+        false,
+        caps_vd_false,
+    ));
+    // 同一 (sid, handle_gen) 内二次收到动态刷新的 Capabilities(Some(true))（即使 apps 仍空）-> 绝不重复自动拉取防乒乓。
+    assert!(!apply_window_mode_capabilities_state(
+        &state,
+        81,
+        1,
+        Some("win-1".to_string()),
+        false,
+        caps_vd_true,
+    ));
+
+    // 锁屏清零后解锁或重连新 handle_gen -> 恢复自动拉取一次。
+    assert!(!apply_window_mode_capabilities_state(
+        &state,
+        81,
+        1,
+        Some("win-1".to_string()),
+        false,
+        WindowModeCapabilities::default(),
+    ));
+    assert!(apply_window_mode_capabilities_state(
+        &state,
+        81,
+        1,
+        Some("win-1".to_string()),
+        false,
+        caps_vd_true,
+    ));
+    assert!(apply_window_mode_capabilities_state(
+        &state,
+        81,
+        2,
+        Some("win-1".to_string()),
+        false,
+        caps_vd_true,
+    ));
+}
+
+#[test]
 fn p1_2_desktop_set_audio_muted_syncs_window_mode_cache_and_promotes_muted_mode() {
     let state = AppState::new_for_test();
     let handle = Arc::new(SessionHandle::spawn(UiSessionConfig {
