@@ -6,6 +6,7 @@
 
 mod codec_and_render;
 mod report_helpers;
+mod telemetry;
 #[cfg(test)]
 mod tests;
 
