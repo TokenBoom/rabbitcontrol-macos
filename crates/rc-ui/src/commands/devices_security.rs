@@ -803,6 +803,7 @@ pub async fn lock_client(
                 }
                 *state.prefs.lock().unwrap_or_else(|e| e.into_inner()) = next;
                 state.client_locked.store(true, Ordering::Release);
+                state.clear_clipboard_focus();
                 true
             } else {
                 if let Some(pw) = password {
@@ -820,6 +821,7 @@ pub async fn lock_client(
                 stop_shortcut_tap_runtime(&state);
                 state.release_active_inputs();
                 state.client_locked.store(true, Ordering::Release);
+                state.clear_clipboard_focus();
                 false
             }
         };

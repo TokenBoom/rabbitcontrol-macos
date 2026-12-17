@@ -543,3 +543,151 @@ fn clipboard_focus_owner_serializes_s1_dock_proxy_multi_window_and_lock() {
     assert!(!e1.clipboard_outbound_gate.is_allowed());
     assert!(!e2.clipboard_outbound_gate.is_allowed());
 }
+
+#[test]
+fn os_unlock_and_fallback_focus_claim_restore_outbound_clipboard_gate() {
+    let state = AppState::new_for_test();
+    state.client_locked.store(false, Ordering::Release);
+    state.input_gate_ok.store(true, Ordering::Release);
+    let h1 = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([192, 0, 2, 1], 9901)),
+        tools_only: true,
+        mtls_config: Some(ephemeral_test_mtls_bundle("100000011")),
+        ..Default::default()
+    }));
+    let h2 = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([192, 0, 2, 1], 9901)),
+        tools_only: true,
+        mtls_config: Some(ephemeral_test_mtls_bundle("100000012")),
+        ..Default::default()
+    }));
+    let e1 = insert_active_session_for_test(&state, ActiveSession::new(1, h1, false));
+    let e2 = insert_active_session_for_test(&state, ActiveSession::new(2, h2, false));
+
+    // 1. 建窗/复用漏掉 WindowEvent::Focused(true) 时：fallback 兜底回填必须同时放行剪贴板出站门控。
+    assert_eq!(state.focused_session_id(), 0);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    let epoch_before = state.focus_epoch.load(Ordering::Acquire);
+    assert!(state.claim_fallback_focused_session(1, epoch_before));
+    assert_eq!(state.focused_session_id(), 1);
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+
+    // 2. 陈旧 focus_epoch 快照（blur 后才落回的 is_focused()）必须被拒绝，不误开剪贴板门控。
+    assert!(state.clear_focused_session_if_sid(1));
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(!state.claim_fallback_focused_session(1, epoch_before));
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+
+    // 3. OS 锁屏清零出站剪贴板门控，但保留 focused_session_id；解锁后必须自动恢复对应 S1 剪贴板出站门控。
+    state.set_focused_session(1);
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+    state.set_os_screen_locked(true);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    state.set_os_screen_locked(false);
+    assert!(
+        e1.clipboard_outbound_gate.is_allowed(),
+        "OS 解锁后已获焦可控 S1 会话必须恢复出站剪贴板门控"
+    );
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+
+    // 4. 应用级安全锁：锁定立即清零出站剪贴板门控，锁定期 stray Focused(true) 不得误开门控；
+    //    若应用锁未解，OS 解锁绝不提前恢复；应用锁解除后自动恢复已获焦可控 S1 门控。
+    state.set_os_screen_locked(true);
+    state.set_app_client_locked(true);
+    state.set_focused_session(1);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    state.set_os_screen_locked(false);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    state.set_app_client_locked(false);
+    assert!(
+        e1.clipboard_outbound_gate.is_allowed(),
+        "应用锁与系统锁均解除后必须自动恢复已获焦可控 S1 出站剪贴板门控"
+    );
+
+    // 4b. 单独应用级锁定/解锁闭环。
+    state.set_app_client_locked(true);
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    state.set_app_client_locked(false);
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+
+    // 5. 若单应用 Dock 代理已持有焦点，restore_session_window_clipboard_focus_if_unowned 绝不抢占。
+    state.set_proxy_clipboard_focus(2, Some(99));
+    assert!(!state.restore_session_window_clipboard_focus_if_unowned(1));
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+    assert!(e2.clipboard_outbound_gate.is_allowed());
+
+    // 6. restore_session_window_clipboard_focus_if_unowned 必须拒绝未获焦或 watch_only 会话。
+    state.clear_proxy_clipboard_focus_if_sid(2);
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+    assert!(
+        !state.restore_session_window_clipboard_focus_if_unowned(2),
+        "未获焦会话 sid=2 不得被恢复出站剪贴板门控"
+    );
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+    state.set_active_input_watch_only(1, true);
+    assert!(
+        !state.restore_session_window_clipboard_focus_if_unowned(1),
+        "只读会话 sid=1 不得被恢复出站剪贴板门控"
+    );
+    assert!(!e1.clipboard_outbound_gate.is_allowed());
+
+    // 7. S1 窗口已获焦（win.is_focused()==true）但独立 Dock 代理子进程的 UDS Blur 尚未到达时：
+    //    claim_fallback_focused_session 必须接管并覆盖过期 DockProxy 归属，且随后迟到的 UDS Blur 不得误清 S1 门控。
+    state.set_active_input_watch_only(1, false);
+    assert!(state.clear_focused_session_if_sid(1));
+    state.set_proxy_clipboard_focus(2, Some(88));
+    assert!(e2.clipboard_outbound_gate.is_allowed());
+    let epoch_before_claim = state.focus_epoch.load(Ordering::Acquire);
+    assert!(state.claim_fallback_focused_session(1, epoch_before_claim));
+    assert_eq!(state.focused_session_id(), 1);
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+    assert!(!e2.clipboard_outbound_gate.is_allowed());
+    // 迟到的 DockProxy(2, win=88) UDS Blur 绝不能关闭 S1(1) 出站剪贴板门控
+    state.clear_proxy_clipboard_focus_if_match(2, Some(88));
+    assert!(e1.clipboard_outbound_gate.is_allowed());
+}
+
+#[test]
+fn upgrade_headless_to_desktop_restores_remote_update_clipboard_but_respects_user_opt_out() {
+    // 1. 远程更新无头会话（默认 clipboard_enabled=false, clipboard_user_disabled=false）升级桌面 -> 恢复开启
+    let mut remote_update_meta = super::ActiveSessionMeta {
+        tools_only: true,
+        media_active: false,
+        picker_owned: true,
+        clipboard_enabled: false,
+        clipboard_user_disabled: false,
+        ..Default::default()
+    };
+    assert!(remote_update_meta.upgrade_headless_to_desktop(true));
+    assert!(!remote_update_meta.tools_only);
+    assert!(remote_update_meta.media_active);
+    assert!(!remote_update_meta.picker_owned);
+    assert!(remote_update_meta.clipboard_enabled);
+
+    // 2. 用户显式关闭剪贴板（clipboard_user_disabled=true）后关窗降级无头再重开桌面 -> 严守关闭意愿
+    let mut user_opt_out_meta = super::ActiveSessionMeta {
+        tools_only: true,
+        media_active: false,
+        picker_owned: true,
+        clipboard_enabled: false,
+        clipboard_user_disabled: true,
+        ..Default::default()
+    };
+    assert!(!user_opt_out_meta.upgrade_headless_to_desktop(true));
+    assert!(!user_opt_out_meta.tools_only);
+    assert!(user_opt_out_meta.media_active);
+    assert!(!user_opt_out_meta.picker_owned);
+    assert!(!user_opt_out_meta.clipboard_enabled);
+
+    // 3. 已处于桌面态重连（tools_only=false）即便 clipboard_user_disabled=false 也不覆写既有 clipboard_enabled=false
+    let mut desktop_disabled = super::ActiveSessionMeta {
+        tools_only: false,
+        media_active: true,
+        clipboard_enabled: false,
+        clipboard_user_disabled: false,
+        ..Default::default()
+    };
+    assert!(!desktop_disabled.upgrade_headless_to_desktop(true));
+    assert!(!desktop_disabled.clipboard_enabled);
+}

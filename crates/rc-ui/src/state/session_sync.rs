@@ -171,6 +171,9 @@ pub struct ActiveSessionMeta {
     pub prefer_hardware: bool,
     /// 是否启用双向剪贴板同步。
     pub clipboard_enabled: bool,
+    /// 用户是否通过会话内控制显式关闭了剪贴板（区别于无头工具/远程更新默认 `clipboard_enabled = false`，
+    /// 防止重连或从无头升级桌面时违背用户显式关闭意愿私自重新打开剪贴板）。
+    pub clipboard_user_disabled: bool,
     /// 是否启用远端音频。
     pub audio_enabled: bool,
     /// 是否强制走中继。
@@ -213,6 +216,7 @@ impl std::fmt::Debug for ActiveSessionMeta {
             .field("bitrate_bps", &self.bitrate_bps)
             .field("prefer_hardware", &self.prefer_hardware)
             .field("clipboard_enabled", &self.clipboard_enabled)
+            .field("clipboard_user_disabled", &self.clipboard_user_disabled)
             .field("audio_enabled", &self.audio_enabled)
             .field("force_relay", &self.force_relay)
             .field("connection_mode", &self.connection_mode)
@@ -227,6 +231,30 @@ impl std::fmt::Debug for ActiveSessionMeta {
             .field("transport", &self.transport)
             .field("tool_permissions", &self.tool_permissions)
             .finish()
+    }
+}
+
+impl ActiveSessionMeta {
+    /// 将无头会话元数据升级为桌面会话：统一重置 `tools_only` / `picker_owned` / `media_active`，
+    /// 并仅在原先处于无头态且用户未显式关闭剪贴板（`!self.clipboard_user_disabled`）时按 `allow_enable_clipboard`
+    /// 恢复 `clipboard_enabled = true`；返回 `true` 表示本次升级使 `clipboard_enabled` 从 `false` 变为 `true`。
+    pub fn upgrade_headless_to_desktop(&mut self, allow_enable_clipboard: bool) -> bool {
+        let was_headless = self.tools_only;
+        self.tools_only = false;
+        self.media_active = true;
+        self.picker_owned = false;
+        if was_headless && !allow_enable_clipboard {
+            self.clipboard_user_disabled = true;
+        }
+        if was_headless
+            && allow_enable_clipboard
+            && !self.clipboard_user_disabled
+            && !self.clipboard_enabled
+        {
+            self.clipboard_enabled = true;
+            return true;
+        }
+        false
     }
 }
 

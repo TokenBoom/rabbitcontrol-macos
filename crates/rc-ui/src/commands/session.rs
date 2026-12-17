@@ -27,7 +27,10 @@ use super::error::{
 };
 use super::host::local_controller_identity;
 use super::service_lifecycle::show_and_focus_main_window;
-use super::session_controls::{clear_shortcut_tap_focus_if_sid, stop_shortcut_tap_runtime};
+use super::session_controls::{
+    clear_shortcut_tap_focus_if_sid, reconcile_session_window_clipboard_focus,
+    stop_shortcut_tap_runtime,
+};
 use super::session_routing::{
     effective_target_for_mode, prepare_session_security, resolve_connection_mode_for_target,
     resolve_endpoint_and_grant, resolve_session_target_meta,
@@ -402,6 +405,7 @@ pub(super) async fn activate_session_with_cfg(
 
     let device_key_for_wm = meta.device_key.clone();
     let device_name_for_wm = meta.device_name.clone();
+    let is_desktop_session = !meta.tools_only;
 
     let activated = {
         let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -452,6 +456,9 @@ pub(super) async fn activate_session_with_cfg(
     }
     state.input_gate_ok.store(true, Ordering::Release);
     state.sync_new_entry_clipboard_gate(entry);
+    if is_desktop_session && !watch_only {
+        reconcile_session_window_clipboard_focus(app, state, sid);
+    }
 
     // 在 `entry.state` 锁外按 `(my_epoch, handle_gen)` 守卫绑定单应用窗口模式与视频帧接收器，杜绝并发重连覆盖。
     crate::window_mode::on_session_attached_for_epoch(
@@ -641,9 +648,7 @@ pub async fn open_session(
                 if let Some((watch_only, ref mut meta)) = slot.last_session_params {
                     let upgrade_to_desktop = !cfg.headless;
                     if upgrade_to_desktop {
-                        meta.tools_only = false;
-                        meta.media_active = true;
-                        meta.picker_owned = false;
+                        meta.upgrade_headless_to_desktop(cfg.clipboard_enabled);
                     }
                     ReuseDecision::WakeReconnecting {
                         upgrade_to_desktop,
@@ -656,9 +661,7 @@ pub async fn open_session(
             } else if entry.is_connecting_current_epoch() {
                 if !cfg.headless {
                     if let Some((_, ref mut meta)) = slot.last_session_params {
-                        meta.tools_only = false;
-                        meta.media_active = true;
-                        meta.picker_owned = false;
+                        meta.upgrade_headless_to_desktop(cfg.clipboard_enabled);
                     }
                     ReuseDecision::FocusExistingDesktop {
                         watch_only: cfg.watch_only,
@@ -690,6 +693,9 @@ pub async fn open_session(
                 window::ensure_session_window(&app, &state, sid, watch_only)
                     .map_err(UiCommandError::from_session_or_signal_error)?;
                 window::set_session_window_title(&app, sid, &existing_name);
+                if !watch_only {
+                    reconcile_session_window_clipboard_focus(&app, &state, sid);
+                }
                 return Ok(OpenSessionResult {
                     session_id: sid,
                     window_label,
@@ -767,6 +773,14 @@ pub async fn open_session(
                                 enabled: still_enabled,
                             });
                         active.handle.upgrade_to_desktop(preallocated);
+                        let enable_clipboard = active
+                            .meta
+                            .upgrade_headless_to_desktop(cfg.clipboard_enabled);
+                        if enable_clipboard {
+                            active
+                                .handle
+                                .send(SessionCommand::SetClipboardEnabled { enabled: true });
+                        }
                         let effective_audio_enabled = active.meta.audio_enabled && wm_audio_enabled;
                         active.meta.audio_enabled = effective_audio_enabled;
                         active.handle.send(SessionCommand::SetAudioMuted {
@@ -775,9 +789,6 @@ pub async fn open_session(
                         active.handle.send_display_ctrl(
                             rc_client_core::display_ctrl::DisplayControlMsg::ListDisplays,
                         );
-                        active.meta.media_active = true;
-                        active.meta.tools_only = false;
-                        active.meta.picker_owned = false;
                         let watch = active.watch_only;
                         let meta_clone = active.meta.clone();
                         let fallback = Frame {
@@ -813,6 +824,9 @@ pub async fn open_session(
                         let _ = tools.detach_all_terminals();
                     }
                     emit_router::emit_active_sessions_snapshot(&app, &state, Some(sid));
+                    if !cfg.watch_only {
+                        reconcile_session_window_clipboard_focus(&app, &state, sid);
+                    }
                     if let Some((attach_sid, attach_gen, lease, frame)) = attach_req {
                         crate::attach_layer_on_main_thread(
                             &app, attach_sid, attach_gen, lease, frame,
@@ -879,6 +893,7 @@ pub async fn open_session(
         bitrate_bps: req_bitrate_bps,
         prefer_hardware: cfg.prefer_hardware,
         clipboard_enabled: cfg.clipboard_enabled,
+        clipboard_user_disabled: !cfg.headless && !cfg.clipboard_enabled,
         audio_enabled: cfg.audio_enabled,
         force_relay,
         connection_mode,
@@ -1072,9 +1087,14 @@ pub async fn open_session(
         cfg.headless && app.get_webview_window(&window_label).is_some();
     let effective_headless = cfg.headless && !upgraded_to_desktop_while_connecting;
     if upgraded_to_desktop_while_connecting {
-        meta.tools_only = false;
-        meta.media_active = true;
-        meta.picker_owned = false;
+        let allow_clipboard = entry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_session_params
+            .as_ref()
+            .is_none_or(|(_, saved)| !saved.clipboard_user_disabled);
+        meta.upgrade_headless_to_desktop(allow_clipboard);
     }
 
     let signal_client = state
@@ -1094,7 +1114,7 @@ pub async fn open_session(
         bitrate_bps: req_bitrate_bps,
         prefer_hardware: cfg.prefer_hardware,
         prefer_hardware_decode: cfg.prefer_hardware,
-        clipboard_enabled: cfg.clipboard_enabled,
+        clipboard_enabled: meta.clipboard_enabled,
         clipboard_outbound_gate: Some(Arc::clone(&entry.clipboard_outbound_gate)),
         audio_enabled: if effective_headless {
             false

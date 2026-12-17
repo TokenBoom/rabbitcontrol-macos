@@ -490,21 +490,29 @@ impl AppState {
         self.client_locked.load(Ordering::Acquire) || self.os_screen_locked.load(Ordering::Acquire)
     }
 
-    /// 更新应用安全锁定镜像位，并同步将有效锁定态（`app_lock || os_screen_locked`）下发至 `dock_proxies`。
+    /// 更新应用安全锁定镜像位，同步代理写门禁与出站剪贴板焦点归属（防锁定期外泄、解锁后自动恢复）。
     pub fn set_app_client_locked(&self, locked: bool) {
         self.client_locked.store(locked, Ordering::Release);
         if locked {
+            self.clear_clipboard_focus();
             self.dock_proxies.set_client_locked(true);
         } else {
             self.dock_proxies
                 .set_write_gate_locked(self.is_client_locked());
+            if !self.is_client_locked() {
+                let target_sid = self.resolve_focused_controllable_sid_fast();
+                if target_sid != 0 {
+                    let _ = self.restore_session_window_clipboard_focus_if_unowned(target_sid);
+                }
+            }
         }
     }
 
     /// 更新 macOS 系统锁屏/休眠状态，非破坏性冻结/恢复代理写门禁并收口系统快捷键与按压态（零主线程阻塞，P0-1 / SEC-P0-3）。
     pub fn set_os_screen_locked(&self, locked: bool) {
         if locked {
-            // 先释放并暂停系统快捷键拦截器与已按住键鼠，再置 os_screen_locked，避免释放事件被锁门禁拦截。
+            // 先释放并暂停系统快捷键拦截器与已按住键鼠，避免释放事件被锁门禁拦截；
+            // 再先置 os_screen_locked 后清剪贴板归属，消除锁屏与并发获焦的 TOCTOU 窗口。
             #[cfg(target_os = "macos")]
             if let Some(tap) = self
                 .shortcut_tap
@@ -515,18 +523,24 @@ impl AppState {
                 tap.set_focused_session(0);
             }
             self.release_active_inputs();
+            self.os_screen_locked.store(true, Ordering::Release);
             self.clear_clipboard_focus();
+        } else {
+            self.os_screen_locked.store(false, Ordering::Release);
         }
-        self.os_screen_locked.store(locked, Ordering::Release);
         self.dock_proxies
             .set_write_gate_locked(self.is_client_locked());
         if !locked && !self.is_client_locked() {
+            let target_sid = self.resolve_focused_controllable_sid_fast();
+            if target_sid != 0 {
+                let _ = self.restore_session_window_clipboard_focus_if_unowned(target_sid);
+            }
             #[cfg(target_os = "macos")]
             {
                 let slot = self.shortcut_tap.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(tap) = slot.as_ref() {
-                    let target_sid = self.resolve_focused_controllable_sid_fast();
-                    tap.set_focused_session(target_sid);
+                    let tap_target_sid = self.resolve_focused_controllable_sid_fast();
+                    tap.set_focused_session(tap_target_sid);
                 }
             }
         }
@@ -566,19 +580,23 @@ impl AppState {
         self.focused_session_id.load(Ordering::Acquire)
     }
 
+    /// 获取出站剪贴板焦点叶锁（屏蔽中毒，不持有 Level 0–4 锁）。
+    fn lock_clipboard_focus(&self) -> std::sync::MutexGuard<'_, ClipboardFocusOwner> {
+        self.clipboard_focus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 标记指定 `sid` 的 S1 会话窗口成为当前获焦会话，递增 `focus_epoch`，并在叶锁内串行同步全部出站剪贴板门控。
     pub fn set_focused_session(&self, sid: u64) {
+        let entries = self.all_session_entries();
+        let mut owner = self.lock_clipboard_focus();
         self.focused_session_id.store(sid, Ordering::Release);
         self.focus_epoch.fetch_add(1, Ordering::AcqRel);
         if sid != 0 {
             self.last_focused_session_id.store(sid, Ordering::Release);
         }
-        let entries = self.all_session_entries();
-        let mut owner = self
-            .clipboard_focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *owner = if sid == 0 {
+        *owner = if sid == 0 || self.is_client_locked() {
             ClipboardFocusOwner::None
         } else {
             ClipboardFocusOwner::SessionWindow(sid)
@@ -588,6 +606,8 @@ impl AppState {
 
     /// 若当前获焦 S1 会话仍是 `sid` 则原子归零并递增 `focus_epoch` 返回 `true`，同时仅当剪贴板归属仍为 `SessionWindow(sid)` 时释放门控（绝不误伤已抢先获焦的新 S1 窗或 Dock 代理窗）。
     pub fn clear_focused_session_if_sid(&self, sid: u64) -> bool {
+        let entries = self.all_session_entries();
+        let mut owner = self.lock_clipboard_focus();
         let cleared = self
             .focused_session_id
             .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -595,11 +615,6 @@ impl AppState {
         if cleared {
             self.focus_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        let entries = self.all_session_entries();
-        let mut owner = self
-            .clipboard_focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         if *owner == ClipboardFocusOwner::SessionWindow(sid) {
             *owner = ClipboardFocusOwner::None;
         }
@@ -634,10 +649,11 @@ impl AppState {
             return;
         }
         let entries = self.all_session_entries();
-        let mut owner = self
-            .clipboard_focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let targets = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+        let mut owner = self.lock_clipboard_focus();
+        if self.is_client_locked() || targets.get(&sid).is_some_and(|t| !t.is_controllable()) {
+            return;
+        }
         *owner = match (*owner, window_id) {
             (
                 ClipboardFocusOwner::DockProxy {
@@ -660,10 +676,7 @@ impl AppState {
     /// 仅当当前剪贴板焦点属于 `DockProxy { sid, window_id }`（或 `window_id` 为 `None` 的通配归属）时释放门控，杜绝同会话多代理窗失焦乱序误清。
     pub fn clear_proxy_clipboard_focus_if_match(&self, sid: u64, window_id: Option<u32>) {
         let entries = self.all_session_entries();
-        let mut owner = self
-            .clipboard_focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut owner = self.lock_clipboard_focus();
         let matches = match (*owner, window_id) {
             (
                 ClipboardFocusOwner::DockProxy {
@@ -689,20 +702,78 @@ impl AppState {
     /// 清空当前所有出站剪贴板焦点归属并关闭全部会话出站门控（供系统锁屏/安全锁定调用）。
     pub fn clear_clipboard_focus(&self) {
         let entries = self.all_session_entries();
-        let mut owner = self
-            .clipboard_focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut owner = self.lock_clipboard_focus();
         *owner = ClipboardFocusOwner::None;
         Self::apply_clipboard_focus_gates(&entries, *owner);
     }
 
+    /// 仅当当前出站剪贴板无归属（`ClipboardFocusOwner::None`）、未锁定且 `sid` 为当前获焦可控 S1 会话时，
+    /// 原子恢复其出站剪贴板门控（绝不覆盖已获焦的其他 S1 窗或单应用 Dock 代理窗）。
+    pub fn restore_session_window_clipboard_focus_if_unowned(&self, sid: u64) -> bool {
+        if sid == 0 || self.is_client_locked() {
+            return false;
+        }
+        let entries = self.all_session_entries();
+        let targets = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+        let mut owner = self.lock_clipboard_focus();
+        if self.is_client_locked()
+            || *owner != ClipboardFocusOwner::None
+            || self.focused_session_id.load(Ordering::Acquire) != sid
+            || !targets
+                .get(&sid)
+                .is_some_and(ActiveInputTarget::is_controllable)
+        {
+            return false;
+        }
+        *owner = ClipboardFocusOwner::SessionWindow(sid);
+        Self::apply_clipboard_focus_gates(&entries, *owner);
+        true
+    }
+
+    /// 经 `focus_epoch` 守卫的 S1 聚焦兜底回填：当 `WindowEvent::Focused(true)` 在建窗/复用时序中被跳过时，
+    /// 在叶锁内原子回填 `focused_session_id` 与 `ClipboardFocusOwner::SessionWindow(sid)`，避免出站剪贴板门控永久关闭。
+    pub fn claim_fallback_focused_session(&self, sid: u64, focus_epoch_before: u64) -> bool {
+        if sid == 0 || self.is_client_locked() {
+            return false;
+        }
+        let entries = self.all_session_entries();
+        let targets = self.input_targets.read().unwrap_or_else(|e| e.into_inner());
+        let mut owner = self.lock_clipboard_focus();
+        if self.is_client_locked()
+            || self.focus_epoch.load(Ordering::Acquire) != focus_epoch_before
+            || !targets
+                .get(&sid)
+                .is_some_and(ActiveInputTarget::is_controllable)
+        {
+            return false;
+        }
+        let claimed = match self.focused_session_id.compare_exchange(
+            0,
+            sid,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                self.focus_epoch.fetch_add(1, Ordering::AcqRel);
+                self.last_focused_session_id.store(sid, Ordering::Release);
+                true
+            }
+            Err(cur) if cur == sid => true,
+            Err(_) => false,
+        };
+        if !claimed {
+            return false;
+        }
+        // 已确认本进程 S1 窗口为系统 key window（独立 Dock 代理子进程不可能同时获焦），
+        // 必须覆盖尚未落地的迟到 DockProxy 归属，防止随后到达的 UDS BlurWindow 永久关闭 S1 剪贴板门控。
+        *owner = ClipboardFocusOwner::SessionWindow(sid);
+        Self::apply_clipboard_focus_gates(&entries, *owner);
+        true
+    }
+
     /// 在叶锁内按当前剪贴板焦点归属同步新激活 `entry` 的出站剪贴板门控（杜绝激活与切焦竞争）。
     pub fn sync_new_entry_clipboard_gate(&self, entry: &SessionEntry) {
-        let owner = *self
-            .clipboard_focus
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let owner = self.lock_clipboard_focus();
         entry
             .clipboard_outbound_gate
             .set_allowed(owner.sid() != 0 && owner.sid() == entry.sid);

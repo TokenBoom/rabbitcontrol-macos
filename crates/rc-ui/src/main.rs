@@ -244,6 +244,11 @@ fn main() {
                                             entry.sid,
                                             info.watch_only,
                                         );
+                                        if !info.watch_only {
+                                            commands::reconcile_session_window_clipboard_focus(
+                                                &app_cb, &st, entry.sid,
+                                            );
+                                        }
                                         return;
                                     }
                                 }

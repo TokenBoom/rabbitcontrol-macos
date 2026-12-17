@@ -53,7 +53,8 @@ pub(crate) use session::{
     still_refinement_pref_snapshot, teardown_session,
 };
 pub(crate) use session_controls::{
-    clear_shortcut_tap_focus_if_sid, notify_session_window_focus, sync_shortcut_tap_runtime,
+    clear_shortcut_tap_focus_if_sid, notify_session_window_focus,
+    reconcile_session_window_clipboard_focus, sync_shortcut_tap_runtime,
 };
 pub(crate) use session_routing::{
     apply_local_device_status_policy, build_relay_reject_mtls, refresh_host_security_runtime,

@@ -240,8 +240,7 @@ pub async fn set_session_connection_mode(
 
     let session_label = WindowLabel::Session(sid).to_label_string();
     if meta.tools_only && app.get_webview_window(&session_label).is_some() {
-        meta.tools_only = false;
-        meta.media_active = true;
+        meta.upgrade_headless_to_desktop(true);
     }
 
     let (req_width, req_height) = if meta.width > 0 && meta.height > 0 {
@@ -503,6 +502,7 @@ pub async fn set_session_watch_only(
         if enabled {
             state.clear_proxy_clipboard_focus_if_sid(sid);
         } else if was_watch_only {
+            super::session_controls::reconcile_session_window_clipboard_focus(&app, &state, sid);
             #[cfg(target_os = "macos")]
             if let Some(caps_on) = state.sync_local_caps_lock_to_session(sid, true) {
                 emit_router::emit_caps_lock_baseline(&app, sid, caps_on);
@@ -737,6 +737,11 @@ pub async fn set_session_mtls_mode(
             return Err(cmd_err);
         }
     };
+
+    let session_label = WindowLabel::Session(sid).to_label_string();
+    if meta.tools_only && app.get_webview_window(&session_label).is_some() {
+        meta.upgrade_headless_to_desktop(true);
+    }
 
     let (req_width, req_height) = if meta.width > 0 && meta.height > 0 {
         (meta.width, meta.height)

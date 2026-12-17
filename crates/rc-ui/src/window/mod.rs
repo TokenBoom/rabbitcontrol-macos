@@ -350,7 +350,12 @@ pub fn open_session_window(
     state.require_unlocked()?;
     state.require_authenticated()?;
     let sid = resolve_command_session_id(&window, session_id)?;
-    ensure_session_window(&app, &state, sid, watch_only.unwrap_or(false))
+    let watch = watch_only.unwrap_or(false);
+    ensure_session_window(&app, &state, sid, watch)?;
+    if !watch {
+        crate::commands::reconcile_session_window_clipboard_focus(&app, &state, sid);
+    }
+    Ok(())
 }
 
 /// 读取窗口所在显示器的逻辑尺寸（物理像素除以 `scale_factor`）。
@@ -649,6 +654,7 @@ async fn focus_session_window_for_sid(app: AppHandle, sid: u64) -> Result<(), St
         let _ = win.unminimize();
         win.show().map_err(|e| e.to_string())?;
         win.set_focus().map_err(|e| e.to_string())?;
+        crate::commands::reconcile_session_window_clipboard_focus(&app, &st, sid);
         return Ok(());
     }
     let Some(entry) = st.get_session_entry(sid) else {
@@ -694,8 +700,7 @@ async fn focus_session_window_for_sid(app: AppHandle, sid: u64) -> Result<(), St
             let Some((watch_only, ref mut meta)) = slot.last_session_params else {
                 return Err("会话窗口未打开".to_string());
             };
-            meta.tools_only = false;
-            meta.media_active = true;
+            meta.upgrade_headless_to_desktop(true);
             FocusTarget::Pending {
                 is_reconnecting,
                 watch_only,
@@ -799,10 +804,15 @@ async fn focus_session_window_for_sid(app: AppHandle, sid: u64) -> Result<(), St
                     active.handle.set_still_refinement_enabled(still_enabled);
                 }
                 active.handle.upgrade_to_desktop(preallocated_surface);
+                if active.meta.upgrade_headless_to_desktop(true) {
+                    active.handle.send(
+                        rc_client_core::session_bridge::SessionCommand::SetClipboardEnabled {
+                            enabled: true,
+                        },
+                    );
+                }
                 // AUDIO-P0-1：从单应用无头会话升级桌面时尊重单应用静音偏好，避免静音后被盲目解静音。
                 active.meta.audio_enabled = active.meta.audio_enabled && wm_audio_enabled;
-                active.meta.media_active = true;
-                active.meta.tools_only = false;
                 let watch = active.watch_only;
                 let meta_clone = active.meta.clone();
                 slot.last_session_params = Some((watch, meta_clone));
@@ -834,6 +844,9 @@ async fn focus_session_window_for_sid(app: AppHandle, sid: u64) -> Result<(), St
     };
     if upgraded {
         emit_router::emit_active_sessions_snapshot(&app, &st, Some(sid));
+    }
+    if !watch_only {
+        crate::commands::reconcile_session_window_clipboard_focus(&app, &st, sid);
     }
     if let Some((req_sid, req_gen, lease, frame)) = attach_req {
         crate::attach_layer_on_main_thread(&app, req_sid, req_gen, lease, frame);

@@ -443,12 +443,17 @@ pub(super) fn forward_session_command_inner(
                 }
                 audio_sync = Some((std::sync::Arc::clone(&active.handle), *muted));
             }
-            SessionCommand::SetClipboardEnabled { enabled }
-                if active.meta.clipboard_enabled != *enabled =>
-            {
-                active.meta.clipboard_enabled = *enabled;
-                meta_changed = true;
-                info_changed = true;
+            SessionCommand::SetClipboardEnabled { enabled } => {
+                let next_user_disabled = !*enabled;
+                if active.meta.clipboard_user_disabled != next_user_disabled {
+                    active.meta.clipboard_user_disabled = next_user_disabled;
+                    meta_changed = true;
+                }
+                if active.meta.clipboard_enabled != *enabled {
+                    active.meta.clipboard_enabled = *enabled;
+                    meta_changed = true;
+                    info_changed = true;
+                }
             }
             _ => {}
         }

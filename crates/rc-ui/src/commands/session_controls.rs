@@ -448,7 +448,7 @@ pub(crate) fn stop_shortcut_tap_runtime(state: &AppState) {
     }
 }
 
-/// 在持 `shortcut_tap` 锁内解析当前应绑定至拦截器的权威可控会话 ID：
+/// 在锁外解析当前应绑定至拦截器的权威可控会话 ID（严禁持 Level 4 `shortcut_tap` 锁调用）：
 /// - 优先采用 `AppState::focused_session_id` + `input_targets` 作为单一焦点真源；
 /// - 仅当 `focused_session_id == 0` 且 `focus_epoch` 未变化（例如已聚焦 S1 窗内点击重连恢复连接）时，
 ///   才采纳经 `focus_epoch` 守卫的 `fallback_focused_sid` 并 CAS 回填 `focused_session_id`，
@@ -461,16 +461,10 @@ fn resolve_authoritative_tap_sid(
 ) -> u64 {
     let live = state.resolve_focused_controllable_sid_fast();
     if live != 0 {
+        let _ = state.restore_session_window_clipboard_focus_if_unowned(live);
         return live;
     }
-    if fallback_focused_sid != 0
-        && state.focus_epoch.load(Ordering::Acquire) == focus_epoch_before
-        && state.is_input_target_controllable(fallback_focused_sid)
-        && state
-            .focused_session_id
-            .compare_exchange(0, fallback_focused_sid, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    {
+    if state.claim_fallback_focused_session(fallback_focused_sid, focus_epoch_before) {
         return fallback_focused_sid;
     }
     0
@@ -520,13 +514,16 @@ pub(crate) fn sync_shortcut_tap_with_params(
     }
     let my_epoch = state.shortcut_tap_epoch.fetch_add(1, Ordering::AcqRel) + 1;
 
+    // 必须在获取 Level 4 `shortcut_tap` 锁前完成兜底焦点与剪贴板门控对齐（严禁持 Level 4 锁时调用 Level 2 `sessions`）。
+    let _ = resolve_authoritative_tap_sid(state, focus_epoch_before, fallback_sid);
+
     {
         let slot = state.shortcut_tap.lock().unwrap_or_else(|e| e.into_inner());
         if state.shortcut_tap_epoch.load(Ordering::Acquire) != my_epoch {
             return Ok(());
         }
         if let Some(tap) = slot.as_ref() {
-            let target_sid = resolve_authoritative_tap_sid(state, focus_epoch_before, fallback_sid);
+            let target_sid = state.resolve_focused_controllable_sid_fast();
             tap.set_enabled(true);
             tap.set_exceptions(exceptions);
             tap.set_focused_session(target_sid);
@@ -559,6 +556,9 @@ pub(crate) fn sync_shortcut_tap_with_params(
 
     let tap = rc_input_macos::SystemShortcutTap::spawn(true, exceptions, on_event)?;
     let (still_ready, focus_epoch_after, fallback_sid_after) = check_ready_and_fallback();
+    if still_ready {
+        let _ = resolve_authoritative_tap_sid(state, focus_epoch_after, fallback_sid_after);
+    }
 
     let redundant = {
         let mut slot = state.shortcut_tap.lock().unwrap_or_else(|e| e.into_inner());
@@ -567,8 +567,7 @@ pub(crate) fn sync_shortcut_tap_with_params(
             tap.set_enabled(false);
             Some(tap)
         } else {
-            let target_sid =
-                resolve_authoritative_tap_sid(state, focus_epoch_after, fallback_sid_after);
+            let target_sid = state.resolve_focused_controllable_sid_fast();
             if let Some(existing) = slot.as_ref() {
                 existing.set_enabled(true);
                 existing.set_exceptions(exceptions);
@@ -630,6 +629,34 @@ pub(crate) fn notify_session_window_focus(state: &AppState, sid: u64) {
     {
         let _ = (state, sid);
     }
+}
+
+/// 兜底对齐 S1 会话窗口的出站剪贴板门控：异步派发至 AppKit 主线程，确保在已排队的
+/// `win.set_focus()`（及前窗失焦事件）之后再采样 `focus_epoch` 与 `win.is_focused()`，
+/// 既绝不阻塞 Tokio 异步工作线程，又消除跨线程 `focus_epoch` 误拒。
+pub(crate) fn reconcile_session_window_clipboard_focus(
+    app: &AppHandle,
+    state: &AppState,
+    sid: u64,
+) {
+    if sid == 0 || state.is_client_locked() {
+        return;
+    }
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = app_main.state::<AppState>();
+        if st.is_client_locked() {
+            return;
+        }
+        let focus_epoch_before = st.focus_epoch.load(Ordering::Acquire);
+        let label = crate::window::labels::WindowLabel::Session(sid).to_label_string();
+        let is_focused = app_main
+            .get_webview_window(&label)
+            .is_some_and(|win| win.is_focused().unwrap_or(false));
+        if is_focused {
+            let _ = st.claim_fallback_focused_session(sid, focus_epoch_before);
+        }
+    });
 }
 
 /// 当指定 `sid` 失焦、销毁、切入只读或断开前，先定向释放其残留系统快捷键按压态并按需清零焦点（绝不误伤已获焦的新会话）。

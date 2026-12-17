@@ -514,8 +514,7 @@ async fn reconnect_with_saved_params(
 
     let session_label = WindowLabel::Session(entry.sid).to_label_string();
     if meta.tools_only && app.get_webview_window(&session_label).is_some() {
-        meta.tools_only = false;
-        meta.media_active = true;
+        meta.upgrade_headless_to_desktop(true);
     }
 
     meta.connected = false;
@@ -673,8 +672,7 @@ pub(crate) fn spawn_auto_reconnect_task(
                     super::session::resolve_session_initial_bitrate_bps(None, &prefs_snap);
             }
             if has_session_window {
-                meta.media_active = true;
-                meta.tools_only = false;
+                meta.upgrade_headless_to_desktop(true);
             } else {
                 meta.media_active = false;
                 meta.tools_only = true;
