@@ -901,6 +901,10 @@ pub(crate) mod test_support;
 // 真实窗口基准（`window-bench` feature）：NSWindow/NSView + 帧源的安全封装
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// 主屏 `CVDisplayLink` 锁相节拍器（仅 `window-bench` feature）。
+#[cfg(all(target_os = "macos", feature = "window-bench"))]
+pub(crate) mod display_link;
+
 /// 真实窗口基准的安全封装（`window-bench` feature）。
 ///
 /// 供 `tests/window_present.rs`（harness = false，`fn main` 在主线程——

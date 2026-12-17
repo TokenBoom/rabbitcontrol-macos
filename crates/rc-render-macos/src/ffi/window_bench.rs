@@ -1,3 +1,4 @@
+pub use super::display_link::{DisplayLinkPacer, DisplayLinkPhaseController, PacerDecision};
 use super::*;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;

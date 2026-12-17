@@ -21,7 +21,7 @@ fn main() {
 fn main() {
     use std::collections::VecDeque;
     use std::net::{SocketAddr, UdpSocket};
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -42,6 +42,15 @@ fn main() {
         Wakeup,
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct WakeState {
+        event_gen: u64,
+        is_sleeping: bool,
+        wakeup_epoch: u32,
+        wakeup_first_event_seq: u16,
+        wakeup_first_recv_us: u64,
+    }
+
     #[derive(Clone, Copy)]
     struct FrameMeta {
         frame_id: u16,
@@ -49,6 +58,10 @@ fn main() {
         cursor_x: u16,
         cursor_y: u16,
         event_recv_us: u64,
+        wakeup_epoch: u32,
+        wakeup_first_event_seq: u16,
+        wakeup_first_recv_us: u64,
+        is_wakeup_first_frame: bool,
         click_down_seq: u32,
         click_count: u16,
         is_dragging: bool,
@@ -141,7 +154,7 @@ fn main() {
     let last_key_mods = Arc::new(AtomicU32::new(0));
     let key_is_down = Arc::new(AtomicBool::new(false));
     let key_event_recv_us = Arc::new(AtomicU64::new(0));
-    let wake_pair = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let wake_pair = Arc::new((Mutex::new(WakeState::default()), Condvar::new()));
 
     let key_udp_sock = udp_target.and_then(|addr| {
         UdpSocket::bind("127.0.0.1:0")
@@ -187,7 +200,7 @@ fn main() {
                 }
                 let (lock, cvar) = &*wake_k;
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *g = g.wrapping_add(1);
+                g.event_gen = g.event_gen.wrapping_add(1);
                 cvar.notify_one();
             }),
         )
@@ -229,7 +242,8 @@ fn main() {
                     }
                     window_bench::BenchMouseKind::Moved => {}
                 }
-                let seq = (next_seq.fetch_add(1, Ordering::Relaxed) & 0xffff) as u16;
+                // 避免 16 位回绕产出 0（报告侧将 event_seq == 0 视为无事件）。
+                let seq = ((next_seq.fetch_add(1, Ordering::Relaxed) % 65_535) + 1) as u16;
                 let cx = ev.x.round().clamp(0.0, f64::from(u16::MAX)) as u16;
                 let cy = ev.y.round().clamp(0.0, f64::from(u16::MAX)) as u16;
                 let packed = (u64::from(seq) << 32) | (u64::from(cx) << 16) | u64::from(cy);
@@ -237,7 +251,13 @@ fn main() {
                 packed_clone.store(packed, Ordering::Release);
                 let (lock, cvar) = &*wake_clone;
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *g = g.wrapping_add(1);
+                g.event_gen = g.event_gen.wrapping_add(1);
+                if g.is_sleeping {
+                    g.is_sleeping = false;
+                    g.wakeup_epoch = g.wakeup_epoch.wrapping_add(1);
+                    g.wakeup_first_event_seq = seq;
+                    g.wakeup_first_recv_us = now_us;
+                }
                 cvar.notify_one();
             }),
         )
@@ -262,30 +282,58 @@ fn main() {
             )
             .expect("探针 MetalRenderer 创建失败");
 
+            const PACER_MODE_SW_TIMER: u8 = 0;
+            const PACER_MODE_DISPLAYLINK: u8 = 1;
+            const PACER_MODE_SW_FALLBACK: u8 = 2;
+
+            let dropped_zero_present = Arc::new(AtomicU64::new(0));
+            let pacer_mode = Arc::new(AtomicU8::new(if mode == Mode::Anim {
+                PACER_MODE_SW_FALLBACK
+            } else {
+                PACER_MODE_SW_TIMER
+            }));
+
             let meta_ring = Arc::new(Mutex::new(VecDeque::<FrameMeta>::with_capacity(64)));
             if let Some(addr) = udp_target {
                 let sock = UdpSocket::bind("127.0.0.1:0").expect("绑定探针 UDP 失败");
                 let ring_cb = Arc::clone(&meta_ring);
+                let dropped_zero_cb = Arc::clone(&dropped_zero_present);
+                let pacer_mode_cb = Arc::clone(&pacer_mode);
                 renderer.set_present_timing_sink(Some(Arc::new(
                     move |sample: PresentTimingSample| {
-                        if sample.presented_us == 0 {
-                            return;
-                        }
                         let meta = {
                             let mut ring = ring_cb.lock().unwrap_or_else(|e| e.into_inner());
                             ring.iter()
                                 .position(|m| u64::from(m.frame_id) == sample.frame_tag)
                                 .and_then(|idx| ring.remove(idx))
                         };
+                        if sample.presented_us == 0 {
+                            if meta.is_some() {
+                                dropped_zero_cb.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return;
+                        }
                         if let Some(m) = meta {
+                            let dzp = dropped_zero_cb.load(Ordering::Relaxed);
+                            let pm = match pacer_mode_cb.load(Ordering::Acquire) {
+                                PACER_MODE_DISPLAYLINK => "displaylink",
+                                PACER_MODE_SW_FALLBACK => "sw_fallback",
+                                _ => "sw_timer",
+                            };
                             let line = format!(
-                                "{{\"frame_id\":{},\"src_presented_us\":{},\"event_seq\":{},\"cursor_x\":{},\"cursor_y\":{},\"event_recv_us\":{},\"click_down_seq\":{},\"click_count\":{},\"is_dragging\":{},\"scroll_seq\":{},\"scroll_accum_tenths\":{},\"key_down_seq\":{},\"key_up_seq\":{},\"last_keycode\":{},\"last_key_mods\":{},\"key_is_down\":{},\"key_recv_us\":{}}}\n",
+                                "{{\"frame_id\":{},\"src_presented_us\":{},\"event_seq\":{},\"cursor_x\":{},\"cursor_y\":{},\"event_recv_us\":{},\"wakeup_epoch\":{},\"wakeup_first_event_seq\":{},\"wakeup_first_recv_us\":{},\"is_wakeup_first_frame\":{},\"dropped_zero_present\":{},\"pacer_mode\":\"{}\",\"click_down_seq\":{},\"click_count\":{},\"is_dragging\":{},\"scroll_seq\":{},\"scroll_accum_tenths\":{},\"key_down_seq\":{},\"key_up_seq\":{},\"last_keycode\":{},\"last_key_mods\":{},\"key_is_down\":{},\"key_recv_us\":{}}}\n",
                                 m.frame_id,
                                 sample.presented_us,
                                 m.event_seq,
                                 m.cursor_x,
                                 m.cursor_y,
                                 m.event_recv_us,
+                                m.wakeup_epoch,
+                                m.wakeup_first_event_seq,
+                                m.wakeup_first_recv_us,
+                                m.is_wakeup_first_frame,
+                                dzp,
+                                pm,
                                 m.click_down_seq,
                                 m.click_count,
                                 m.is_dragging,
@@ -354,6 +402,10 @@ fn main() {
                         cursor_x: 0,
                         cursor_y: 0,
                         event_recv_us: 0,
+                        wakeup_epoch: 0,
+                        wakeup_first_event_seq: 0,
+                        wakeup_first_recv_us: 0,
+                        is_wakeup_first_frame: false,
                         click_down_seq: 0,
                         click_count: 0,
                         is_dragging: false,
@@ -388,6 +440,10 @@ fn main() {
             let mut frame_counter: u64 = 1;
             let mut last_event_gen = 0u64;
             let mut wakeup_until: Option<Instant> = None;
+            let mut cur_wakeup_epoch = 0u32;
+            let mut cur_wakeup_first_seq = 0u16;
+            let mut cur_wakeup_first_recv = 0u64;
+            let mut next_frame_is_wakeup_first = false;
 
             if mode == Mode::Wakeup {
                 // 发一帧初始静态帧让 SCK 完成首帧捕获并随后进入静止 0 编码状态。
@@ -413,6 +469,10 @@ fn main() {
                         cursor_x: 0,
                         cursor_y: 0,
                         event_recv_us: 0,
+                        wakeup_epoch: 0,
+                        wakeup_first_event_seq: 0,
+                        wakeup_first_recv_us: 0,
+                        is_wakeup_first_frame: false,
                         click_down_seq: 0,
                         click_count: 0,
                         is_dragging: false,
@@ -431,61 +491,167 @@ fn main() {
                 frame_counter = 2;
             }
 
+            let mut dl_pacer = if mode == Mode::Anim {
+                match window_bench::DisplayLinkPacer::new_main_display().and_then(|mut p| {
+                    p.start()?;
+                    p.sync_tick();
+                    Ok(p)
+                }) {
+                    Ok(p) => {
+                        pacer_mode.store(PACER_MODE_DISPLAYLINK, Ordering::Release);
+                        Some(p)
+                    }
+                    Err(_) => {
+                        pacer_mode.store(PACER_MODE_SW_FALLBACK, Ordering::Release);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut phase_ctrl = window_bench::DisplayLinkPhaseController::new(fps);
+
             loop {
+                if mode == Mode::Anim {
+                    // P0-4 预绘降抖：在等待下一次主屏 VSync 之前完成 CPU 条码与移动条绘制，
+                    // VSync 唤醒后仅执行 `renderer.present()`（~0.1ms），避免软件时钟与硬件扫描拍频滑拍。
+                    let frame_id = ((frame_counter % 65_534) + 1) as u16;
+                    let payload = BarcodePayload {
+                        frame_id,
+                        event_seq: 0,
+                        cursor_x: 0,
+                        cursor_y: 0,
+                    };
+                    let barcode = encode_barcode_y(payload);
+                    let src = &ring[(frame_counter.saturating_sub(1) as usize) % ring.len()];
+                    src.paint_bench_frame(
+                        &barcode,
+                        BARCODE_WIDTH,
+                        BARCODE_HEIGHT,
+                        None,
+                        Some(frame_counter),
+                        None,
+                    )
+                    .expect("绘制探针帧失败");
+
+                    if dl_pacer.is_some() {
+                        loop {
+                            let tick_opt = dl_pacer
+                                .as_ref()
+                                .expect("checked Some")
+                                .wait_tick(Duration::from_millis(50));
+                            let decision = match tick_opt {
+                                Some(_) => phase_ctrl.on_tick(Instant::now()),
+                                None => phase_ctrl.on_timeout(),
+                            };
+                            match decision {
+                                window_bench::PacerDecision::Emit => break,
+                                window_bench::PacerDecision::Skip => continue,
+                                window_bench::PacerDecision::FallbackToSoftware => {
+                                    dl_pacer = None;
+                                    pacer_mode.store(PACER_MODE_SW_FALLBACK, Ordering::Release);
+                                    next_tick = Instant::now() + tick;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        wait_until(next_tick);
+                        next_tick += tick;
+                        let now = Instant::now();
+                        if next_tick + tick < now {
+                            next_tick = now + tick;
+                        }
+                    }
+
+                    {
+                        let mut q = meta_ring.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.len() >= 64 {
+                            q.pop_front();
+                        }
+                        q.push_back(FrameMeta {
+                            frame_id,
+                            event_seq: 0,
+                            cursor_x: 0,
+                            cursor_y: 0,
+                            event_recv_us: 0,
+                            wakeup_epoch: 0,
+                            wakeup_first_event_seq: 0,
+                            wakeup_first_recv_us: 0,
+                            is_wakeup_first_frame: false,
+                            click_down_seq: 0,
+                            click_count: 0,
+                            is_dragging: false,
+                            scroll_seq: 0,
+                            scroll_accum_tenths: 0,
+                            key_down_seq: 0,
+                            key_up_seq: 0,
+                            last_keycode: 0,
+                            last_key_mods: 0,
+                            key_is_down: false,
+                            key_recv_us: 0,
+                        });
+                    }
+                    renderer.set_next_frame_tag(u64::from(frame_id));
+                    renderer.present(make_frame(src)).expect("present 失败");
+                    frame_counter = frame_counter.wrapping_add(1);
+                    continue;
+                }
                 if mode == Mode::Wakeup {
+                    const WAKEUP_TAIL_MS: u64 = 80;
                     let active = wakeup_until.is_some_and(|dl| Instant::now() < dl);
                     if !active {
                         let (lock, cvar) = &*wake_pair;
                         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while *g == last_event_gen {
-                            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
-                        }
-                        last_event_gen = *g;
-                        wakeup_until = Some(Instant::now() + Duration::from_millis(1200));
-                    } else {
-                        let (lock, cvar) = &*wake_pair;
-                        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if *g != last_event_gen {
-                            last_event_gen = *g;
-                            wakeup_until = Some(Instant::now() + Duration::from_millis(1200));
-                        } else if let Some(wait_dur) = next_tick.checked_duration_since(Instant::now())
-                        {
-                            let (g2, _) = cvar
-                                .wait_timeout(g, wait_dur)
-                                .unwrap_or_else(|e| e.into_inner());
-                            if *g2 != last_event_gen {
-                                last_event_gen = *g2;
-                                wakeup_until = Some(Instant::now() + Duration::from_millis(1200));
+                        let slept = if g.event_gen == last_event_gen {
+                            g.is_sleeping = true;
+                            g.wakeup_first_event_seq = 0;
+                            g.wakeup_first_recv_us = 0;
+                            while g.event_gen == last_event_gen {
+                                g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
+                            true
+                        } else {
+                            false
+                        };
+                        last_event_gen = g.event_gen;
+                        cur_wakeup_epoch = g.wakeup_epoch;
+                        cur_wakeup_first_seq = g.wakeup_first_event_seq;
+                        cur_wakeup_first_recv = g.wakeup_first_recv_us;
+                        // 仅从真正休眠态唤醒后的唯一首帧打标，防止第 2 帧因尚未收到事件 #2 复刻首事件序号而掩盖丢首帧。
+                        next_frame_is_wakeup_first = slept && cur_wakeup_first_seq > 0;
+                        wakeup_until = Some(Instant::now() + Duration::from_millis(WAKEUP_TAIL_MS));
+                    } else {
+                        // 活跃连发期严格按 `next_tick` 节拍推进，防止 <2ms 连调 `present()` 撞进同一 VSync 丢弃唤醒首帧。
+                        wait_until(next_tick);
+                        next_frame_is_wakeup_first = false;
+                        let (lock, _) = &*wake_pair;
+                        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.event_gen != last_event_gen {
+                            last_event_gen = g.event_gen;
+                            cur_wakeup_epoch = g.wakeup_epoch;
+                            cur_wakeup_first_seq = g.wakeup_first_event_seq;
+                            cur_wakeup_first_recv = g.wakeup_first_recv_us;
+                            wakeup_until =
+                                Some(Instant::now() + Duration::from_millis(WAKEUP_TAIL_MS));
                         }
                     }
                 } else if mode == Mode::Interactive {
                     let (lock, cvar) = &*wake_pair;
                     let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if *g != last_event_gen {
-                        last_event_gen = *g;
+                    if g.event_gen != last_event_gen {
+                        last_event_gen = g.event_gen;
                     } else if let Some(wait_dur) = next_tick.checked_duration_since(Instant::now())
                     {
                         let (g2, _) = cvar
                             .wait_timeout(g, wait_dur)
                             .unwrap_or_else(|e| e.into_inner());
-                        if *g2 != last_event_gen {
-                            last_event_gen = *g2;
+                        if g2.event_gen != last_event_gen {
+                            last_event_gen = g2.event_gen;
                         }
                     }
-                } else {
-                    wait_until(next_tick);
                 }
-                if mode == Mode::Anim {
-                    // 网格锚定推进（落后超 1 拍即重锚，避免卡顿后连发 3 帧撞进同一扫描周期）。
-                    next_tick += tick;
-                    let now = Instant::now();
-                    if next_tick + tick < now {
-                        next_tick = now + tick;
-                    }
-                } else {
-                    next_tick = Instant::now() + tick;
-                }
+                next_tick = Instant::now() + tick;
 
                 let packed = packed_input.load(Ordering::Acquire);
                 let recv_us = event_recv_us.load(Ordering::Relaxed);
@@ -512,16 +678,8 @@ fn main() {
                     cursor_y,
                 };
                 let barcode = encode_barcode_y(payload);
-                let cursor_opt = if matches!(mode, Mode::Interactive | Mode::Wakeup) {
-                    Some((u32::from(cursor_x), u32::from(cursor_y)))
-                } else {
-                    None
-                };
-                let anim_opt = if mode == Mode::Anim {
-                    Some(frame_counter)
-                } else {
-                    None
-                };
+                let cursor_opt = Some((u32::from(cursor_x), u32::from(cursor_y)));
+                let anim_opt = None;
                 let band_opt = if mode == Mode::Interactive {
                     let span = (size.1 as i32 - 220).max(120);
                     let band_y = (400i32 + cur_scroll_tenths * 2 + ((cur_kd_seq + cur_ku_seq) as i32) * 19).rem_euclid(span) as u32 + 120;
@@ -561,6 +719,10 @@ fn main() {
                         cursor_x,
                         cursor_y,
                         event_recv_us: recv_us,
+                        wakeup_epoch: cur_wakeup_epoch,
+                        wakeup_first_event_seq: cur_wakeup_first_seq,
+                        wakeup_first_recv_us: cur_wakeup_first_recv,
+                        is_wakeup_first_frame: next_frame_is_wakeup_first,
                         click_down_seq: cur_click_seq,
                         click_count: cur_click_cnt,
                         is_dragging: cur_dragging,

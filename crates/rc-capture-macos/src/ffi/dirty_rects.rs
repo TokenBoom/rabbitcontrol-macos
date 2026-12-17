@@ -395,44 +395,88 @@ pub(super) fn bench_debug_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RC_BENCH_DEBUG").is_some())
 }
 
-/// 在 `bench-metrics` + `RC_BENCH_DEBUG` 下打印 `Complete` 帧的 `SCStreamFrameInfoDirtyRects`
-/// 矩形数量与总面积，用于排查静屏微扰动来源。
+/// 格式化 `SCStreamFrameInfoDirtyRects` 调试日志行（将内部两点坐标 `(x0, y0, x1, y1)` 换算为 `(x, y, w×h)`）。
 #[cfg(feature = "bench-metrics")]
-pub(super) fn log_dirty_rects_debug(dict: &CFDictionary, has_dirty_change: bool) {
-    // SAFETY: SCStreamFrameInfoDirtyRects 是 ScreenCaptureKit 导出的 &'static NSString。
-    let key: *const c_void = unsafe { std::ptr::addr_of!(*SCStreamFrameInfoDirtyRects) }.cast();
-    // SAFETY: `dict` 是有效的 `CFDictionary`，`key` 为有效键。
-    let raw_value = unsafe { dict.value(key) };
-    let Some(value_ptr) = NonNull::new(raw_value.cast_mut()) else {
-        eprintln!("[rc-capture-macos] dirty_rects=None passed={has_dirty_change}");
-        return;
+pub(super) fn format_dirty_rects_debug_line(
+    stats: Option<&DirtyRectStats>,
+    output_res: Resolution,
+    backing_res: Resolution,
+) -> String {
+    let Some(s) = stats else {
+        return format!(
+            "[rc-capture-macos] dirty_rects=None passed=true out={}x{} backing={}x{}",
+            output_res.width, output_res.height, backing_res.width, backing_res.height
+        );
     };
-    // SAFETY: 字典内非空附件值是 CFType 对象，存活期受 `dict` 保护。
-    let Some(rects): Option<&CFArray> =
-        unsafe { value_ptr.cast::<CFType>().as_ref() }.downcast_ref()
-    else {
-        eprintln!("[rc-capture-macos] dirty_rects=NonArray passed={has_dirty_change}");
-        return;
-    };
-    let count = rects.count();
-    let mut total_area = 0.0f64;
-    let mut unknown = 0isize;
-    for i in 0..count {
-        // SAFETY: `0 <= i < count`，元素指针在 `rects` 存活期内有效。
-        let raw_elem = unsafe { rects.value_at_index(i) };
-        let Some(elem_ptr) = NonNull::new(raw_elem.cast_mut()) else {
-            unknown += 1;
-            continue;
-        };
-        let Some(rect) = decode_dirty_rect_element(elem_ptr) else {
-            unknown += 1;
-            continue;
-        };
-        if rect_has_positive_area(rect) {
-            total_area += rect.size.width * rect.size.height;
+    let mut rects_desc = String::new();
+    let show = s.raw_rect_count.min(4);
+    for (idx, &(x0, y0, x1, y1)) in s.raw_rects[..show].iter().enumerate() {
+        if idx > 0 {
+            rects_desc.push(',');
         }
+        let w = (x1 - x0).max(0.0);
+        let h = (y1 - y0).max(0.0);
+        use std::fmt::Write as _;
+        let _ = write!(rects_desc, "({x0:.1},{y0:.1},{w:.1}x{h:.1})");
     }
+    let area_desc = match s.total_area {
+        Some(a) => format!("{a:.1}"),
+        None => "unknown".to_string(),
+    };
+    format!(
+        "[rc-capture-macos] dirty_rects count={} overflow={} total_area={} passed={} rects=[{}] out={}x{} backing={}x{}",
+        s.raw_rect_count,
+        s.overflowed,
+        area_desc,
+        s.has_change,
+        rects_desc,
+        output_res.width,
+        output_res.height,
+        backing_res.width,
+        backing_res.height
+    )
+}
+
+/// 在 `bench-metrics` + `RC_BENCH_DEBUG` 下打印 `Complete` 帧的 `SCStreamFrameInfoDirtyRects`
+/// 汇总与前 4 个脏区 `(x, y, w×h)` 坐标及输出/backing 分辨率上下文，直接复用已解析结果避免二次遍历 `CFArray`。
+#[cfg(feature = "bench-metrics")]
+pub(super) fn log_dirty_rects_debug(
+    stats: Option<&DirtyRectStats>,
+    output_res: Resolution,
+    backing_res: Resolution,
+) {
     eprintln!(
-        "[rc-capture-macos] dirty_rects count={count} total_area={total_area:.1} unknown={unknown} passed={has_dirty_change}"
+        "{}",
+        format_dirty_rects_debug_line(stats, output_res, backing_res)
     );
+}
+
+#[cfg(all(test, feature = "bench-metrics"))]
+mod debug_format_tests {
+    use super::*;
+
+    #[test]
+    fn format_dirty_rects_debug_converts_endpoints_to_width_and_height() {
+        let mut raw_rects = [(0.0, 0.0, 0.0, 0.0); MAX_DIRTY_RECTS];
+        raw_rects[0] = (1502.0, 972.0, 1512.0, 982.0);
+        let stats = DirtyRectStats {
+            has_change: true,
+            total_area: Some(100.0),
+            max_extent: (1512.0, 982.0),
+            union_bbox: Some((1502.0, 972.0, 1512.0, 982.0)),
+            raw_rects,
+            raw_rect_count: 1,
+            overflowed: false,
+        };
+        let line = format_dirty_rects_debug_line(
+            Some(&stats),
+            Resolution::new(1512, 982),
+            Resolution::new(3024, 1964),
+        );
+        assert!(
+            line.contains("rects=[(1502.0,972.0,10.0x10.0)]"),
+            "line={line}"
+        );
+        assert!(!line.contains("1512.0x982.0"), "line={line}");
+    }
 }
