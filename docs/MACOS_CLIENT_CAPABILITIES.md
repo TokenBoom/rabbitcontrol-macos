@@ -11,9 +11,9 @@
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
 | `rabbitcontrol-macos` | Tag `v0.2.75`（锁定 `core v0.2.87` 与 `apple-media v0.2.78`；适配 `rc-tools` 跨平台 PTY IoC 抽象并配合 Windows `v0.2.34` ConPTY 后端解锁 macOS→Windows 终端远控；完整继承 `v0.2.74` 剪贴板焦点修复与 `v0.2.73`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.86`（`v0.2.85`：`HostSession` 在线切入 `watch_only` 自动调用 `injector.release_all_held()`；`v0.2.86`：`WindowPlatformHooks::refresh_window_virtual_display_support()` 与 `PlatformOpsWorker` `ListApps`/虚拟屏就绪实时回正重推 `Capabilities`；完整继承 `v0.2.84`–`v0.2.80` 全部能力） | 18 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
+| `rabbitcontrol-core` | Tag `v0.2.87`（`v0.2.87`：`rc-tools` 新增跨平台 `PtyProvider`/`PtySession`/`PtyWriteError` 控制反转抽象与 `register_pty_provider`，去除 `TerminalHostEngine` 的 `#[cfg(not(unix))]` 硬编码占位，Unix 默认内置 `pty_unix` 零退化；完整继承 `v0.2.86`–`v0.2.80` 全部能力） | 18 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`） |
 | `rabbitcontrol-server` | `main` (`950b199`，仅同步 `docs/02-protocol-and-api.md` Stream A `codec_choice_v1` 契约，服务端运行代码无变更，基于 `v0.1.14`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.77` | 升级锁定 `core v0.2.86`；完整继承 `v0.2.76`–`v0.2.72` 全部能力 |
+| `rabbitcontrol-apple-media` | Tag `v0.2.78` | 升级锁定 `core v0.2.87`；完整继承 `v0.2.77`–`v0.2.72` 全部能力 |
 | `rabbitcontrol-spec` | Tag `v1.0.2` | 统一错误目录（**119 个规范错误码、132 个线协议别名**，新增 `codec.encoder_init_failed` 区分硬编初始化失败与系统录屏权限缺失，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
