@@ -460,7 +460,7 @@ async fn reconnect_with_saved_params(
         return Ok(());
     }
     let effective_target = resolve_reconnect_target(state, &mut meta, prefer_device_id_upgrade)?;
-    let (still_refinement_enabled, codec_selection_pref) = {
+    let (still_refinement_enabled, codec_selection_pref, pref_mouse_mode) = {
         let prefs_snap = state
             .prefs
             .lock()
@@ -471,6 +471,7 @@ async fn reconnect_with_saved_params(
         (
             prefs_snap.still_refinement_enabled,
             prefs_snap.codec_selection_pref.sanitize_user_pref(),
+            prefs_snap.mouse_mode,
         )
     };
     let force_relay = meta.connection_mode == ConnectionMode::TcpRelay;
@@ -550,6 +551,7 @@ async fn reconnect_with_saved_params(
         },
         still_refinement_enabled,
         codec_selection_pref,
+        initial_mouse_mode: (!watch_only).then_some(pref_mouse_mode),
         relay_grant,
         force_relay,
         connection_mode: meta.connection_mode,

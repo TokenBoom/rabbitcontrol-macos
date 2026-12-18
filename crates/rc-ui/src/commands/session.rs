@@ -1123,6 +1123,7 @@ pub async fn open_session(
         },
         still_refinement_enabled: prefs_snap.still_refinement_enabled,
         codec_selection_pref: prefs_snap.codec_selection_pref.sanitize_user_pref(),
+        initial_mouse_mode: (!cfg.watch_only).then(|| prefs_snap.mouse_mode.clone()),
         relay_grant,
         force_relay,
         connection_mode,

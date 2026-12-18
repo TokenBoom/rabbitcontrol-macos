@@ -254,11 +254,12 @@ pub async fn set_session_connection_mode(
         .unwrap_or_else(|e| e.into_inner())
         .signal_client
         .clone();
-    let (still_refinement_enabled, codec_selection_pref) = {
+    let (still_refinement_enabled, codec_selection_pref, pref_mouse_mode) = {
         let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
         (
             prefs.still_refinement_enabled,
             prefs.codec_selection_pref.sanitize_user_pref(),
+            prefs.mouse_mode.clone(),
         )
     };
     let (self_device_id, self_device_name, self_os) = local_controller_identity(&state);
@@ -281,6 +282,7 @@ pub async fn set_session_connection_mode(
         },
         still_refinement_enabled,
         codec_selection_pref,
+        initial_mouse_mode: (!watch_only).then_some(pref_mouse_mode),
         relay_grant,
         force_relay,
         connection_mode: parsed_mode,
@@ -754,11 +756,12 @@ pub async fn set_session_mtls_mode(
         .unwrap_or_else(|e| e.into_inner())
         .signal_client
         .clone();
-    let (still_refinement_enabled, codec_selection_pref) = {
+    let (still_refinement_enabled, codec_selection_pref, pref_mouse_mode) = {
         let prefs = state.prefs.lock().unwrap_or_else(|e| e.into_inner());
         (
             prefs.still_refinement_enabled,
             prefs.codec_selection_pref.sanitize_user_pref(),
+            prefs.mouse_mode.clone(),
         )
     };
     let (self_device_id, self_device_name, self_os) = local_controller_identity(&state);
@@ -781,6 +784,7 @@ pub async fn set_session_mtls_mode(
         },
         still_refinement_enabled,
         codec_selection_pref,
+        initial_mouse_mode: (!watch_only).then_some(pref_mouse_mode),
         relay_grant,
         force_relay: meta.force_relay,
         connection_mode: meta.connection_mode,
