@@ -9,10 +9,11 @@ use std::time::Duration;
 use rc_dock_proxy_macos::ProxySecurityState;
 use rc_ui::app_prefs::{self, PrivacyPrefsPatch};
 use rc_ui::display_ctrl::{DesktopUnlockPrivacyConfig, DisplayControlMsg};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::commands;
 use crate::state::AppState;
+use crate::window::labels::{resolve_command_session_id, WindowLabel};
 
 /// 前端查询的单应用安全面板初始配置快照（含已保存的自定义防窥屏保 Data URL）。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -375,11 +376,29 @@ fn resolve_security_target_sid(state: &AppState, session_id: Option<u64>) -> Opt
         .or_else(|| state.single_session_entry().map(|e| e.sid))
 }
 
-fn active_device_key_if_desktop_unlock_allowed(
+/// 校验调用窗口的会话归属权威：
+/// - 会话绑定子窗（`session-{sid}` 等）严格锁定自身 `sid` 并拒绝跨会话越权；
+/// - 仅 `"main"` 主窗口允许使用 `picker_session_id` / 单会话回退解析；
+/// - `"settings"` 或未知窗口标签 fail-closed 拒绝调用。
+fn resolve_window_security_target_sid(
+    window: &WebviewWindow,
     state: &AppState,
     session_id: Option<u64>,
+) -> Result<Option<u64>, String> {
+    match WindowLabel::parse(window.label()) {
+        Some(WindowLabel::Main) => Ok(resolve_security_target_sid(state, session_id)),
+        Some(label) if label.sid().is_some() => {
+            resolve_command_session_id(window, session_id).map(Some)
+        }
+        _ => Err("当前窗口无权调用会话安全控制命令".to_string()),
+    }
+}
+
+fn active_device_key_if_desktop_unlock_allowed(
+    state: &AppState,
+    resolved_sid: Option<u64>,
 ) -> Option<String> {
-    let sid = resolve_security_target_sid(state, session_id)?;
+    let sid = resolved_sid?;
     let entry = state.get_session_entry(sid)?;
     let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
     let active = guard
@@ -404,14 +423,16 @@ fn active_device_key_if_desktop_unlock_allowed(
 /// IPC 命令：读取应用窗口安全面板所需的偏好设置、自定义屏保缩略图与钥匙串记忆状态。
 #[tauri::command]
 pub async fn window_mode_get_security_config(
+    window: WebviewWindow,
     session_id: Option<u64>,
     app: AppHandle,
 ) -> Result<WindowModeSecurityConfig, String> {
-    {
+    let target_sid = {
         let st = app.state::<AppState>();
         st.require_unlocked()?;
         st.require_authenticated()?;
-    }
+        resolve_window_security_target_sid(&window, &st, session_id)?
+    };
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_bg.state::<AppState>();
@@ -444,7 +465,7 @@ pub async fn window_mode_get_security_config(
             let b64 = rc_client_core::display_ctrl::base64_encode(&raw);
             Some(format!("data:{mime};base64,{b64}"))
         });
-        let has_saved_password = active_device_key_if_desktop_unlock_allowed(&state, session_id)
+        let has_saved_password = active_device_key_if_desktop_unlock_allowed(&state, target_sid)
             .is_some_and(|dk| state.keychain.has_password(dk));
         Ok(WindowModeSecurityConfig {
             saved_privacy_mode,
@@ -462,7 +483,9 @@ pub async fn window_mode_get_security_config(
 
 /// IPC 命令：在应用窗口界面提交被控端系统密码直接解锁物理桌面（仅限本人账号自控）。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn window_mode_unlock_desktop(
+    window: WebviewWindow,
     password: String,
     username: Option<String>,
     remember: bool,
@@ -472,11 +495,12 @@ pub async fn window_mode_unlock_desktop(
     app: AppHandle,
 ) -> Result<(), String> {
     let mut password = zeroize::Zeroizing::new(password);
-    {
+    let target_sid = {
         let st = app.state::<AppState>();
         st.require_unlocked()?;
         st.require_authenticated()?;
-    }
+        resolve_window_security_target_sid(&window, &st, session_id)?
+    };
     if password.is_empty() || password.len() > 512 {
         return Err("系统密码不能为空且长度不能超过 512 字节".to_string());
     }
@@ -487,7 +511,7 @@ pub async fn window_mode_unlock_desktop(
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_bg.state::<AppState>();
-        let Some(sid) = resolve_security_target_sid(&state, session_id) else {
+        let Some(sid) = target_sid else {
             return Err("请先建立远控会话".to_string());
         };
         let Some(entry) = state.get_session_entry(sid) else {
@@ -556,24 +580,26 @@ pub async fn window_mode_unlock_desktop(
 /// IPC 命令：使用本机登录钥匙串中已保存的设备系统密码一键解锁被控端桌面（密码绝不暴露给前端）。
 #[tauri::command]
 pub async fn window_mode_unlock_desktop_with_saved_password(
+    window: WebviewWindow,
     username: Option<String>,
     enable_privacy_after: bool,
     privacy_mode_after: Option<String>,
     session_id: Option<u64>,
     app: AppHandle,
 ) -> Result<bool, String> {
-    {
+    let target_sid = {
         let st = app.state::<AppState>();
         st.require_unlocked()?;
         st.require_authenticated()?;
-    }
+        resolve_window_security_target_sid(&window, &st, session_id)?
+    };
     let clean_username = username
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
 
     let (sid, handle_gen, seq, device_key, fallback_user, keychain) = {
         let state = app.state::<AppState>();
-        let Some(sid) = resolve_security_target_sid(&state, session_id) else {
+        let Some(sid) = target_sid else {
             return Err("请先建立远控会话".to_string());
         };
         let Some(entry) = state.get_session_entry(sid) else {
@@ -696,26 +722,29 @@ pub async fn window_mode_unlock_desktop_with_saved_password(
 /// IPC 命令：保存「断开后自动锁屏」偏好并同步更新全屏窗、应用选择器与全部独立代理窗口。
 #[tauri::command]
 pub async fn window_mode_set_lock_on_exit(
+    window: WebviewWindow,
     enabled: bool,
     session_id: Option<u64>,
     app: AppHandle,
 ) -> Result<bool, String> {
-    {
+    let target_sid = {
         let st = app.state::<AppState>();
         st.require_unlocked()?;
         st.require_authenticated()?;
-        if let Some(sid) = resolve_security_target_sid(&st, session_id) {
+        let sid = resolve_window_security_target_sid(&window, &st, session_id)?;
+        if let Some(sid) = sid {
             commands::session_controls::ensure_session_not_watch_only(
                 &st,
                 sid,
                 "断开自动锁屏设置",
             )?;
         }
-    }
+        sid
+    };
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app_bg.state::<AppState>();
-        if let Some(sid) = resolve_security_target_sid(&state, session_id) {
+        if let Some(sid) = target_sid {
             commands::session_controls::ensure_session_not_watch_only(
                 &state,
                 sid,

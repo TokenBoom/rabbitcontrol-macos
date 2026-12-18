@@ -861,6 +861,13 @@
         if (dom.stageOverlayEl && !dom.stageOverlayEl.hidden && dom.stageOverlayEl.contains(target)) {
           return false;
         }
+        if (
+          dom.stageLockBanner &&
+          !dom.stageLockBanner.hidden &&
+          dom.stageLockBanner.contains(target)
+        ) {
+          return false;
+        }
         if (state.openPopover || ns.isAnySessionModalOpen(ctx)) return false;
         return true;
       }

@@ -119,6 +119,12 @@
 
     function closePopover() {
       if (!state.openPopover) return;
+      if (
+        state.openPopover.el === dom.securityEl &&
+        typeof ctx.fn.clearDesktopUnlockInput === 'function'
+      ) {
+        ctx.fn.clearDesktopUnlockInput();
+      }
       state.openPopover.el.hidden = true;
       if (state.openPopover.anchor && state.openPopover.anchor.setAttribute) {
         state.openPopover.anchor.setAttribute('aria-expanded', 'false');
@@ -127,6 +133,9 @@
       state.openPopover = null;
       if (typeof ctx.fn.syncShortcutTapSuspended === 'function') {
         ctx.fn.syncShortcutTapSuspended();
+      }
+      if (typeof ctx.fn.syncDesktopUnlockUi === 'function') {
+        ctx.fn.syncDesktopUnlockUi();
       }
     }
 
@@ -141,6 +150,11 @@
       closePopover();
       el.hidden = false;
       state.openPopover = { el: el, anchor: anchor, align: align };
+      if (el === dom.securityEl && typeof ctx.fn.onSecurityPopoverOpened === 'function') {
+        ctx.fn.onSecurityPopoverOpened();
+      } else if (typeof ctx.fn.syncDesktopUnlockUi === 'function') {
+        ctx.fn.syncDesktopUnlockUi();
+      }
       place(el, anchor, align);
       if (anchor && anchor.setAttribute) {
         anchor.setAttribute('aria-expanded', 'true');

@@ -507,7 +507,22 @@
       secLock: document.getElementById('sec-lock'),
       secMuteValue: document.getElementById('sec-mute-value'),
       secLockValue: document.getElementById('sec-lock-value'),
-      warningPill: document.getElementById('security-warning')
+      warningPill: document.getElementById('security-warning'),
+      stageLockBanner: document.getElementById('stage-lock-banner'),
+      stageLockBannerText: document.getElementById('stage-lock-banner-text'),
+      btnStageLockUnlock: document.getElementById('btn-stage-lock-unlock'),
+      btnStageLockDismiss: document.getElementById('btn-stage-lock-dismiss'),
+      secUnlockPanel: document.getElementById('sec-unlock-panel'),
+      secUnlockDesc: document.getElementById('sec-unlock-desc'),
+      secUnlockForm: document.getElementById('sec-unlock-form'),
+      secUnlockPassword: document.getElementById('sec-unlock-password'),
+      secUnlockEye: document.getElementById('sec-unlock-eye'),
+      secUnlockPrivacyChk: document.getElementById('sec-unlock-privacy-chk'),
+      secUnlockPrivacyText: document.getElementById('sec-unlock-privacy-text'),
+      secUnlockRememberChk: document.getElementById('sec-unlock-remember-chk'),
+      secUnlockErr: document.getElementById('sec-unlock-err'),
+      secUnlockSubmit: document.getElementById('sec-unlock-submit'),
+      secUnlockSaved: document.getElementById('sec-unlock-saved')
     };
 
     /* 屏幕 tab 文案以 §6.0 为准（HTML 已内联，保持一致） */
@@ -566,7 +581,24 @@
       sessionSwitchAttempts: 0,
       hostScreenLocked: false,
       hostCaptureSuspended: false,
+      hostLoginWindow: false,
+      hostLockUsername: '',
+      supportsDesktopUnlock: false,
+      hostLockBannerDismissed: false,
       hostScreenStateReceivedWhilePending: false,
+      desktopUnlockState: {
+        submitting: false,
+        error: '',
+        cooldownUntil: 0,
+        cooldownTimer: null,
+        hasSavedPassword: false,
+        savedPrivacyMode: 'off',
+        privacyDefaultInit: false,
+        enablePrivacyAfter: false,
+        remember: false,
+        configSeq: 0,
+        submitSeq: 0
+      },
       degradedVideoNotice: false,
       localTicker: null,
       openPopover: null, /* { el, anchor, align } */

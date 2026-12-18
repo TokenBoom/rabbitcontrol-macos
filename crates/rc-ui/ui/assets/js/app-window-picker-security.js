@@ -747,17 +747,20 @@
     badge.appendChild(ns.useIcon("lock", 18));
     card.appendChild(badge);
 
+    var canShowUnlockForm = Boolean(!st.hostLoginWindow && st.canDesktopUnlock && !c.isReadOnly(ctx));
     var title = st.hostLoginWindow
       ? "被控端处于登录前界面（LoginWindow）"
-      : "被控端已锁屏 · 输入系统密码解锁";
+      : canShowUnlockForm
+        ? "被控端已锁屏 · 输入系统密码解锁"
+        : "被控端已锁屏";
     card.appendChild(ns.el("h4", "app-picker__unlock-title", title));
 
-    if (st.hostLoginWindow || !st.canDesktopUnlock || c.isReadOnly(ctx)) {
+    if (!canShowUnlockForm) {
       var reason = st.hostLoginWindow
         ? "被控端当前处于重启/注销后的登录前界面，为确保密码安全请点击下方「进入完整桌面」完成登录，登录后可无缝切回应用窗口。"
         : c.isReadOnly(ctx)
           ? "当前为只读观看模式，无法远程解锁被控端桌面。"
-          : "远程密码解锁桌面仅限本人账号自控且被控端已授权辅助功能时使用，请点击下方「进入完整桌面」手动解锁。";
+          : "远程密码解锁桌面仅限本人账号自控，且需被控端具备锁屏输入权限（macOS 需授权辅助功能，Windows 需安装系统后台服务），请点击下方「进入完整桌面」手动解锁。";
       card.appendChild(ns.el("p", "app-picker__unlock-desc", reason));
       var actRow = ns.el("div", "app-picker__unlock-actions");
       var desktopBtn = ns.el("button", "rc-btn rc-btn--primary", "进入完整桌面");

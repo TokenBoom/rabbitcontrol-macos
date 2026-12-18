@@ -9,6 +9,23 @@
     var state = ctx.state;
     var privacyState = state.privacyState;
     var hostAudioState = state.hostAudioState;
+    if (!state.desktopUnlockState) {
+      state.desktopUnlockState = {
+        submitting: false,
+        error: '',
+        cooldownUntil: 0,
+        cooldownTimer: null,
+        hasSavedPassword: false,
+        savedPrivacyMode: 'off',
+        privacyDefaultInit: false,
+        enablePrivacyAfter: false,
+        remember: false,
+        configSeq: 0,
+        submitSeq: 0,
+      };
+    }
+    var unlockSt = state.desktopUnlockState;
+    var unlockPwVisible = false;
     var Bridge = ctx.Bridge;
     var IS_TAURI = ctx.IS_TAURI;
     var toast = ns.toast;
@@ -21,6 +38,7 @@
       var hostMutedOn = Boolean(dom.secMute.checked);
 
       if (dom.warningPill) dom.warningPill.hidden = !(privacyOff && !lockOn);
+      if (typeof syncDesktopUnlockUi === 'function') syncDesktopUnlockUi();
 
       if (dom.secPrivacyDesc) {
         if (dom.secPrivacy.value === 'privacy') {
@@ -119,6 +137,10 @@
           persist !== false
         )
           .then(function () {
+            if (persist !== false && state.desktopUnlockState) {
+              state.desktopUnlockState.savedPrivacyMode = normMode;
+              if (typeof syncDesktopUnlockUi === 'function') syncDesktopUnlockUi();
+            }
             if (showToast) {
               toast(
                 normMode === 'privacy'
@@ -598,6 +620,397 @@
       });
     }
 
+    /* ── S2 安全盾：本人自控锁屏远程密码解锁 + 顶部非遮挡快捷提示条 ── */
+
+    function clearUnlockCooldownTimer() {
+      if (unlockSt.cooldownTimer !== null) {
+        window.clearInterval(unlockSt.cooldownTimer);
+        unlockSt.cooldownTimer = null;
+      }
+    }
+
+    function remainingUnlockCooldownSecs() {
+      var rem = Math.ceil((unlockSt.cooldownUntil - Date.now()) / 1000);
+      return rem > 0 ? rem : 0;
+    }
+
+    function startUnlockCooldown(secs) {
+      clearUnlockCooldownTimer();
+      var s = Number(secs || 0);
+      if (!Number.isFinite(s) || s <= 0) {
+        unlockSt.cooldownUntil = 0;
+        return;
+      }
+      unlockSt.cooldownUntil = Date.now() + s * 1000;
+      unlockSt.cooldownTimer = window.setInterval(function () {
+        if (remainingUnlockCooldownSecs() <= 0) {
+          clearUnlockCooldownTimer();
+          unlockSt.cooldownUntil = 0;
+        }
+        syncDesktopUnlockUi();
+      }, 500);
+    }
+
+    function canShowDesktopUnlock() {
+      return Boolean(
+        state.realSessionActive &&
+          state.sessionLifecycleState === 'active' &&
+          !state.watchMode &&
+          state.hostScreenLocked &&
+          !state.hostLoginWindow &&
+          state.supportsDesktopUnlock
+      );
+    }
+
+    function syncUnlockEyeIcon() {
+      if (!dom.secUnlockPassword || !dom.secUnlockEye) return;
+      dom.secUnlockPassword.type = unlockPwVisible ? 'text' : 'password';
+      var useEl = dom.secUnlockEye.querySelector('use');
+      var href = unlockPwVisible ? '#i-eye' : '#i-eye-off';
+      if (useEl) {
+        useEl.setAttribute('href', href);
+        useEl.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', href);
+      }
+      var label = unlockPwVisible ? '隐藏密码' : '显示密码';
+      dom.secUnlockEye.setAttribute('aria-pressed', unlockPwVisible ? 'true' : 'false');
+      dom.secUnlockEye.setAttribute('aria-label', label);
+      dom.secUnlockEye.title = label;
+    }
+
+    function clearDesktopUnlockInput() {
+      if (dom.secUnlockPassword) {
+        if (document.activeElement === dom.secUnlockPassword) {
+          dom.secUnlockPassword.blur();
+        }
+        dom.secUnlockPassword.value = '';
+      }
+      unlockPwVisible = false;
+      syncUnlockEyeIcon();
+    }
+
+    function resolveUnlockPrivacyMode() {
+      if (
+        privacyState.mode === 'black' ||
+        (privacyState.mode === 'off' && unlockSt.savedPrivacyMode === 'black')
+      ) {
+        return 'black';
+      }
+      return 'privacy';
+    }
+
+    function loadDesktopUnlockConfig() {
+      if (!IS_TAURI || !Bridge || typeof Bridge.windowModeGetSecurityConfig !== 'function') {
+        return;
+      }
+      unlockSt.configSeq += 1;
+      var seq = unlockSt.configSeq;
+      Bridge.windowModeGetSecurityConfig()
+        .then(function (cfg) {
+          if (seq !== unlockSt.configSeq || !cfg || typeof cfg !== 'object') return;
+          unlockSt.hasSavedPassword = Boolean(cfg.hasSavedPassword);
+          var savedMode =
+            cfg.savedPrivacyMode === 'black' || cfg.savedPrivacyMode === 'privacy'
+              ? cfg.savedPrivacyMode
+              : 'off';
+          unlockSt.savedPrivacyMode = savedMode;
+          if (!unlockSt.privacyDefaultInit) {
+            unlockSt.privacyDefaultInit = true;
+            unlockSt.enablePrivacyAfter = savedMode !== 'off';
+          }
+          syncDesktopUnlockUi();
+        })
+        .catch(function () {});
+    }
+
+    function syncDesktopUnlockUi() {
+      var eligible = canShowDesktopUnlock();
+      var secPopOpen = Boolean(state.openPopover && state.openPopover.el === dom.securityEl);
+      var coolSecs = remainingUnlockCooldownSecs();
+
+      if (dom.stageLockBanner) {
+        var showBanner = Boolean(
+          eligible && !state.hostCaptureSuspended && !state.hostLockBannerDismissed && !secPopOpen
+        );
+        dom.stageLockBanner.hidden = !showBanner;
+        if (dom.stageLockBannerText) {
+          dom.stageLockBannerText.textContent = state.hostLockUsername
+            ? '被控端已锁屏（' + state.hostLockUsername + '）'
+            : '被控端已锁屏';
+        }
+      }
+
+      if (!dom.secUnlockPanel) return;
+      dom.secUnlockPanel.hidden = !eligible;
+      if (!eligible) return;
+
+      if (dom.secUnlockDesc) {
+        dom.secUnlockDesc.textContent = state.hostLockUsername
+          ? '系统账号：' + state.hostLockUsername + ' · 本人自控输入系统密码解锁'
+          : '仅限本人账号自控，输入系统密码解锁桌面';
+      }
+      if (dom.secUnlockPassword) {
+        dom.secUnlockPassword.disabled = Boolean(unlockSt.submitting);
+      }
+      if (dom.secUnlockEye) {
+        dom.secUnlockEye.disabled = Boolean(unlockSt.submitting);
+      }
+      if (dom.secUnlockPrivacyChk) {
+        dom.secUnlockPrivacyChk.checked = Boolean(unlockSt.enablePrivacyAfter);
+        dom.secUnlockPrivacyChk.disabled = Boolean(unlockSt.submitting);
+      }
+      if (dom.secUnlockPrivacyText) {
+        dom.secUnlockPrivacyText.textContent =
+          resolveUnlockPrivacyMode() === 'black'
+            ? '解锁后立即开启黑屏防窥'
+            : '解锁后立即开启隐私屏保';
+      }
+      if (dom.secUnlockRememberChk) {
+        dom.secUnlockRememberChk.checked = Boolean(unlockSt.remember);
+        dom.secUnlockRememberChk.disabled = Boolean(unlockSt.submitting);
+      }
+      if (dom.secUnlockErr) {
+        dom.secUnlockErr.hidden = !unlockSt.error;
+        dom.secUnlockErr.textContent = unlockSt.error || '';
+      }
+      if (dom.secUnlockSubmit) {
+        dom.secUnlockSubmit.disabled = Boolean(unlockSt.submitting || coolSecs > 0);
+        dom.secUnlockSubmit.textContent = unlockSt.submitting
+          ? '正在解锁…'
+          : coolSecs > 0
+            ? '请等待 ' + coolSecs + ' 秒'
+            : '解锁桌面';
+      }
+      if (dom.secUnlockSaved) {
+        dom.secUnlockSaved.hidden = !unlockSt.hasSavedPassword;
+        dom.secUnlockSaved.disabled = Boolean(unlockSt.submitting || coolSecs > 0);
+      }
+    }
+
+    function resetDesktopUnlockState(preserveHostScreenState) {
+      clearUnlockCooldownTimer();
+      unlockSt.submitting = false;
+      unlockSt.error = '';
+      unlockSt.cooldownUntil = 0;
+      unlockSt.remember = false;
+      unlockSt.savedPrivacyMode = 'off';
+      unlockSt.privacyDefaultInit = false;
+      unlockSt.enablePrivacyAfter = false;
+      unlockSt.hasSavedPassword = false;
+      unlockSt.configSeq += 1;
+      unlockSt.submitSeq += 1;
+      clearDesktopUnlockInput();
+      if (!preserveHostScreenState) {
+        state.hostScreenLocked = false;
+        state.hostCaptureSuspended = false;
+        state.hostLoginWindow = false;
+        state.hostLockUsername = '';
+        state.supportsDesktopUnlock = false;
+        state.hostLockBannerDismissed = false;
+        state.hostScreenStateReceivedWhilePending = false;
+      } else if (state.hostScreenLocked && !state.hostLoginWindow && state.supportsDesktopUnlock) {
+        loadDesktopUnlockConfig();
+      }
+      syncDesktopUnlockUi();
+    }
+
+    function handleHostScreenStateUpdate(data) {
+      var wasLocked = Boolean(state.hostScreenLocked || state.hostLoginWindow);
+      var wasUnlockEligible = Boolean(
+        state.hostScreenLocked && !state.hostLoginWindow && state.supportsDesktopUnlock
+      );
+      state.hostScreenLocked = Boolean(data.locked);
+      state.hostCaptureSuspended = Boolean(data.capture_suspended);
+      state.hostLoginWindow = Boolean(data.login_window);
+      state.hostLockUsername = typeof data.username === 'string' ? data.username : '';
+      state.supportsDesktopUnlock = Boolean(data.supports_desktop_unlock);
+      if (state.sessionLifecycleState !== 'active') {
+        state.hostScreenStateReceivedWhilePending = true;
+      }
+      var nowLocked = Boolean(state.hostScreenLocked || state.hostLoginWindow);
+      var nowUnlockEligible = Boolean(
+        state.hostScreenLocked && !state.hostLoginWindow && state.supportsDesktopUnlock
+      );
+      if ((!wasLocked && nowLocked) || (!wasUnlockEligible && nowUnlockEligible)) {
+        state.hostLockBannerDismissed = false;
+        unlockSt.error = '';
+        if (nowUnlockEligible) {
+          loadDesktopUnlockConfig();
+        }
+      } else if ((wasLocked && !nowLocked) || (wasUnlockEligible && !nowUnlockEligible)) {
+        clearUnlockCooldownTimer();
+        unlockSt.submitting = false;
+        unlockSt.error = '';
+        unlockSt.cooldownUntil = 0;
+        unlockSt.submitSeq += 1;
+        state.hostLockBannerDismissed = false;
+        clearDesktopUnlockInput();
+      }
+      ctx.fn.syncStageHintForHostScreenState();
+      syncDesktopUnlockUi();
+    }
+
+    function handleDesktopUnlockResultUpdate(data) {
+      unlockSt.submitSeq += 1;
+      unlockSt.submitting = false;
+      if (data && data.ok) {
+        unlockSt.error = '';
+        startUnlockCooldown(0);
+        clearDesktopUnlockInput();
+        toast(data.already_unlocked ? '被控端桌面已处于解锁状态' : '被控端桌面已解锁');
+        loadDesktopUnlockConfig();
+        if (state.openPopover && state.openPopover.el === dom.securityEl) {
+          ctx.fn.closePopover();
+        }
+      } else {
+        clearDesktopUnlockInput();
+        unlockSt.error = String((data && data.error) || '解锁失败，请重试');
+        var retry = Number((data && data.retry_after_secs) || 0);
+        if (retry > 0) startUnlockCooldown(retry);
+        if (data && data.invalid_password) loadDesktopUnlockConfig();
+      }
+      syncDesktopUnlockUi();
+    }
+
+    function onSecurityPopoverOpened() {
+      if (canShowDesktopUnlock()) {
+        loadDesktopUnlockConfig();
+      }
+      syncDesktopUnlockUi();
+    }
+
+    if (dom.stageLockBanner) {
+      ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click'].forEach(function (evName) {
+        dom.stageLockBanner.addEventListener(evName, function (e) {
+          e.stopPropagation();
+        });
+      });
+    }
+    if (dom.btnStageLockUnlock) {
+      dom.btnStageLockUnlock.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!dom.securityEl || !dom.shieldBtn) return;
+        if (!state.openPopover || state.openPopover.el !== dom.securityEl) {
+          ctx.fn.openPopover(dom.securityEl, dom.shieldBtn, 'center');
+        } else {
+          onSecurityPopoverOpened();
+        }
+        window.setTimeout(function () {
+          if (dom.secUnlockPassword && !dom.secUnlockPassword.disabled) {
+            dom.secUnlockPassword.focus();
+          }
+        }, 20);
+      });
+    }
+    if (dom.btnStageLockDismiss) {
+      dom.btnStageLockDismiss.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        state.hostLockBannerDismissed = true;
+        syncDesktopUnlockUi();
+      });
+    }
+    if (dom.secUnlockEye) {
+      dom.secUnlockEye.addEventListener('click', function () {
+        if (dom.secUnlockEye.disabled) return;
+        unlockPwVisible = !unlockPwVisible;
+        syncUnlockEyeIcon();
+        if (dom.secUnlockPassword) dom.secUnlockPassword.focus();
+      });
+    }
+    if (dom.secUnlockPrivacyChk) {
+      dom.secUnlockPrivacyChk.addEventListener('change', function () {
+        unlockSt.enablePrivacyAfter = Boolean(dom.secUnlockPrivacyChk.checked);
+      });
+    }
+    if (dom.secUnlockRememberChk) {
+      dom.secUnlockRememberChk.addEventListener('change', function () {
+        unlockSt.remember = Boolean(dom.secUnlockRememberChk.checked);
+      });
+    }
+    if (dom.secUnlockForm) {
+      dom.secUnlockForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        if (unlockSt.submitting) return;
+        if (remainingUnlockCooldownSecs() > 0) {
+          unlockSt.error = '请等待 ' + remainingUnlockCooldownSecs() + ' 秒后再试';
+          syncDesktopUnlockUi();
+          return;
+        }
+        var pw = dom.secUnlockPassword ? dom.secUnlockPassword.value || '' : '';
+        if (!pw) {
+          unlockSt.error = '请输入被控端系统登录密码';
+          syncDesktopUnlockUi();
+          return;
+        }
+        if (!IS_TAURI || !Bridge || typeof Bridge.windowModeUnlockDesktop !== 'function') {
+          clearDesktopUnlockInput();
+          toast('浏览器预览模式：已模拟解锁桌面');
+          return;
+        }
+        unlockSt.submitSeq += 1;
+        var reqSeq = unlockSt.submitSeq;
+        unlockSt.submitting = true;
+        unlockSt.error = '';
+        clearDesktopUnlockInput();
+        syncDesktopUnlockUi();
+        var targetMode = resolveUnlockPrivacyMode();
+        Bridge.windowModeUnlockDesktop(
+          pw,
+          state.hostLockUsername || null,
+          Boolean(unlockSt.remember),
+          Boolean(unlockSt.enablePrivacyAfter),
+          unlockSt.enablePrivacyAfter ? targetMode : null
+        ).catch(function (err) {
+          if (reqSeq !== unlockSt.submitSeq) return;
+          unlockSt.submitting = false;
+          clearDesktopUnlockInput();
+          unlockSt.error = String(err || '提交解锁请求失败');
+          syncDesktopUnlockUi();
+        });
+      });
+    }
+    if (dom.secUnlockSaved) {
+      dom.secUnlockSaved.addEventListener('click', function () {
+        if (unlockSt.submitting || remainingUnlockCooldownSecs() > 0) return;
+        if (!IS_TAURI || !Bridge || typeof Bridge.windowModeUnlockDesktopWithSavedPassword !== 'function') {
+          return;
+        }
+        unlockSt.submitSeq += 1;
+        var reqSeq = unlockSt.submitSeq;
+        unlockSt.submitting = true;
+        unlockSt.error = '';
+        clearDesktopUnlockInput();
+        syncDesktopUnlockUi();
+        var targetMode = resolveUnlockPrivacyMode();
+        Bridge.windowModeUnlockDesktopWithSavedPassword(
+          state.hostLockUsername || null,
+          Boolean(unlockSt.enablePrivacyAfter),
+          unlockSt.enablePrivacyAfter ? targetMode : null
+        )
+          .then(function (submitted) {
+            if (reqSeq !== unlockSt.submitSeq) return;
+            if (!submitted) {
+              unlockSt.submitting = false;
+              clearDesktopUnlockInput();
+              loadDesktopUnlockConfig();
+              if (canShowDesktopUnlock()) {
+                unlockSt.error = '本机钥匙串中暂无此设备的已保存密码，请手动输入';
+              }
+              syncDesktopUnlockUi();
+            }
+          })
+          .catch(function (err) {
+            if (reqSeq !== unlockSt.submitSeq) return;
+            unlockSt.submitting = false;
+            clearDesktopUnlockInput();
+            unlockSt.error = String(err || '读取钥匙串密码失败');
+            syncDesktopUnlockUi();
+          });
+      });
+    }
+    window.addEventListener('beforeunload', clearUnlockCooldownTimer);
+
     ctx.fn.syncSecurityState = syncSecurityState;
     ctx.fn.syncPrivacyAndHostAudioUi = syncPrivacyAndHostAudioUi;
     ctx.fn.applyPrivacyMode = applyPrivacyMode;
@@ -610,6 +1023,12 @@
     ctx.fn.applyLockOnExit = applyLockOnExit;
     ctx.fn.lockRemoteScreenNow = lockRemoteScreenNow;
     ctx.fn.applyRemoteAudioMuted = applyRemoteAudioMuted;
+    ctx.fn.clearDesktopUnlockInput = clearDesktopUnlockInput;
+    ctx.fn.syncDesktopUnlockUi = syncDesktopUnlockUi;
+    ctx.fn.resetDesktopUnlockState = resetDesktopUnlockState;
+    ctx.fn.handleHostScreenStateUpdate = handleHostScreenStateUpdate;
+    ctx.fn.handleDesktopUnlockResultUpdate = handleDesktopUnlockResultUpdate;
+    ctx.fn.onSecurityPopoverOpened = onSecurityPopoverOpened;
   }
 
   ns.initSecurity = initSecurity;

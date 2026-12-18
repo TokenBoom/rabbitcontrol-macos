@@ -83,6 +83,9 @@
         if (typeof ctx.fn.releaseActiveInputs === 'function') {
           ctx.fn.releaseActiveInputs(true);
         }
+        if (typeof ctx.fn.clearDesktopUnlockInput === 'function') {
+          ctx.fn.clearDesktopUnlockInput();
+        }
         dom.win.setAttribute('data-watch', '');
         if (dom.watchPill) dom.watchPill.hidden = false;
       } else {
@@ -107,6 +110,10 @@
       }
       if (typeof ctx.fn.syncCursorVisibility === 'function') {
         ctx.fn.syncCursorVisibility();
+      }
+      syncStageHintForHostScreenState();
+      if (typeof ctx.fn.syncDesktopUnlockUi === 'function') {
+        ctx.fn.syncDesktopUnlockUi();
       }
     }
 
@@ -215,18 +222,34 @@
       ) {
         return;
       }
-      if (state.sessionLifecycleState !== 'active') return;
+      if (state.sessionLifecycleState !== 'active') {
+        if (typeof ctx.fn.syncDesktopUnlockUi === 'function') ctx.fn.syncDesktopUnlockUi();
+        return;
+      }
       /* 对齐 UU 远程：被控端锁屏期间不遮挡桌面远控画面（允许直接看到锁屏画面并输入密码解锁桌面）；
-       * 仅在显示器熄屏恢复采集过渡或降级模式下提示。 */
+       * 仅在显示器熄屏恢复采集过渡、锁屏便携模式采集挂起或降级模式下提示。 */
       if (state.hostCaptureSuspended) {
-        showStageOverlay('notice', '正在唤醒被控端显示器并恢复画面…', '');
+        if (state.hostScreenLocked || state.hostLoginWindow) {
+          var lockDesc =
+            state.supportsDesktopUnlock && !state.hostLoginWindow
+              ? state.watchMode
+                ? '当前处于观看模式（只读），退出观看模式后可点击左上角「安全状态」盾牌图标输入系统密码解锁，或在本机解锁后自动恢复画面。'
+                : '可点击左上角「安全状态」盾牌图标输入系统密码直接解锁，或在本机解锁后自动恢复画面。'
+              : '被控端当前可能为便携模式（未安装系统后台服务），请在本机解锁后恢复画面；安装系统后台服务后可远程操作锁屏界面。';
+          showStageOverlay('notice', '被控端已锁屏，画面采集已暂停', lockDesc);
+        } else {
+          showStageOverlay('notice', '正在唤醒被控端显示器并恢复画面…', '');
+        }
+        if (typeof ctx.fn.syncDesktopUnlockUi === 'function') ctx.fn.syncDesktopUnlockUi();
         return;
       }
       if (state.degradedVideoNotice) {
         showStageOverlay('notice', '硬件视频渲染不可用（当前为降级模式）', '');
+        if (typeof ctx.fn.syncDesktopUnlockUi === 'function') ctx.fn.syncDesktopUnlockUi();
         return;
       }
       hideStageOverlay();
+      if (typeof ctx.fn.syncDesktopUnlockUi === 'function') ctx.fn.syncDesktopUnlockUi();
     }
 
     function syncLinkSecurityUi() {
@@ -361,6 +384,9 @@
       if (typeof ctx.fn.resetNetDetailSession === 'function') {
         ctx.fn.resetNetDetailSession();
       }
+      if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+        ctx.fn.resetDesktopUnlockState(false);
+      }
       if (typeof ctx.fn.syncCursorVisibility === 'function') {
         ctx.fn.syncCursorVisibility();
       }
@@ -384,6 +410,9 @@
           state.realSessionActive = false;
           if (typeof ctx.fn.resetNetDetailSession === 'function') {
             ctx.fn.resetNetDetailSession();
+          }
+          if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+            ctx.fn.resetDesktopUnlockState(false);
           }
           if (typeof ctx.fn.syncCursorVisibility === 'function') {
             ctx.fn.syncCursorVisibility();
@@ -443,6 +472,9 @@
       }
       if (typeof ctx.fn.syncSignalIcon === 'function') {
         ctx.fn.syncSignalIcon();
+      }
+      if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+        ctx.fn.resetDesktopUnlockState(false);
       }
       if (typeof ctx.fn.syncCursorVisibility === 'function') {
         ctx.fn.syncCursorVisibility();

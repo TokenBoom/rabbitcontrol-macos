@@ -138,10 +138,8 @@
         allowPortMap: true
       };
       ctx.fn.syncToolPermissionsUi();
-      if (!preserveHostScreenState) {
-        state.hostScreenLocked = false;
-        state.hostCaptureSuspended = false;
-        state.hostScreenStateReceivedWhilePending = false;
+      if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+        ctx.fn.resetDesktopUnlockState(preserveHostScreenState);
       }
       state.degradedVideoNotice = false;
       state.displaysState.displays = [];
@@ -490,9 +488,9 @@
         state.sessionLifecycleState = 'ended';
         state.seenNegotiated = false;
         state.hasHardwareVideo = false;
-        state.hostScreenLocked = false;
-        state.hostCaptureSuspended = false;
-        state.hostScreenStateReceivedWhilePending = false;
+        if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+          ctx.fn.resetDesktopUnlockState(false);
+        }
         state.degradedVideoNotice = false;
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
@@ -523,6 +521,7 @@
         state.sessionLifecycleState = 'ended';
         state.seenNegotiated = false;
         state.hasHardwareVideo = false;
+        if (ctx.fn.resetDesktopUnlockState) ctx.fn.resetDesktopUnlockState(false);
         ctx.fn.setHasVideo(false);
         state.realSessionActive = false;
         ctx.fn.renderAllResolutionLists();
@@ -575,9 +574,9 @@
       state.sessionLifecycleState = 'ended';
       state.seenNegotiated = false;
       state.hasHardwareVideo = false;
-      state.hostScreenLocked = false;
-      state.hostCaptureSuspended = false;
-      state.hostScreenStateReceivedWhilePending = false;
+      if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+        ctx.fn.resetDesktopUnlockState(false);
+      }
       state.degradedVideoNotice = false;
       ctx.fn.setHasVideo(false);
       state.realSessionActive = false;
@@ -665,9 +664,9 @@
         if ((state.sessionLifecycleState !== 'connecting' && state.sessionLifecycleState !== 'idle') || dirtyStream) {
           resetSessionControlsForNewSession(false);
         }
-        state.hostScreenLocked = false;
-        state.hostCaptureSuspended = false;
-        state.hostScreenStateReceivedWhilePending = false;
+        if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+          ctx.fn.resetDesktopUnlockState(false);
+        }
         state.degradedVideoNotice = false;
         state.sessionLifecycleState = 'connecting';
         ctx.fn.cancelSessionSwitchTimer();
@@ -686,6 +685,9 @@
         return;
       }
       if (upd.kind === 'reconnecting') {
+        if (typeof ctx.fn.resetDesktopUnlockState === 'function') {
+          ctx.fn.resetDesktopUnlockState(false);
+        }
         ctx.fn.stopLocalTicker();
         state.sessionLifecycleState = 'reconnecting';
         state.seenNegotiated = false;
@@ -844,12 +846,15 @@
         return;
       }
       if (upd.kind === 'host_screen_state') {
-        state.hostScreenLocked = Boolean(data.locked);
-        state.hostCaptureSuspended = Boolean(data.capture_suspended);
-        if (state.sessionLifecycleState !== 'active') {
-          state.hostScreenStateReceivedWhilePending = true;
+        if (typeof ctx.fn.handleHostScreenStateUpdate === 'function') {
+          ctx.fn.handleHostScreenStateUpdate(data);
         }
-        ctx.fn.syncStageHintForHostScreenState();
+        return;
+      }
+      if (upd.kind === 'desktop_unlock_result') {
+        if (typeof ctx.fn.handleDesktopUnlockResultUpdate === 'function') {
+          ctx.fn.handleDesktopUnlockResultUpdate(data);
+        }
         return;
       }
       if (upd.kind === 'display_config') { handleDisplayConfigUpdate(data); return; }
@@ -911,6 +916,7 @@
         return;
       }
       if (upd.kind === 'session_switching') {
+        if (ctx.fn.resetDesktopUnlockState) ctx.fn.resetDesktopUnlockState(false);
         state.sessionSwitchingPending = true;
         state.sessionLifecycleState = 'reconnecting';
         state.realSessionActive = false;
