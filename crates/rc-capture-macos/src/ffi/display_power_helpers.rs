@@ -62,6 +62,37 @@ where
     last
 }
 
+/// CoreGraphics `kCGErrorSuccess`。
+pub(super) const K_CG_ERROR_SUCCESS: i32 = 0;
+
+/// 根据在线显示器休眠表、主屏 ID 与主屏兜底状态综合判定当前是否处于熄屏休眠。
+pub(super) fn evaluate_displays_asleep(
+    online: &[(u32, bool)],
+    main_id: u32,
+    main_fallback_asleep: bool,
+) -> bool {
+    if online.is_empty() {
+        return main_fallback_asleep;
+    }
+    let main_asleep = online
+        .iter()
+        .find(|&&(id, _)| id == main_id)
+        .map(|&(_, asleep)| asleep)
+        .unwrap_or(false);
+    let all_asleep = online.iter().all(|&(_, asleep)| asleep);
+    main_asleep || all_asleep
+}
+
+/// 判断 CoreGraphics 在线显示器查询是否处于明确的“无任何在线显示器（无头态）”，
+/// 避免将无显示器连接误判为物理显示器休眠。
+pub(super) fn is_headless_zero_display_state(
+    cg_status: i32,
+    online_count: u32,
+    main_id: u32,
+) -> bool {
+    cg_status == K_CG_ERROR_SUCCESS && online_count == 0 && main_id == 0
+}
+
 #[cfg(test)]
 #[path = "display_power_helpers_tests.rs"]
 mod tests;

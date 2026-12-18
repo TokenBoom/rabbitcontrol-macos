@@ -990,33 +990,10 @@ pub(crate) fn lock_screen_now() -> bool {
 // 显示器休眠检测、锁屏检测与 IOKit 亮屏唤醒（TokenBoom/rabbitcontrol-macos#2）
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// 根据在线显示器休眠表、主屏 ID 与主屏兜底状态综合判定当前是否处于熄屏休眠。
-pub(super) fn evaluate_displays_asleep(
-    online: &[(u32, bool)],
-    main_id: u32,
-    main_fallback_asleep: bool,
-) -> bool {
-    if online.is_empty() {
-        return main_fallback_asleep;
-    }
-    let main_asleep = online
-        .iter()
-        .find(|&&(id, _)| id == main_id)
-        .map(|&(_, asleep)| asleep)
-        .unwrap_or(false);
-    let all_asleep = online.iter().all(|&(_, asleep)| asleep);
-    main_asleep || all_asleep
-}
-
-/// 判断 CoreGraphics 在线显示器查询是否处于明确的“无任何在线显示器（无头态）”，
-/// 避免将无显示器连接误判为物理显示器休眠。
-pub(super) fn is_headless_zero_display_state(
-    cg_status: i32,
-    online_count: u32,
-    main_id: u32,
-) -> bool {
-    cg_status == K_CG_ERROR_SUCCESS && online_count == 0 && main_id == 0
-}
+#[cfg(test)]
+pub(super) use super::display_power_helpers::{
+    evaluate_displays_asleep, is_headless_zero_display_state,
+};
 
 /// 查询指定显示器或当前在线主显示器是否处于休眠/熄屏状态。
 pub(crate) fn is_display_asleep(display_id: Option<u32>) -> bool {
@@ -1032,7 +1009,7 @@ pub(crate) fn is_display_asleep(display_id: Option<u32>) -> bool {
     let status = unsafe {
         raw::CGGetOnlineDisplayList(MAX_ONLINE_DISPLAYS as u32, ids.as_mut_ptr(), &mut count)
     };
-    if is_headless_zero_display_state(status, count, main_id) {
+    if super::display_power_helpers::is_headless_zero_display_state(status, count, main_id) {
         return false;
     }
     if status != K_CG_ERROR_SUCCESS || count == 0 {
@@ -1050,7 +1027,7 @@ pub(crate) fn is_display_asleep(display_id: Option<u32>) -> bool {
     }
     // SAFETY: `main_id` 为主显示器 ID，`CGDisplayIsAsleep` 为纯只读查询。
     let main_fallback = unsafe { raw::CGDisplayIsAsleep(main_id) != 0 };
-    evaluate_displays_asleep(&states[..n], main_id, main_fallback)
+    super::display_power_helpers::evaluate_displays_asleep(&states[..n], main_id, main_fallback)
 }
 
 /// 从 `CFDictionary` 安全读取布尔标志键（兼容 `CFBoolean` 与 `CFNumber != 0`）。
