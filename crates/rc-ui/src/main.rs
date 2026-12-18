@@ -442,11 +442,20 @@ fn main() {
                     let st = win.app_handle().state::<AppState>();
                     if *focused {
                         st.set_focused_session(sid);
+                        let client_locked = st.is_client_locked();
                         let controllable = st.get_session_entry(sid).is_some_and(|e| {
                             let slot = e.state.lock().unwrap_or_else(|er| er.into_inner());
-                            slot.active
+                            let Some(a) = slot
+                                .active
                                 .as_ref()
-                                .is_some_and(|a| !a.disconnecting && !a.watch_only)
+                                .filter(|a| !a.disconnecting && !a.watch_only)
+                            else {
+                                return false;
+                            };
+                            if !client_locked && a.meta.clipboard_enabled {
+                                a.handle.sync_clipboard_now();
+                            }
+                            true
                         });
                         commands::notify_session_window_focus(&st, if controllable { sid } else { 0 });
                         #[cfg(target_os = "macos")]

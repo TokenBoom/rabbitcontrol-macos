@@ -74,10 +74,10 @@ pub use ime_view::{
     is_non_text_control_vk, macos_modifiers_to_rc_bits, macos_other_mouse_button_to_rc,
     macos_raw_flags_to_rc_bits, macos_vk_to_set1_scancode, normalize_view_point_to_u16,
     resolve_key_up_scancode, resolve_modifier_flag_change, resolve_modifier_flag_change_events,
-    should_bypass_ime, should_hover_bar_be_visible, PinchZoomAccumulator, PressedInputTracker,
-    Rect2D, RemoteCursorKind, HOVER_BAR_HEIGHT_PT, HOVER_BAR_TOP_INSET_PT, HOVER_BAR_WIDTH_PT,
-    HOVER_KEEP_PADDING_PT, HOVER_REVEAL_CENTER_HALF_WIDTH_PT, HOVER_REVEAL_EDGE_STRIP_PT,
-    PINCH_ZOOM_THRESHOLD,
+    should_bypass_ime, should_hover_bar_be_visible, should_trigger_before_paste_shortcut,
+    PinchZoomAccumulator, PressedInputTracker, Rect2D, RemoteCursorKind, HOVER_BAR_HEIGHT_PT,
+    HOVER_BAR_TOP_INSET_PT, HOVER_BAR_WIDTH_PT, HOVER_KEEP_PADDING_PT,
+    HOVER_REVEAL_CENTER_HALF_WIDTH_PT, HOVER_REVEAL_EDGE_STRIP_PT, PINCH_ZOOM_THRESHOLD,
 };
 pub use ipc::{
     codec_from_wire, codec_to_wire, configure_ipc_socket_fd, constant_time_eq,

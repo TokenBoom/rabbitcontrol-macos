@@ -82,6 +82,12 @@ impl HeldInputTracker {
     /// 上限防极端异常注入无界增长（物理键盘并发按压远小于 32 键）。
     const MAX_TRACKED_KEYS: usize = 32;
 
+    /// 查询指定 DOM `KeyboardEvent.code` 当前是否已处于按下态（用于区分首次按下与系统按键连发）。
+    #[inline]
+    pub fn is_key_pressed(&self, code: &str) -> bool {
+        self.pressed_keys.iter().any(|k| k == code)
+    }
+
     /// 记录 DOM 键/鼠标按钮按下或抬起状态（排除锁存键 `CapsLock` 及空键码）。
     pub fn record_ui_input(&mut self, ev: &UiInputEvent) {
         match ev {
@@ -263,6 +269,20 @@ impl ActiveInputTarget {
     /// 返回 `true` 表示遇到未映射的 DOM `KeyboardEvent.code`。
     #[inline]
     pub fn send_ui_input_tracked(&self, ev: &UiInputEvent) -> bool {
+        self.send_ui_input_tracked_inner(ev, || self.input.sync_clipboard_now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_ui_input_tracked_with_paste_hook(
+        &self,
+        ev: &UiInputEvent,
+        on_paste_sync: impl FnOnce(),
+    ) -> bool {
+        self.send_ui_input_tracked_inner(ev, on_paste_sync)
+    }
+
+    #[inline]
+    fn send_ui_input_tracked_inner(&self, ev: &UiInputEvent, on_paste_sync: impl FnOnce()) -> bool {
         if matches!(
             ev,
             UiInputEvent::MouseMove { .. } | UiInputEvent::MouseWheel { .. }
@@ -270,6 +290,22 @@ impl ActiveInputTarget {
             return self.input.send_ui_input(ev, self.video_size());
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let UiInputEvent::Key {
+            code,
+            pressed: true,
+            ctrl,
+            meta,
+            ..
+        } = ev
+        {
+            if code == "KeyV"
+                && (*meta || *ctrl)
+                && self.is_controllable()
+                && !held.is_key_pressed("KeyV")
+            {
+                on_paste_sync();
+            }
+        }
         let unmapped = self.input.send_ui_input(ev, self.video_size());
         if !unmapped && self.is_controllable() {
             held.record_ui_input(ev);

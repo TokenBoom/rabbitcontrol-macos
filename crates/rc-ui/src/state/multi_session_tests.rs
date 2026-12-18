@@ -691,3 +691,157 @@ fn upgrade_headless_to_desktop_restores_remote_update_clipboard_but_respects_use
     assert!(!desktop_disabled.upgrade_headless_to_desktop(true));
     assert!(!desktop_disabled.clipboard_enabled);
 }
+
+#[test]
+fn held_input_tracker_is_key_pressed_distinguishes_initial_paste_from_repeat() {
+    use rc_ui::input_bridge::UiInputEvent;
+
+    let mut tracker = super::HeldInputTracker::default();
+    assert!(!tracker.is_key_pressed("KeyV"));
+
+    // 首次按下 Cmd+V：调用前 is_key_pressed == false，记录后变为 true（后续连发可被去重）
+    let cmd_v_down = UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: true,
+    };
+    tracker.record_ui_input(&cmd_v_down);
+    assert!(tracker.is_key_pressed("KeyV"));
+
+    // 重复按下保持单条记录，抬起后清零，允许下次粘贴再次触发
+    tracker.record_ui_input(&cmd_v_down);
+    assert!(tracker.is_key_pressed("KeyV"));
+    tracker.record_ui_input(&UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: false,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: true,
+    });
+    assert!(!tracker.is_key_pressed("KeyV"));
+
+    // 失焦/断连 drain_release_events 后同样清零
+    tracker.record_ui_input(&UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: true,
+        ctrl: true,
+        shift: false,
+        alt: false,
+        meta: false,
+    });
+    assert!(tracker.is_key_pressed("KeyV"));
+    let released = tracker.drain_release_events();
+    assert!(!released.is_empty());
+    assert!(!tracker.is_key_pressed("KeyV"));
+}
+
+#[test]
+fn active_input_target_send_ui_input_tracked_gates_paste_sync_and_dedups_repeat() {
+    use std::sync::atomic::AtomicUsize;
+
+    use rc_ui::input_bridge::UiInputEvent;
+
+    let h = Arc::new(SessionHandle::spawn(UiSessionConfig {
+        connect_addr: SocketAddr::from(([192, 0, 2, 1], 9903)),
+        tools_only: true,
+        mtls_config: Some(ephemeral_test_mtls_bundle("100000013")),
+        ..Default::default()
+    }));
+    let target = ActiveSession::new(1, Arc::clone(&h), false).input_target();
+    let hits = AtomicUsize::new(0);
+    let fire = |ev: &UiInputEvent| {
+        assert!(!target.send_ui_input_tracked_with_paste_hook(ev, || {
+            hits.fetch_add(1, Ordering::AcqRel);
+        }));
+    };
+
+    let cmd_v_down = UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: true,
+    };
+    let cmd_v_up = UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: false,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: true,
+    };
+    let ctrl_v_down = UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: true,
+        ctrl: true,
+        shift: false,
+        alt: false,
+        meta: false,
+    };
+
+    // 1) 首次 Cmd+V 触发 1 次；长按连发与抬起均不重复触发
+    fire(&cmd_v_down);
+    assert_eq!(hits.load(Ordering::Acquire), 1);
+    fire(&cmd_v_down);
+    fire(&cmd_v_down);
+    assert_eq!(hits.load(Ordering::Acquire), 1);
+    fire(&cmd_v_up);
+    assert_eq!(hits.load(Ordering::Acquire), 1);
+
+    // 2) 抬起后按 Ctrl+V（macOS->Windows 粘贴）触发 1 次；经 release_all_held 释放后可再次触发
+    fire(&ctrl_v_down);
+    assert_eq!(hits.load(Ordering::Acquire), 2);
+    fire(&ctrl_v_down);
+    assert_eq!(hits.load(Ordering::Acquire), 2);
+    target.release_all_held();
+    fire(&cmd_v_down);
+    assert_eq!(hits.load(Ordering::Acquire), 3);
+    fire(&cmd_v_up);
+
+    // 3) 普通 V、Cmd+C、MouseMove 均不触发
+    fire(&UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: false,
+    });
+    fire(&UiInputEvent::Key {
+        code: "KeyV".to_string(),
+        pressed: false,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: false,
+    });
+    fire(&UiInputEvent::Key {
+        code: "KeyC".to_string(),
+        pressed: true,
+        ctrl: false,
+        shift: false,
+        alt: false,
+        meta: true,
+    });
+    fire(&UiInputEvent::MouseMove {
+        x: 100.0,
+        y: 100.0,
+        stage_w: 1920.0,
+        stage_h: 1080.0,
+    });
+    assert_eq!(hits.load(Ordering::Acquire), 3);
+
+    // 4) watch_only 态严禁触发且不污染 held；退出 watch_only 后首次 Cmd+V 正常触发
+    target.set_watch_only(true);
+    fire(&cmd_v_down);
+    assert_eq!(hits.load(Ordering::Acquire), 3);
+    assert!(!target.held.lock().unwrap().is_key_pressed("KeyV"));
+    target.set_watch_only(false);
+    fire(&cmd_v_down);
+    assert_eq!(hits.load(Ordering::Acquire), 4);
+}

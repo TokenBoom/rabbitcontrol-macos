@@ -35,6 +35,8 @@ use rc_types::{Error, Result};
 mod async_backend;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_nudge_and_utf16;
 
 pub use async_backend::AsyncPasteboardBackend;
 
@@ -53,12 +55,19 @@ const SYSTEM_CLIPBOARD_NAME: &str = "com.apple.pasteboard.clipboard";
 
 /// UTF-8 纯文本 UTI（等价 `kUTTypeUTF8PlainText`）。
 const UTF8_PLAIN_TEXT_UTI: &str = "public.utf8-plain-text";
+/// UTF-16 纯文本 UTI（等价 `kUTTypeUTF16PlainText`，主机字节序或带 BOM）。
+const UTF16_PLAIN_TEXT_UTI: &str = "public.utf16-plain-text";
+/// 外部 UTF-16 纯文本 UTI（等价 `kUTTypeUTF16ExternalPlainText`，带 BOM 或大端序）。
+const UTF16_EXT_PLAIN_TEXT_UTI: &str = "public.utf16-external-plain-text";
 
 /// `PasteboardSynchronize` 返回标志：全局粘贴板自上次同步后被修改。
 const K_PASTEBOARD_MODIFIED: u32 = 1 << 0;
 
 /// `PasteboardPutItemFlavor` 标志：无特殊标志。
 const K_PASTEBOARD_FLAVOR_NO_FLAGS: u32 = 0;
+
+/// `PasteboardGetItemFlavorFlags` 标志：该 flavor 为延迟承诺数据（Universal Clipboard / Handoff / 懒提供者）。
+const K_PASTEBOARD_FLAVOR_PROMISED: u32 = 1 << 9;
 
 /// `Pasteboard.h` 错误码：条目下标不存在。
 const BAD_PASTEBOARD_INDEX_ERR: i32 = -25131;
@@ -105,6 +114,13 @@ mod raw {
             out_item: *mut PasteboardItemID,
         ) -> OSStatus;
 
+        pub(super) fn PasteboardGetItemFlavorFlags(
+            in_pasteboard: PasteboardRef,
+            in_item: PasteboardItemID,
+            in_flavor_type: CFStringRef,
+            out_flags: *mut PasteboardFlavorFlags,
+        ) -> OSStatus;
+
         pub(super) fn PasteboardCopyItemFlavorData(
             in_pasteboard: PasteboardRef,
             in_item: PasteboardItemID,
@@ -138,6 +154,10 @@ pub struct NspasteboardBackend {
     pb: PasteboardRef,
     /// 缓存的 `"public.utf8-plain-text"` `CFString`，避免每次读写重复分配。
     utf8_flavor: CFString,
+    /// 缓存的 `"public.utf16-plain-text"` `CFString`（UTF-8 缺失时的回退 flavor）。
+    utf16_flavor: CFString,
+    /// 缓存的 `"public.utf16-external-plain-text"` `CFString`（二级回退 flavor）。
+    utf16_ext_flavor: CFString,
     /// 本地单调变更计数：每次跨进程同步观测到 `kPasteboardModified` 或本端
     /// `write_text` 成功后递增。
     change_count: u64,
@@ -164,6 +184,46 @@ impl Drop for NspasteboardBackend {
 
 /// `PasteboardPutItemFlavor` 失败时用于回滚保护的原剪贴板快照最大字节上限（1 MiB）。
 const MAX_ROLLBACK_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+/// UTF-16 回退解码允许的最大字节上限（1 MiB，先检长度与奇偶再分配防大对象 OOM）。
+const MAX_UTF16_DECODE_BYTES: usize = 1024 * 1024;
+
+/// 将 macOS Pasteboard 返回的 UTF-16 字节序列严格解码为 Rust `String`。
+///
+/// - 超过 [`MAX_UTF16_DECODE_BYTES`] 或字节数为奇数时在分配前直接返回 `None`；
+/// - 优先识别 2 字节 BOM（`0xFF 0xFE` 小端 / `0xFE 0xFF` 大端）；
+/// - 无 BOM 时：`external == true`（`public.utf16-external-plain-text`）按大端序，
+///   `external == false`（`public.utf16-plain-text`）按本机字节序；
+/// - 使用严格 `String::from_utf16` 拒绝孤立代理项。
+pub(crate) fn decode_utf16_pasteboard_bytes(bytes: &[u8], external: bool) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if bytes.len() > MAX_UTF16_DECODE_BYTES || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    enum Endian {
+        Le,
+        Be,
+        Native,
+    }
+    let (endian, payload) = match bytes {
+        [0xFF, 0xFE, rest @ ..] => (Endian::Le, rest),
+        [0xFE, 0xFF, rest @ ..] => (Endian::Be, rest),
+        _ if external => (Endian::Be, bytes),
+        _ => (Endian::Native, bytes),
+    };
+    let mut units = Vec::with_capacity(payload.len() / 2);
+    for &pair in payload.as_chunks::<2>().0 {
+        let u = match endian {
+            Endian::Le => u16::from_le_bytes(pair),
+            Endian::Be => u16::from_be_bytes(pair),
+            Endian::Native => u16::from_ne_bytes(pair),
+        };
+        units.push(u);
+    }
+    String::from_utf16(&units).ok()
+}
 
 /// 带回滚保护的剪贴板写入状态机（先快照旧 UTF-8 文本，再 Clear → Put；若 Put 失败则尽力恢复旧内容且不递增 `change_count`）。
 pub(crate) fn write_text_with_rollback<FRead, FClear, FPut, FSync>(
@@ -217,6 +277,8 @@ impl NspasteboardBackend {
         Ok(Self {
             pb,
             utf8_flavor: CFString::new(UTF8_PLAIN_TEXT_UTI),
+            utf16_flavor: CFString::new(UTF16_PLAIN_TEXT_UTI),
+            utf16_ext_flavor: CFString::new(UTF16_EXT_PLAIN_TEXT_UTI),
             change_count: 0,
         })
     }
@@ -230,7 +292,40 @@ impl NspasteboardBackend {
         }
     }
 
-    /// 写入前在 `max_bytes` 上限内读取既有 UTF-8 剪贴板快照（绝不修改 `self.change_count`，且先检长度再拷贝防大对象 OOM）。
+    /// 读取指定条目的单个 flavor 原始 `CFData`；不含该 flavor 时返回 `Ok(None)`，
+    /// 其余非零 `OSStatus` 返回 `Err` 供异步层重试。
+    fn copy_flavor_data(
+        &self,
+        item_id: PasteboardItemID,
+        flavor: &CFString,
+    ) -> Result<Option<CFData>> {
+        let mut data_ref: CFDataRef = ptr::null();
+        // SAFETY: `self.pb`、`item_id`、`flavor` 均有效，`out_data` 指向有效栈槽。
+        // 返回 `status == 0` 且非空时调用方拥有一次 retain 计数（CF_RETURNS_RETAINED），
+        // 下方立即交给 `CFData::wrap_under_create_rule` 进行 RAII 托管，确保任何路径都不泄漏。
+        let status = unsafe {
+            raw::PasteboardCopyItemFlavorData(
+                self.pb,
+                item_id,
+                flavor.as_concrete_TypeRef(),
+                &mut data_ref,
+            )
+        };
+        if status == BAD_PASTEBOARD_FLAVOR_ERR {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(osstatus_err("PasteboardCopyItemFlavorData", status));
+        }
+        if data_ref.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `PasteboardCopyItemFlavorData` 按 Create/Copy 规则返回拥有所有权的非空 `CFDataRef`。
+        Ok(Some(unsafe { CFData::wrap_under_create_rule(data_ref) }))
+    }
+
+    /// 写入前在 `max_bytes` 上限内读取既有 UTF-8 剪贴板快照（绝不修改 `self.change_count`；
+    /// 若该 flavor 为延迟承诺数据则直接跳过，避免覆盖写入前触发 5–10s 通用剪贴板 XPC 阻塞）。
     fn read_prev_utf8_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         // SAFETY: `self.pb` 有效，`&self` 仅由 `&mut self` 路径串行调用。
         let _ = unsafe { raw::PasteboardSynchronize(self.pb) };
@@ -245,21 +340,20 @@ impl NspasteboardBackend {
         if unsafe { raw::PasteboardGetItemIdentifier(self.pb, 1, &mut item_id) } != 0 {
             return None;
         }
-        let mut data_ref: CFDataRef = ptr::null();
-        // SAFETY: `self.pb`、`item_id`、`utf8_flavor` 均有效；返回 0 且非空时归属 `CFData::wrap_under_create_rule`。
-        let status = unsafe {
-            raw::PasteboardCopyItemFlavorData(
+        let mut flavor_flags: PasteboardFlavorFlags = 0;
+        // SAFETY: `self.pb`、`item_id`、`utf8_flavor` 与 `flavor_flags` 栈指针均有效。
+        let flag_status = unsafe {
+            raw::PasteboardGetItemFlavorFlags(
                 self.pb,
                 item_id,
                 self.utf8_flavor.as_concrete_TypeRef(),
-                &mut data_ref,
+                &mut flavor_flags,
             )
         };
-        if status != 0 || data_ref.is_null() {
+        if flag_status != 0 || (flavor_flags & K_PASTEBOARD_FLAVOR_PROMISED) != 0 {
             return None;
         }
-        // SAFETY: `PasteboardCopyItemFlavorData` 返回拥有所有权的非空 `CFDataRef`。
-        let data = unsafe { CFData::wrap_under_create_rule(data_ref) };
+        let data = self.copy_flavor_data(item_id, &self.utf8_flavor).ok()??;
         let bytes = data.bytes();
         if bytes.is_empty() || bytes.len() > max_bytes {
             return None;
@@ -299,36 +393,22 @@ impl ClipboardBackend for NspasteboardBackend {
             return Err(osstatus_err("PasteboardGetItemIdentifier", status));
         }
 
-        let mut data_ref: CFDataRef = ptr::null();
-        // SAFETY: `self.pb`、`item_id`、`utf8_flavor` 均有效，`out_data` 指向
-        // 有效栈槽。返回 `status == 0` 且非空时调用方拥有一次 retain 计数
-        //（CF_RETURNS_RETAINED），下方立即交给 `CFData::wrap_under_create_rule`
-        // 进行 RAII 托管，确保任何路径都不泄漏。
-        let status = unsafe {
-            raw::PasteboardCopyItemFlavorData(
-                self.pb,
-                item_id,
-                self.utf8_flavor.as_concrete_TypeRef(),
-                &mut data_ref,
-            )
-        };
-        if status == BAD_PASTEBOARD_FLAVOR_ERR {
-            return Ok(None);
+        if let Some(data) = self.copy_flavor_data(item_id, &self.utf8_flavor)? {
+            if let Ok(s) = std::str::from_utf8(data.bytes()) {
+                return Ok(Some(s.to_string()));
+            }
         }
-        if status != 0 {
-            return Err(osstatus_err("PasteboardCopyItemFlavorData", status));
+        if let Some(data) = self.copy_flavor_data(item_id, &self.utf16_flavor)? {
+            if let Some(s) = decode_utf16_pasteboard_bytes(data.bytes(), false) {
+                return Ok(Some(s));
+            }
         }
-        if data_ref.is_null() {
-            return Ok(None);
+        if let Some(data) = self.copy_flavor_data(item_id, &self.utf16_ext_flavor)? {
+            if let Some(s) = decode_utf16_pasteboard_bytes(data.bytes(), true) {
+                return Ok(Some(s));
+            }
         }
-
-        // SAFETY: `PasteboardCopyItemFlavorData` 按 Create/Copy 规则返回
-        // 拥有所有权的非空 `CFDataRef`，由 `CFData` 在作用域结束时 `CFRelease`。
-        let data = unsafe { CFData::wrap_under_create_rule(data_ref) };
-        match String::from_utf8(data.bytes().to_vec()) {
-            Ok(s) => Ok(Some(s)),
-            Err(_) => Ok(None),
-        }
+        Ok(None)
     }
 
     fn write_text(&mut self, text: &str) -> Result<()> {

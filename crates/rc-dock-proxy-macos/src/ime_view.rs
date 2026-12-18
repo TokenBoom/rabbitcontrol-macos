@@ -132,6 +132,18 @@ pub const fn should_bypass_ime(vk: u16, has_cmd_or_ctrl: bool, has_marked_text: 
     has_cmd_or_ctrl || (is_non_text_control_vk(vk) && !has_marked_text)
 }
 
+/// 判断粘贴快捷键按下（`Cmd+V` 或 `Ctrl+V`，macOS `kVK_ANSI_V = 9`）是否应通知主进程立即同步剪贴板。
+///
+/// 仅在首次按下（`!is_repeat`）时返回 `true`，过滤长按 `Cmd/Ctrl+V` 的自动连发风暴。
+#[must_use]
+pub const fn should_trigger_before_paste_shortcut(
+    vk: u16,
+    has_cmd_or_ctrl: bool,
+    is_repeat: bool,
+) -> bool {
+    has_cmd_or_ctrl && vk == 9 && !is_repeat
+}
+
 /// 将 macOS 硬件虚拟键码归一化并映射为核心协议使用的 Windows Set 1 扫描码。
 ///
 /// - 小键盘 Enter (`76`) 归一化为 Return (`36` -> `0x1C`)；

@@ -15,7 +15,7 @@ use rc_dock_proxy_macos::icon_compositor::{
 use rc_dock_proxy_macos::ime_view::{
     compute_ime_candidate_rect, is_cmd_w_shortcut, is_non_text_control_vk,
     macos_modifiers_to_rc_bits, macos_vk_to_set1_scancode, normalize_view_point_to_u16,
-    should_bypass_ime, PressedInputTracker, Rect2D,
+    should_bypass_ime, should_trigger_before_paste_shortcut, PressedInputTracker, Rect2D,
 };
 use rc_dock_proxy_macos::ipc::ProxyInputPayload;
 use rc_dock_proxy_macos::notifications::{
@@ -167,6 +167,12 @@ fn ime_routing_cmd_w_intercept_and_anti_stuck_key_tracker() {
     assert!(!should_bypass_ime(51, false, true));
     assert!(!should_bypass_ime(0, false, false)); // A
     assert!(should_bypass_ime(0, true, true)); // Cmd+A
+
+    // 粘贴快捷键即时剪贴板同步：Cmd+V / Ctrl+V 首次按下触发，长按连发与非 V 键均过滤。
+    assert!(should_trigger_before_paste_shortcut(9, true, false)); // Cmd+V / Ctrl+V 首次按下
+    assert!(!should_trigger_before_paste_shortcut(9, true, true)); // 长按连发过滤
+    assert!(!should_trigger_before_paste_shortcut(9, false, false)); // 无修饰键 V
+    assert!(!should_trigger_before_paste_shortcut(8, true, false)); // Cmd+C / Ctrl+C
 
     // 坐标归一化（AppKit 左下原点 -> rc-input 左上原点 0..=65535）。
     assert_eq!(

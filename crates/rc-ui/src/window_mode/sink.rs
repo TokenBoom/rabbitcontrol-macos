@@ -364,7 +364,7 @@ impl DockProxyActionSink for UiDockProxyActionSink {
             let Some(entry) = st.get_session_entry(sid) else {
                 return;
             };
-            // 先在叶锁内将单消费者出站剪贴板门控原子切换至当前单应用代理所属会话，再唤醒本地剪贴板即时泵送。
+            // 先在叶锁内将单消费者出站剪贴板门控原子切换至当前单应用代理所属会话，再无锁唤醒剪贴板即时同步。
             st.set_proxy_clipboard_focus(sid, None);
             let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = slot
@@ -372,9 +372,7 @@ impl DockProxyActionSink for UiDockProxyActionSink {
                 .as_ref()
                 .filter(|a| !a.disconnecting && !a.watch_only && a.meta.clipboard_enabled)
             {
-                active
-                    .handle
-                    .send(SessionCommand::SetClipboardEnabled { enabled: true });
+                active.handle.sync_clipboard_now();
             }
         });
     }
@@ -571,6 +569,16 @@ impl DockProxyActionSink for UiDockProxyActionSink {
             if focused && !st.is_client_locked() && !st.dock_proxies.is_watch_only_for_session(sid)
             {
                 st.set_proxy_clipboard_focus(sid, Some(window_id));
+                if let Some(entry) = st.get_session_entry(sid) {
+                    let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(active) = slot
+                        .active
+                        .as_ref()
+                        .filter(|a| !a.disconnecting && !a.watch_only && a.meta.clipboard_enabled)
+                    {
+                        active.handle.sync_clipboard_now();
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 {
                     let _ = st.sync_local_caps_lock_to_session(sid, false);

@@ -448,6 +448,23 @@ pub(crate) fn stop_shortcut_tap_runtime(state: &AppState) {
     }
 }
 
+/// 在短持 Level 3 `entry.state` 锁内无锁触发指定可控会话的剪贴板立即同步（严禁克隆 `Arc<SessionHandle>`）。
+fn request_session_clipboard_sync(state: &AppState, sid: u64) {
+    if sid == 0 || state.is_client_locked() {
+        return;
+    }
+    if let Some(entry) = state.get_session_entry(sid) {
+        let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot
+            .active
+            .as_ref()
+            .filter(|a| !a.disconnecting && !a.watch_only && a.meta.clipboard_enabled)
+        {
+            active.handle.sync_clipboard_now();
+        }
+    }
+}
+
 /// 在锁外解析当前应绑定至拦截器的权威可控会话 ID（严禁持 Level 4 `shortcut_tap` 锁调用）：
 /// - 优先采用 `AppState::focused_session_id` + `input_targets` 作为单一焦点真源；
 /// - 仅当 `focused_session_id == 0` 且 `focus_epoch` 未变化（例如已聚焦 S1 窗内点击重连恢复连接）时，
@@ -461,10 +478,13 @@ fn resolve_authoritative_tap_sid(
 ) -> u64 {
     let live = state.resolve_focused_controllable_sid_fast();
     if live != 0 {
-        let _ = state.restore_session_window_clipboard_focus_if_unowned(live);
+        if state.restore_session_window_clipboard_focus_if_unowned(live) {
+            request_session_clipboard_sync(state, live);
+        }
         return live;
     }
     if state.claim_fallback_focused_session(fallback_focused_sid, focus_epoch_before) {
+        request_session_clipboard_sync(state, fallback_focused_sid);
         return fallback_focused_sid;
     }
     0
@@ -653,8 +673,8 @@ pub(crate) fn reconcile_session_window_clipboard_focus(
         let is_focused = app_main
             .get_webview_window(&label)
             .is_some_and(|win| win.is_focused().unwrap_or(false));
-        if is_focused {
-            let _ = st.claim_fallback_focused_session(sid, focus_epoch_before);
+        if is_focused && st.claim_fallback_focused_session(sid, focus_epoch_before) {
+            request_session_clipboard_sync(&st, sid);
         }
     });
 }

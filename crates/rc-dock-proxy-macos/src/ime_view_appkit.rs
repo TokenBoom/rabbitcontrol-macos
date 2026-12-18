@@ -37,8 +37,8 @@ use crate::drop_overlay_appkit::{FileDropOverlayView, ImePreEditPillView, Status
 use crate::ime_view::{
     compute_ime_candidate_rect, ime_command_selector_to_set1_scancode, is_cmd_w_shortcut,
     macos_other_mouse_button_to_rc, macos_vk_to_set1_scancode, resolve_key_up_scancode,
-    resolve_modifier_flag_change_events, should_bypass_ime, PinchZoomAccumulator,
-    PressedInputTracker, Rect2D,
+    resolve_modifier_flag_change_events, should_bypass_ime, should_trigger_before_paste_shortcut,
+    PinchZoomAccumulator, PressedInputTracker, Rect2D,
 };
 use crate::ime_view_helpers::{extract_file_urls_from_dragging, extract_objc_text};
 use crate::ipc::{DockProxyIpcClient, ProxyInputPayload, ProxyToParentControl};
@@ -514,7 +514,7 @@ define_class!(
             let has_marked = !self.ivars().marked_text.borrow().is_empty();
 
             if should_bypass_ime(vk, is_shortcut, has_marked) {
-                if flags.contains(NSEventModifierFlags::Command) && vk == 9 {
+                if should_trigger_before_paste_shortcut(vk, is_shortcut, event.isARepeat()) {
                     self.ivars()
                         .ipc
                         .send_control(&ProxyToParentControl::BeforePasteShortcut);
