@@ -731,7 +731,27 @@ fn current_session_snapshot_and_screen_state_atomic_guards() {
     record_session_update_locked(&snap_slot, 8, connecting.clone());
     assert_eq!(
         current_session_snapshot_and_screen_state(&session_slot, &snap_slot),
-        (Some(connecting), None)
+        (Some(connecting.clone()), None)
+    );
+
+    // no_display_output alone must still be replayed to late-mounting S1 windows with its hint.
+    let mut active3 = ActiveSession::new(9, FakeSessionHandle::default(), false);
+    active3.host_screen_state = Some(CachedHostScreenState {
+        no_display_output: true,
+        no_display_hint: Some("被控端未检测到可用显示器输出".to_string()),
+        ..CachedHostScreenState::default()
+    });
+    *session_slot.lock().unwrap() = Some(active3);
+    record_session_update_locked(&snap_slot, 9, connecting.clone());
+    let (snap3, aux3) = current_session_snapshot_and_aux(&session_slot, &snap_slot);
+    assert_eq!(snap3, Some(connecting));
+    let screen3 = aux3
+        .screen_state
+        .expect("no_display_output must trigger replay");
+    assert!(screen3.no_display_output);
+    assert_eq!(
+        screen3.no_display_hint.as_deref(),
+        Some("被控端未检测到可用显示器输出")
     );
 }
 

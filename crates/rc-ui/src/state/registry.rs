@@ -550,10 +550,9 @@ impl SessionEntry {
             .filter(|(snap_gen, _)| *snap_gen == active.handle_gen)
             .map(|(_, upd)| upd.clone());
         let aux = CachedSessionAuxUpdates {
-            screen_state: active
-                .host_screen_state
-                .clone()
-                .filter(|s| s.locked || s.capture_suspended || s.login_window),
+            screen_state: active.host_screen_state.clone().filter(|s| {
+                s.locked || s.capture_suspended || s.login_window || s.no_display_output
+            }),
             negotiated: active.last_negotiated.clone(),
             network_diagnostics: active.last_network_diagnostics.clone(),
             display_config: active.last_display_config.clone(),

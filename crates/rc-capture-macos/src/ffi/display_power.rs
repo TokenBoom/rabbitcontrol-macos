@@ -489,6 +489,9 @@ pub(crate) fn display_native_resolution(display_id: Option<u32>) -> Option<Resol
 /// 枚举主显示器可用桌面显示模式（960..=3840 × 600..=2160，去重偏好 HiDPI 与高刷）。
 pub(crate) fn list_main_display_modes() -> Vec<crate::DisplayModePreset> {
     let display_id = main_display_id();
+    if display_id == 0 {
+        return Vec::new();
+    }
     let opts = duplicate_low_res_modes_options();
     let Some(modes) = copy_all_display_modes(display_id, opts.as_deref()) else {
         return Vec::new();
@@ -1005,6 +1008,16 @@ pub(super) fn evaluate_displays_asleep(
     main_asleep || all_asleep
 }
 
+/// 判断 CoreGraphics 在线显示器查询是否处于明确的“无任何在线显示器（无头态）”，
+/// 避免将无显示器连接误判为物理显示器休眠。
+pub(super) fn is_headless_zero_display_state(
+    cg_status: i32,
+    online_count: u32,
+    main_id: u32,
+) -> bool {
+    cg_status == K_CG_ERROR_SUCCESS && online_count == 0 && main_id == 0
+}
+
 /// 查询指定显示器或当前在线主显示器是否处于休眠/熄屏状态。
 pub(crate) fn is_display_asleep(display_id: Option<u32>) -> bool {
     if let Some(id) = display_id {
@@ -1019,6 +1032,9 @@ pub(crate) fn is_display_asleep(display_id: Option<u32>) -> bool {
     let status = unsafe {
         raw::CGGetOnlineDisplayList(MAX_ONLINE_DISPLAYS as u32, ids.as_mut_ptr(), &mut count)
     };
+    if is_headless_zero_display_state(status, count, main_id) {
+        return false;
+    }
     if status != K_CG_ERROR_SUCCESS || count == 0 {
         // SAFETY: `CGDisplayIsAsleep` 为 CoreGraphics 纯只读查询函数。
         return unsafe { raw::CGDisplayIsAsleep(main_id) != 0 };

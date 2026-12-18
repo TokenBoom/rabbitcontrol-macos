@@ -48,8 +48,8 @@ use dirty_rects::{
 
 #[cfg(test)]
 use display_power::{
-    dict_bool_flag, evaluate_displays_asleep, sanitize_wake_reason, DEFAULT_WAKE_REASON,
-    MAX_WAKE_REASON_UTF16_LEN,
+    dict_bool_flag, evaluate_displays_asleep, is_headless_zero_display_state, sanitize_wake_reason,
+    DEFAULT_WAKE_REASON, MAX_WAKE_REASON_UTF16_LEN,
 };
 pub(crate) use display_power::{display_backing_resolution, display_backing_scale_for_rect};
 pub(crate) use display_power::{

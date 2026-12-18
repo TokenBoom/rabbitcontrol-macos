@@ -8,6 +8,7 @@ use std::time::Instant;
 use rc_client_core::platform::{
     ClientPlatformHooks, DesktopUnlockOutcome, DeviceHardwareInfo, DisplayModeSessionGuard,
     HardwareRendererOutput, PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
+    VirtualDisplayCapability,
 };
 use rc_client_core::proxy::ProxyConfig;
 use rc_input::InputInjector;
@@ -401,6 +402,37 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         #[cfg(not(target_os = "macos"))]
         {
             Vec::new()
+        }
+    }
+
+    fn virtual_display_capability(&self) -> VirtualDisplayCapability {
+        #[cfg(target_os = "macos")]
+        {
+            if rc_capture_macos::is_login_window_session() {
+                return VirtualDisplayCapability::Unavailable {
+                    detail:
+                        "macOS 当前处于系统登录前界面（LoginWindow），需登录后才能创建虚拟显示器"
+                            .to_string(),
+                };
+            }
+            if rc_capture_macos::is_screen_locked() {
+                return VirtualDisplayCapability::Unavailable {
+                    detail: "macOS 当前处于锁屏状态，请先解锁本机后再尝试启用虚拟显示器"
+                        .to_string(),
+                };
+            }
+            if rc_capture_macos::is_virtual_display_supported() {
+                VirtualDisplayCapability::Ready
+            } else {
+                VirtualDisplayCapability::Unavailable {
+                    detail: "当前 macOS 版本未导出 CGVirtualDisplay 能力，无法自动创建虚拟显示器"
+                        .to_string(),
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            VirtualDisplayCapability::Unsupported
         }
     }
 

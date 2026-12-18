@@ -581,6 +581,8 @@
       sessionSwitchAttempts: 0,
       hostScreenLocked: false,
       hostCaptureSuspended: false,
+      hostNoDisplayOutput: false,
+      hostNoDisplayHint: '',
       hostLoginWindow: false,
       hostLockUsername: '',
       supportsDesktopUnlock: false,

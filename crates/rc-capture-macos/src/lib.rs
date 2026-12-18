@@ -627,6 +627,20 @@ pub fn poll_host_cursor_shape() -> Option<HostCursorInfo> {
     }
 }
 
+/// 检测当前 macOS 运行时是否支持创建 `CGVirtualDisplay` 虚拟显示器（纯只读查询，零副作用、零 TCC 弹窗）。
+///
+/// 非 macOS 平台固定返回 `false`。
+pub fn is_virtual_display_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::privacy_and_virtual::is_virtual_display_supported()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// 创建一个 macOS 虚拟显示器。
 pub fn create_virtual_display(
     width: u32,

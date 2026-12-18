@@ -66,6 +66,39 @@ pub(crate) fn sync_network_diagnostics_cache<H>(
     }
 }
 
+/// 同步维护当前会话缓存的被控端屏幕状态：收到 `HostScreenState` 时更新缓存，
+/// 收到 `Reconnecting` 时清空断连前的旧状态，避免重连恢复正常后向晚挂载 S1 窗口重放过期无屏/锁屏遮罩。
+pub(crate) fn sync_host_screen_state_cache<H>(
+    active: &mut state::ActiveSession<H>,
+    upd: &SessionUpdate,
+) {
+    match upd {
+        SessionUpdate::HostScreenState {
+            locked,
+            capture_suspended,
+            login_window,
+            username,
+            supports_desktop_unlock,
+            no_display_output,
+            no_display_hint,
+        } => {
+            active.host_screen_state = Some(state::CachedHostScreenState {
+                locked: *locked,
+                capture_suspended: *capture_suspended,
+                login_window: *login_window,
+                username: username.clone(),
+                supports_desktop_unlock: *supports_desktop_unlock,
+                no_display_output: *no_display_output,
+                no_display_hint: no_display_hint.clone(),
+            });
+        }
+        SessionUpdate::Reconnecting { .. } => {
+            active.host_screen_state = None;
+        }
+        _ => {}
+    }
+}
+
 /// 启动后台状态轮询线程：
 /// 1) 并发遍历全部 `SessionEntry` 排空更新队列 → 锁外定向 `emit_to` 路由与主线程 `CAMetalLayer` 挂载/同步；
 /// 2) 排空 `HostHandle` 更新队列 → 折算 `HostRuntime` 状态 → emit `"host://update"`；

@@ -467,13 +467,104 @@ pub(crate) fn virtual_display_refresh_hz(display_id: u32) -> Option<u32> {
         .map(|v| v.refresh_hz)
 }
 
+/// 检测当前 macOS 运行时是否导出创建 `CGVirtualDisplay` 所需的全部 CoreGraphics/Foundation 类。
+///
+/// 纯 ObjC 运行时类表只读查询，零锁、零副作用、零 TCC 权限弹窗。
+pub(crate) fn is_virtual_display_supported() -> bool {
+    AnyClass::get(c"CGVirtualDisplayDescriptor").is_some()
+        && AnyClass::get(c"CGVirtualDisplaySettings").is_some()
+        && AnyClass::get(c"CGVirtualDisplayMode").is_some()
+        && AnyClass::get(c"CGVirtualDisplay").is_some()
+        && AnyClass::get(c"NSArray").is_some()
+        && AnyClass::get(c"NSMutableArray").is_some()
+}
+
+/// 校验并偶数对齐单个在线显示器的逻辑尺寸；过滤无头态 `kCGNullDirectDisplay(0)` 及 `< 2×2` 占位屏。
+pub(super) fn sanitize_online_display_bounds(
+    id: u32,
+    width: f64,
+    height: f64,
+) -> Option<(u32, u32)> {
+    if id == 0 || !width.is_finite() || !height.is_finite() || width < 2.0 || height < 2.0 {
+        return None;
+    }
+    let w = (width.round() as u32) & !1;
+    let h = (height.round() as u32) & !1;
+    (w >= 2 && h >= 2).then_some((w, h))
+}
+
+/// 纯选择逻辑：将 `CGGetActiveDisplayList` 与 `CGGetOnlineDisplayList` 探测结果归并为待枚举显示器 ID 列表。
+///
+/// - 当 `active_ids` 为 `Ok(non_empty)` 时直接沿用，避免刚创建的虚拟屏在未进入活跃表前过早通过可见性检查；
+/// - 当 `active_ids` 为 `Ok([])` 时仅回退采集处于休眠态且非镜像从屏的在线物理显示器（`asleep && !mirror_slave`），
+///   确保物理屏息屏走原有唤醒路径而不误判为无头 0 屏，同时保持真正无显示器连接的无头 Mac 返回空列表；
+/// - 当 `active_ids` 为 `Err(())` 时优先回退全部非镜像从屏的在线显示器，最后再兜底 `main_id != 0`。
+pub(super) fn select_online_display_ids(
+    active_ids: Result<Vec<u32>, ()>,
+    online_entries: &[(u32, bool, bool)],
+    main_id: u32,
+) -> Vec<u32> {
+    match active_ids {
+        Ok(ids) if !ids.is_empty() => ids,
+        Ok(_) => online_entries
+            .iter()
+            .filter(|&&(id, is_asleep, is_mirror_slave)| id != 0 && is_asleep && !is_mirror_slave)
+            .map(|&(id, _, _)| id)
+            .collect(),
+        Err(()) => {
+            let online: Vec<u32> = online_entries
+                .iter()
+                .filter(|&&(id, _, is_mirror_slave)| id != 0 && !is_mirror_slave)
+                .map(|&(id, _, _)| id)
+                .collect();
+            if !online.is_empty() {
+                online
+            } else if main_id != 0 {
+                vec![main_id]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// 惰性查询 `CGGetOnlineDisplayList`（仅在 `active_displays()` 为空或失败时调用，正常亮屏热路径零开销）。
+fn query_online_display_entries() -> Vec<(u32, bool, bool)> {
+    const MAX_ONLINE_DISPLAYS: usize = 32;
+    let mut ids = [0u32; MAX_ONLINE_DISPLAYS];
+    let mut count = 0u32;
+    // SAFETY: `ids` 容量为 `MAX_ONLINE_DISPLAYS`，`count` 为有效栈出参，纯只读 CoreGraphics 查询。
+    let status = unsafe {
+        raw::CGGetOnlineDisplayList(MAX_ONLINE_DISPLAYS as u32, ids.as_mut_ptr(), &mut count)
+    };
+    if status != 0 || count == 0 {
+        return Vec::new();
+    }
+    let n = (count as usize).min(MAX_ONLINE_DISPLAYS);
+    let mut entries = Vec::with_capacity(n);
+    for &id in &ids[..n] {
+        if id == 0 {
+            continue;
+        }
+        // SAFETY: `id` 来自系统返回的在线显示器列表，`CGDisplayIsAsleep` 为纯只读查询。
+        let is_asleep = unsafe { raw::CGDisplayIsAsleep(id) != 0 };
+        let is_mirror_slave = core_graphics::display::CGDisplay::new(id).mirrors_display() != 0;
+        entries.push((id, is_asleep, is_mirror_slave));
+    }
+    entries
+}
+
 /// 枚举当前全部在线显示器（含物理屏与本进程创建的虚拟屏）。
 pub(crate) fn list_online_displays() -> Vec<OnlineDisplayInfo> {
-    let active_ids = match core_graphics::display::CGDisplay::active_displays() {
-        Ok(ids) => ids,
-        Err(_) => vec![core_graphics::display::CGDisplay::main().id],
-    };
     let main_id = core_graphics::display::CGDisplay::main().id;
+    let active_res = core_graphics::display::CGDisplay::active_displays().map_err(|_| ());
+    let active_ids = match &active_res {
+        Ok(ids) if !ids.is_empty() => select_online_display_ids(active_res, &[], main_id),
+        _ => {
+            let online_entries = query_online_display_entries();
+            select_online_display_ids(active_res, &online_entries, main_id)
+        }
+    };
     let virt_names: std::collections::HashMap<u32, String> = virtual_displays_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -482,18 +573,23 @@ pub(crate) fn list_online_displays() -> Vec<OnlineDisplayInfo> {
         .collect();
 
     let mut out = Vec::with_capacity(active_ids.len());
-    for (idx, &id) in active_ids.iter().enumerate() {
+    let mut display_ordinal = 0usize;
+    for &id in &active_ids {
         let disp = core_graphics::display::CGDisplay::new(id);
         let bounds = disp.bounds();
-        let w = (bounds.size.width.round().max(2.0) as u32) & !1;
-        let h = (bounds.size.height.round().max(2.0) as u32) & !1;
-        let is_main = id == main_id;
+        let Some((w, h)) =
+            sanitize_online_display_bounds(id, bounds.size.width, bounds.size.height)
+        else {
+            continue;
+        };
+        display_ordinal += 1;
+        let is_main = main_id != 0 && id == main_id;
         let (is_virtual, name) = if let Some(vname) = virt_names.get(&id) {
             (true, vname.clone())
         } else if is_main {
-            (false, format!("显示屏{} (主屏)", idx + 1))
+            (false, format!("显示屏{display_ordinal} (主屏)"))
         } else {
-            (false, format!("显示屏{}", idx + 1))
+            (false, format!("显示屏{display_ordinal}"))
         };
         out.push(OnlineDisplayInfo {
             id,
@@ -942,6 +1038,7 @@ pub(crate) fn create_virtual_display_with_refresh(
     } else {
         h
     };
+    let is_main = display_id == core_graphics::display::CGDisplay::main().id;
     let info = OnlineDisplayInfo {
         id: display_id,
         name: vname.clone(),
@@ -949,7 +1046,7 @@ pub(crate) fn create_virtual_display_with_refresh(
         height: final_h,
         origin_x: bounds.origin.x,
         origin_y: bounds.origin.y,
-        is_main: false,
+        is_main,
         is_virtual: true,
     };
 

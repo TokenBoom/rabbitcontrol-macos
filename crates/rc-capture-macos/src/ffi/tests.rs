@@ -1603,3 +1603,102 @@ fn lock_screen_with_symbol_fails_closed_when_framework_or_symbol_missing() {
         ));
     }
 }
+
+#[test]
+fn sanitize_online_display_bounds_filters_null_and_sub_2x2_displays() {
+    assert_eq!(
+        privacy_and_virtual::sanitize_online_display_bounds(0, 1920.0, 1080.0),
+        None
+    );
+    assert_eq!(
+        privacy_and_virtual::sanitize_online_display_bounds(1, 0.0, 0.0),
+        None
+    );
+    assert_eq!(
+        privacy_and_virtual::sanitize_online_display_bounds(1, 1.9, 1080.0),
+        None
+    );
+    assert_eq!(
+        privacy_and_virtual::sanitize_online_display_bounds(1, f64::NAN, 1080.0),
+        None
+    );
+    assert_eq!(
+        privacy_and_virtual::sanitize_online_display_bounds(1, 1920.0, f64::INFINITY),
+        None
+    );
+    assert_eq!(
+        privacy_and_virtual::sanitize_online_display_bounds(42, 1921.0, 1081.0),
+        Some((1920, 1080))
+    );
+    assert_eq!(
+        privacy_and_virtual::sanitize_online_display_bounds(42, 2560.0, 1440.0),
+        Some((2560, 1440))
+    );
+}
+
+#[test]
+fn headless_zero_display_state_distinguishes_no_display_from_sleep_or_error() {
+    // kCGErrorSuccess (0) + 0 online displays + kCGNullDirectDisplay (0) => headless
+    assert!(is_headless_zero_display_state(0, 0, 0));
+    // CoreGraphics error status must not be mistaken for confirmed headless state
+    assert!(!is_headless_zero_display_state(1000, 0, 0));
+    // Non-zero main display or non-zero online count => not headless
+    assert!(!is_headless_zero_display_state(0, 0, 1));
+    assert!(!is_headless_zero_display_state(0, 1, 0));
+    assert!(!is_headless_zero_display_state(0, 1, 1));
+}
+
+#[test]
+fn is_virtual_display_supported_is_pure_read_only_query() {
+    // Does not panic or prompt; on modern macOS CoreGraphics exports CGVirtualDisplay*.
+    let _ = privacy_and_virtual::is_virtual_display_supported();
+}
+
+#[test]
+fn select_online_display_ids_distinguishes_sleeping_physical_from_headless() {
+    // 1. Awake active list is preserved verbatim (never leaks pending awake-only online entries).
+    assert_eq!(
+        privacy_and_virtual::select_online_display_ids(Ok(vec![10, 20]), &[(30, true, false)], 10),
+        vec![10, 20]
+    );
+
+    // 2. Empty active list + sleeping online physical display => returns sleeping non-mirror display
+    //    so caller wakes the physical monitor instead of misclassifying as headless.
+    assert_eq!(
+        privacy_and_virtual::select_online_display_ids(
+            Ok(vec![]),
+            &[
+                (0, true, false),
+                (11, true, false),  // sleeping primary physical display -> keep
+                (12, true, true),   // sleeping mirror slave -> filter out
+                (13, false, false), // non-sleeping not-yet-active display -> filter out
+            ],
+            11,
+        ),
+        vec![11]
+    );
+
+    // 3. Empty active list + 0 online displays => truly headless Mac returns empty.
+    assert_eq!(
+        privacy_and_virtual::select_online_display_ids(Ok(vec![]), &[], 0),
+        Vec::<u32>::new()
+    );
+
+    // 4. Active query error falls back to non-mirror online displays, then main_id != 0, else empty.
+    assert_eq!(
+        privacy_and_virtual::select_online_display_ids(
+            Err(()),
+            &[(21, false, false), (22, false, true)],
+            21,
+        ),
+        vec![21]
+    );
+    assert_eq!(
+        privacy_and_virtual::select_online_display_ids(Err(()), &[], 99),
+        vec![99]
+    );
+    assert_eq!(
+        privacy_and_virtual::select_online_display_ids(Err(()), &[], 0),
+        Vec::<u32>::new()
+    );
+}

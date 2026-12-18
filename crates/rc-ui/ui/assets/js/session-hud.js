@@ -227,7 +227,15 @@
         return;
       }
       /* 对齐 UU 远程：被控端锁屏期间不遮挡桌面远控画面（允许直接看到锁屏画面并输入密码解锁桌面）；
-       * 仅在显示器熄屏恢复采集过渡、锁屏便携模式采集挂起或降级模式下提示。 */
+       * 仅在无可用显示输出、显示器熄屏恢复采集过渡、锁屏便携模式采集挂起或降级模式下提示。 */
+      if (state.hostNoDisplayOutput) {
+        var noDisplayDesc =
+          state.hostNoDisplayHint ||
+          '被控端当前未检测到可用显示器输出，请检查显示器电源/连接或安装虚拟显示器驱动。';
+        showStageOverlay('notice', '被控端无可用显示输出', noDisplayDesc);
+        if (typeof ctx.fn.syncDesktopUnlockUi === 'function') ctx.fn.syncDesktopUnlockUi();
+        return;
+      }
       if (state.hostCaptureSuspended) {
         if (state.hostScreenLocked || state.hostLoginWindow) {
           var lockDesc =

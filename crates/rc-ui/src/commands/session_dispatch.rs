@@ -269,6 +269,8 @@ pub fn session_snapshot(
                 login_window: screen.login_window,
                 username: screen.username,
                 supports_desktop_unlock: screen.supports_desktop_unlock,
+                no_display_output: screen.no_display_output,
+                no_display_hint: screen.no_display_hint,
             },
             Some(av1_hw),
         );

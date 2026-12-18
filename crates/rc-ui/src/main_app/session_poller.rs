@@ -118,6 +118,7 @@ pub(super) fn poll_single_session_entry(
                 break;
             };
             sync_network_diagnostics_cache(active, &upd);
+            super::poller::sync_host_screen_state_cache(active, &upd);
             match upd {
                 SessionUpdate::Connecting {
                     ref mut watch_only, ..
@@ -323,20 +324,8 @@ pub(super) fn poll_single_session_entry(
                 SessionUpdate::HostVersion(ref hv) => {
                     host_version_update = Some(hv.clone());
                 }
-                SessionUpdate::HostScreenState {
-                    locked,
-                    capture_suspended,
-                    login_window,
-                    ref username,
-                    supports_desktop_unlock,
-                } => {
-                    active.host_screen_state = Some(state::CachedHostScreenState {
-                        locked,
-                        capture_suspended,
-                        login_window,
-                        username: username.clone(),
-                        supports_desktop_unlock,
-                    });
+                SessionUpdate::HostScreenState { .. } => {
+                    // 已由循环首部的 `sync_host_screen_state_cache` 同步写入 `active.host_screen_state`。
                 }
                 SessionUpdate::ToolPermissionsUpdated(perms) => {
                     active.meta.tool_permissions = perms.into();

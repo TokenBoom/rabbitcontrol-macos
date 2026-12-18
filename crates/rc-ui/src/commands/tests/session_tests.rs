@@ -1073,6 +1073,40 @@ fn poller_excludes_network_diagnostics_from_top_snapshot_and_clears_on_reconnect
     // Reconnecting 必须清空旧网络诊断缓存。
     sync_network_diagnostics_cache(&mut active, &reconnecting);
     assert!(active.last_network_diagnostics.is_none());
+
+    // 4) poller 缓存 HostScreenState，Reconnecting 必须清空陈旧无屏/锁屏状态，
+    //    而重连后 Negotiated 不得误清重连期间收到的新 HostScreenState。
+    let no_display = SessionUpdate::HostScreenState {
+        locked: false,
+        capture_suspended: true,
+        login_window: false,
+        username: None,
+        supports_desktop_unlock: false,
+        no_display_output: true,
+        no_display_hint: Some("被控端未检测到可用显示器输出".to_string()),
+    };
+    crate::main_app::sync_host_screen_state_cache(&mut active, &no_display);
+    let cached = active
+        .host_screen_state
+        .as_ref()
+        .expect("HostScreenState must be cached");
+    assert!(cached.no_display_output);
+    assert_eq!(
+        cached.no_display_hint.as_deref(),
+        Some("被控端未检测到可用显示器输出")
+    );
+
+    // Reconnecting 清空旧屏幕状态，防止重连恢复正常后向晚挂载 S1 重放陈旧遮罩。
+    crate::main_app::sync_host_screen_state_cache(&mut active, &reconnecting);
+    assert!(active.host_screen_state.is_none());
+
+    // 重连期间收到新的 HostScreenState 后，紧随其后的 Negotiated 不得覆盖/清空。
+    crate::main_app::sync_host_screen_state_cache(&mut active, &no_display);
+    crate::main_app::sync_host_screen_state_cache(&mut active, &negotiated);
+    assert!(active
+        .host_screen_state
+        .as_ref()
+        .is_some_and(|s| s.no_display_output));
 }
 
 #[test]

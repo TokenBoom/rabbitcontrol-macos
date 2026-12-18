@@ -110,6 +110,10 @@ pub struct CachedHostScreenState {
     pub username: Option<String>,
     /// 被控端当前是否具备通过密码直接解锁物理桌面的平台能力。
     pub supports_desktop_unlock: bool,
+    /// 被控端当前是否无任何可用显示输出（无头/显示器断电且虚拟屏未就绪或不可用）。
+    pub no_display_output: bool,
+    /// 无可用显示输出时的中文诊断/引导说明。
+    pub no_display_hint: Option<String>,
 }
 
 /// W3 远程终端锁屏验证状态快照（IPC `camelCase`）。
@@ -902,7 +906,7 @@ pub fn current_session_snapshot_and_aux<H>(
         screen_state: active
             .host_screen_state
             .clone()
-            .filter(|s| s.locked || s.capture_suspended || s.login_window),
+            .filter(|s| s.locked || s.capture_suspended || s.login_window || s.no_display_output),
         negotiated: active.last_negotiated.clone(),
         network_diagnostics: active.last_network_diagnostics.clone(),
         display_config: active.last_display_config.clone(),

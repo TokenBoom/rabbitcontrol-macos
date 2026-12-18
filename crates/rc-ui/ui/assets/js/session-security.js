@@ -729,7 +729,11 @@
 
       if (dom.stageLockBanner) {
         var showBanner = Boolean(
-          eligible && !state.hostCaptureSuspended && !state.hostLockBannerDismissed && !secPopOpen
+          eligible &&
+            !state.hostCaptureSuspended &&
+            !state.hostNoDisplayOutput &&
+            !state.hostLockBannerDismissed &&
+            !secPopOpen
         );
         dom.stageLockBanner.hidden = !showBanner;
         if (dom.stageLockBannerText) {
@@ -802,6 +806,8 @@
       if (!preserveHostScreenState) {
         state.hostScreenLocked = false;
         state.hostCaptureSuspended = false;
+        state.hostNoDisplayOutput = false;
+        state.hostNoDisplayHint = '';
         state.hostLoginWindow = false;
         state.hostLockUsername = '';
         state.supportsDesktopUnlock = false;
@@ -820,6 +826,9 @@
       );
       state.hostScreenLocked = Boolean(data.locked);
       state.hostCaptureSuspended = Boolean(data.capture_suspended);
+      state.hostNoDisplayOutput = Boolean(data.no_display_output);
+      state.hostNoDisplayHint =
+        typeof data.no_display_hint === 'string' ? data.no_display_hint.trim() : '';
       state.hostLoginWindow = Boolean(data.login_window);
       state.hostLockUsername = typeof data.username === 'string' ? data.username : '';
       state.supportsDesktopUnlock = Boolean(data.supports_desktop_unlock);

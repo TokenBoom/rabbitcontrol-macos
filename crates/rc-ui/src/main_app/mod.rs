@@ -14,7 +14,9 @@ pub(crate) use layer_attach::{
 pub(crate) use menu::build_app_menu;
 pub(crate) use poller::start_background_poller;
 #[cfg(test)]
-pub(crate) use poller::{is_cacheable_session_snapshot, sync_network_diagnostics_cache};
+pub(crate) use poller::{
+    is_cacheable_session_snapshot, sync_host_screen_state_cache, sync_network_diagnostics_cache,
+};
 pub(crate) use proxy_sync::local_client_supports_hardware_av1_decode;
 #[cfg(test)]
 pub(crate) use proxy_sync::serialize_session_update_for_ui;
