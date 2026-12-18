@@ -34,9 +34,9 @@ use rc_types::{Error, Result};
 
 mod async_backend;
 #[cfg(test)]
-mod tests;
+mod nudge_and_utf16_tests;
 #[cfg(test)]
-mod tests_nudge_and_utf16;
+mod tests;
 
 pub use async_backend::AsyncPasteboardBackend;
 
