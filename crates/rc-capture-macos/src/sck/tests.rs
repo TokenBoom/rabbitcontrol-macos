@@ -72,16 +72,18 @@ fn frame_timestamp_monotonic() {
     }
     // 换算正确性：16.667ms 的帧间隔 ≈ 16667us。
     assert_eq!(stamps[1], Timestamp(16_667));
-    // 饱和：超过 u32::MAX 微秒（约 71.6 分钟）封顶，绝不回绕。
-    // 4e9us（仍在范围内）如实保留；5e9us（超范围）饱和。
-    assert_eq!(pts_to_timestamp(u64::MAX, 0), Timestamp(u32::MAX));
+    // 模 2^32 连续回绕：4e9us 仍在首圈内如实保留；超过 u32::MAX（约 71.58 分钟）按模 2^32 回绕而非饱和卡死。
     assert_eq!(
         pts_to_timestamp(5_000_000_000, 1_000_000_000),
         Timestamp(4_000_000_000)
     );
     assert_eq!(
         pts_to_timestamp(6_000_000_000, 1_000_000_000),
-        Timestamp(u32::MAX)
+        Timestamp(5_000_000_000u64 as u32)
+    );
+    assert_eq!(
+        pts_to_timestamp((1u64 << 32) + 12_345, 0),
+        Timestamp(12_345)
     );
 }
 

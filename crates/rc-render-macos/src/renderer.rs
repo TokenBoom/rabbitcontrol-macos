@@ -788,7 +788,7 @@ impl Renderer for MetalRenderer {
                     msg: format!("render present: {msg}"),
                 });
             }
-            return Ok(Timestamp::since(self.session_start, done));
+            return Ok(Timestamp::wrapping_since(self.session_start, done));
         }
 
         // 同步路径（离屏/微基准默认）：直接在调用线程完成纹理包装与呈现。
@@ -821,7 +821,7 @@ impl Renderer for MetalRenderer {
             .presented_drawables
             .fetch_add(1, Ordering::Relaxed);
         self.last_present_cost_us = u64::try_from(call_start.elapsed().as_micros()).unwrap_or(0);
-        Ok(Timestamp::since(self.session_start, done))
+        Ok(Timestamp::wrapping_since(self.session_start, done))
     }
 
     fn resize(&mut self, size: (u32, u32)) -> Result<()> {
@@ -1059,7 +1059,10 @@ impl Renderer for MetalOffscreenSink {
                 msg: format!("offscreen present: {msg}"),
             })?;
         self.presents += 1;
-        Ok(Timestamp::since(self.session_start, Instant::now()))
+        Ok(Timestamp::wrapping_since(
+            self.session_start,
+            Instant::now(),
+        ))
     }
 
     fn resize(&mut self, size: (u32, u32)) -> Result<()> {

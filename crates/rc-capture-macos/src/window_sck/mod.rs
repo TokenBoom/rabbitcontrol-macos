@@ -117,8 +117,8 @@ pub struct WindowSckBackend {
     minimized: bool,
     /// 会话内首帧 PTS 原点（当 `cfg.clock_origin_us == None` 时使用）。
     origin_pts_us: Option<u64>,
-    /// 最近已交付帧的相对时间戳（微秒，确保 180ms 锐化帧时间戳严格单调递增）。
-    last_emitted_ts_us: u32,
+    /// 最近已交付帧的 64 位相对时间戳（微秒，永不回绕；确保 35.79m+ 长静窗唤醒与 180ms 锐化帧均严格单调递增）。
+    last_emitted_rel_us: u64,
     /// 跨 rebuild 连续的采集帧序号。
     seq: CaptureSeq,
     /// 当前流建流时刻（用于 `140ms`/`450ms` 截图兜底与相对毫秒计时）。
@@ -182,7 +182,7 @@ impl WindowSckBackend {
             applied_thread_qos: None,
             minimized: false,
             origin_pts_us: None,
-            last_emitted_ts_us: 0,
+            last_emitted_rel_us: 0,
             seq: CaptureSeq(0),
             stream_started_at: now,
             last_frame_received_at: now,
@@ -432,15 +432,12 @@ impl WindowSckBackend {
         u64::try_from(self.stream_started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn pts_to_relative_ts(&mut self, pts_us: u64) -> Timestamp {
+    fn pts_to_relative_us(&mut self, pts_us: u64) -> u64 {
         let origin = match self.cfg.clock_origin_us {
             Some(o) => o,
             None => *self.origin_pts_us.get_or_insert(pts_us),
         };
-        let delta = pts_us.saturating_sub(origin);
-        let ts = u32::try_from(delta).unwrap_or(u32::MAX);
-        self.last_emitted_ts_us = self.last_emitted_ts_us.max(ts);
-        Timestamp(ts)
+        pts_us.saturating_sub(origin)
     }
 
     /// 定期轮询窗口是否存在、静态取消最小化恢复、跨屏 `pointPixelScale` 变化及逻辑尺寸变化 `> 2pt`。
@@ -567,13 +564,16 @@ impl WindowSckBackend {
         }
 
         self.screenshot_fallback.mark_frame_delivered();
-        // 先保存上帧时间戳再计算相对时刻，保证正常递增帧绝不误加 +1us，回退/相等时严格单调递增。
-        let prev_ts = self.last_emitted_ts_us;
-        let mut timestamp = self.pts_to_relative_ts(pts_us);
-        if self.seq.0 > 0 && timestamp.0 <= prev_ts {
-            timestamp = Timestamp(prev_ts.saturating_add(1));
-            self.last_emitted_ts_us = timestamp.0;
-        }
+        // 在 64 位相对微秒域做严格单调保护再截断为模 2^32 Timestamp，
+        // 彻底避免单窗静止/最小化 >35.79 分钟唤醒时被 32-bit 半圆差误判倒退导致自锁。
+        let raw_rel_us = self.pts_to_relative_us(pts_us);
+        let rel_us = if self.seq.0 > 0 && raw_rel_us <= self.last_emitted_rel_us {
+            self.last_emitted_rel_us.saturating_add(1)
+        } else {
+            raw_rel_us
+        };
+        self.last_emitted_rel_us = rel_us;
+        let timestamp = Timestamp(rel_us as u32);
         let next_seq = self.seq.0.checked_add(1).ok_or_else(|| {
             InvalidationReason::Unknown.to_capture_error("单窗采集序号耗尽 u64".to_string())
         })?;
@@ -766,10 +766,10 @@ impl WindowSckBackend {
             InvalidationReason::Unknown.to_capture_error("单窗采集序号耗尽 u64".to_string())
         })?;
         self.seq = CaptureSeq(next_seq);
-        let prev_ts_us = self.last_emitted_ts_us;
-        let now_rel = self.pts_to_relative_ts(ffi::host_time_us()).0;
-        let ts_us = shadow_crop::compute_idle_refine_timestamp_us(prev_ts_us, now_rel);
-        self.last_emitted_ts_us = ts_us;
+        let now_rel_us = self.pts_to_relative_us(ffi::host_time_us());
+        let rel_us = now_rel_us.max(self.last_emitted_rel_us.saturating_add(1));
+        self.last_emitted_rel_us = rel_us;
+        let ts_us = rel_us as u32;
         let texture = FrameTexture::CVPixelBuffer(buf_arc.as_opaque_ptr());
         self.diag_counters
             .delivered_frames

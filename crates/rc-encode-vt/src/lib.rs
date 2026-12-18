@@ -815,8 +815,7 @@ impl VtEncoder {
                 if out.requested_idr && !encoded.keyframe {
                     self.idr_requested = true;
                 }
-                let elapsed_us =
-                    u32::try_from(out.started.elapsed().as_micros()).unwrap_or(u32::MAX);
+                let elapsed_us = out.started.elapsed().as_micros() as u32;
                 Ok(EncodedFrame {
                     data: encoded.data,
                     kind: if encoded.keyframe {
@@ -825,7 +824,7 @@ impl VtEncoder {
                         FrameKind::P
                     },
                     is_keyframe: encoded.keyframe,
-                    encode_done_ts: Timestamp(out.frame_ts.saturating_add(elapsed_us)),
+                    encode_done_ts: Timestamp(out.frame_ts.wrapping_add(elapsed_us)),
                 })
             }
             Err(ffi::EncodeError::Dropped) => {
@@ -951,7 +950,7 @@ impl Encoder for VtEncoder {
         // 起算。帧时间戳是内容变化时刻，早于调用时刻的部分计入预算，因此
         // 实际等待可能略长于调用方预期的剩余时间——完成时刻按注入时间域
         // 估算（encode_done_ts），这是契约允许的模型（见 rc-encode 文档）。
-        let budget_us = deadline_ts.0.saturating_sub(frame.timestamp.0);
+        let budget_us = frame.timestamp.wrapping_budget_us(deadline_ts);
         if budget_us == 0 {
             // 已到截止：立即超时，不进 FFI。
             return Err(Error::Timeout(Duration::ZERO));
@@ -1002,7 +1001,7 @@ impl Encoder for VtEncoder {
         self.completed_frames = self.completed_frames.saturating_add(1);
         // force 已随本帧提交，IDR 请求已消费。
         self.idr_requested = false;
-        let elapsed_us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let elapsed_us = started.elapsed().as_micros() as u32;
         Ok(EncodedFrame {
             data: output.data,
             kind: if output.keyframe {
@@ -1011,7 +1010,7 @@ impl Encoder for VtEncoder {
                 FrameKind::P
             },
             is_keyframe: output.keyframe,
-            encode_done_ts: Timestamp(frame.timestamp.0.saturating_add(elapsed_us)),
+            encode_done_ts: Timestamp(frame.timestamp.0.wrapping_add(elapsed_us)),
         })
     }
 
@@ -1117,7 +1116,7 @@ impl Encoder for VtEncoder {
         deadline_ts: Timestamp,
     ) -> Result<()> {
         let buffer = self.prepare_cv_pixel_buffer(frame)?;
-        let budget_us = deadline_ts.0.saturating_sub(frame.timestamp.0);
+        let budget_us = frame.timestamp.wrapping_budget_us(deadline_ts);
         if budget_us == 0 {
             return Err(Error::Timeout(Duration::ZERO));
         }

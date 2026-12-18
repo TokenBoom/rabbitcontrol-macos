@@ -815,13 +815,13 @@ pub(crate) fn downsample_target(backing: Resolution, scale: f32) -> Resolution {
     Resolution::new(width as u32, height as u32).to_even()
 }
 
-/// C2：PTS（微秒）→ 相对会话原点的时间戳。
+/// C2：PTS（微秒）→ 相对会话原点的模 `2^32` 连续回绕时间戳。
 ///
-/// - 原点取本流首帧的 PTS，因此首帧时间戳为 0；
-/// - 超过 `u32::MAX` 微秒（约 71.6 分钟，`Timestamp` 的表示范围）时饱和到
-///   最大值而不是回绕 —— 回绕中的 PTS 序列对延迟归因是灾难。
+/// - 原点取本流首帧 PTS（或由会话层注入的同源时钟原点），首帧时间戳为 0；
+/// - 超过 `u32::MAX` 微秒（约 71.58 分钟）后按模 `2^32` 连续回绕，配合双端 `supports_clock_wrap`
+///   能力协商避免 71.58 分钟后饱和卡死在 `u32::MAX`。
 pub(crate) fn pts_to_timestamp(pts_us: u64, origin_us: u64) -> Timestamp {
-    Timestamp(u32::try_from(pts_us.saturating_sub(origin_us)).unwrap_or(u32::MAX))
+    Timestamp(pts_us.saturating_sub(origin_us) as u32)
 }
 
 #[cfg(test)]

@@ -290,7 +290,7 @@ fn custom_popover_first_frame_crop_is_stashed_not_dropped_and_marks_delivered() 
         applied_thread_qos: None,
         minimized: false,
         origin_pts_us: None,
-        last_emitted_ts_us: 0,
+        last_emitted_rel_us: 0,
         seq: CaptureSeq(0),
         stream_started_at: now,
         last_frame_received_at: now,
@@ -669,4 +669,92 @@ fn real_virtual_display_hidpi_activates_2x_backing_resolution() {
         scale.is_some_and(|s| (s - 2.0).abs() < 0.05),
         "HiDPI 虚拟屏实测 backing scale 必须为 2.0，实际 {scale:?}"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn window_sck_timestamps_survive_36min_static_wake_and_u32_wrap() {
+    let now = Instant::now();
+    let cfg = WindowCaptureConfig {
+        target_fps: 60,
+        is_floating_popover: false,
+        window_layer: 0,
+        clock_origin_us: Some(1_000_000),
+        ..WindowCaptureConfig::default()
+    };
+    let mut backend = WindowSckBackend {
+        window_id: 99,
+        cfg,
+        live: None,
+        kind: shadow_crop::classify_window_capture_kind(false, 0),
+        point_pixel_scale: 1.0,
+        last_window_origin: (0.0, 0.0),
+        last_observed_display_scale: None,
+        scale_settle: ScaleSettleState::new(),
+        last_display_scale_check: now,
+        logical_size: (128.0, 128.0),
+        window_layer: 0,
+        capture_resolution: Resolution::new(128, 128),
+        output_resolution: Resolution::new(128, 128),
+        pixel_crop: None,
+        gpu_crop_active: false,
+        bgra_crop_pool: None,
+        pending_cropped_first_frame: None,
+        alpha_trim_done: true,
+        reported_content_inset: false,
+        is_focused: false,
+        applied_thread_qos: None,
+        minimized: false,
+        origin_pts_us: None,
+        last_emitted_rel_us: 0,
+        seq: CaptureSeq(0),
+        stream_started_at: now,
+        last_frame_received_at: now,
+        screenshot_fallback: ScreenshotFallbackState::new(),
+        idle_refine: IdleRefineState::new(false),
+        last_delivered_buffer: None,
+        last_geometry_poll: now,
+        invalidation: None,
+        invalidation_msg: String::new(),
+        diag_counters: Arc::new(rc_capture::CaptureDiagCounters::default()),
+    };
+
+    let mk_buf = || alloc_test_bgra_pixel_buffer(128, 128, |_, _| [0x22, 0x33, 0x44, 0xFF]);
+
+    // 1) 会话已运行 >71.58 分钟（rel = 2^32 + 5_000）后首次出帧（seq == 0）：按模 2^32 输出 5_000
+    let f0 = backend
+        .finalize_delivered_frame(mk_buf(), 1_000_000 + (1u64 << 32) + 5_000)
+        .expect("first frame ok")
+        .expect("first frame emitted");
+    assert_eq!(f0.timestamp, Timestamp(5_000));
+
+    // 2) 单窗静止/最小化 36 分钟（> 35.79m 半圆）后唤醒出帧：64 位单调判定绝不触发自锁
+    let wake_rel = (1u64 << 32) + 5_000 + 2_160_000_000;
+    let f1 = backend
+        .finalize_delivered_frame(mk_buf(), 1_000_000 + wake_rel)
+        .expect("wake frame ok")
+        .expect("wake frame emitted");
+    assert_eq!(f1.timestamp, Timestamp(wake_rel as u32));
+
+    // 3) 跨第二次 u32::MAX → 0 回绕连续推进
+    let pre_wrap_rel = (2u64 << 32) - 10_000;
+    let f2 = backend
+        .finalize_delivered_frame(mk_buf(), 1_000_000 + pre_wrap_rel)
+        .expect("pre-wrap ok")
+        .expect("pre-wrap emitted");
+    assert_eq!(f2.timestamp, Timestamp(u32::MAX - 9_999));
+
+    let post_wrap_rel = (2u64 << 32) + 6_667;
+    let f3 = backend
+        .finalize_delivered_frame(mk_buf(), 1_000_000 + post_wrap_rel)
+        .expect("post-wrap ok")
+        .expect("post-wrap emitted");
+    assert_eq!(f3.timestamp, Timestamp(6_667));
+
+    // 4) 乱序/重复 PTS 严格 +1µs 单调推进
+    let f4 = backend
+        .finalize_delivered_frame(mk_buf(), 1_000_000 + post_wrap_rel)
+        .expect("dup pts ok")
+        .expect("dup pts emitted");
+    assert_eq!(f4.timestamp, Timestamp(6_668));
 }

@@ -66,7 +66,7 @@ impl ContentAdaptiveRateController {
     const DECAY_HOLD_US: u32 = 600_000;
     /// 向下衰减最小冷却间隔（500ms，减少动态属性写入频率并平滑过渡）。
     const DECAY_COOLDOWN_US: u32 = 500_000;
-    /// 当 `Timestamp` 饱和于 `u32::MAX`（>71.6 分钟长会话）时的帧数冷却兜底。
+    /// 兼容旧对端在 `Timestamp` 饱和于 `u32::MAX`（未协商连续回绕的 >71.6 分钟长会话）时的帧数冷却兜底。
     const SATURATED_DECAY_COOLDOWN_FRAMES: u32 = 30;
 
     pub(crate) fn new(cfg: &EncoderConfig) -> Self {

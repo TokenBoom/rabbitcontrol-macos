@@ -90,8 +90,11 @@ fn measurement_duration_us(
 /// 返回被剔除的排空期上屏帧数，供调用方同步扣减 `obs.total_displayed`。
 fn drop_drain_frames(frames: &mut Vec<FrameObservation>, window_end_us: u32) -> u64 {
     let mut dropped = 0u64;
+    let end_ts = rc_types::Timestamp(window_end_us);
     frames.retain(|f| {
-        let keep = f.presented_us.is_none_or(|p| p <= window_end_us);
+        let keep = f
+            .presented_us
+            .is_none_or(|p| rc_types::Timestamp(p).wrapping_diff_us(end_ts) <= 0);
         if !keep {
             dropped += 1;
         }

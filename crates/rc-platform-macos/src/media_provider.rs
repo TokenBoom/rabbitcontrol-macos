@@ -557,4 +557,12 @@ impl PlatformMediaProvider for MacosMediaProvider {
             ))
         }
     }
+
+    fn supports_host_clock_wrap(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    fn supports_client_clock_wrap(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
 }

@@ -1068,3 +1068,16 @@ fn supports_hardware_hevc_encode_is_idempotent_across_calls() {
     #[cfg(not(target_os = "macos"))]
     assert!(!first);
 }
+
+#[test]
+fn encode_budget_and_done_ts_handle_u32_wraparound() {
+    let capture_ts = rc_types::Timestamp(u32::MAX - 10_000);
+    let deadline_ts = rc_types::Timestamp(capture_ts.0.wrapping_add(22_000));
+    assert_eq!(capture_ts.wrapping_budget_us(deadline_ts), 22_000);
+    // 过期截止（跨回绕倒退）预算归 0
+    let expired_ts = rc_types::Timestamp(u32::MAX - 15_000);
+    assert_eq!(capture_ts.wrapping_budget_us(expired_ts), 0);
+    // encode_done_ts 按模 2^32 推进不饱和
+    let done_ts = rc_types::Timestamp(capture_ts.0.wrapping_add(15_000));
+    assert_eq!(done_ts, rc_types::Timestamp(4_999));
+}

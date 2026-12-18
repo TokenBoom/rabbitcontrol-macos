@@ -373,10 +373,15 @@ fn idle_refine_timestamp_uses_fresh_session_clock_and_stays_strictly_monotonic()
         compute_idle_refine_timestamp_us(1_180_500, 1_180_000),
         1_180_501
     );
-    // 饱和边界不溢出回绕
+    // 跨 u32::MAX 回绕边界按模 2^32 连续推进，绝不饱和锁死在 u32::MAX
+    assert_eq!(compute_idle_refine_timestamp_us(u32::MAX, u32::MAX), 0);
     assert_eq!(
-        compute_idle_refine_timestamp_us(u32::MAX, u32::MAX),
-        u32::MAX
+        compute_idle_refine_timestamp_us(u32::MAX - 50_000, 130_000),
+        130_000
+    );
+    assert_eq!(
+        compute_idle_refine_timestamp_us(u32::MAX - 50_000, u32::MAX - 60_000),
+        u32::MAX - 49_999
     );
 }
 

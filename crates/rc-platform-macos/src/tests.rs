@@ -1108,3 +1108,18 @@ fn poll_two_fds_readable_handles_timeout_ready_wake_and_priority() {
         PollAcceptEvent::Woken
     );
 }
+
+#[test]
+fn macos_media_provider_reports_clock_wrap_support() {
+    use crate::media_provider::MacosMediaProvider;
+    use rc_pipeline::PlatformMediaProvider;
+    let provider = MacosMediaProvider;
+    assert_eq!(
+        provider.supports_host_clock_wrap(),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(
+        provider.supports_client_clock_wrap(),
+        cfg!(target_os = "macos")
+    );
+}
