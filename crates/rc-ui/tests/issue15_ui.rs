@@ -544,3 +544,206 @@ function flushMicrotasks() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn perm_banner_only_visible_on_p2_assist_route() {
+    let ui = ui_dir();
+    let script = r#"
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const uiDir = process.argv[1];
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add(c) { set.add(c); },
+    remove(c) { set.delete(c); },
+    contains(c) { return set.has(c); },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) { set.add(c); return true; }
+      set.delete(c); return false;
+    }
+  };
+}
+
+function makeEl(tag) {
+  return {
+    tagName: tag.toUpperCase(),
+    hidden: false,
+    textContent: '',
+    title: '',
+    dataset: {},
+    style: {},
+    classList: makeClassList(),
+    children: [],
+    listeners: {},
+    appendChild(child) { this.children.push(child); return child; },
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    dispatch(ev) { (this.listeners[ev] || []).forEach(fn => fn({ preventDefault() {} })); },
+    querySelector() { return null; }
+  };
+}
+
+const sandbox = {
+  console,
+  setTimeout,
+  clearTimeout,
+  Promise,
+  Array,
+  Object,
+  String,
+  Boolean,
+  Number,
+  window: { location: { search: '', hash: '' } },
+  document: {
+    createElement: makeEl,
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    body: makeEl('body')
+  },
+  __rcApp: {
+    el(tag, cls, text) {
+      const el = makeEl(tag);
+      if (text !== undefined) el.textContent = String(text);
+      return el;
+    },
+    $: () => null,
+    useIcon: () => makeEl('svg'),
+    findDevice: () => null,
+    renderP1() {},
+    renderP3() {},
+    toast() {}
+  }
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+vm.runInContext(fs.readFileSync(path.join(uiDir, 'assets/js/app-permissions.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(uiDir, 'assets/js/app-nav.js'), 'utf8'), sandbox);
+
+const ns = sandbox.__rcApp;
+const flush = () => new Promise(r => setImmediate(r)).then(() => new Promise(r => setImmediate(r)));
+
+(async () => {
+  let pendingResolve = null;
+  let checkCount = 0;
+  const missingPerms = {
+    platformSupported: true,
+    hostReady: false,
+    screenRecording: false,
+    accessibility: true,
+    inputMonitoring: false,
+    missingRequired: ['屏幕录制']
+  };
+
+  const dom = {
+    permBanner: makeEl('div'),
+    permBannerText: makeEl('span'),
+    btnDismissPerms: makeEl('button'),
+    btnRecheckPerms: makeEl('button'),
+    titlebarContext: makeEl('div'),
+    content: { scrollTop: 0 },
+    pages: { p1: makeEl('section'), p2: makeEl('section'), p3: makeEl('section') }
+  };
+  dom.permBanner.hidden = true;
+
+  const ctx = {
+    IS_TAURI: true,
+    dom,
+    state: {
+      route: 'p1',
+      sidebarKey: 'device:d1',
+      deviceId: 'd1',
+      gateStatus: { gate: 'authenticated' },
+      permBannerDismissed: false
+    },
+    runtime: {
+      lastPermSnapshot: null
+    },
+    Bridge: {
+      checkPermissions() {
+        checkCount += 1;
+        if (pendingResolve === 'HOLD') {
+          return new Promise(res => { pendingResolve = res; });
+        }
+        return Promise.resolve(missingPerms);
+      }
+    }
+  };
+  ns.wirePermBanner(ctx);
+
+  // 1) Authenticated on p1: checkAndRenderPermBanner caches snapshot but keeps banner hidden.
+  ns.checkAndRenderPermBanner(ctx);
+  await flush();
+  assert.strictEqual(checkCount, 1);
+  assert.strictEqual(ctx.runtime.lastPermSnapshot, missingPerms);
+  assert.strictEqual(dom.permBanner.hidden, true, 'must stay hidden on p1');
+
+  // 2) Navigate to p2 (开始协助): banner appears immediately with cached snapshot (no extra IPC).
+  ns.go(ctx, 'p2', 'assist');
+  assert.strictEqual(dom.permBanner.hidden, false, 'must be visible on p2');
+  assert.ok(dom.permBannerText.textContent.includes('屏幕录制'), 'banner text should name missing permission');
+  assert.strictEqual(checkCount, 1, 'should reuse cached snapshot without redundant IPC');
+
+  // 3) Navigate to p3 and back to p1: banner hides immediately.
+  ns.go(ctx, 'p3', 'all');
+  assert.strictEqual(dom.permBanner.hidden, true, 'must hide on p3');
+  ns.go(ctx, 'p1', 'device:d1');
+  assert.strictEqual(dom.permBanner.hidden, true, 'must hide on p1');
+
+  // 4) Async race: recheck started on p2, user navigates to p1 before promise resolves -> stays hidden!
+  ns.go(ctx, 'p2', 'assist');
+  assert.strictEqual(dom.permBanner.hidden, false);
+  pendingResolve = 'HOLD';
+  dom.btnRecheckPerms.dispatch('click');
+  ns.go(ctx, 'p1', 'device:d1');
+  assert.strictEqual(dom.permBanner.hidden, true);
+  pendingResolve(missingPerms);
+  pendingResolve = null;
+  await flush();
+  assert.strictEqual(dom.permBanner.hidden, true, 'late checkPermissions resolution must NOT show banner on p1');
+
+  // 5) Dismiss on p2 persists across route switches until explicit recheck.
+  ns.go(ctx, 'p2', 'assist');
+  assert.strictEqual(dom.permBanner.hidden, false);
+  dom.btnDismissPerms.dispatch('click');
+  assert.strictEqual(dom.permBanner.hidden, true);
+  ns.go(ctx, 'p1', 'device:d1');
+  ns.go(ctx, 'p2', 'assist');
+  assert.strictEqual(dom.permBanner.hidden, true, 'dismissed banner must stay hidden when returning to p2');
+
+  console.log('PERM_BANNER_P2_ONLY_PASSED');
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(ui.to_str().expect("utf-8 ui path"))
+        .output()
+        .expect("spawn node to test perm banner route gating");
+
+    assert!(
+        output.status.success(),
+        "perm banner route gating Node UI test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("PERM_BANNER_P2_ONLY_PASSED"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

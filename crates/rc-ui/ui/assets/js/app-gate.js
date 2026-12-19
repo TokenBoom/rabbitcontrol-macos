@@ -251,6 +251,7 @@
       ns.applyActiveSessionsList(ctx, []);
     }
     ns.paintSidebarRows(ctx);
+    ctx.runtime.lastPermSnapshot = null;
     if (dom.permBanner) dom.permBanner.hidden = true;
     if (dom.gateOverlay) dom.gateOverlay.hidden = false;
 

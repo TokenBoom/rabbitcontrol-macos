@@ -80,7 +80,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **151 个 IPC 命令**（`#[tauri::
    - 锁定状态下后台核心安全边界（`state.require_unlocked()`）阻断一切出站连接、工具操作与敏感设置读取。
 5. **系统权限预检与非阻塞引导（macOS 特色，移动端对应系统授权）**
    - `check_permissions` / `request_screen_recording_permission` / `open_permission_settings`：分别检查 **屏幕录制**、**辅助功能**、**输入监控**；
-   - 启动时弹出权限检查条/引导，但**始终保留「跳过，直接进入主界面」**（确保主控其他设备不受本机被控权限阻塞）；顶部横幅明确提示「本机 macOS 缺少……权限，作为被控端暂无法共享本机画面或接收键鼠输入」，避免与远端选中设备混淆；若授权后较进程启动期变化则给出重启生效提示；缺失权限映射为规范 `platform.<os>.*` `UiError`（如 Android 的 `MediaProjection` / `AccessibilityService` 对应映射）。
+   - 启动时弹出权限检查条/引导，但**始终保留「跳过，直接进入主界面」**（确保主控其他设备不受本机被控权限阻塞）；仅在 P2「开始协助 / 远程协助」页面顶部展示非阻断权限横幅（提示「本机 macOS 缺少……权限，作为被控端暂无法共享本机画面或接收键鼠输入」，P1「我的设备」与 P3「全部设备」隐藏以避免与远端选中设备混淆）；若授权后较进程启动期变化则给出重启生效提示；缺失权限映射为规范 `platform.<os>.*` `UiError`（如 Android 的 `MediaProjection` / `AccessibilityService` 对应映射）。
 
 ---
 

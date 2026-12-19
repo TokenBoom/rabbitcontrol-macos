@@ -209,6 +209,35 @@
       .catch(function () {});
   }
 
+  function syncPermBannerVisibility(ctx) {
+    var permBanner = ctx.dom.permBanner;
+    if (!permBanner) return;
+    if (
+      !ctx.IS_TAURI ||
+      !ctx.state.gateStatus ||
+      ctx.state.gateStatus.gate !== "authenticated" ||
+      ctx.state.route !== "p2" ||
+      ctx.state.permBannerDismissed
+    ) {
+      permBanner.hidden = true;
+      return;
+    }
+    var perms = ctx.runtime.lastPermSnapshot;
+    if (!perms || !perms.platformSupported || perms.hostReady) {
+      permBanner.hidden = true;
+      return;
+    }
+    var missing =
+      Array.isArray(perms.missingRequired) && perms.missingRequired.length > 0
+        ? perms.missingRequired.join("、")
+        : "屏幕录制、辅助功能";
+    if (ctx.dom.permBannerText) {
+      ctx.dom.permBannerText.textContent =
+        "本机 macOS 缺少「" + missing + "」权限，作为被控端暂无法共享本机画面或接收键鼠输入";
+    }
+    permBanner.hidden = false;
+  }
+
   function checkAndRenderPermBanner(ctx) {
     var permBanner = ctx.dom.permBanner;
     if (!ctx.IS_TAURI || !permBanner || typeof ctx.Bridge.checkPermissions !== "function") return;
@@ -216,22 +245,11 @@
       permBanner.hidden = true;
       return;
     }
+    syncPermBannerVisibility(ctx);
     ctx.Bridge.checkPermissions()
       .then(function (perms) {
         ctx.runtime.lastPermSnapshot = perms;
-        if (!perms || !perms.platformSupported || perms.hostReady || ctx.state.permBannerDismissed) {
-          permBanner.hidden = true;
-          return;
-        }
-        var missing =
-          Array.isArray(perms.missingRequired) && perms.missingRequired.length > 0
-            ? perms.missingRequired.join("、")
-            : "屏幕录制、辅助功能";
-        if (ctx.dom.permBannerText) {
-          ctx.dom.permBannerText.textContent =
-            "本机 macOS 缺少「" + missing + "」权限，作为被控端暂无法共享本机画面或接收键鼠输入";
-        }
-        permBanner.hidden = false;
+        syncPermBannerVisibility(ctx);
       })
       .catch(function () {});
   }
@@ -306,6 +324,7 @@
 
   ns.openPermissionModal = openPermissionModal;
   ns.runStartupPermissionCheckOnce = runStartupPermissionCheckOnce;
+  ns.syncPermBannerVisibility = syncPermBannerVisibility;
   ns.checkAndRenderPermBanner = checkAndRenderPermBanner;
   ns.wirePermBanner = wirePermBanner;
   ns.showUpdateRestartBanner = showUpdateRestartBanner;

@@ -344,6 +344,16 @@
 
     if (route === "p1") ns.renderP1(ctx);
     if (route === "p3") ns.renderP3(ctx);
+    if (typeof ns.syncPermBannerVisibility === "function") {
+      ns.syncPermBannerVisibility(ctx);
+      if (
+        route === "p2" &&
+        !ctx.runtime.lastPermSnapshot &&
+        typeof ns.checkAndRenderPermBanner === "function"
+      ) {
+        ns.checkAndRenderPermBanner(ctx);
+      }
+    }
     renderTitlebar(ctx);
     syncSidebarSelection(ctx);
 
