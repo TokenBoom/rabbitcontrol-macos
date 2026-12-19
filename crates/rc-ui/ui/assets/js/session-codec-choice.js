@@ -169,24 +169,31 @@
         ctx.fn.renderNetDetailPopover();
       }
 
-      // Fallback 去重键仅绑定权威回退目标与原因，防止 desired_mode/client_rendered_codec 追平时连弹两次 Toast。
+      // Fallback / Confirmed 去重键不绑定 client_rendered_codec，防止暂停/恢复瞬态 null <-> codec 连弹两次 Toast。
       var feedbackKey =
         snap.switch_state === 'fallback'
           ? 'fallback|' +
             String(snap.host_actual_codec || '') +
             '|' +
             String(snap.last_reason || '')
-          : String(snap.switch_state || '') +
-            '|' +
-            String(snap.desired_mode || '') +
-            '|' +
-            String(snap.desired_codec || '') +
-            '|' +
-            String(snap.host_actual_codec || '') +
-            '|' +
-            String(snap.client_rendered_codec || '') +
-            '|' +
-            String(snap.last_reason || '');
+          : snap.switch_state === 'confirmed'
+            ? 'confirmed|' +
+              String(snap.desired_mode || '') +
+              '|' +
+              String(snap.desired_codec || '') +
+              '|' +
+              String(snap.host_actual_codec || '')
+            : String(snap.switch_state || '') +
+              '|' +
+              String(snap.desired_mode || '') +
+              '|' +
+              String(snap.desired_codec || '') +
+              '|' +
+              String(snap.host_actual_codec || '') +
+              '|' +
+              String(snap.client_rendered_codec || '') +
+              '|' +
+              String(snap.last_reason || '');
       if (feedbackKey !== state.lastCodecChoiceFeedbackKey) {
         state.lastCodecChoiceFeedbackKey = feedbackKey;
         if (snap.switch_state === 'confirmed') {

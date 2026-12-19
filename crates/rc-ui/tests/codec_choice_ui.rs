@@ -464,6 +464,45 @@ for (const p of scripts) {{
   qualityEl.dispatchEvent({{ type: "keydown", key: "ArrowUp", preventDefault() {{}} }});
   assert.strictEqual(document.activeElement, h264Opt.item, "ArrowUp should move focus back to H.264");
 
+  // 5.5) Confirmed toast dedup across pause/resume (client_rendered_codec null <-> hevc must only toast once)
+  toastEl.textContent = "";
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true, probing: false, desired_mode: "manual", desired_codec: "hevc",
+      host_actual_codec: "hevc", client_rendered_codec: null,
+      host_acceleration: "verified_hardware", client_acceleration: "declared_hardware",
+      switch_state: "confirmed", last_reason: "none",
+      options: [
+        {{ codec: "hevc", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+      ],
+    }},
+  }});
+  assert.ok(
+    toastEl.textContent.includes("已确认切换至"),
+    "initial manual confirmed in paused state must emit toast, got: " + toastEl.textContent
+  );
+  toastEl.textContent = "";
+  sessionUpdateCb({{
+    kind: "codec_choice_state",
+    data: {{
+      v1_active: true, probing: false, desired_mode: "manual", desired_codec: "hevc",
+      host_actual_codec: "hevc", client_rendered_codec: "hevc",
+      host_acceleration: "verified_hardware", client_acceleration: "declared_hardware",
+      switch_state: "confirmed", last_reason: "none",
+      options: [
+        {{ codec: "hevc", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+        {{ codec: "h264", selectable: true, host_support: "supported", client_support: "supported", host_acceleration: "verified_hardware", client_acceleration: "declared_hardware" }},
+      ],
+    }},
+  }});
+  assert.strictEqual(
+    toastEl.textContent,
+    "",
+    "confirmed toast must not fire twice when client_rendered_codec transitions null -> hevc"
+  );
+
   // 6) Ended clears codecChoiceState and codec hint
   sessionUpdateCb({{ kind: "ended", data: {{ reason: "peer closed" }} }});
   assert.strictEqual(codecHintEl.textContent, "", "ended must clear stale codecChoiceState hint");
