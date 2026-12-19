@@ -893,6 +893,13 @@ fn main() {
             window_mode::security::window_mode_unlock_desktop,
             window_mode::security::window_mode_unlock_desktop_with_saved_password,
             window_mode::security::window_mode_set_lock_on_exit,
+            commands::auto_unlock::get_device_auto_unlock_status,
+            commands::auto_unlock::list_saved_device_passwords,
+            commands::auto_unlock::set_device_auto_unlock_enabled,
+            commands::auto_unlock::save_device_os_password,
+            commands::auto_unlock::clear_device_os_password,
+            commands::auto_unlock::clear_all_device_os_passwords,
+            commands::auto_unlock::cancel_auto_desktop_unlock,
         ])
         .build(tauri::generate_context!())
         .expect("RabbitControl 主窗口启动失败");

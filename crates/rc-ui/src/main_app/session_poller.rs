@@ -50,6 +50,11 @@ pub(super) struct PolledSessionBatch {
     pub(super) restore_portmaps_req: Option<(u64, u64, String)>,
     pub(super) wallpaper_updates: Vec<(String, String, String)>,
     pub(super) keychain_sync_op: Option<rc_ui::keychain::KeychainSyncOp>,
+    pub(super) desktop_remember_save: Option<(String, zeroize::Zeroizing<String>, u64)>,
+    pub(super) desktop_invalid_clear_keys: Option<(String, Option<String>)>,
+    pub(super) emit_auto_unlock_cleared: bool,
+    pub(super) should_eval_auto_unlock: bool,
+    pub(super) password_verify_replies: Vec<crate::state::VerifyPasswordReply>,
     pub(super) desktop_unlock_interrupted_by_reconnect: bool,
     pub(super) ended_session: Option<ActiveSession>,
     pub(super) auto_reconnect_req: Option<(u64, String)>,
@@ -83,6 +88,11 @@ pub(super) fn poll_single_session_entry(
     let mut restore_portmaps_req: Option<(u64, u64, String)> = None;
     let mut wallpaper_updates: Vec<(String, String, String)> = Vec::new();
     let mut keychain_sync_op: Option<rc_ui::keychain::KeychainSyncOp> = None;
+    let mut desktop_remember_save: Option<(String, zeroize::Zeroizing<String>, u64)> = None;
+    let mut desktop_invalid_clear_keys: Option<(String, Option<String>)> = None;
+    let mut emit_auto_unlock_cleared = false;
+    let mut should_eval_auto_unlock = false;
+    let mut password_verify_replies: Vec<crate::state::VerifyPasswordReply> = Vec::new();
     let mut desktop_unlock_interrupted_by_reconnect = false;
     let mut auto_reconnect_req: Option<(u64, String)> = None;
     let mut should_cancel_auto_reconnect = false;
@@ -98,11 +108,19 @@ pub(super) fn poll_single_session_entry(
         portmap_update,
     ) = {
         let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        let active = slot.active.as_mut()?;
-        let handle_gen = active.handle_gen;
+        let handle_gen = slot.active.as_ref().map(|a| a.handle_gen)?;
         let cur_epoch = entry.open_epoch.load(Ordering::Acquire);
         let cur_claim_seq = entry.claim_seq.load(Ordering::Acquire);
         let mut saw_ended = false;
+        let crate::state::SessionSlotState {
+            active: ref mut active_slot,
+            auto_unlock: ref mut auto_unlock_sm,
+            pending_password_verify: ref mut pending_pw_verify_slot,
+            canceled_auto_unlock_replies: ref mut canceled_auto_unlock_replies_slot,
+            orphaned_verify_replies: ref mut orphaned_verify_replies_slot,
+            ..
+        } = *slot;
+        let active = active_slot.as_mut()?;
         let mut disallow_auto_reconnect = false;
         let mut saw_preempted = false;
         let mut saw_busy_controlled = false;
@@ -149,6 +167,7 @@ pub(super) fn poll_single_session_entry(
                     clear_auto_reconnect_status = true;
                     clear_terminal_error = true;
                     emit_active_state = true;
+                    should_eval_auto_unlock = true;
                     if !active.meta.device_key.is_empty() {
                         negotiated_record = Some((
                             active.meta.device_key.clone(),
@@ -202,6 +221,7 @@ pub(super) fn poll_single_session_entry(
                     }
                     updated_params = Some((active.watch_only, active.meta.clone()));
                     emit_active_state = true;
+                    should_eval_auto_unlock = true;
                     let fallback_w = if width > 0 {
                         width
                     } else {
@@ -237,6 +257,9 @@ pub(super) fn poll_single_session_entry(
                 SessionUpdate::MediaState { paused } => {
                     active.meta.media_active = !paused;
                     active.meta.tools_only = paused;
+                    if !paused {
+                        should_eval_auto_unlock = true;
+                    }
                     emit_active_state = true;
                 }
                 SessionUpdate::Reconnecting { .. } => {
@@ -247,9 +270,18 @@ pub(super) fn poll_single_session_entry(
                     active.terminal_auto_unlock_in_flight = false;
                     active.terminal_unlock_seq = entry.next_terminal_unlock_seq();
                     active.clear_pending_terminal_remember();
-                    if active.desktop_unlock_in_flight || active.desktop_unlock_auto_in_flight {
+                    if active.desktop_unlock_in_flight
+                        || active.desktop_unlock_auto_in_flight
+                        || auto_unlock_sm.is_auto_in_flight()
+                    {
                         desktop_unlock_interrupted_by_reconnect = true;
+                        emit_auto_unlock_cleared = true;
                     }
+                    auto_unlock_sm.on_reconnected(handle_gen);
+                    *pending_pw_verify_slot = None;
+                    *canceled_auto_unlock_replies_slot = 0;
+                    *orphaned_verify_replies_slot = 0;
+                    active.host_screen_state = None;
                     active.desktop_unlock_in_flight = false;
                     active.desktop_unlock_auto_in_flight = false;
                     active.desktop_unlock_seq = entry.next_desktop_unlock_seq();
@@ -326,6 +358,21 @@ pub(super) fn poll_single_session_entry(
                 }
                 SessionUpdate::HostScreenState { .. } => {
                     // 已由循环首部的 `sync_host_screen_state_cache` 同步写入 `active.host_screen_state`。
+                    should_eval_auto_unlock = true;
+                }
+                SessionUpdate::VerifySystemPasswordResult {
+                    ok,
+                    invalid_password,
+                    ref error,
+                    retry_after_secs,
+                } => {
+                    password_verify_replies.push(crate::state::VerifyPasswordReply {
+                        ok,
+                        invalid_password,
+                        error: error.clone(),
+                        retry_after_secs,
+                    });
+                    continue;
                 }
                 SessionUpdate::ToolPermissionsUpdated(perms) => {
                     active.meta.tool_permissions = perms.into();
@@ -349,6 +396,7 @@ pub(super) fn poll_single_session_entry(
                         active.terminal_cooldown_until = None;
                         active.terminal_auto_unlock_in_flight = false;
                         active.terminal_unlock_seq = entry.next_terminal_unlock_seq();
+                        should_eval_auto_unlock = true;
                     }
                 }
                 SessionUpdate::TerminalUnlockResult {
@@ -359,11 +407,7 @@ pub(super) fn poll_single_session_entry(
                     let _ = error;
                     let was_auto =
                         std::mem::replace(&mut active.terminal_auto_unlock_in_flight, false);
-                    let dk = if !active.meta.device_key.trim().is_empty() {
-                        active.meta.device_key.trim().to_string()
-                    } else {
-                        active.meta.target.trim().to_string()
-                    };
+                    let cred_keys = commands::auto_unlock::session_cred_keys(active);
                     if ok {
                         active.terminal_lock_state.required = false;
                         active.terminal_lock_state.unlocked = true;
@@ -380,11 +424,10 @@ pub(super) fn poll_single_session_entry(
                     } else {
                         active.set_terminal_cooldown(retry_after_secs, std::time::Instant::now());
                         active.clear_pending_terminal_remember();
-                        if was_auto && !dk.is_empty() {
-                            rc_ui::keychain::KeychainSyncOp::set_latest(
-                                &mut keychain_sync_op,
-                                rc_ui::keychain::KeychainSyncOp::Delete(dk),
-                            );
+                        if was_auto {
+                            if let Some((canonical_dk, legacy_dk)) = cred_keys {
+                                desktop_invalid_clear_keys = Some((canonical_dk, legacy_dk));
+                            }
                         }
                     }
                 }
@@ -395,32 +438,42 @@ pub(super) fn poll_single_session_entry(
                     ref error,
                     retry_after_secs,
                 } => {
-                    let _ = (error, retry_after_secs);
+                    let _ = error;
+                    let disp =
+                        auto_unlock_sm.on_unlock_result(ok, already_unlocked, invalid_password);
+                    if !disp.was_auto && *canceled_auto_unlock_replies_slot > 0 {
+                        *canceled_auto_unlock_replies_slot -= 1;
+                        active.set_terminal_cooldown(
+                            if ok { 0 } else { retry_after_secs },
+                            std::time::Instant::now(),
+                        );
+                        continue;
+                    }
+                    active.set_terminal_cooldown(
+                        if ok { 0 } else { retry_after_secs },
+                        std::time::Instant::now(),
+                    );
                     active.desktop_unlock_in_flight = false;
-                    let was_auto =
+                    let was_saved_btn =
                         std::mem::replace(&mut active.desktop_unlock_auto_in_flight, false);
-                    let dk = if !active.meta.device_key.trim().is_empty() {
-                        active.meta.device_key.trim().to_string()
-                    } else {
-                        active.meta.target.trim().to_string()
-                    };
+                    if disp.was_auto {
+                        emit_auto_unlock_cleared = true;
+                    }
+                    let cred_keys = commands::auto_unlock::session_cred_keys(active);
                     if ok && !already_unlocked {
                         if let Some((save_dk, pw)) = active.pending_desktop_remember.take() {
-                            rc_ui::keychain::KeychainSyncOp::set_latest(
-                                &mut keychain_sync_op,
-                                rc_ui::keychain::KeychainSyncOp::Save(
-                                    save_dk.as_str().to_string(),
-                                    pw,
-                                ),
-                            );
+                            let clear_epoch = st.cred_clear_epoch.load(Ordering::Acquire);
+                            desktop_remember_save =
+                                Some((save_dk.as_str().to_string(), pw, clear_epoch));
                         }
                     } else {
                         active.clear_pending_desktop_remember();
-                        if !ok && was_auto && invalid_password && !dk.is_empty() {
-                            rc_ui::keychain::KeychainSyncOp::set_latest(
-                                &mut keychain_sync_op,
-                                rc_ui::keychain::KeychainSyncOp::Delete(dk),
-                            );
+                        let should_del = disp.should_delete_saved_password
+                            || (!ok && was_saved_btn && invalid_password);
+                        if should_del {
+                            if let Some((canonical_dk, legacy_dk)) = cred_keys {
+                                desktop_invalid_clear_keys = Some((canonical_dk, legacy_dk));
+                            }
                         }
                     }
                 }
@@ -524,6 +577,12 @@ pub(super) fn poll_single_session_entry(
             slot.last_session_update = None;
             slot.host_version = None;
             slot.pending_portmap_conflicts.clear();
+            slot.pending_password_verify = None;
+            slot.canceled_auto_unlock_replies = 0;
+            slot.orphaned_verify_replies = 0;
+            if slot.auto_unlock.on_cancel_auto_unlock().was_in_flight {
+                emit_auto_unlock_cleared = true;
+            }
             portmap_update = Some(Vec::new());
             taken
         } else {
@@ -600,6 +659,11 @@ pub(super) fn poll_single_session_entry(
         restore_portmaps_req,
         wallpaper_updates,
         keychain_sync_op,
+        desktop_remember_save,
+        desktop_invalid_clear_keys,
+        emit_auto_unlock_cleared,
+        should_eval_auto_unlock,
+        password_verify_replies,
         desktop_unlock_interrupted_by_reconnect,
         ended_session,
         auto_reconnect_req,
@@ -661,6 +725,61 @@ pub(super) fn dispatch_polled_session_batch(
 
     if let Some(op) = batch.keychain_sync_op {
         st.keychain.enqueue_sync(op);
+    }
+    if let Some((canonical_dk, pw, saved_epoch)) = batch.desktop_remember_save {
+        let app_save = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let st_save = app_save.state::<AppState>();
+            if st_save.require_authenticated().is_err()
+                || st_save.is_client_locked()
+                || st_save.cred_clear_epoch.load(Ordering::Acquire) != saved_epoch
+            {
+                return;
+            }
+            if st_save
+                .keychain
+                .save_password(canonical_dk.clone(), pw)
+                .is_ok()
+            {
+                if st_save.require_authenticated().is_ok()
+                    && !st_save.is_client_locked()
+                    && st_save.cred_clear_epoch.load(Ordering::Acquire) == saved_epoch
+                {
+                    let _ = commands::auto_unlock::persist_device_auto_unlock_pref(&st_save, |p| {
+                        p.set_auto_unlock_for_device(&canonical_dk, true)
+                    });
+                } else {
+                    let _ = st_save.keychain.delete_password(canonical_dk);
+                }
+            }
+        });
+    }
+    if let Some((canonical_dk, legacy_dk)) = batch.desktop_invalid_clear_keys {
+        let app_del = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let st_del = app_del.state::<AppState>();
+            commands::auto_unlock::clear_device_auto_unlock_and_keychain_keys(
+                &st_del,
+                &canonical_dk,
+                legacy_dk.as_deref(),
+            );
+        });
+    }
+    if batch.emit_auto_unlock_cleared {
+        commands::auto_unlock::emit_auto_unlock_state(app, sid, false, true, None);
+    }
+    for reply in batch.password_verify_replies {
+        commands::auto_unlock::deliver_password_verify_result(
+            &batch.entry,
+            handle_gen,
+            reply.ok,
+            reply.invalid_password,
+            reply.error,
+            reply.retry_after_secs,
+        );
+    }
+    if batch.should_eval_auto_unlock && batch.ended_session.is_none() {
+        commands::auto_unlock::evaluate_auto_unlock_for_session(app, st, sid);
     }
 
     let should_emit =

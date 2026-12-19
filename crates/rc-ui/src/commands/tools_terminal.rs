@@ -184,7 +184,7 @@ pub async fn terminal_get_lock_state(
     state.require_unlocked()?;
     state.require_authenticated()?;
     let sid = resolve_command_session_id(&window, session_id)?;
-    let (mut snap, device_key, keychain) = {
+    let (mut snap, cred_keys, keychain) = {
         let kc = state.keychain.clone();
         match state.get_session_entry(sid) {
             Some(entry) => {
@@ -192,36 +192,27 @@ pub async fn terminal_get_lock_state(
                 match guard.active.as_ref().filter(|s| !s.disconnecting) {
                     Some(active) => {
                         let snap = active.terminal_lock_snapshot_at(std::time::Instant::now());
-                        let dk = if !active.meta.device_key.trim().is_empty() {
-                            active.meta.device_key.trim().to_string()
-                        } else {
-                            active.meta.target.trim().to_string()
-                        };
-                        (snap, dk, kc)
+                        let keys = crate::commands::auto_unlock::session_cred_keys(active);
+                        (snap, keys, kc)
                     }
-                    None => (
-                        crate::state::TerminalLockStateSnapshot::default(),
-                        String::new(),
-                        kc,
-                    ),
+                    None => (crate::state::TerminalLockStateSnapshot::default(), None, kc),
                 }
             }
-            None => (
-                crate::state::TerminalLockStateSnapshot::default(),
-                String::new(),
-                kc,
-            ),
+            None => (crate::state::TerminalLockStateSnapshot::default(), None, kc),
         }
     };
-    snap.has_saved_password = if !device_key.is_empty() {
-        let dk_for_kc = device_key.clone();
-        tauri::async_runtime::spawn_blocking(move || keychain.has_password(dk_for_kc))
-            .await
-            .map_err(|e| format!("查询钥匙串状态任务异常：{e}"))?
+    snap.has_saved_password = if let Some((ref canonical, ref legacy)) = cred_keys {
+        let c = canonical.clone();
+        let l = legacy.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            keychain.has_password_with_fallback(&c, l.as_deref())
+        })
+        .await
+        .map_err(|e| format!("查询钥匙串状态任务异常：{e}"))?
     } else {
         false
     };
-    snap.device_key = (!device_key.is_empty()).then_some(device_key);
+    snap.device_key = cred_keys.map(|(canonical, _)| canonical);
     Ok(snap)
 }
 
@@ -263,16 +254,16 @@ pub fn terminal_unlock(
         return Err("远程终端仅限本人账号使用".to_string());
     }
 
-    let device_key = if !active.meta.device_key.trim().is_empty() {
-        active.meta.device_key.trim().to_string()
-    } else {
-        active.meta.target.trim().to_string()
-    };
-    if remember && !device_key.is_empty() {
-        active.pending_terminal_remember = Some((
-            zeroize::Zeroizing::new(device_key),
-            zeroize::Zeroizing::new((*password).clone()),
-        ));
+    let canonical_dk = crate::commands::auto_unlock::session_cred_keys(active).map(|(c, _)| c);
+    if remember {
+        if let Some(dk) = canonical_dk {
+            active.pending_terminal_remember = Some((
+                zeroize::Zeroizing::new(dk),
+                zeroize::Zeroizing::new((*password).clone()),
+            ));
+        } else {
+            active.clear_pending_terminal_remember();
+        }
     } else {
         active.clear_pending_terminal_remember();
     }
@@ -298,7 +289,7 @@ pub async fn terminal_try_auto_unlock(
     state.require_unlocked()?;
     state.require_authenticated()?;
     let sid = resolve_command_session_id(&window, session_id)?;
-    let (handle_gen, seq, device_key, username, keychain) = {
+    let (handle_gen, seq, canonical_dk, legacy_dk, username, keychain) = {
         let Some(entry) = state.get_session_entry(sid) else {
             return Ok(false);
         };
@@ -316,14 +307,11 @@ pub async fn terminal_try_auto_unlock(
         {
             return Ok(false);
         }
-        let dk = if !active.meta.device_key.trim().is_empty() {
-            active.meta.device_key.trim().to_string()
-        } else {
-            active.meta.target.trim().to_string()
-        };
-        if dk.is_empty() {
+        let Some((canonical_dk, legacy_dk)) =
+            crate::commands::auto_unlock::session_cred_keys(active)
+        else {
             return Ok(false);
-        }
+        };
         active.clear_pending_terminal_remember();
         let seq = entry.next_terminal_unlock_seq();
         active.terminal_unlock_seq = seq;
@@ -331,14 +319,17 @@ pub async fn terminal_try_auto_unlock(
         (
             active.handle_gen,
             seq,
-            dk,
+            canonical_dk,
+            legacy_dk,
             active.terminal_lock_state.username.clone(),
             state.keychain.clone(),
         )
     };
 
-    let load_task =
-        tauri::async_runtime::spawn_blocking(move || keychain.load_password(device_key)).await;
+    let load_task = tauri::async_runtime::spawn_blocking(move || {
+        keychain.load_password_with_fallback(&canonical_dk, legacy_dk.as_deref())
+    })
+    .await;
     let Some(entry) = state.get_session_entry(sid) else {
         return Ok(false);
     };
@@ -393,60 +384,82 @@ pub async fn terminal_try_auto_unlock(
     }
 }
 
-/// IPC 命令：清除本机登录钥匙串中保存的设备终端系统密码。
+/// IPC 命令：清除本机登录钥匙串中保存的设备系统密码并级联关闭其自动解锁开关。
 #[tauri::command]
 pub async fn terminal_clear_saved_password(
     device_key: Option<String>,
     session_id: Option<u64>,
     window: WebviewWindow,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.require_unlocked()?;
     state.require_authenticated()?;
     let target_sid = resolve_command_session_id(&window, session_id).ok();
-    let kc = state.keychain.clone();
-    let explicit = device_key
+    let explicit_raw = device_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let active_dk = target_sid
+    let active_keys = target_sid
         .and_then(|sid| state.get_session_entry(sid))
         .and_then(|entry| {
             let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active.as_ref().and_then(|active| {
-                let dk = if !active.meta.device_key.trim().is_empty() {
-                    active.meta.device_key.trim().to_string()
-                } else {
-                    active.meta.target.trim().to_string()
-                };
-                (!dk.is_empty()).then_some(dk)
-            })
+            guard
+                .active
+                .as_ref()
+                .and_then(crate::commands::auto_unlock::session_cred_keys)
         });
-    let resolved = explicit.or(active_dk);
-    if let Some(ref target_dk) = resolved {
+    let resolved_keys: Option<(String, Option<String>)> = match explicit_raw {
+        Some(raw) => rc_ui::auto_unlock::canonical_device_cred_key(&raw, None).map(|canonical| {
+            let legacy =
+                rc_ui::auto_unlock::legacy_fallback_cred_key(&raw, &canonical).or_else(|| {
+                    active_keys
+                        .as_ref()
+                        .filter(|(c, _)| c == &canonical)
+                        .and_then(|(_, l)| l.clone())
+                });
+            (canonical, legacy)
+        }),
+        None => active_keys,
+    };
+    if let Some((ref canonical, ref legacy)) = resolved_keys {
+        let matches_target = |pending_dk: &str| {
+            pending_dk == canonical.as_str()
+                || legacy.as_deref() == Some(pending_dk)
+                || rc_ui::auto_unlock::canonical_device_cred_key(pending_dk, None).as_deref()
+                    == Some(canonical.as_str())
+        };
         for entry in state.all_session_entries() {
             let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(active) = guard.active.as_mut() {
                 if active
                     .pending_terminal_remember
                     .as_ref()
-                    .is_some_and(|(pending_dk, _)| pending_dk.as_str() == target_dk.as_str())
+                    .is_some_and(|(pending_dk, _)| matches_target(pending_dk.as_str()))
                 {
                     active.clear_pending_terminal_remember();
                 }
                 if active
                     .pending_desktop_remember
                     .as_ref()
-                    .is_some_and(|(pending_dk, _)| pending_dk.as_str() == target_dk.as_str())
+                    .is_some_and(|(pending_dk, _)| matches_target(pending_dk.as_str()))
                 {
                     active.clear_pending_desktop_remember();
                 }
             }
         }
-    }
-    if let Some(dk) = resolved {
-        tauri::async_runtime::spawn_blocking(move || kc.delete_password(dk))
-            .await
-            .map_err(|e| format!("删除钥匙串密码任务异常：{e}"))??;
+        let app_bg = app.clone();
+        let canonical = canonical.clone();
+        let legacy = legacy.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = app_bg.state::<AppState>();
+            crate::commands::auto_unlock::clear_device_auto_unlock_and_keychain_keys(
+                &st,
+                &canonical,
+                legacy.as_deref(),
+            );
+        })
+        .await
+        .map_err(|e| format!("删除钥匙串密码任务异常：{e}"))?;
     }
     Ok(())
 }

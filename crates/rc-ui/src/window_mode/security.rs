@@ -296,7 +296,14 @@ pub(crate) fn handle_proxy_lock_remote_screen(app: &AppHandle, sid: u64) {
     let Some(entry) = st.get_session_entry(sid) else {
         return;
     };
-    let slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    let has_active = slot
+        .active
+        .as_ref()
+        .is_some_and(|a| !a.disconnecting && !a.watch_only);
+    if has_active {
+        slot.auto_unlock.on_user_locked_remote_screen();
+    }
     if let Some(active) = slot
         .active
         .as_ref()
@@ -397,7 +404,7 @@ fn resolve_window_security_target_sid(
 fn active_device_key_if_desktop_unlock_allowed(
     state: &AppState,
     resolved_sid: Option<u64>,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let sid = resolved_sid?;
     let entry = state.get_session_entry(sid)?;
     let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -412,12 +419,7 @@ fn active_device_key_if_desktop_unlock_allowed(
     if !allowed {
         return None;
     }
-    let dk = if !active.meta.device_key.trim().is_empty() {
-        active.meta.device_key.trim().to_string()
-    } else {
-        active.meta.target.trim().to_string()
-    };
-    (!dk.is_empty()).then_some(dk)
+    commands::auto_unlock::session_cred_keys(active)
 }
 
 /// IPC 命令：读取应用窗口安全面板所需的偏好设置、自定义屏保缩略图与钥匙串记忆状态。
@@ -466,7 +468,11 @@ pub async fn window_mode_get_security_config(
             Some(format!("data:{mime};base64,{b64}"))
         });
         let has_saved_password = active_device_key_if_desktop_unlock_allowed(&state, target_sid)
-            .is_some_and(|dk| state.keychain.has_password(dk));
+            .is_some_and(|(canonical, legacy)| {
+                state
+                    .keychain
+                    .has_password_with_fallback(&canonical, legacy.as_deref())
+            });
         Ok(WindowModeSecurityConfig {
             saved_privacy_mode,
             saved_privacy_preset,
@@ -545,16 +551,15 @@ pub async fn window_mode_unlock_desktop(
             return Err("正在解锁被控端桌面，请稍候".to_string());
         }
 
-        let dk = if !active.meta.device_key.trim().is_empty() {
-            active.meta.device_key.trim().to_string()
-        } else {
-            active.meta.target.trim().to_string()
-        };
-        if remember && !dk.is_empty() {
-            active.pending_desktop_remember = Some((
-                zeroize::Zeroizing::new(dk),
-                zeroize::Zeroizing::new((*password).clone()),
-            ));
+        if let Some((canonical_dk, _)) = commands::auto_unlock::session_cred_keys(active) {
+            if remember {
+                active.pending_desktop_remember = Some((
+                    zeroize::Zeroizing::new(canonical_dk),
+                    zeroize::Zeroizing::new((*password).clone()),
+                ));
+            } else {
+                active.clear_pending_desktop_remember();
+            }
         } else {
             active.clear_pending_desktop_remember();
         }
@@ -597,7 +602,7 @@ pub async fn window_mode_unlock_desktop_with_saved_password(
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty());
 
-    let (sid, handle_gen, seq, device_key, fallback_user, keychain) = {
+    let (sid, handle_gen, seq, device_key, legacy_dk, fallback_user, keychain) = {
         let state = app.state::<AppState>();
         let Some(sid) = target_sid else {
             return Err("请先建立远控会话".to_string());
@@ -627,14 +632,9 @@ pub async fn window_mode_unlock_desktop_with_saved_password(
         if active.desktop_unlock_in_flight || active.desktop_unlock_auto_in_flight {
             return Err("正在解锁被控端桌面，请稍候".to_string());
         }
-        let dk = if !active.meta.device_key.trim().is_empty() {
-            active.meta.device_key.trim().to_string()
-        } else {
-            active.meta.target.trim().to_string()
-        };
-        if dk.is_empty() {
+        let Some((dk, legacy_dk)) = commands::auto_unlock::session_cred_keys(active) else {
             return Ok(false);
-        }
+        };
         let next_seq = entry.next_desktop_unlock_seq();
         active.clear_pending_desktop_remember();
         active.desktop_unlock_seq = next_seq;
@@ -645,6 +645,7 @@ pub async fn window_mode_unlock_desktop_with_saved_password(
             active.handle_gen,
             next_seq,
             dk,
+            legacy_dk,
             active
                 .host_screen_state
                 .as_ref()
@@ -655,7 +656,7 @@ pub async fn window_mode_unlock_desktop_with_saved_password(
 
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let loaded = keychain.load_password(device_key);
+        let loaded = keychain.load_password_with_fallback(&device_key, legacy_dk.as_deref());
         let state = app_bg.state::<AppState>();
         let privacy_cfg = build_privacy_after_unlock_config(
             &state,

@@ -116,8 +116,28 @@ pub struct PortMapConflictNotice {
     pub reason: String,
 }
 
+/// 控制端发起在线系统密码预校验（`VerifySystemPasswordRequest`）的同步回执载荷。
+#[derive(Debug, Clone)]
+pub struct VerifyPasswordReply {
+    /// 校验是否通过。
+    pub ok: bool,
+    /// 是否由系统密码明确错误导致。
+    pub invalid_password: bool,
+    /// 可读错误信息。
+    pub error: Option<String>,
+    /// 防爆破冷却剩余秒数。
+    pub retry_after_secs: u32,
+}
+
+/// 挂在会话槽位上的单在途在线系统密码校验等待器（绑定 `handle_gen` 防跨重连串答）。
+pub struct PendingPasswordVerify {
+    /// 绑定的会话连接代次。
+    pub handle_gen: u64,
+    /// 一次性应答发送端。
+    pub tx: std::sync::mpsc::SyncSender<VerifyPasswordReply>,
+}
+
 /// 单路远控会话槽位内的可变状态（由 `SessionEntry::state` 单叶锁保护）。
-#[derive(Default)]
 pub struct SessionSlotState {
     /// 底层运行中的 [`ActiveSession`]（处于协商中 / 重连中 / 终态错误面板时为 `None`）。
     pub active: Option<ActiveSession>,
@@ -137,6 +157,34 @@ pub struct SessionSlotState {
     pub pending_portmap_conflicts: Vec<PortMapConflictNotice>,
     /// 本会话的 W4 `portmap-{sid}` WebView 是否已完成 JS 挂载并首次调用 `portmap_list`（防冷启竞态丢冲突事件）。
     pub portmap_window_ready: bool,
+    /// 本会话「连接时自动解锁锁屏」状态机（跨自动重连保留 `user_locked_in_session`）。
+    pub auto_unlock: rc_ui::auto_unlock::AutoDesktopUnlockMachine,
+    /// 当前会话在途的在线系统密码预校验等待器。
+    pub pending_password_verify: Option<PendingPasswordVerify>,
+    /// 已发 `DesktopUnlockCancel` 但尚未收到对端最终 `DesktopUnlockResult` 的自动解锁回执计数（防串染手动解锁）。
+    pub canceled_auto_unlock_replies: u32,
+    /// 因 8s 超时放弃等待但对端仍可能回传的 `VerifySystemPasswordResult` 计数（防误校验后续新密码）。
+    pub orphaned_verify_replies: u32,
+}
+
+impl Default for SessionSlotState {
+    fn default() -> Self {
+        Self {
+            active: None,
+            last_session_update: None,
+            last_terminal_error: None,
+            last_session_params: None,
+            auto_reconnect_status: None,
+            host_version: None,
+            target_identity: SessionTargetIdentity::default(),
+            pending_portmap_conflicts: Vec::new(),
+            portmap_window_ready: false,
+            auto_unlock: rc_ui::auto_unlock::AutoDesktopUnlockMachine::new(0),
+            pending_password_verify: None,
+            canceled_auto_unlock_replies: 0,
+            orphaned_verify_replies: 0,
+        }
+    }
 }
 
 /// 单路远控会话的稳定槽位容器（`sid` 在自动重连、模式热切与失败重试期间保持不变）。

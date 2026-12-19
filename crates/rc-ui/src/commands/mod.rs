@@ -11,6 +11,7 @@
 //! 本文件仅重导出供 `main.rs` / `window.rs` 调用的非命令 `pub(crate)` 辅助入口。
 
 pub(crate) mod auth;
+pub(crate) mod auto_unlock;
 pub(crate) mod devices_security;
 pub(crate) mod error;
 pub(crate) mod host;

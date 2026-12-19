@@ -226,6 +226,7 @@ pub(super) fn test_loopback_tls() -> (String, String, std::sync::Arc<rustls::Ser
 }
 
 mod auth_devices_tests;
+mod auto_unlock_tests;
 mod host_server_tests;
 mod prefs_general_tests;
 mod service_network_tests;

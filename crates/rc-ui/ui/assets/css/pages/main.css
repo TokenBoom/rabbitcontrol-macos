@@ -1951,6 +1951,10 @@ body.is-tauri .p2__body.is-disabled .p2__verify-col {
     border-color var(--dur-fast) var(--ease-out);
 }
 
+.rc-device-info__rename-btn[hidden] {
+  display: none;
+}
+
 .rc-device-info__rename-btn:hover {
   background: var(--fill-off);
   border-color: var(--stroke);

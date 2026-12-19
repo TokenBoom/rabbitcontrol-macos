@@ -408,6 +408,12 @@ pub(super) fn forward_session_command_inner(
         if matches!(cmd, SessionCommand::LockRemoteScreen) && active.watch_only {
             return Err("观看模式下不可锁定被控端屏幕".to_string());
         }
+        if matches!(cmd, SessionCommand::LockRemoteScreen) {
+            slot.auto_unlock.on_user_locked_remote_screen();
+        }
+        let Some(active) = slot.active.as_mut().filter(|a| !a.disconnecting) else {
+            return Err("当前无活动远控会话".to_string());
+        };
         let mut meta_changed = false;
         let mut info_changed = false;
         let mut audio_sync = None;

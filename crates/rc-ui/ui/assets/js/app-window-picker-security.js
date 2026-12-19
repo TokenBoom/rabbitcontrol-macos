@@ -856,7 +856,7 @@
       secState.unlockRemember = Boolean(chkRemember.checked);
     });
     rememberLabel.appendChild(chkRemember);
-    rememberLabel.appendChild(document.createTextNode("记住本设备系统密码（仅存本机登录钥匙串）"));
+    rememberLabel.appendChild(document.createTextNode("记住密码并在下次连接时自动解锁（仅存本机登录钥匙串）"));
     optsWrap.appendChild(rememberLabel);
     form.appendChild(optsWrap);
 
@@ -968,6 +968,29 @@
           }
         }
         if (c && c.state && c.state.open && ns._pickerRender) {
+          ns._pickerRender.renderPicker(ctx);
+        }
+      });
+    }
+
+    if (typeof Bridge.onAutoUnlockState === "function") {
+      Bridge.onAutoUnlockState(function (payload) {
+        if (!payload || typeof payload !== "object") return;
+        var c = pickerCore();
+        if (!c || !c.state || !c.state.open) return;
+        var evSid =
+          ns._pickerMulti && typeof ns._pickerMulti.parsePositiveSid === "function"
+            ? ns._pickerMulti.parsePositiveSid(
+                payload.sessionId !== undefined ? payload.sessionId : payload.session_id
+              )
+            : null;
+        var curSid = resolvePickerSessionId(ctx, c);
+        if (evSid && (!curSid || evSid !== curSid)) return;
+        secState.unlockSubmitting = Boolean(payload.inFlight);
+        if (payload.inFlight) {
+          secState.unlockError = "";
+        }
+        if (ns._pickerRender) {
           ns._pickerRender.renderPicker(ctx);
         }
       });

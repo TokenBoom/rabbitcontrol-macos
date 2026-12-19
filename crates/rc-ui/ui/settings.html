@@ -253,6 +253,19 @@
             </div>
           </div>
         </section>
+
+        <section class="rc-group" aria-label="自动解锁与已保存设备密码" id="group-saved-device-passwords">
+          <div class="rc-setting-row">
+            <div class="rc-setting-row__main">
+              <div class="rc-setting-row__title">已保存的被控端系统密码</div>
+              <div class="rc-setting-row__desc" id="saved-pw-summary">仅加密保存于本机登录钥匙串，不会上传服务器；可在各设备信息弹窗中录入或修改。</div>
+            </div>
+            <div class="rc-setting-row__control">
+              <button type="button" class="rc-btn rc-btn--secondary" id="btn-clear-all-saved-pw" hidden>清除全部</button>
+            </div>
+          </div>
+          <div id="saved-pw-list" hidden></div>
+        </section>
       </div>
 
       <!-- 网络 tab：信令与中继服务器配置 -->
@@ -486,6 +499,7 @@
   </div>
 
   <script src="assets/js/bridge.js"></script>
+  <script src="assets/js/bridge-auto-unlock.js"></script>
   <script src="assets/js/error-display.js"></script>
   <script src="assets/js/overlay-lock-update.js"></script>
   <script src="assets/js/overlay.js"></script>

@@ -163,4 +163,11 @@ commands.allow = [
   "window_mode_unlock_desktop",
   "window_mode_unlock_desktop_with_saved_password",
   "window_mode_set_lock_on_exit",
+  "get_device_auto_unlock_status",
+  "list_saved_device_passwords",
+  "set_device_auto_unlock_enabled",
+  "save_device_os_password",
+  "clear_device_os_password",
+  "clear_all_device_os_passwords",
+  "cancel_auto_desktop_unlock",
 ]

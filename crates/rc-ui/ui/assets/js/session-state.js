@@ -511,6 +511,7 @@
       stageLockBanner: document.getElementById('stage-lock-banner'),
       stageLockBannerText: document.getElementById('stage-lock-banner-text'),
       btnStageLockUnlock: document.getElementById('btn-stage-lock-unlock'),
+      btnStageLockCancelAuto: document.getElementById('btn-stage-lock-cancel-auto'),
       btnStageLockDismiss: document.getElementById('btn-stage-lock-dismiss'),
       secUnlockPanel: document.getElementById('sec-unlock-panel'),
       secUnlockDesc: document.getElementById('sec-unlock-desc'),

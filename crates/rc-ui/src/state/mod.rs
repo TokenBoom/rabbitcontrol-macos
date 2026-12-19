@@ -136,6 +136,8 @@ pub struct AppState {
     pub prefs: Mutex<AppPrefs>,
     /// 串行化 `prefs.json` 磁盘写入的专用锁（锁序恒为 `prefs_io_lock -> prefs`，严禁持 `prefs` 锁做磁盘 I/O 或 PBKDF2）。
     pub prefs_io_lock: Mutex<()>,
+    /// 设备系统密码清除代次（每次单设备清除/清空全部/登出级联清理递增，淘汰并发在途旧保存回写）。
+    pub cred_clear_epoch: AtomicU64,
     /// 串行化被控端状态变更命令（`set_host_enabled` / `set_host_password`）的最外层锁，防止并发连点导致代理 IPC 乱序。
     pub host_mutation_lock: Mutex<()>,
     /// 串行化常规偏好系统副作用（`save_general_prefs` 写盘 + `launchctl` / `caffeinate` + 回滚）的最外层锁，防止连点导致磁盘与系统态倒挂。
@@ -331,6 +333,7 @@ impl AppState {
             server_io_lock: Mutex::new(()),
             prefs: Mutex::new(initial_prefs),
             prefs_io_lock: Mutex::new(()),
+            cred_clear_epoch: AtomicU64::new(0),
             host_mutation_lock: Mutex::new(()),
             general_prefs_apply_lock: Mutex::new(()),
             peripherals_mutation_lock: Mutex::new(()),

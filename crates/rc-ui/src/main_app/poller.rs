@@ -44,6 +44,7 @@ pub(crate) fn is_cacheable_session_snapshot(upd: &SessionUpdate) -> bool {
             | SessionUpdate::TerminalLockState { .. }
             | SessionUpdate::TerminalUnlockResult { .. }
             | SessionUpdate::DesktopUnlockResult { .. }
+            | SessionUpdate::VerifySystemPasswordResult { .. }
             | SessionUpdate::CodecChoiceState(_)
             | SessionUpdate::Disconnected { .. }
     )

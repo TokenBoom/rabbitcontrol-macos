@@ -24,6 +24,11 @@ impl KeychainOps for MemoryKeychain {
         self.store.remove(device_key);
         Ok(())
     }
+
+    fn delete_all_passwords(&mut self) -> Result<(), String> {
+        self.store.clear();
+        Ok(())
+    }
 }
 
 #[test]
@@ -64,4 +69,23 @@ fn keychain_sync_op_set_latest_keeps_last_operation_and_worker_is_fifo() {
     worker
         .delete_password("dev1".to_string())
         .expect("delete idempotent");
+
+    // 批量清空与规范键/历史兼容键回查
+    worker
+        .save_password(
+            "legacy-lan".to_string(),
+            Zeroizing::new("pw-lan".to_string()),
+        )
+        .unwrap();
+    assert!(worker.has_password_with_fallback("604928235", Some("legacy-lan")));
+    assert_eq!(
+        worker
+            .load_password_with_fallback("604928235", Some("legacy-lan"))
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("pw-lan")
+    );
+    worker.delete_all_passwords().unwrap();
+    assert!(!worker.has_password_with_fallback("604928235", Some("legacy-lan")));
 }

@@ -87,6 +87,10 @@ fn disconnect_session_inner(
         slot.last_session_update = None;
         slot.last_terminal_error = None;
         slot.host_version = None;
+        slot.pending_password_verify = None;
+        slot.canceled_auto_unlock_replies = 0;
+        slot.orphaned_verify_replies = 0;
+        let _ = slot.auto_unlock.on_cancel_auto_unlock();
         (slot.active.take(), new_epoch)
     };
     // 先在 input_targets 仍有效时定向释放本路系统快捷键与常规按压键鼠，再清快路径与焦点。
@@ -431,7 +435,15 @@ pub(super) async fn activate_session_with_cfg(
         slot.last_session_update = None;
         slot.host_version = None;
         slot.pending_portmap_conflicts.clear();
+        slot.pending_password_verify = None;
+        slot.canceled_auto_unlock_replies = 0;
+        slot.orphaned_verify_replies = 0;
         let handle_gen = state.next_handle_gen();
+        if slot.auto_unlock.handle_gen() == 0 {
+            slot.auto_unlock.reset_for_new_session(handle_gen);
+        } else {
+            slot.auto_unlock.on_reconnected(handle_gen);
+        }
         let mut active =
             ActiveSession::with_handle_gen(sid, handle_gen, handle.clone(), watch_only);
         active.set_meta(meta);
@@ -679,6 +691,7 @@ pub async fn open_session(
             ReuseDecision::ReuseAsIs => {
                 if cfg.headless && started_with_picker_open {
                     state.window_mode.bind_unbound_picker_to_session(sid);
+                    super::auto_unlock::evaluate_auto_unlock_for_session(&app, &state, sid);
                 }
                 return Ok(OpenSessionResult {
                     session_id: sid,
@@ -808,6 +821,7 @@ pub async fn open_session(
                     }
                 };
                 if let Some((watch_changed, attach_req, tools_to_detach)) = upgrade_result {
+                    super::auto_unlock::evaluate_auto_unlock_for_session(&app, &state, sid);
                     if watch_changed {
                         if cfg.watch_only {
                             state.release_session_inputs(sid);
@@ -1168,7 +1182,9 @@ pub async fn open_session(
 
     if is_tools_only && started_with_picker_open {
         state.window_mode.bind_unbound_picker_to_session(sid);
-        if !state.window_mode.is_picker_open_for_session(sid) {
+        if state.window_mode.is_picker_open_for_session(sid) {
+            super::auto_unlock::evaluate_auto_unlock_for_session(&app, &state, sid);
+        } else {
             let app_idle = app.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 crate::window_mode::events::maybe_disconnect_idle_window_mode_session(

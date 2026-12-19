@@ -985,6 +985,7 @@ pub(super) fn cleanup_unauthenticated_runtime(app: &AppHandle, state: &AppState)
         let _ = app.emit("host://update", &HostUpdate::Stopped);
     }
     clear_controlled_panel_ui(app);
+    super::auto_unlock::clear_all_device_auto_unlock_and_keychain(state);
 }
 
 fn perform_logout_cleanup(app: &AppHandle, notify_remote: bool) -> GateStatusSnapshot {

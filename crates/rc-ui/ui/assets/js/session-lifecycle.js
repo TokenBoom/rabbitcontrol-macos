@@ -1158,6 +1158,14 @@
         });
       }
 
+      if (typeof Bridge.onAutoUnlockState === 'function') {
+        Bridge.onAutoUnlockState(function (payload) {
+          if (typeof ctx.fn.handleAutoUnlockStateUpdate === 'function') {
+            ctx.fn.handleAutoUnlockStateUpdate(payload);
+          }
+        });
+      }
+
       if (typeof Bridge.onStillRefinementPref === 'function') {
         Bridge.onStillRefinementPref(function (enabled) {
           if (typeof ctx.fn.onStillRefinementPrefChanged === 'function') {

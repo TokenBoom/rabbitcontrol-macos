@@ -569,6 +569,10 @@ body.is-tauri .sn-stage.has-video .sn-stage__overlay:not([hidden]) {
   cursor: pointer;
 }
 
+.sn-lock-pill__close[hidden] {
+  display: none;
+}
+
 .sn-lock-pill__close:hover {
   background: var(--stage-glass);
   color: var(--hud-overlay-fg-strong);

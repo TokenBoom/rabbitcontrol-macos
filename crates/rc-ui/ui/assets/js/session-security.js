@@ -12,6 +12,8 @@
     if (!state.desktopUnlockState) {
       state.desktopUnlockState = {
         submitting: false,
+        autoInFlight: false,
+        autoMessage: '',
         error: '',
         cooldownUntil: 0,
         cooldownTimer: null,
@@ -728,39 +730,47 @@
       var coolSecs = remainingUnlockCooldownSecs();
 
       if (dom.stageLockBanner) {
+        var autoBusy = Boolean(unlockSt.autoInFlight);
         var showBanner = Boolean(
-          eligible &&
-            !state.hostCaptureSuspended &&
-            !state.hostNoDisplayOutput &&
-            !state.hostLockBannerDismissed &&
-            !secPopOpen
+          (autoBusy && state.realSessionActive && !state.watchMode) ||
+            (eligible &&
+              !state.hostCaptureSuspended &&
+              !state.hostNoDisplayOutput &&
+              !state.hostLockBannerDismissed &&
+              !secPopOpen)
         );
         dom.stageLockBanner.hidden = !showBanner;
         if (dom.stageLockBannerText) {
-          dom.stageLockBannerText.textContent = state.hostLockUsername
-            ? '被控端已锁屏（' + state.hostLockUsername + '）'
-            : '被控端已锁屏';
+          dom.stageLockBannerText.textContent = autoBusy
+            ? (unlockSt.autoMessage || '检测到锁屏，正在自动解锁…')
+            : state.hostLockUsername
+              ? '被控端已锁屏（' + state.hostLockUsername + '）'
+              : '被控端已锁屏';
         }
+        if (dom.btnStageLockUnlock) dom.btnStageLockUnlock.hidden = autoBusy;
+        if (dom.btnStageLockCancelAuto) dom.btnStageLockCancelAuto.hidden = !autoBusy;
+        if (dom.btnStageLockDismiss) dom.btnStageLockDismiss.hidden = autoBusy;
       }
 
       if (!dom.secUnlockPanel) return;
       dom.secUnlockPanel.hidden = !eligible;
       if (!eligible) return;
 
+      var busy = Boolean(unlockSt.submitting || unlockSt.autoInFlight);
       if (dom.secUnlockDesc) {
         dom.secUnlockDesc.textContent = state.hostLockUsername
           ? '系统账号：' + state.hostLockUsername + ' · 本人自控输入系统密码解锁'
           : '仅限本人账号自控，输入系统密码解锁桌面';
       }
       if (dom.secUnlockPassword) {
-        dom.secUnlockPassword.disabled = Boolean(unlockSt.submitting);
+        dom.secUnlockPassword.disabled = busy;
       }
       if (dom.secUnlockEye) {
-        dom.secUnlockEye.disabled = Boolean(unlockSt.submitting);
+        dom.secUnlockEye.disabled = busy;
       }
       if (dom.secUnlockPrivacyChk) {
         dom.secUnlockPrivacyChk.checked = Boolean(unlockSt.enablePrivacyAfter);
-        dom.secUnlockPrivacyChk.disabled = Boolean(unlockSt.submitting);
+        dom.secUnlockPrivacyChk.disabled = busy;
       }
       if (dom.secUnlockPrivacyText) {
         dom.secUnlockPrivacyText.textContent =
@@ -770,15 +780,15 @@
       }
       if (dom.secUnlockRememberChk) {
         dom.secUnlockRememberChk.checked = Boolean(unlockSt.remember);
-        dom.secUnlockRememberChk.disabled = Boolean(unlockSt.submitting);
+        dom.secUnlockRememberChk.disabled = busy;
       }
       if (dom.secUnlockErr) {
         dom.secUnlockErr.hidden = !unlockSt.error;
         dom.secUnlockErr.textContent = unlockSt.error || '';
       }
       if (dom.secUnlockSubmit) {
-        dom.secUnlockSubmit.disabled = Boolean(unlockSt.submitting || coolSecs > 0);
-        dom.secUnlockSubmit.textContent = unlockSt.submitting
+        dom.secUnlockSubmit.disabled = Boolean(busy || coolSecs > 0);
+        dom.secUnlockSubmit.textContent = busy
           ? '正在解锁…'
           : coolSecs > 0
             ? '请等待 ' + coolSecs + ' 秒'
@@ -786,13 +796,15 @@
       }
       if (dom.secUnlockSaved) {
         dom.secUnlockSaved.hidden = !unlockSt.hasSavedPassword;
-        dom.secUnlockSaved.disabled = Boolean(unlockSt.submitting || coolSecs > 0);
+        dom.secUnlockSaved.disabled = Boolean(busy || coolSecs > 0);
       }
     }
 
     function resetDesktopUnlockState(preserveHostScreenState) {
       clearUnlockCooldownTimer();
       unlockSt.submitting = false;
+      unlockSt.autoInFlight = false;
+      unlockSt.autoMessage = '';
       unlockSt.error = '';
       unlockSt.cooldownUntil = 0;
       unlockSt.remember = false;
@@ -848,6 +860,8 @@
       } else if ((wasLocked && !nowLocked) || (wasUnlockEligible && !nowUnlockEligible)) {
         clearUnlockCooldownTimer();
         unlockSt.submitting = false;
+        unlockSt.autoInFlight = false;
+        unlockSt.autoMessage = '';
         unlockSt.error = '';
         unlockSt.cooldownUntil = 0;
         unlockSt.submitSeq += 1;
@@ -858,9 +872,23 @@
       syncDesktopUnlockUi();
     }
 
+    function handleAutoUnlockStateUpdate(payload) {
+      var inFlight = Boolean(payload && payload.inFlight);
+      unlockSt.autoInFlight = inFlight;
+      unlockSt.autoMessage =
+        inFlight && payload && typeof payload.message === 'string' ? payload.message : '';
+      if (inFlight) {
+        state.hostLockBannerDismissed = false;
+        unlockSt.error = '';
+      }
+      syncDesktopUnlockUi();
+    }
+
     function handleDesktopUnlockResultUpdate(data) {
       unlockSt.submitSeq += 1;
       unlockSt.submitting = false;
+      unlockSt.autoInFlight = false;
+      unlockSt.autoMessage = '';
       if (data && data.ok) {
         unlockSt.error = '';
         startUnlockCooldown(0);
@@ -909,6 +937,18 @@
             dom.secUnlockPassword.focus();
           }
         }, 20);
+      });
+    }
+    if (dom.btnStageLockCancelAuto) {
+      dom.btnStageLockCancelAuto.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        unlockSt.autoInFlight = false;
+        unlockSt.autoMessage = '';
+        syncDesktopUnlockUi();
+        if (IS_TAURI && Bridge && typeof Bridge.cancelAutoDesktopUnlock === 'function') {
+          Bridge.cancelAutoDesktopUnlock().catch(function () {});
+        }
       });
     }
     if (dom.btnStageLockDismiss) {
@@ -1036,6 +1076,7 @@
     ctx.fn.syncDesktopUnlockUi = syncDesktopUnlockUi;
     ctx.fn.resetDesktopUnlockState = resetDesktopUnlockState;
     ctx.fn.handleHostScreenStateUpdate = handleHostScreenStateUpdate;
+    ctx.fn.handleAutoUnlockStateUpdate = handleAutoUnlockStateUpdate;
     ctx.fn.handleDesktopUnlockResultUpdate = handleDesktopUnlockResultUpdate;
     ctx.fn.onSecurityPopoverOpened = onSecurityPopoverOpened;
   }

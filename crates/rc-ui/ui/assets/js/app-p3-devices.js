@@ -67,6 +67,10 @@
     });
     wrap.appendChild(specsCard);
 
+    if (typeof ns.mountDeviceAutoUnlockCard === "function") {
+      ns.mountDeviceAutoUnlockCard(ctx, wrap, device);
+    }
+
     var canRemove = Boolean(!device.isLocal && (device.isMine || !ctx.IS_TAURI));
     var actions = ns.el(
       "div",

@@ -415,6 +415,20 @@ pub fn keychain_delete_terminal_password(device_key: &str) -> Result<(), String>
     }
 }
 
+/// 从本机登录钥匙串批量清空全部已记忆的被控端系统密码（用于登出 / 切号 / 一键清空）。
+///
+/// 非 macOS 平台直接返回 `Ok(())`。
+pub fn keychain_delete_all_terminal_passwords() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::system_auth::keychain_delete_all_terminal_passwords()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
 /// 检查本机登录钥匙串是否存有该设备的已记忆密码（仅查属性，绝不触发读取密文弹窗）。
 ///
 /// 非 macOS 平台固定返回 `false`。

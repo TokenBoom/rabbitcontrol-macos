@@ -471,6 +471,7 @@ pub async fn remove_my_device(device_id: String, app: AppHandle) -> Result<(), S
         with_valid_token_in_app(&app_for_blocking, &state, |client, token| {
             client.remove_device(token, &norm_target)
         })?;
+        super::auto_unlock::clear_device_auto_unlock_and_keychain(&state, &norm_target);
         if local_did.as_deref() == Some(norm_target.as_str()) {
             let _ = state.auth.cert_manager().clear_device_cert();
             refresh_host_security_runtime(&state);

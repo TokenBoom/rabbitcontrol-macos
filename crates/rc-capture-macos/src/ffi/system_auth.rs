@@ -577,6 +577,42 @@ pub(crate) fn keychain_delete_terminal_password(device_key: &str) -> Result<(), 
     keychain_delete_generic_password(KEYCHAIN_SERVICE, device_key)
 }
 
+/// 从本机登录钥匙串清空 RabbitControl 全部已记忆的被控端系统密码（用于登出/切号/一键清空；不弹系统授权窗）。
+pub(crate) fn keychain_delete_all_terminal_passwords() -> Result<(), String> {
+    // SAFETY: 读取 Security 框架导出的只读 `CFStringRef` 键常量。
+    let (k_class, k_generic_pw, k_service) = unsafe {
+        (
+            raw::kSecClass.ok_or("缺少 kSecClass")?,
+            raw::kSecClassGenericPassword.ok_or("缺少 kSecClassGenericPassword")?,
+            raw::kSecAttrService.ok_or("缺少 kSecAttrService")?,
+        )
+    };
+    let cf_service = CFString::from_str(KEYCHAIN_SERVICE);
+    let keys = [
+        k_class as *const CFString as *const c_void,
+        k_service as *const CFString as *const c_void,
+    ];
+    let vals = [
+        k_generic_pw as *const CFString as *const c_void,
+        &*cf_service as *const CFString as *const c_void,
+    ];
+    // SAFETY: `keys` 与 `vals` 等长且均为有效 `CFString` 对象指针。
+    let query = unsafe { build_cf_dictionary(&keys, &vals) }.ok_or("构造钥匙串批量删除字典失败")?;
+    // macOS 文件型登录钥匙串（login.keychain-db）每次 `SecItemDelete` 仅删除一条匹配项，
+    // 需有界循环直至返回 `ERR_SEC_ITEM_NOT_FOUND` 以确保全部已保存设备密码彻底清除。
+    for _ in 0..1024 {
+        // SAFETY: `query` 为有效 `CFDictionary`，按服务名循环删除匹配通用密码条目。
+        let status = unsafe { raw::SecItemDelete(&*query) };
+        if status == ERR_SEC_ITEM_NOT_FOUND {
+            return Ok(());
+        }
+        if status != ERR_SEC_SUCCESS {
+            return Err(format!("批量清理钥匙串密码失败 (OSStatus {status})"));
+        }
+    }
+    Ok(())
+}
+
 /// 从本机登录钥匙串删除指定 `service` 与 `account` 对应的通用密码（不存在视为成功）。
 pub(crate) fn keychain_delete_generic_password(
     service: &str,

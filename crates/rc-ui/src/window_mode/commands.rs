@@ -769,5 +769,14 @@ pub async fn window_mode_set_picker_open(
         })
         .await;
     }
+    if open {
+        let eval_sid = session_id
+            .filter(|&s| s > 0)
+            .or_else(|| state.window_mode.picker_session_id())
+            .or_else(|| state.single_session_entry().map(|e| e.sid));
+        if let Some(sid) = eval_sid {
+            crate::commands::auto_unlock::evaluate_auto_unlock_for_session(&app, &state, sid);
+        }
+    }
     Ok(())
 }
