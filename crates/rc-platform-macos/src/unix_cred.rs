@@ -138,3 +138,33 @@ pub fn poll_two_fds_readable(
         ))
     }
 }
+
+/// 以独立会话（`setsid()`）和空标准流（`/dev/null`）在后台拉起脱离控制终端的守护子进程。
+#[cfg(unix)]
+pub fn spawn_detached_command(
+    exe: &std::path::Path,
+    args: &[&str],
+    env_overrides: &[(&str, &str)],
+) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for &(k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    // SAFETY: `libc::setsid()` 为 POSIX async-signal-safe 系统调用，在 fork 后 exec 前脱离控制终端，
+    // 防止 CLI 退出或 SIGHUP 误杀常驻 `rcctl daemon`。
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()?;
+    Ok(())
+}

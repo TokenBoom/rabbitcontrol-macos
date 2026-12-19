@@ -430,6 +430,68 @@ pub fn keychain_has_terminal_password(device_key: &str) -> bool {
     }
 }
 
+/// 将指定 `service` / `account` 的通用密码写入（或更新）本机登录钥匙串（`WhenUnlockedThisDeviceOnly`）。
+pub fn keychain_save_generic_password(
+    service: &str,
+    account: &str,
+    password: &str,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::system_auth::keychain_save_generic_password(service, account, password)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account, password);
+        Err("keychain storage is only supported on macOS".to_string())
+    }
+}
+
+/// 从本机登录钥匙串读取指定 `service` / `account` 的通用密码。
+pub fn keychain_load_generic_password(
+    service: &str,
+    account: &str,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::system_auth::keychain_load_generic_password(service, account)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        Ok(None)
+    }
+}
+
+/// 从本机登录钥匙串删除指定 `service` / `account` 的通用密码（不存在视为成功）。
+pub fn keychain_delete_generic_password(service: &str, account: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::system_auth::keychain_delete_generic_password(service, account)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (service, account);
+        Ok(())
+    }
+}
+
+/// 判断当前进程是否运行在交互式本机 Aqua 图形会话（排除 SSH / LoginWindow / 无头后台）。
+pub fn is_aqua_gui_session() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ffi::system_auth::is_aqua_gui_session()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// 持有 `+1` 引用计数的 macOS `CVPixelBuffer` 安全跨线程只读包装器。
+#[cfg(target_os = "macos")]
+pub use ffi::still_snapshot::{retain_cv_pixel_buffer, RetainedPixelBuffer};
+
 /// 立即锁定当前 macOS 桌面会话（仅 macOS 有效，非 macOS 平台返回 `false`）。
 pub fn lock_screen_now() -> bool {
     #[cfg(target_os = "macos")]

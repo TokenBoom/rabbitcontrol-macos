@@ -334,12 +334,54 @@ unsafe fn build_cf_dictionary(
     }
 }
 
+/// 判断当前进程是否位于交互式本机 Aqua 桌面会话（排除 LoginWindow、root 与 SSH 远程会话）。
+pub(crate) fn is_aqua_gui_session() -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some()
+        || std::env::var_os("SSH_TTY").is_some()
+        || std::env::var_os("SSH_CLIENT").is_some()
+    {
+        return false;
+    }
+    // SAFETY: POSIX 纯查询当前有效 UID；`sudo` / root 进程严禁拉起桌面浏览器。
+    if unsafe { raw::geteuid() } == 0 {
+        return false;
+    }
+    if is_login_window_session() {
+        return false;
+    }
+    // SAFETY: 无参纯查询函数，遵循 Copy Rule（非空返回 +1 引用）。
+    let raw_dict = unsafe { raw::CGSessionCopyCurrentDictionary() };
+    let Some(dict_ptr) = NonNull::new(raw_dict.cast_mut()) else {
+        return false;
+    };
+    // SAFETY: `raw_dict` 为有效 +1 `CFDictionary`，交由 `CFRetained` 自动释放。
+    let dict: CFRetained<CFDictionary> = unsafe { CFRetained::from_raw(dict_ptr) };
+    super::display_power::dict_bool_flag(&dict, "kCGSSessionOnConsoleKey")
+        || super::display_power::dict_bool_flag(&dict, "kCGSessionOnConsoleKey")
+}
+
 /// 将设备对应的被控端系统密码写入（或更新）本机登录钥匙串。
 pub(crate) fn keychain_save_terminal_password(
     device_key: &str,
     password: &str,
 ) -> Result<(), String> {
-    let account = sanitize_keychain_account(device_key)
+    keychain_save_generic_password(KEYCHAIN_SERVICE, device_key, password)
+}
+
+/// 将指定 `service` 与 `account` 对应的通用密码写入（或更新）本机登录钥匙串。
+pub(crate) fn keychain_save_generic_password(
+    service: &str,
+    account_key: &str,
+    password: &str,
+) -> Result<(), String> {
+    let svc = service.trim();
+    if svc.is_empty()
+        || svc.len() > MAX_ACCOUNT_BYTES
+        || svc.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Err("钥匙串 service 名称无效".to_string());
+    }
+    let account = sanitize_keychain_account(account_key)
         .ok_or_else(|| "设备标识无效，无法保存至钥匙串".to_string())?;
     if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
         return Err("密码长度不合法，无法保存至钥匙串".to_string());
@@ -367,7 +409,7 @@ pub(crate) fn keychain_save_terminal_password(
         )
     };
 
-    let cf_service = CFString::from_str(KEYCHAIN_SERVICE);
+    let cf_service = CFString::from_str(svc);
     let cf_account = CFString::from_str(&account);
     let pw_bytes = password.as_bytes();
     // SAFETY: `pw_bytes` 在函数内有效且长度 ≤ 512，`CFDataCreate` 会内部拷贝字节。
@@ -438,7 +480,22 @@ pub(crate) fn keychain_save_terminal_password(
 
 /// 从本机登录钥匙串读取设备对应的被控端系统密码。
 pub(crate) fn keychain_load_terminal_password(device_key: &str) -> Result<Option<String>, String> {
-    let Some(account) = sanitize_keychain_account(device_key) else {
+    keychain_load_generic_password(KEYCHAIN_SERVICE, device_key)
+}
+
+/// 从本机登录钥匙串读取指定 `service` 与 `account` 对应的通用密码。
+pub(crate) fn keychain_load_generic_password(
+    service: &str,
+    account_key: &str,
+) -> Result<Option<String>, String> {
+    let svc = service.trim();
+    if svc.is_empty()
+        || svc.len() > MAX_ACCOUNT_BYTES
+        || svc.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Ok(None);
+    }
+    let Some(account) = sanitize_keychain_account(account_key) else {
         return Ok(None);
     };
 
@@ -455,7 +512,7 @@ pub(crate) fn keychain_load_terminal_password(device_key: &str) -> Result<Option
         )
     };
 
-    let cf_service = CFString::from_str(KEYCHAIN_SERVICE);
+    let cf_service = CFString::from_str(svc);
     let cf_account = CFString::from_str(&account);
     let cf_true = CFBoolean::new(true);
 
@@ -517,7 +574,22 @@ pub(crate) fn keychain_load_terminal_password(device_key: &str) -> Result<Option
 
 /// 从本机登录钥匙串删除设备对应的被控端系统密码（不存在视为成功）。
 pub(crate) fn keychain_delete_terminal_password(device_key: &str) -> Result<(), String> {
-    let Some(account) = sanitize_keychain_account(device_key) else {
+    keychain_delete_generic_password(KEYCHAIN_SERVICE, device_key)
+}
+
+/// 从本机登录钥匙串删除指定 `service` 与 `account` 对应的通用密码（不存在视为成功）。
+pub(crate) fn keychain_delete_generic_password(
+    service: &str,
+    account_key: &str,
+) -> Result<(), String> {
+    let svc = service.trim();
+    if svc.is_empty()
+        || svc.len() > MAX_ACCOUNT_BYTES
+        || svc.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Ok(());
+    }
+    let Some(account) = sanitize_keychain_account(account_key) else {
         return Ok(());
     };
 
@@ -531,7 +603,7 @@ pub(crate) fn keychain_delete_terminal_password(device_key: &str) -> Result<(), 
         )
     };
 
-    let cf_service = CFString::from_str(KEYCHAIN_SERVICE);
+    let cf_service = CFString::from_str(svc);
     let cf_account = CFString::from_str(&account);
     let keys = [
         k_class as *const CFString as *const c_void,

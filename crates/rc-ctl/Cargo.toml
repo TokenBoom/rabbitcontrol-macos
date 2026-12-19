@@ -1,0 +1,27 @@
+[package]
+name = "rc-ctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RabbitControl Agent 原生轻量 CLI（rcctl）：无头多会话控制、本机实时监看与桌面服务协同。"
+
+[lib]
+name = "rc_ctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rcctl"
+path = "src/main.rs"
+
+[dependencies]
+rc-capture = { workspace = true }
+rc-client-core = { workspace = true }
+rc-ctl-core = { workspace = true }
+rc-decode = { workspace = true }
+rc-session = { workspace = true }
+rc-types = { workspace = true }
+rc-capture-macos = { path = "../rc-capture-macos" }
+rc-platform-macos = { path = "../rc-platform-macos" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

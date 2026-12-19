@@ -32,7 +32,7 @@ pub use sys_info::{
 };
 pub use unix_cred::{current_effective_gid, current_effective_uid, PollAcceptEvent};
 #[cfg(unix)]
-pub use unix_cred::{poll_two_fds_readable, unix_stream_peer_uid};
+pub use unix_cred::{poll_two_fds_readable, spawn_detached_command, unix_stream_peer_uid};
 pub use window_mode::{recover_window_mode_on_startup, MacosWindowPlatformHooks};
 
 /// 启动阶段恢复上次异常退出遗留的宿主机系统静音状态（转发至 `rc-audio-macos`，STAB-P0-9）。

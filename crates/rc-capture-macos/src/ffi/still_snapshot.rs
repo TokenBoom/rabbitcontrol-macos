@@ -4,8 +4,10 @@
 //! - 仅当控制端确认静止并由 `HostStillRefineController::should_collect_snapshot` 放行后，
 //!   才在本模块内只读锁定 `CVPixelBuffer` 并转换为紧密排列的 `PixelFormat::Rgba8` `CpuFrame`。
 
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
+use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
     kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVReturnSuccess, CVPixelBuffer,
@@ -83,6 +85,109 @@ impl Drop for PixelBufferReadLock<'_> {
         // SAFETY: 与 `acquire` 中的 `ReadOnly` 加锁严格配对。
         unsafe { CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags::ReadOnly) };
     }
+}
+
+/// 持有 `+1` 引用计数的 `CVPixelBuffer` 安全跨线程只读包装器（Drop 时自动 `CFRelease`）。
+///
+/// 供 `rcctl` 等无头客户端在 `Renderer::present()` 返回前同步保留视频帧所有权，
+/// 热路径零 CPU 拷贝，按需截图时通过 [`Self::readback_bgra8`] 安全只读映射到 CPU。
+pub struct RetainedPixelBuffer {
+    inner: CFRetained<CVPixelBuffer>,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: `CVPixelBuffer` 为 CoreFoundation 线程安全引用计数对象，本类型仅执行只读锁回读与 `CFRelease`。
+unsafe impl Send for RetainedPixelBuffer {}
+// SAFETY: 多个只读线程可并发调用 `CVPixelBufferLockBaseAddress(..., ReadOnly)` 读取像素。
+unsafe impl Sync for RetainedPixelBuffer {}
+
+impl RetainedPixelBuffer {
+    /// 返回像素宽。
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// 返回像素高。
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// 将当前保留的 `CVPixelBuffer` 只读回读为紧密排列的 `PixelFormat::Bgra8` `CpuFrame`。
+    ///
+    /// - `32BGRA`：直接按行拷贝为 `Bgra8`，零额外 RGBA 中转分配与通道交换；
+    /// - `'420v'` / `'420f'`：按 BT.709 转码后原地交换 R/B 通道输出 `Bgra8`。
+    #[must_use]
+    pub fn readback_bgra8(&self) -> Option<CpuFrame> {
+        convert_pixel_buffer_to_bgra8(&self.inner)
+    }
+}
+
+/// 从外部不透明 `CVPixelBufferRef` 指针同步增加 `+1` CoreFoundation 引用计数并返回安全 RAII 包装。
+///
+/// # Safety
+/// 调用方必须保证非空 `ptr` 在本调用返回前指向一个有效且存活的 `CVPixelBuffer` 对象
+/// （例如在 `Renderer::present()` 同步回调期间由 `VtDecoder` 保活的解码输出帧）。
+pub unsafe fn retain_cv_pixel_buffer(ptr: *mut std::ffi::c_void) -> Option<RetainedPixelBuffer> {
+    let nn = NonNull::new(ptr.cast::<CVPixelBuffer>())?;
+    // SAFETY: 调用方已满足函数 `# Safety` 契约，`nn` 指向有效存活的 `CVPixelBuffer`，
+    // `CFRetained::retain` 原子增加 +1 引用计数并在 `RetainedPixelBuffer` 析构时配对 `CFRelease`。
+    let retained = unsafe { CFRetained::retain(nn) };
+    let width = u32::try_from(CVPixelBufferGetWidth(&retained)).ok()?;
+    let height = u32::try_from(CVPixelBufferGetHeight(&retained)).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(RetainedPixelBuffer {
+        inner: retained,
+        width,
+        height,
+    })
+}
+
+fn convert_pixel_buffer_to_bgra8(pb: &CVPixelBuffer) -> Option<CpuFrame> {
+    let _lock = PixelBufferReadLock::acquire(pb)?;
+    let width = u32::try_from(CVPixelBufferGetWidth(pb)).ok()?;
+    let height = u32::try_from(CVPixelBufferGetHeight(pb)).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let fmt = CVPixelBufferGetPixelFormatType(pb);
+    if fmt == kCVPixelFormatType_32BGRA {
+        let stride = CVPixelBufferGetBytesPerRow(pb);
+        let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
+        let w_usize = width as usize;
+        let h_usize = height as usize;
+        let row_bytes = w_usize.checked_mul(4)?;
+        if base.is_null() || stride < row_bytes {
+            return None;
+        }
+        let needed = stride.checked_mul(h_usize)?;
+        let total = row_bytes.checked_mul(h_usize)?;
+        // SAFETY: `pb` 已锁定为 ReadOnly，`[base, base + needed)` 在缓冲内存有效范围内。
+        let src = unsafe { std::slice::from_raw_parts(base, needed) };
+        let mut out = Vec::with_capacity(total);
+        for row in 0..h_usize {
+            let start = row * stride;
+            out.extend_from_slice(&src[start..start + row_bytes]);
+        }
+        return Some(CpuFrame {
+            width,
+            height,
+            format: PixelFormat::Bgra8,
+            stride: width.checked_mul(4)?,
+            data: out,
+        });
+    }
+    drop(_lock);
+    let mut cpu = convert_pixel_buffer_to_rgba8(pb)?;
+    for px in cpu.data.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    cpu.format = PixelFormat::Bgra8;
+    Some(cpu)
 }
 
 /// 将单帧 `CVPixelBuffer`（支持 `32BGRA`、`'420v'` BT.709 video range、`'420f'` BT.709 full range）
