@@ -6,14 +6,14 @@
 
 ## 基线版本与上游契约
 
-> 2026-12-19 更新。macOS `main` 升级锁定 Core `v0.2.94` 与 Apple Media `v0.2.85`，落地**「保存被控端系统登录密码与连接时自动解锁」**全链路能力（设备信息弹窗配置/在线校验/清除密码与自动解锁开关、S1 自动解锁可取消横幅与 S2/单应用选择器「记住密码并在下次连接时自动解锁」及「使用已保存密码解锁」、W1 设置 → 安全已保存密码总览与一键清除全部、W3 终端与桌面共用规范设备键钥匙串、登出/踢线/切服/移除设备级联清理）；完整继承 `v0.2.83`–`v0.2.66` 全部能力。
+> 2026-12-19 更新。macOS `v0.2.84` 升级锁定 Core `v0.2.95` 与 Apple Media `v0.2.86`，修复纯应用窗口模式（`tools_only` + `SetMediaPaused(true)`）自动/后台探测硬编选型与 `>= 350ms` 错峰同 `stream_id` 原位热切（非弹窗窗口 `>= 256×144` 启用 HEVC/AV1 硬编、弹窗与小窗保持 H.264）、暂停态 `CodecChoice` 收敛与 `Confirmed` Toast 去重（解绑 `client_rendered_codec` 避免暂停态确认后切回全屏桌面重复弹窗）；完整继承 `v0.2.83`–`v0.2.66` 与保存被控端系统密码自动解锁全部能力。
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | `main`（锁定 `core v0.2.94` 与 `apple-media v0.2.85`；新增保存被控端系统密码与连接时自动解锁，含 `commands/auto_unlock.rs` 7 个 IPC、设备信息弹窗配置/在线校验、S1 可取消横幅、S2/单应用选择器记住与一键解锁、W1 安全总览清除全部及登出/切服/删设备级联清理；完整继承 `v0.2.83`–`v0.2.66`） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.94`（`v0.2.94`：新增 `auto_unlock` 三态自动解锁状态机与规范凭据键、`AppPrefs.device_auto_unlock`、`DisplayControlMsg::{DesktopUnlockCancel, VerifySystemPasswordRequest, VerifySystemPasswordResult}` 与 `Capabilities.supports_password_verify`、`SessionUpdate::VerifySystemPasswordResult` 及初始未锁 `HostScreenState` 主动通告；完整继承 `v0.2.93`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.84`（锁定 `core v0.2.95` 与 `apple-media v0.2.86`；`session-codec-choice.js` 解绑 `Confirmed` Toast 去重键中的 `client_rendered_codec` 消除暂停态→全屏桌面重复提示，集成纯应用窗口模式 HEVC/AV1 硬编与错峰原位热切及保存被控端系统密码自动解锁全部能力；完整继承 `v0.2.83`–`v0.2.66`） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.95`（`v0.2.95`：纯应用窗口暂停态无副作用自动/手动选型 `set_paused_active_codec` 与后台硬件能力热刷新、控制端暂停态 `CodecChoice` 直接收敛防 8s 桌面出画误超时、`PlatformMediaProvider::create_window_encoder_for_attempt` 非 H.264 强制硬编准入、`HostPipeline` `wire_seq` 延续与同 `stream_id` 原位管线热切、`>= 350ms` 逐窗错峰编码对账与 `SetMediaPaused(false)` HiDPI/算力上限对齐；完整继承 `v0.2.94`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
 | `rabbitcontrol-server` | `main` (`950b199`，仅同步 `docs/02-protocol-and-api.md` Stream A `codec_choice_v1` 契约，服务端运行代码无变更，基于 `v0.1.14`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.85` | 升级锁定 `core v0.2.94`；完整继承 `v0.2.84`–`v0.2.72` 全部能力 |
+| `rabbitcontrol-apple-media` | Tag `v0.2.86` | 升级锁定 `core v0.2.95`；完整继承 `v0.2.85`–`v0.2.72` 全部能力 |
 | `rabbitcontrol-spec` | Tag `v1.0.2` | 统一错误目录（**119 个规范错误码、132 个线协议别名**，新增 `codec.encoder_init_failed` 区分硬编初始化失败与系统录屏权限缺失，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
