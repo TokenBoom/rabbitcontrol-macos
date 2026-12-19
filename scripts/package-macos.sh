@@ -157,7 +157,7 @@ fi
 
 echo "==> 构建 $PRODUCT_NAME v$APP_VERSION ($PROFILE, $ARCH)"
 GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || true)"
-BUILD_ARGS=(-p rc-ui --bin rc-ui --bin rc-daemon --bin rc-host-agent)
+BUILD_ARGS=(-p rc-ui --bin rc-ui --bin rc-daemon --bin rc-host-agent -p rc-ctl --bin rcctl)
 if [[ -n "$TARGET_TRIPLE" ]]; then
     BUILD_ARGS+=(--target "$TARGET_TRIPLE")
 fi
@@ -174,12 +174,14 @@ fi
 SRC_BIN="$BIN_DIR/rc-ui"
 DAEMON_BIN="$BIN_DIR/rc-daemon"
 AGENT_BIN="$BIN_DIR/rc-host-agent"
+CTL_BIN="$BIN_DIR/rcctl"
 [[ -x "$SRC_BIN" ]] || die "构建产物不存在: $SRC_BIN"
 [[ -x "$DAEMON_BIN" ]] || die "构建产物不存在: $DAEMON_BIN"
 [[ -x "$AGENT_BIN" ]] || die "构建产物不存在: $AGENT_BIN"
+[[ -x "$CTL_BIN" ]] || die "构建产物不存在: $CTL_BIN"
 
 echo "==> 校验构建产物零仓库开发私钥残留"
-python3 - "$REPO_ROOT" "$SRC_BIN" "$DAEMON_BIN" "$AGENT_BIN" <<'PY' || die "构建产物私钥扫描失败"
+python3 - "$REPO_ROOT" "$SRC_BIN" "$DAEMON_BIN" "$AGENT_BIN" "$CTL_BIN" <<'PY' || die "构建产物私钥扫描失败"
 import json
 import pathlib
 import subprocess
@@ -241,10 +243,12 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$SRC_BIN" "$APP_BUNDLE/Contents/MacOS/$PRODUCT_NAME"
 cp "$DAEMON_BIN" "$APP_BUNDLE/Contents/MacOS/rc-daemon"
 cp "$AGENT_BIN" "$APP_BUNDLE/Contents/MacOS/rc-host-agent"
+cp "$CTL_BIN" "$APP_BUNDLE/Contents/MacOS/rcctl"
 chmod +x \
     "$APP_BUNDLE/Contents/MacOS/$PRODUCT_NAME" \
     "$APP_BUNDLE/Contents/MacOS/rc-daemon" \
-    "$APP_BUNDLE/Contents/MacOS/rc-host-agent"
+    "$APP_BUNDLE/Contents/MacOS/rc-host-agent" \
+    "$APP_BUNDLE/Contents/MacOS/rcctl"
 cp "$ICON_ICNS" "$APP_BUNDLE/Contents/Resources/icon.icns"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
@@ -435,9 +439,11 @@ fi
 
 codesign "${HELPER_SIGN_ARGS[@]}" --sign "$SIGN_ID" --identifier "${BUNDLE_ID}.daemon" "$APP_BUNDLE/Contents/MacOS/rc-daemon"
 codesign "${HELPER_SIGN_ARGS[@]}" --sign "$SIGN_ID" --identifier "${BUNDLE_ID}.agent" "$APP_BUNDLE/Contents/MacOS/rc-host-agent"
+codesign "${HELPER_SIGN_ARGS[@]}" --sign "$SIGN_ID" --identifier "${BUNDLE_ID}.ctl" "$APP_BUNDLE/Contents/MacOS/rcctl"
 codesign "${APP_SIGN_ARGS[@]}" --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/rc-daemon"
 codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/rc-host-agent"
+codesign --verify --strict "$APP_BUNDLE/Contents/MacOS/rcctl"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 DMG_PATH=""

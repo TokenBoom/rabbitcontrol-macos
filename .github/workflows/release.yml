@@ -155,7 +155,8 @@ jobs:
           for target in \
             "dist/RabbitControl.app" \
             "dist/RabbitControl.app/Contents/MacOS/rc-daemon" \
-            "dist/RabbitControl.app/Contents/MacOS/rc-host-agent"; do
+            "dist/RabbitControl.app/Contents/MacOS/rc-host-agent" \
+            "dist/RabbitControl.app/Contents/MacOS/rcctl"; do
             SIG_INFO="$(codesign -dvv --requirements - "$target" 2>&1)"
             echo "=== $target ==="
             echo "$SIG_INFO"
