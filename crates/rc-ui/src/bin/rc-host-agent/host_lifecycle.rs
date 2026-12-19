@@ -9,6 +9,7 @@
 //!   - `agent: Mutex<AgentInner>`：持锁期间严禁文件锁、磁盘 I/O、子进程调用、`HostHandle::spawn*` 或 `HostHandle::stop*`。
 //! - `ipc_server` 仅由 `main()` 与 `SocketWatchdogHandle` 共享，不存入 `AgentCoordinator`（杜绝 `Arc` 循环引用）。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -99,12 +100,46 @@ pub(crate) fn load_reloaded_context() -> ReloadedContext {
     }
 }
 
+/// 单个在途 `ExchangeTcpPunchCoord` 的 RAII 取消句柄；析构时自动从登记表移除，防止内存增长。
+pub(crate) struct TcpPunchCancelGuard<'a> {
+    coord: &'a AgentCoordinator,
+    session_id: String,
+    flag: Arc<AtomicBool>,
+    registered: bool,
+}
+
+impl TcpPunchCancelGuard<'_> {
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+impl Drop for TcpPunchCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let mut map = self
+            .coord
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get_mut(&self.session_id) {
+            list.retain(|f| !Arc::ptr_eq(f, &self.flag));
+            if list.is_empty() {
+                map.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 /// `rc-host-agent` 全局并发协调器（严格执行 DAG 锁序与无锁 Host 启停）。
 pub(crate) struct AgentCoordinator {
     pub(crate) agent: Arc<Mutex<AgentInner>>,
     pub(crate) config_io_lock: Mutex<()>,
     pub(crate) host_spawn_lock: Mutex<()>,
     pub(crate) quit_notify_handle: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) tcp_punch_cancels: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
     pub(crate) keep_awake: rc_ui::power::KeepAwakeManager,
     pub(crate) host_retry_in_flight: AtomicBool,
     pub(crate) offline_check_in_flight: AtomicBool,
@@ -119,11 +154,68 @@ impl AgentCoordinator {
             config_io_lock: Mutex::new(()),
             host_spawn_lock: Mutex::new(()),
             quit_notify_handle: Mutex::new(None),
+            tcp_punch_cancels: Mutex::new(HashMap::new()),
             keep_awake: rc_ui::power::KeepAwakeManager::new(),
             host_retry_in_flight: AtomicBool::new(false),
             offline_check_in_flight: AtomicBool::new(false),
             revoked_wipe_pending: AtomicUsize::new(0),
             stop_flag,
+        }
+    }
+
+    /// 登记一个在途 TCP 打洞协调请求的取消标记（独立叶子锁，严禁与任何其他锁嵌套）。
+    pub(crate) fn register_tcp_punch_cancel(&self, session_id: &str) -> TcpPunchCancelGuard<'_> {
+        let sid = session_id.trim().to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut map = self
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.stop_flag.load(Ordering::Acquire) {
+            flag.store(true, Ordering::Release);
+            return TcpPunchCancelGuard {
+                coord: self,
+                session_id: sid,
+                flag,
+                registered: false,
+            };
+        }
+        map.entry(sid.clone()).or_default().push(Arc::clone(&flag));
+        TcpPunchCancelGuard {
+            coord: self,
+            session_id: sid,
+            flag,
+            registered: true,
+        }
+    }
+
+    /// 立即唤醒并取消指定 `session_id` 的全部在途 `ExchangeTcpPunchCoord` 请求。
+    pub(crate) fn cancel_tcp_punch_session(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let map = self
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get(sid) {
+            for f in list {
+                f.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// 进程停机/升级时取消所有在途 `ExchangeTcpPunchCoord` 请求，避免阻塞 IPC worker 槽位。
+    pub(crate) fn cancel_all_tcp_punches(&self) {
+        let map = self
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for list in map.values() {
+            for f in list {
+                f.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -817,6 +909,7 @@ impl AgentCoordinator {
             }
         }
         self.stop_flag.store(true, Ordering::Release);
+        self.cancel_all_tcp_punches();
         self.cancel_active_spawn();
     }
 

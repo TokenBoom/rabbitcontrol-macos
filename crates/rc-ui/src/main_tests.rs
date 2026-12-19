@@ -24,6 +24,7 @@ fn serialize_session_update_injects_client_supports_av1_on_display_config_withou
         requested_fps: None,
         capture_backend: Some("SCK".to_string()),
         encoder_hardware: Some(true),
+        refinement_caps: None,
     };
 
     let val_false = serialize_session_update_for_ui(&upd, false).expect("应成功序列化");
@@ -35,6 +36,27 @@ fn serialize_session_update_injects_client_supports_av1_on_display_config_withou
     assert!(val_false["data"].get("requested_width").is_none());
     assert!(val_false["data"].get("requested_height").is_none());
     assert!(val_false["data"].get("requested_fps").is_none());
+    assert!(val_false["data"].get("refinement_caps").is_none());
+
+    // 携带远端 RefinementCapability 时原样透传给前端 session-lifecycle.js。
+    let mut upd_with_caps = upd.clone();
+    if let SessionUpdate::DisplayConfig {
+        ref mut refinement_caps,
+        ..
+    } = upd_with_caps
+    {
+        *refinement_caps = Some(rc_pipeline::RefinementCapability {
+            supported: true,
+            true_rgb_capture: true,
+            formats: Vec::new(),
+        });
+    }
+    let val_caps = serialize_session_update_for_ui(&upd_with_caps, true).expect("应成功序列化");
+    assert_eq!(val_caps["data"]["refinement_caps"]["supported"], true);
+    assert_eq!(
+        val_caps["data"]["refinement_caps"]["true_rgb_capture"],
+        true
+    );
 
     let val_true = serialize_session_update_for_ui(&upd, true).expect("应成功序列化");
     assert_eq!(val_true["data"]["client_supports_av1"], true);
@@ -61,6 +83,7 @@ fn serialize_session_update_injects_client_supports_av1_on_display_config_withou
         requested_fps: Some(120),
         capture_backend: None,
         encoder_hardware: None,
+        refinement_caps: None,
     };
     let adaptive_val =
         serialize_session_update_for_ui(&adaptive_upd, false).expect("应成功序列化自适应更新");

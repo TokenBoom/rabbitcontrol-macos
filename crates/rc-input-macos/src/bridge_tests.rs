@@ -154,9 +154,9 @@ fn bridge_set_screen_size_updates_injector_bounds_without_clamping() {
     );
 }
 
-/// 按钮：批内移动后的按钮用该坐标；未知侧键显式报错（不静默丢）。
+/// 按钮：批内移动后的按钮用该坐标；中键与侧键 X1/X2 均正确映射投递。
 #[test]
-fn bridge_buttons_use_latest_position_and_reject_side_buttons() {
+fn bridge_buttons_use_latest_position_and_support_side_buttons() {
     let (mut bridge, recorded) = bridge_with(ScreenBounds::new(0.0, 0.0, 1000.0, 1000.0));
     bridge
         .inject(&[
@@ -167,27 +167,56 @@ fn bridge_buttons_use_latest_position_and_reject_side_buttons() {
             },
         ])
         .unwrap();
-    let posted = recorded.lock().expect("posted");
-    let PlannedEvent::Mouse { kind, button, x, y } = posted[1] else {
-        panic!("must be Mouse");
+    let (mx, my) = {
+        let posted = recorded.lock().expect("posted");
+        let PlannedEvent::Mouse { kind, button, x, y } = posted[1] else {
+            panic!("must be Mouse");
+        };
+        assert_eq!(kind, PlannedMouseKind::Down);
+        assert_eq!(button, PointerButtonKind::Right);
+        let PlannedEvent::Mouse { x: mx, y: my, .. } = posted[0] else {
+            panic!("must be Mouse");
+        };
+        assert_eq!((x, y), (mx, my));
+        (mx, my)
     };
-    assert_eq!(kind, PlannedMouseKind::Down);
-    assert_eq!(button, PointerButtonKind::Right);
-    // 与前一移动同坐标（约中心）
-    let PlannedEvent::Mouse { x: mx, y: my, .. } = posted[0] else {
-        panic!("must be Mouse");
-    };
-    assert_eq!((x, y), (mx, my));
 
-    // X1 / X2：显式错误
-    for button in [MouseButton::X1, MouseButton::X2] {
-        let err = bridge
-            .inject(&[InputEvent::MouseButton {
-                button,
-                pressed: true,
-            }])
-            .unwrap_err();
-        assert!(err.to_string().contains("侧键"), "{err}");
+    // X1 / X2：正确映射为 PointerButtonKind::X1 / X2 且沿用最近移动坐标
+    for (button, expected) in [
+        (MouseButton::X1, PointerButtonKind::X1),
+        (MouseButton::X2, PointerButtonKind::X2),
+    ] {
+        recorded.lock().expect("posted").clear();
+        bridge
+            .inject(&[
+                InputEvent::MouseButton {
+                    button,
+                    pressed: true,
+                },
+                InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                },
+            ])
+            .unwrap();
+        let posted = recorded.lock().expect("posted");
+        assert_eq!(
+            *posted,
+            vec![
+                PlannedEvent::Mouse {
+                    kind: PlannedMouseKind::Down,
+                    button: expected,
+                    x: mx,
+                    y: my,
+                },
+                PlannedEvent::Mouse {
+                    kind: PlannedMouseKind::Up,
+                    button: expected,
+                    x: mx,
+                    y: my,
+                },
+            ]
+        );
     }
 }
 
@@ -301,18 +330,19 @@ fn bridge_sync_is_noop() {
     );
 }
 
-/// 批内隔离（翻译失败）：批 [X1 按下, A 按下, A 松开] 中 X1 的
-/// convert 错误不得吞掉后面的松键——批尾返回含「侧键」的首错，
+/// 批内隔离（翻译失败）：批 [未知扫描码, A 按下, A 松开] 中未知扫描码的
+/// convert 错误不得吞掉后面的松键——批尾返回首错，
 /// 假投递器仍记录到两条 Key 事件且顺序保留。修复前 `?` 提前返回，
 /// 坏事件之后的同批事件全部蒸发（松键丢失 = 用户端永久卡键）。
 #[test]
-fn side_button_error_does_not_drop_sibling_key_events_in_batch() {
+fn convert_error_does_not_drop_sibling_key_events_in_batch() {
     let (mut bridge, recorded) = bridge_with(ScreenBounds::new(0.0, 0.0, 100.0, 100.0));
     let err = bridge
         .inject(&[
-            InputEvent::MouseButton {
-                button: MouseButton::X1,
+            InputEvent::Key {
+                scancode: 0xFFFF,
                 pressed: true,
+                modifiers: 0,
             },
             InputEvent::Key {
                 scancode: 0x1E, // Set 1 A
@@ -325,8 +355,8 @@ fn side_button_error_does_not_drop_sibling_key_events_in_batch() {
                 modifiers: 0,
             },
         ])
-        .expect_err("批内含侧键仍必须返回错误");
-    assert!(err.to_string().contains("侧键"), "{err}");
+        .expect_err("批内含未知扫描码仍必须返回错误");
+    assert!(err.to_string().contains("scancode"), "{err}");
 
     let posted = recorded.lock().expect("posted");
     assert_eq!(

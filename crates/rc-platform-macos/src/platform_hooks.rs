@@ -158,6 +158,10 @@ impl ClientPlatformHooks for MacosClientPlatformHooks {
         }
     }
 
+    fn current_app_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
     fn wake_display_if_asleep(&self) -> std::result::Result<Option<Box<dyn Any + Send>>, String> {
         #[cfg(target_os = "macos")]
         {

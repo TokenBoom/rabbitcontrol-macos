@@ -564,6 +564,128 @@ mod imp {
             Self::call_with_secret(socket_path, &secret, req, timeout)
         }
 
+        /// 向指定 Unix Socket 发送单次 IPC 请求并在当前线程以可中断切片等待响应（零额外线程，取消时立即关闭 Socket）。
+        pub fn call_cancellable(
+            socket_path: &Path,
+            secret_path: &Path,
+            req: ServiceRequest,
+            timeout: Duration,
+            cancel: &AtomicBool,
+        ) -> Result<ServiceResponse, String> {
+            if cancel.load(Ordering::Acquire) {
+                return Err("操作已取消".to_string());
+            }
+            let secret = read_ipc_secret(secret_path)?;
+            Self::call_with_secret_cancellable(socket_path, &secret, req, timeout, cancel)
+        }
+
+        /// 使用内存中的共享密钥向指定 Unix Socket 发送单次可中断 IPC 请求（零额外线程）。
+        pub fn call_with_secret_cancellable(
+            socket_path: &Path,
+            secret: &str,
+            req: ServiceRequest,
+            timeout: Duration,
+            cancel: &AtomicBool,
+        ) -> Result<ServiceResponse, String> {
+            if cancel.load(Ordering::Acquire) {
+                return Err("操作已取消".to_string());
+            }
+            let deadline = Instant::now() + timeout;
+            let mut stream = UnixStream::connect(socket_path)
+                .map_err(|e| format!("连接本地服务失败 {}: {e}", socket_path.display()))?;
+            let write_timeout = timeout
+                .min(Duration::from_secs(2))
+                .max(Duration::from_millis(50));
+            let _ = stream.set_write_timeout(Some(write_timeout));
+
+            if cancel.load(Ordering::Acquire) {
+                return Err("操作已取消".to_string());
+            }
+            let envelope = IpcEnvelope {
+                secret: secret.to_string(),
+                req,
+            };
+            let mut payload =
+                serde_json::to_vec(&envelope).map_err(|e| format!("序列化 IPC 请求失败: {e}"))?;
+            payload.push(b'\n');
+            stream.write_all(&payload).map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    format!("发送 IPC 请求超时: {e}")
+                } else {
+                    format!("发送 IPC 请求失败: {e}")
+                }
+            })?;
+            stream.flush().map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    format!("刷新 IPC 请求超时: {e}")
+                } else {
+                    format!("刷新 IPC 请求失败: {e}")
+                }
+            })?;
+
+            let slice = Duration::from_millis(25);
+            let _ = stream.set_read_timeout(Some(slice));
+            let mut resp_buf: Vec<u8> = Vec::with_capacity(512);
+            let mut chunk = [0u8; 4096];
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("操作已取消".to_string());
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err("读取 IPC 响应超时".to_string());
+                }
+                if rem < slice {
+                    let _ = stream.set_read_timeout(Some(rem));
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) => {
+                        if resp_buf.is_empty() {
+                            return Err("本地服务提前关闭连接".to_string());
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        if resp_buf.len().saturating_add(n) > MAX_IPC_LINE_BYTES + 1 {
+                            return Err("本地服务响应体积超限".to_string());
+                        }
+                        resp_buf.extend_from_slice(&chunk[..n]);
+                        if resp_buf.contains(&b'\n') {
+                            break;
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!("读取 IPC 响应失败: {e}"));
+                    }
+                }
+            }
+            let line_end = resp_buf
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(resp_buf.len());
+            if line_end > MAX_IPC_LINE_BYTES {
+                return Err("本地服务响应体积超限".to_string());
+            }
+            let line = std::str::from_utf8(&resp_buf[..line_end])
+                .map_err(|e| format!("IPC 响应 UTF-8 解码失败: {e}"))?;
+            serde_json::from_str::<ServiceResponse>(line.trim_end())
+                .map_err(|e| format!("解析 IPC 响应失败: {e}"))
+        }
+
         /// 使用内存中的共享密钥向指定 Unix Socket 发送单次 IPC 请求。
         pub fn call_with_secret(
             socket_path: &Path,
@@ -680,6 +802,28 @@ mod imp {
             _secret_path: &Path,
             _req: ServiceRequest,
             _timeout: Duration,
+        ) -> Result<ServiceResponse, String> {
+            Err("当前平台暂不支持本地后台服务 Unix Socket IPC".to_string())
+        }
+
+        /// 非 Unix 平台返回平台不支持错误。
+        pub fn call_cancellable(
+            _socket_path: &Path,
+            _secret_path: &Path,
+            _req: ServiceRequest,
+            _timeout: Duration,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<ServiceResponse, String> {
+            Err("当前平台暂不支持本地后台服务 Unix Socket IPC".to_string())
+        }
+
+        /// 非 Unix 平台返回平台不支持错误。
+        pub fn call_with_secret_cancellable(
+            _socket_path: &Path,
+            _secret: &str,
+            _req: ServiceRequest,
+            _timeout: Duration,
+            _cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<ServiceResponse, String> {
             Err("当前平台暂不支持本地后台服务 Unix Socket IPC".to_string())
         }

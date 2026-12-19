@@ -41,7 +41,8 @@ use crate::service_manager;
 use crate::updater::{
     apply_mirror_prefix, attach_sha256sums, constant_time_eq_hex, find_sha256sums_asset,
     find_sidecar_sha256_asset, is_valid_sha256_hex, parse_github_release_json,
-    sanitize_update_mirror_url, validate_update_https_url, ReleaseInfo, MAX_UPDATE_PACKAGE_BYTES,
+    register_update_package_verifier, sanitize_update_mirror_url, validate_update_https_url,
+    ReleaseInfo, SemVer, UpdatePackageVerifier, MAX_UPDATE_PACKAGE_BYTES,
 };
 
 mod dmg_and_mount;
@@ -823,8 +824,76 @@ impl ClientUpdateHooks for MacosUpdateHooks {
     }
 }
 
-/// 在 `rc-ui` 与 `rc-host-agent` 启动时注册 macOS 自动更新钩子（幂等）。
+/// 注入到 `rc_client_core::updater` 的 macOS 更新包安装前密码学验签器。
+///
+/// 在 `host_relay` 触发真实安装之前，强制复核：
+/// 1. `target_version` 合法性与严格防降级单调性；
+/// 2. 更新包为受控普通文件（`O_NOFOLLOW | O_NONBLOCK`）且 SHA-256 常量时间匹配；
+/// 3. macOS 上隔离拷贝至 `0700` 暂存目录并只读挂载 DMG，核验内部 `RabbitControl.app` 及其
+///    `rc-daemon` / `rc-host-agent` 均通过 `codesign --verify --deep --strict -R` 证书叶钉扎，
+///    且 `Info.plist` 版本与 `target_version` 一致。
+pub struct MacosUpdatePackageVerifier;
+
+impl UpdatePackageVerifier for MacosUpdatePackageVerifier {
+    fn verify_package(
+        &self,
+        pkg_path: &Path,
+        expected_sha256: &str,
+        target_version: &str,
+    ) -> Result<(), String> {
+        verify_update_package_for_install(pkg_path, expected_sha256, target_version)
+    }
+}
+
+/// 校验已落盘更新包是否满足 macOS SHA-256、版本单调性与 `codesign -R` 证书钉扎要求。
+pub fn verify_update_package_for_install(
+    pkg_path: &Path,
+    expected_sha256: &str,
+    target_version: &str,
+) -> Result<(), String> {
+    if !is_valid_sha256_hex(expected_sha256) {
+        return Err("期望 SHA-256 摘要格式无效".to_string());
+    }
+    let expected_ver = SemVer::parse(target_version)
+        .ok_or_else(|| format!("更新包目标版本号无效: {target_version}"))?;
+    let target_app = resolve_target_app_bundle();
+    let current_app = current_exe_app_bundle();
+    let floor_ver = resolve_installed_version_floor(&target_app, current_app.as_deref())?;
+    check_version_monotonicity(target_version, Some(&floor_ver))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let (staging_dir, staged_dmg) =
+            dmg_and_mount::copy_dmg_to_private_staging_and_verify(pkg_path, expected_sha256)?;
+        let _stage_guard = install_and_verify::StageDirGuard::new(staging_dir.clone());
+        let mount_guard = dmg_and_mount::DmgMountGuard::attach_in(&staging_dir, &staged_dmg)?;
+        let (_app_path, _leaf, candidate_ver) = dmg_and_mount::locate_and_verify_app_in_mount(
+            mount_guard.path(),
+            &target_app,
+            current_app.as_deref(),
+        )?;
+        let parsed_candidate = SemVer::parse(&candidate_ver)
+            .ok_or_else(|| format!("更新包内应用版本号无效: {candidate_ver}"))?;
+        if parsed_candidate != expected_ver {
+            return Err(format!(
+                "更新包内应用版本 v{candidate_ver} 与声明目标版本 v{target_version} 不一致"
+            ));
+        }
+        drop(mount_guard);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = expected_ver;
+        verify_regular_file_sha256(pkg_path, expected_sha256, MAX_UPDATE_PACKAGE_BYTES)?;
+        Ok(())
+    }
+}
+
+/// 在 `rc-ui` 与 `rc-host-agent` 启动时注册 macOS 自动更新钩子与更新包密码学验签器（幂等）。
 pub fn register_macos_update_hooks() -> bool {
+    let _ = register_update_package_verifier(Arc::new(MacosUpdatePackageVerifier));
     register_update_hooks(Arc::new(MacosUpdateHooks))
 }
 

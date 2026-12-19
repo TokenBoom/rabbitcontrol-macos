@@ -113,6 +113,7 @@ impl CtlPlatformHooks for MacosCtlHooks {
 /// 运行 macOS `rcctl` 主命令行并返回语义化退出码。
 pub fn run_macos_cli() -> std::process::ExitCode {
     rc_platform_macos::register_all();
+    desktop_ipc::register_external_udp_port_hold_hook();
     let hooks: Arc<dyn CtlPlatformHooks> = Arc::new(MacosCtlHooks);
     let transport: Arc<dyn rc_ctl_core::LocalIpcTransport> = Arc::new(MacosUdsIpc);
     rc_ctl_core::run_cli(hooks, transport)

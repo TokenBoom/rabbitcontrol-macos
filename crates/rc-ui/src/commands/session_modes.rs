@@ -24,8 +24,9 @@ use super::session::{
 };
 use super::session_controls::{clear_shortcut_tap_focus_if_sid, sync_shortcut_tap_runtime};
 use super::session_routing::{
-    build_session_mtls_bundle, connection_mode_label, effective_target_for_mode,
-    prepare_session_security, resolve_endpoint_and_grant, resolve_session_target_meta,
+    build_session_mtls_bundle, build_session_signaling_proxy, connection_mode_label,
+    effective_target_for_mode, prepare_session_security, resolve_endpoint_and_grant,
+    resolve_session_target_meta, ConnectGrantCancelGuard,
 };
 use super::tools_portmap::restore_saved_portmaps_for_session;
 
@@ -195,7 +196,7 @@ pub async fn set_session_connection_mode(
         &state,
         Some(&entry),
         effective_target,
-        force_relay,
+        parsed_mode,
         false,
         Some(my_epoch),
     )
@@ -207,6 +208,7 @@ pub async fn set_session_connection_mode(
             return Err(err);
         }
     };
+    let mut grant_guard = ConnectGrantCancelGuard::new(&state, relay_grant.as_ref());
     if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Err("会话状态已变更，请重试".to_string());
     }
@@ -293,13 +295,15 @@ pub async fn set_session_connection_mode(
         owner_signer: security.owner_signer,
         lan_direct_addr: security.lan_direct_addr,
         lan_direct_addrs: security.lan_direct_addrs,
-        signal_client,
+        signal_client: signal_client.clone(),
+        signaling_proxy: build_session_signaling_proxy(&state, &signal_client),
         target_device_id: meta.relay_target_id.clone(),
         self_device_id,
         self_device_name,
         self_os,
     };
 
+    grant_guard.disarm();
     if let Err(err) = activate_session_with_cfg(
         &app, &state, &entry, my_epoch, ui_cfg, watch_only, meta, None,
     )
@@ -692,7 +696,7 @@ pub async fn set_session_mtls_mode(
         &state,
         Some(&entry),
         effective_target,
-        meta.force_relay,
+        meta.connection_mode,
         false,
         Some(my_epoch),
     )
@@ -704,6 +708,7 @@ pub async fn set_session_mtls_mode(
             return Err(UiCommandError::from_session_or_signal_error(err));
         }
     };
+    let mut grant_guard = ConnectGrantCancelGuard::new(&state, relay_grant.as_ref());
     if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Err(UiCommandError::from_ui_error(ui_error::resolve_ui_error(
             codes::SESSION_CANCELLED,
@@ -795,13 +800,15 @@ pub async fn set_session_mtls_mode(
         owner_signer: security.owner_signer,
         lan_direct_addr: security.lan_direct_addr,
         lan_direct_addrs: security.lan_direct_addrs,
-        signal_client,
+        signal_client: signal_client.clone(),
+        signaling_proxy: build_session_signaling_proxy(&state, &signal_client),
         target_device_id: meta.relay_target_id.clone(),
         self_device_id,
         self_device_name,
         self_os,
     };
 
+    grant_guard.disarm();
     if let Err(err) = activate_session_with_cfg(
         &app, &state, &entry, my_epoch, ui_cfg, watch_only, meta, None,
     )

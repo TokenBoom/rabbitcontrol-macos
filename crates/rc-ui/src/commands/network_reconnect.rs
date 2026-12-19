@@ -37,8 +37,8 @@ use super::session::{
     teardown_session_and_wait, ConnectingEpochGuard,
 };
 use super::session_routing::{
-    effective_target_for_mode, prepare_session_security, resolve_endpoint_and_grant,
-    resolve_session_target_meta,
+    build_session_signaling_proxy, effective_target_for_mode, prepare_session_security,
+    resolve_endpoint_and_grant, resolve_session_target_meta, ConnectGrantCancelGuard,
 };
 
 /// 前端「设置 → 网络」UPnP / NAT-PMP 自动端口映射开关与实时状态快照。
@@ -481,11 +481,12 @@ async fn reconnect_with_saved_params(
         state,
         Some(entry),
         effective_target,
-        force_relay,
+        meta.connection_mode,
         takeover,
         Some(my_epoch),
     )
     .await?;
+    let mut grant_guard = ConnectGrantCancelGuard::new(state, relay_grant.as_ref());
     if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Ok(());
     }
@@ -562,13 +563,15 @@ async fn reconnect_with_saved_params(
         owner_signer: security.owner_signer,
         lan_direct_addr: security.lan_direct_addr,
         lan_direct_addrs: security.lan_direct_addrs,
-        signal_client,
+        signal_client: signal_client.clone(),
+        signaling_proxy: build_session_signaling_proxy(state, &signal_client),
         target_device_id: meta.relay_target_id.clone(),
         self_device_id,
         self_device_name,
         self_os,
     };
 
+    grant_guard.disarm();
     activate_session_with_cfg(app, state, entry, my_epoch, ui_cfg, watch_only, meta, None).await
 }
 

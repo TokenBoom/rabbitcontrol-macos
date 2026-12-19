@@ -13,8 +13,8 @@
 //!
 //! # 已知限制（见任务卡 / concerns）
 //!
-//! - `X1`/`X2` 侧键：CGEvent 路径只有左/右/中三键（[`PointerButtonKind`]），
-//!   显式返回错误而不是静默丢弃。错误自 2026-11-21 起在批内隔离
+//! - `X1`/`X2` 侧键：经 CoreGraphics `OtherMouseDown/Up/Dragged` +
+//!   `MOUSE_EVENT_BUTTON_NUMBER = 3/4` 投递；错误自 2026-11-21 起在批内隔离
 //!   （同 `rc_input::InputChannel::pump_receiver` 语义）：单条翻译 /
 //!   投递失败只记首错，同批剩余事件继续处理，兄弟事件（含松键）
 //!   不再随批蒸发；
@@ -102,11 +102,8 @@ impl<P: EventPoster + Send> InputBridge<P> {
                     MouseButton::Left => PointerButtonKind::Left,
                     MouseButton::Right => PointerButtonKind::Right,
                     MouseButton::Middle => PointerButtonKind::Middle,
-                    MouseButton::X1 | MouseButton::X2 => {
-                        return Err(Error::InvalidConfig(format!(
-                            "macOS CGEvent 注入路径不支持侧键 {button:?}（PointerButtonKind 只有左/右/中）"
-                        )));
-                    }
+                    MouseButton::X1 => PointerButtonKind::X1,
+                    MouseButton::X2 => PointerButtonKind::X2,
                 };
                 // 线格式的按钮事件不带坐标：优先用批内最近移动位置，其次查询系统真实光标，
                 // 不可用时再退到屏幕中心（离线单测与无窗口服务兜底）。

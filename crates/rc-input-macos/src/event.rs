@@ -7,15 +7,19 @@
 
 use crate::keymap::Key;
 
-/// 指针（鼠标）按键。`CGMouseButton` 只有左/右/中三个，不做多余设计。
+/// 指针（鼠标）按键（左/右/中/侧键 X1/X2；中与侧键经 CoreGraphics `OtherMouse*` + `MOUSE_EVENT_BUTTON_NUMBER` 区分）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointerButtonKind {
     /// 左键（主键）。
     Left,
     /// 右键（次键 / 菜单键）。
     Right,
-    /// 中键（滚轮按下）。
+    /// 中键（滚轮按下，`MOUSE_EVENT_BUTTON_NUMBER = 2`）。
     Middle,
+    /// 侧键 X1（后退，`MOUSE_EVENT_BUTTON_NUMBER = 3`）。
+    X1,
+    /// 侧键 X2（前进，`MOUSE_EVENT_BUTTON_NUMBER = 4`）。
+    X2,
 }
 
 /// 一条输入事件——受控端要「重放」的最小单位。

@@ -3,13 +3,13 @@
 //! 直接复用既有 `daemon.sock`（单点 Refresh Token 轮换）与 `agent.sock`（单信令长连接与跨进程 P2P UDP 租约），
 //! 彻底消除 CLI 与桌面端之间的令牌重放吊销、信令互踢与 UDP 探测端口冲突；未安装后台服务时平滑回退独立配置。
 
-use std::collections::HashMap;
 use std::io::Read;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rc_client_core::auth_client::{
@@ -19,7 +19,7 @@ use rc_client_core::cert_manager::CertManager;
 use rc_client_core::config_paths;
 use rc_client_core::server_config::{self, ServerConfig, ServerConnectionState};
 use rc_client_core::session_bridge::SessionMtlsBundle;
-use rc_client_core::signal_client::ConnectGrant;
+use rc_client_core::signal_client::{self, ConnectGrant};
 use rc_ctl_core::error::{CtlError, CtlErrorCode};
 use rc_ctl_core::hooks::{ConnectGrantRequest, DeviceSummary, ResolvedConnectTarget};
 use rc_session::auth::OwnerTicketSigner;
@@ -28,14 +28,7 @@ use serde::{Deserialize, Serialize};
 const DESKTOP_IPC_MAX_LINE_BYTES: usize = 256 * 1024;
 const UDP_LEASE_TTL_MS: u64 = 30_000;
 const UDP_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
-
-type LeaseStopSignal = Arc<(Mutex<bool>, Condvar)>;
-
-static UDP_LEASE_RENEWERS: OnceLock<Mutex<HashMap<u64, LeaseStopSignal>>> = OnceLock::new();
-
-fn lease_renewers() -> &'static Mutex<HashMap<u64, LeaseStopSignal>> {
-    UDP_LEASE_RENEWERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
+const UDP_LEASE_IPC_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Serialize)]
 struct DesktopIpcEnvelope<'a> {
@@ -52,9 +45,18 @@ enum DesktopIpcReply {
     },
     AuthSession(Box<StoredAuthSession>),
     ConnectGrant(Box<ConnectGrant>),
+    ConnectGrantEx {
+        grant: Box<ConnectGrant>,
+        #[serde(default)]
+        local_udp_outbound_interface: Option<rc_client_core::net_iface::LocalInterface>,
+    },
     ServerStatus(Box<rc_client_core::server_config::ServerStatusSnapshot>),
     P2pUdpPortLease {
         lease_id: u64,
+    },
+    LanAddrs {
+        #[serde(default)]
+        addrs: Vec<String>,
     },
     ReloginRequired {
         message: String,
@@ -72,7 +74,23 @@ fn read_desktop_secret(path: &Path) -> Result<String, String> {
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err("拒绝读取符号链接或非普通文件 IPC 密钥".to_string());
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("打开桌面 IPC 密钥失败: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004) 消除 symlink/FIFO TOCTOU。
+        opts.custom_flags(0x0104);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("打开桌面 IPC 密钥失败: {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("读取桌面 IPC 密钥属性失败: {e}"))?;
+    if !opened_meta.file_type().is_file() {
+        return Err("桌面 IPC 密钥不是普通文件".to_string());
+    }
     let mut raw = String::new();
     file.take(4096)
         .read_to_string(&mut raw)
@@ -109,6 +127,21 @@ fn call_desktop_socket(
     req: serde_json::Value,
     timeout: Duration,
 ) -> Result<DesktopIpcReply, String> {
+    call_desktop_socket_with_secret_path(
+        socket_path,
+        &config_paths::ipc_secret_path(),
+        req,
+        timeout,
+    )
+}
+
+#[cfg(unix)]
+fn call_desktop_socket_with_secret_path(
+    socket_path: &Path,
+    secret_path: &Path,
+    req: serde_json::Value,
+    timeout: Duration,
+) -> Result<DesktopIpcReply, String> {
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
 
@@ -117,7 +150,7 @@ fn call_desktop_socket(
     if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
         return Err("桌面 IPC 路径不是有效 Unix Socket".to_string());
     }
-    let secret = read_desktop_secret(&config_paths::ipc_secret_path())?;
+    let secret = read_desktop_secret(secret_path)?;
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("连接桌面服务失败 ({}): {e}", socket_path.display()))?;
 
@@ -162,6 +195,16 @@ fn call_desktop_socket(
 #[cfg(not(unix))]
 fn call_desktop_socket(
     _socket_path: &Path,
+    _req: serde_json::Value,
+    _timeout: Duration,
+) -> Result<DesktopIpcReply, String> {
+    Err("桌面 Unix Socket IPC 仅支持 Unix 平台".to_string())
+}
+
+#[cfg(not(unix))]
+fn call_desktop_socket_with_secret_path(
+    _socket_path: &Path,
+    _secret_path: &Path,
     _req: serde_json::Value,
     _timeout: Duration,
 ) -> Result<DesktopIpcReply, String> {
@@ -390,6 +433,8 @@ pub fn request_connect_grant(
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    // `req.mode`（"control" / "watch_only"）在会话握手层通过 `UiSessionConfig.watch_only` 强制执行，
+    // 信令路由模式保持 `"auto"` 以避免与媒体路由策略语义错位。
     let timeout_ms = req.timeout_ms.clamp(2_000, 15_000);
     let reply = call_desktop_socket(
         &agent_sock,
@@ -399,6 +444,7 @@ pub fn request_connect_grant(
             "timeout_ms": timeout_ms,
             "force_relay": false,
             "takeover": req.takeover,
+            "connection_mode": "auto",
         }),
         Duration::from_millis(timeout_ms + 2_000),
     )
@@ -411,6 +457,13 @@ pub fn request_connect_grant(
 
     let grant = match reply {
         DesktopIpcReply::ConnectGrant(g) => *g,
+        DesktopIpcReply::ConnectGrantEx {
+            mut grant,
+            local_udp_outbound_interface,
+        } => {
+            grant.local_udp_outbound_interface = local_udp_outbound_interface;
+            *grant
+        }
         DesktopIpcReply::Error { message } => return Err(classify_connect_error(message)),
         other => {
             return Err(CtlError::new(
@@ -509,32 +562,17 @@ pub fn request_connect_grant(
         _ => None,
     };
 
-    let udp_port_lease_id = grant.local_udp_port.and_then(|port| {
-        call_desktop_socket(
-            &agent_sock,
-            serde_json::json!({
-                "op": "acquire_p2p_udp_port",
-                "port": port,
-                "lease_ttl_ms": UDP_LEASE_TTL_MS,
-            }),
-            Duration::from_millis(800),
-        )
-        .ok()
-        .and_then(|r| match r {
-            DesktopIpcReply::P2pUdpPortLease { lease_id } => {
-                start_udp_lease_renewer(lease_id);
-                Some(lease_id)
-            }
-            _ => None,
-        })
-    });
+    // 仅将本机 `rc-host-agent` 局域网发现缓存命中的显式地址写入 `lan_direct_addrs`（与 rc-ui 对齐）；
+    // `grant.peer_lan_addrs` 继续经 `relay_grant` 交由 `session_bridge/routing.rs` 执行跨公网站点与同网段安全门禁过滤，
+    // 绝不提前提升至 `lan_direct_addrs` 绕过跨站保护或挤占前 4 个 Happy Eyeballs 槽位。
+    let cached_lan_addrs = lookup_cached_lan_addrs_at(
+        &agent_sock,
+        &config_paths::ipc_secret_path(),
+        &grant.target_id,
+    );
+    let lan_direct_addrs = parse_valid_lan_addrs(&cached_lan_addrs);
 
-    let lan_direct_addrs: Vec<SocketAddr> = grant
-        .peer_lan_addrs
-        .iter()
-        .filter_map(|s| s.parse::<SocketAddr>().ok())
-        .collect();
-
+    // UDP 探测端口租约已接入 Core RAII `set_external_udp_port_hold_hook`，仅在打洞/复探窗口按需持有并自动释放。
     Ok(Some(ResolvedConnectTarget {
         connect_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
         relay_grant: Some(grant),
@@ -544,66 +582,234 @@ pub fn request_connect_grant(
         lan_direct_addrs,
         self_device_id: Some(cert_meta.device_id),
         self_device_name: Some("rcctl-macos".to_string()),
-        udp_port_lease_id,
+        udp_port_lease_id: None,
     }))
 }
 
-fn start_udp_lease_renewer(lease_id: u64) {
-    let signal = Arc::new((Mutex::new(false), Condvar::new()));
-    {
-        let mut map = lease_renewers().lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(lease_id, Arc::clone(&signal));
+/// 查询指定 `agent.sock` 中与 `target_device_id` 匹配的本地局域网缓存地址（旧版服务报错或超时静默回退空列表）。
+pub fn lookup_cached_lan_addrs_at(
+    sock_path: &Path,
+    secret_path: &Path,
+    target_device_id: &str,
+) -> Vec<String> {
+    let did = target_device_id.trim();
+    if did.is_empty() {
+        return Vec::new();
     }
-    let _ = std::thread::Builder::new()
-        .name(format!("rcctl-udp-lease-{lease_id}"))
-        .spawn(move || loop {
-            let (lock, cv) = &*signal;
-            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if *g {
-                break;
-            }
-            let (g, _) = cv
-                .wait_timeout(g, UDP_LEASE_RENEW_INTERVAL)
-                .unwrap_or_else(|e| e.into_inner());
-            if *g {
-                break;
-            }
-            drop(g);
-            let renewed = matches!(
-                call_desktop_socket(
-                    &config_paths::agent_socket_path(),
-                    serde_json::json!({
-                        "op": "renew_p2p_udp_port",
-                        "lease_id": lease_id,
-                        "lease_ttl_ms": UDP_LEASE_TTL_MS,
-                    }),
-                    Duration::from_secs(1),
-                ),
-                Ok(DesktopIpcReply::Ok) | Ok(DesktopIpcReply::P2pUdpPortLease { .. })
-            );
-            if !renewed {
-                break;
-            }
-        });
+    match call_desktop_socket_with_secret_path(
+        sock_path,
+        secret_path,
+        serde_json::json!({
+            "op": "lookup_lan_addrs",
+            "target_device_id": did,
+        }),
+        Duration::from_millis(500),
+    ) {
+        Ok(DesktopIpcReply::LanAddrs { addrs }) => addrs,
+        _ => Vec::new(),
+    }
 }
 
-/// 停止续期并主动归还向本机 `rc-host-agent` 租借的跨进程 P2P UDP 探测端口租约。
-pub fn release_p2p_udp_port_lease(lease_id: u64) {
-    let removed = {
-        let mut map = lease_renewers().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&lease_id)
-    };
-    if let Some(sig) = removed {
-        let mut stopped = sig.0.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = true;
-        sig.1.notify_all();
+/// 解析并去重有效非零端口局域网候选地址（保持原优先级顺序，过滤畸形条目与端口 0）。
+pub fn parse_valid_lan_addrs(raw_addrs: &[String]) -> Vec<SocketAddr> {
+    let mut parsed: Vec<SocketAddr> = Vec::new();
+    for raw in raw_addrs {
+        if let Ok(addr) = raw.trim().parse::<SocketAddr>() {
+            if addr.port() != 0 && !parsed.contains(&addr) {
+                parsed.push(addr);
+            }
+        }
     }
+    parsed
+}
+
+fn is_lease_gone_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    msg.contains("不存在")
+        || msg.contains("已过期")
+        || msg.contains("无效租约")
+        || lower.contains("not found")
+        || lower.contains("expired")
+        || lower.contains("unknown lease")
+}
+
+struct CtlUdpPortLeaseGuard {
+    sock_path: PathBuf,
+    secret_path: PathBuf,
+    lease_id: u64,
+    stop_state: Arc<(Mutex<bool>, Condvar)>,
+    renew_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl CtlUdpPortLeaseGuard {
+    fn try_spawn(
+        sock_path: PathBuf,
+        secret_path: PathBuf,
+        lease_id: u64,
+        lease_ttl_ms: u64,
+        renew_interval: Duration,
+    ) -> Option<Self> {
+        let interval = renew_interval.max(Duration::from_millis(10));
+        let stop_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop_state);
+        let sock_bg = sock_path.clone();
+        let secret_bg = secret_path.clone();
+        let jh = match std::thread::Builder::new()
+            .name(format!("rcctl-udp-lease-{lease_id}"))
+            .spawn(move || {
+                let (lock, cv) = &*stop_bg;
+                loop {
+                    let deadline = Instant::now() + interval;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if *guard {
+                            return;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next_guard, wait_res) = cv
+                            .wait_timeout(guard, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        if *guard {
+                            return;
+                        }
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                    drop(guard);
+                    match call_desktop_socket_with_secret_path(
+                        &sock_bg,
+                        &secret_bg,
+                        serde_json::json!({
+                            "op": "renew_p2p_udp_port",
+                            "lease_id": lease_id,
+                            "lease_ttl_ms": lease_ttl_ms,
+                        }),
+                        UDP_LEASE_IPC_TIMEOUT,
+                    ) {
+                        Ok(DesktopIpcReply::Ok) | Ok(DesktopIpcReply::P2pUdpPortLease { .. }) => {}
+                        Ok(DesktopIpcReply::Error { message }) if is_lease_gone_error(&message) => {
+                            break;
+                        }
+                        // 瞬时忙碌或超时保留剩余 TTL 窗口，等待下一周期重试而非提前放弃租约。
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+            }) {
+            Ok(jh) => jh,
+            Err(_) => {
+                // 续期线程创建失败时 fail-closed 立即归还已申请租约，避免未续期租约 30s 后被回收。
+                let _ = call_desktop_socket_with_secret_path(
+                    &sock_path,
+                    &secret_path,
+                    serde_json::json!({
+                        "op": "release_p2p_udp_port",
+                        "lease_id": lease_id,
+                    }),
+                    UDP_LEASE_IPC_TIMEOUT,
+                );
+                return None;
+            }
+        };
+        Some(Self {
+            sock_path,
+            secret_path,
+            lease_id,
+            stop_state,
+            renew_thread: Mutex::new(Some(jh)),
+        })
+    }
+}
+
+impl Drop for CtlUdpPortLeaseGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop_state;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        if let Some(jh) = self
+            .renew_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = jh.join();
+        }
+        let _ = call_desktop_socket_with_secret_path(
+            &self.sock_path,
+            &self.secret_path,
+            serde_json::json!({
+                "op": "release_p2p_udp_port",
+                "lease_id": self.lease_id,
+            }),
+            UDP_LEASE_IPC_TIMEOUT,
+        );
+    }
+}
+
+/// 向指定 `agent.sock` 申请跨进程 P2P UDP 探测端口 RAII 租约（供默认钩子与集成测试共用）。
+pub fn acquire_udp_port_lease_guard_at(
+    sock_path: &Path,
+    secret_path: &Path,
+    port: u16,
+    lease_ttl_ms: u64,
+    renew_interval: Duration,
+) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+    if port == 0 || std::fs::symlink_metadata(sock_path).is_err() {
+        return None;
+    }
+    match call_desktop_socket_with_secret_path(
+        sock_path,
+        secret_path,
+        serde_json::json!({
+            "op": "acquire_p2p_udp_port",
+            "port": port,
+            "lease_ttl_ms": lease_ttl_ms,
+        }),
+        UDP_LEASE_IPC_TIMEOUT,
+    ) {
+        Ok(DesktopIpcReply::P2pUdpPortLease { lease_id }) => CtlUdpPortLeaseGuard::try_spawn(
+            sock_path.to_path_buf(),
+            secret_path.to_path_buf(),
+            lease_id,
+            lease_ttl_ms,
+            renew_interval,
+        )
+        .map(|g| Box::new(g) as Box<dyn std::any::Any + Send + Sync>),
+        _ => None,
+    }
+}
+
+/// 在 `rcctl` 启动时注册 Core RAII 跨进程 P2P UDP 端口租约钩子：
+/// 仅在打洞或运行期 P2P 复探窗口按需借用并自动续期，退化 Relay 或完成后立即归还。
+pub fn register_external_udp_port_hold_hook() {
+    signal_client::set_external_udp_port_hold_hook(Some(Arc::new(|port| {
+        let sock_path = config_paths::agent_socket_path();
+        let secret_path = config_paths::ipc_secret_path();
+        acquire_udp_port_lease_guard_at(
+            &sock_path,
+            &secret_path,
+            port,
+            UDP_LEASE_TTL_MS,
+            UDP_LEASE_RENEW_INTERVAL,
+        )
+    })));
+}
+
+/// 主动归还显式传入的跨进程 P2P UDP 探测端口租约（兜底旧调用路径）。
+pub fn release_p2p_udp_port_lease(lease_id: u64) {
     let _ = call_desktop_socket(
         &config_paths::agent_socket_path(),
         serde_json::json!({
             "op": "release_p2p_udp_port",
             "lease_id": lease_id,
         }),
-        Duration::from_secs(1),
+        UDP_LEASE_IPC_TIMEOUT,
     );
 }

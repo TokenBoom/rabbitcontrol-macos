@@ -871,6 +871,7 @@ fn resolve_session_snapshot_with_aux_replays_cached_updates_for_live_session() {
         requested_width: None,
         requested_height: None,
         requested_fps: None,
+        refinement_caps: None,
     });
     active.last_privacy_state = Some(SessionUpdate::PrivacyState {
         mode: "black".to_string(),

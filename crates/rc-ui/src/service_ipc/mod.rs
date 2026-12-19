@@ -11,12 +11,14 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::host_bridge::HostApprovalPrompt;
+use crate::net_iface::LocalInterface;
 use crate::permissions::PermissionSnapshot;
 use crate::server_config::ServerStatusSnapshot;
 use crate::signal_client::{
     ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
-    WolAckResult,
+    TcpPunchCoordIncoming, WolAckResult,
 };
+use crate::tcp_p2p::{TcpProbeError, TcpProbeOutcome};
 use crate::ui_error::UiError;
 
 /// 单条 IPC 请求/响应最大行字节数（256 KiB，防止异常写入耗尽内存）。
@@ -219,6 +221,48 @@ pub enum ServiceRequest {
         /// 是否显式接管正在控制目标设备的同账号其他控制端会话（`takeover`）。
         #[serde(default)]
         takeover: bool,
+        /// 可选连接模式标识（`"auto"` / `"p2p_only"` / `"tcp_relay"`；旧进程缺省为 `None`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection_mode: Option<String>,
+    },
+    /// 单次非阻塞发送 `connect_cancel` 信令帧，通知服务端与被控端立即中止挂起的建连竞赛。
+    CancelConnect {
+        /// 会话标识。
+        session_id: String,
+        /// 可选目标 9 位设备码。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+    },
+    /// 查询后台信令长连接当前是否经由显式代理建立（用于代理模式阻断物理网卡旁路）。
+    GetSignalProxyActive,
+    /// 查询后台局域网发现缓存中与目标 9 位设备码匹配的直连候选地址列表（供 `rcctl` 等同机客户端复用）。
+    LookupLanAddrs {
+        /// 目标 9 位设备码。
+        target_device_id: String,
+    },
+    /// 通过后台信令凭证发起一次短连接 `TcpProbe` 外网地址探测（支持绑定物理出向网卡）。
+    ProbeTcpExternalAddr {
+        /// 可选物理出向网卡句柄（`None` 表示跟随默认路由）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outbound_iface: Option<LocalInterface>,
+        /// 超时毫秒数（服务端夹紧至 `200..=4_000`）。
+        timeout_ms: u64,
+    },
+    /// 原子执行「发送 `tcp_punch_offer` + 等待匹配 `(session_id, nonce)` 的 `tcp_punch_coord`」。
+    ExchangeTcpPunchCoord {
+        /// 目标 9 位设备码。
+        target_id: String,
+        /// 会话标识。
+        session_id: String,
+        /// 本端外网 TCP 候选地址列表。
+        public_tcp_addrs: Vec<String>,
+        /// 本端局域网 TCP 候选地址列表。
+        lan_tcp_addrs: Vec<String>,
+        /// 本轮打洞尝试唯一标识。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+        /// 超时毫秒数（服务端夹紧至 `200..=5_000`）。
+        timeout_ms: u64,
     },
     /// 请求同账号目标被控端远程断开指定控制端会话或全部活跃控制端会话（`force_disconnect_request`）。
     ForceDisconnectRemoteDevice {
@@ -338,12 +382,51 @@ impl std::fmt::Debug for ServiceRequest {
                 timeout_ms,
                 force_relay,
                 takeover,
+                connection_mode,
             } => f
                 .debug_struct("RequestConnect")
                 .field("target_id", target_id)
                 .field("timeout_ms", timeout_ms)
                 .field("force_relay", force_relay)
                 .field("takeover", takeover)
+                .field("connection_mode", connection_mode)
+                .finish(),
+            Self::CancelConnect {
+                session_id,
+                target_id,
+            } => f
+                .debug_struct("CancelConnect")
+                .field("session_id", session_id)
+                .field("target_id", target_id)
+                .finish(),
+            Self::GetSignalProxyActive => f.write_str("GetSignalProxyActive"),
+            Self::LookupLanAddrs { target_device_id } => f
+                .debug_struct("LookupLanAddrs")
+                .field("target_device_id", target_device_id)
+                .finish(),
+            Self::ProbeTcpExternalAddr {
+                outbound_iface,
+                timeout_ms,
+            } => f
+                .debug_struct("ProbeTcpExternalAddr")
+                .field("outbound_iface", outbound_iface)
+                .field("timeout_ms", timeout_ms)
+                .finish(),
+            Self::ExchangeTcpPunchCoord {
+                target_id,
+                session_id,
+                public_tcp_addrs,
+                lan_tcp_addrs,
+                nonce,
+                timeout_ms,
+            } => f
+                .debug_struct("ExchangeTcpPunchCoord")
+                .field("target_id", target_id)
+                .field("session_id", session_id)
+                .field("public_tcp_addrs", public_tcp_addrs)
+                .field("lan_tcp_addrs", lan_tcp_addrs)
+                .field("nonce", nonce)
+                .field("timeout_ms", timeout_ms)
                 .finish(),
             Self::ForceDisconnectRemoteDevice {
                 device_id,
@@ -465,8 +548,38 @@ pub enum ServiceResponse {
         /// 是否为自定义密码。
         custom_password: bool,
     },
-    /// 出站连接信令坐标应答。
+    /// 出站连接信令坐标应答（无物理出向网卡附加字段时沿用旧变体保持升级过渡期 100% 兼容）。
     ConnectGrant(Box<ConnectGrant>),
+    /// 出站连接信令坐标扩展应答（显式补传被 `#[serde(skip)]` 跳过的 `local_udp_outbound_interface`）。
+    ConnectGrantEx {
+        /// 基础连接坐标与令牌。
+        grant: Box<ConnectGrant>,
+        /// 后台持久化 UDP 探测绑定的物理出向网卡句柄（Fake-IP TUN 绕行必需）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_udp_outbound_interface: Option<LocalInterface>,
+    },
+    /// 后台信令当前是否处于显式出站代理模式。
+    SignalProxyActive {
+        /// 是否激活代理。
+        active: bool,
+    },
+    /// 后台局域网发现缓存命中的直连候选地址列表（`ip:port`）。
+    LanAddrs {
+        /// 候选直连地址列表（去重）。
+        #[serde(default)]
+        addrs: Vec<String>,
+    },
+    /// 短连接 `TcpProbe` 外网探测结果。
+    TcpProbeResult {
+        /// 探测成功结果。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<TcpProbeOutcome>,
+        /// 探测失败错误。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<TcpProbeError>,
+    },
+    /// TCP P2P 打洞协调消息应答。
+    TcpPunchCoord(Box<TcpPunchCoordIncoming>),
     /// 后台信令服务器状态快照。
     ServerStatus(Box<ServerStatusSnapshot>),
     /// 后台信令连接收到的设备状态变更事件批次。
@@ -542,6 +655,25 @@ impl std::fmt::Debug for ServiceResponse {
                 .field("custom_password", custom_password)
                 .finish(),
             Self::ConnectGrant(grant) => f.debug_tuple("ConnectGrant").field(grant).finish(),
+            Self::ConnectGrantEx {
+                grant,
+                local_udp_outbound_interface,
+            } => f
+                .debug_struct("ConnectGrantEx")
+                .field("grant", grant)
+                .field("local_udp_outbound_interface", local_udp_outbound_interface)
+                .finish(),
+            Self::SignalProxyActive { active } => f
+                .debug_struct("SignalProxyActive")
+                .field("active", active)
+                .finish(),
+            Self::LanAddrs { addrs } => f.debug_struct("LanAddrs").field("addrs", addrs).finish(),
+            Self::TcpProbeResult { outcome, error } => f
+                .debug_struct("TcpProbeResult")
+                .field("outcome", outcome)
+                .field("error", error)
+                .finish(),
+            Self::TcpPunchCoord(coord) => f.debug_tuple("TcpPunchCoord").field(coord).finish(),
             Self::ServerStatus(status) => f.debug_tuple("ServerStatus").field(status).finish(),
             Self::DeviceStatusEvents(events) => {
                 f.debug_tuple("DeviceStatusEvents").field(events).finish()
@@ -836,8 +968,41 @@ pub(crate) fn is_peer_uid_authorized(
     service_owner_uid.is_some_and(|owner| owner > 0 && peer_uid == owner)
 }
 
+impl ServiceResponse {
+    /// 打包 [`ConnectGrant`] 为 IPC 响应：当存在 `local_udp_outbound_interface` 时使用 `ConnectGrantEx`
+    /// 显式跨进程传递，否则保持原 `ConnectGrant` 变体以兼容旧版本对端。
+    pub fn from_connect_grant(grant: ConnectGrant) -> Self {
+        let iface = grant.local_udp_outbound_interface.clone();
+        if iface.is_some() {
+            Self::ConnectGrantEx {
+                grant: Box::new(grant),
+                local_udp_outbound_interface: iface,
+            }
+        } else {
+            Self::ConnectGrant(Box::new(grant))
+        }
+    }
+
+    /// 从 `ConnectGrant` 或 `ConnectGrantEx` 响应中解包并还原 `local_udp_outbound_interface`。
+    pub fn into_connect_grant(self) -> Option<ConnectGrant> {
+        match self {
+            Self::ConnectGrant(grant) => Some(*grant),
+            Self::ConnectGrantEx {
+                mut grant,
+                local_udp_outbound_interface,
+            } => {
+                grant.local_udp_outbound_interface = local_udp_outbound_interface;
+                Some(*grant)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub mod signaling_proxy;
 mod transport;
 
+pub use signaling_proxy::AgentIpcSignalingProxy;
 pub use transport::{is_unix_socket_listening, IpcClient, IpcServer};
 
 #[cfg(test)]

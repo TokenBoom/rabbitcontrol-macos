@@ -14,6 +14,8 @@ enum AsyncInjectOp {
     SetScreenSize(u32, u32),
     SetScreenBounds(f64, f64, u32, u32),
     SyncLockState(Option<bool>, Option<bool>, Option<bool>),
+    UnicodeText(String),
+    ReleaseAllHeld,
 }
 
 #[cfg(target_os = "macos")]
@@ -116,6 +118,20 @@ impl<I: InputInjector + Send + 'static> InputActivityInjector<I> {
                                     event_batch.clear();
                                 }
                                 let _ = bridge.sync_lock_state(caps, num, scroll);
+                            }
+                            AsyncInjectOp::UnicodeText(text) => {
+                                if !event_batch.is_empty() {
+                                    let _ = bridge.inject(&event_batch);
+                                    event_batch.clear();
+                                }
+                                let _ = bridge.inject_unicode_text(&text);
+                            }
+                            AsyncInjectOp::ReleaseAllHeld => {
+                                if !event_batch.is_empty() {
+                                    let _ = bridge.inject(&event_batch);
+                                    event_batch.clear();
+                                }
+                                let _ = bridge.release_all_held();
                             }
                         }
                     }
@@ -332,4 +348,74 @@ impl<I: InputInjector + Send + 'static> InputInjector for InputActivityInjector<
             Self::Sync(bridge) => bridge.sync_lock_state(caps_lock, num_lock, scroll_lock),
         }
     }
+
+    fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        rc_capture_macos::notify_input_activity();
+        match self {
+            Self::Async { state, .. } => {
+                let (lock, cv) = &**state;
+                {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.queue.len() >= MAX_ASYNC_INPUT_QUEUE {
+                        let evict_idx =
+                            guard.queue.iter().enumerate().find_map(|(i, op)| match op {
+                                AsyncInjectOp::Event(
+                                    rc_input::InputEvent::MouseWheel { .. }
+                                    | rc_input::InputEvent::MouseWheelPixel { .. },
+                                ) => Some(i),
+                                AsyncInjectOp::Event(rc_input::InputEvent::MouseMove {
+                                    ..
+                                }) if matches!(
+                                    guard.queue.get(i + 1),
+                                    Some(AsyncInjectOp::Event(
+                                        rc_input::InputEvent::MouseMove { .. }
+                                    ))
+                                ) =>
+                                {
+                                    Some(i)
+                                }
+                                _ => None,
+                            });
+                        if let Some(pos) = evict_idx {
+                            guard.queue.remove(pos);
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    guard
+                        .queue
+                        .push_back(AsyncInjectOp::UnicodeText(text.to_string()));
+                }
+                cv.notify_one();
+                Ok(())
+            }
+            Self::Sync(bridge) => bridge.inject_unicode_text(text),
+        }
+    }
+
+    fn release_all_held(&mut self) -> Result<()> {
+        match self {
+            Self::Async { state, .. } => {
+                let (lock, cv) = &**state;
+                {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.last_caps_shadow = None;
+                    if !matches!(guard.queue.back(), Some(AsyncInjectOp::ReleaseAllHeld)) {
+                        // 释放全部按住键鼠永不因满队列被丢弃（防卡键/卡拖拽），且合并队尾重复项防风暴。
+                        guard.queue.push_back(AsyncInjectOp::ReleaseAllHeld);
+                    }
+                }
+                cv.notify_one();
+                Ok(())
+            }
+            Self::Sync(bridge) => bridge.release_all_held(),
+        }
+    }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "input_activity_tests.rs"]
+mod tests;

@@ -32,8 +32,9 @@ use super::session_controls::{
     stop_shortcut_tap_runtime,
 };
 use super::session_routing::{
-    effective_target_for_mode, prepare_session_security, resolve_connection_mode_for_target,
-    resolve_endpoint_and_grant, resolve_session_target_meta,
+    build_session_signaling_proxy, effective_target_for_mode, prepare_session_security,
+    resolve_connection_mode_for_target, resolve_endpoint_and_grant, resolve_session_target_meta,
+    ConnectGrantCancelGuard,
 };
 pub(super) use super::session_teardown::teardown_session_and_wait;
 use super::session_teardown::teardown_sessions_parallel_blocking;
@@ -345,6 +346,7 @@ pub(super) async fn activate_session_with_cfg(
     meta: ActiveSessionMeta,
     preallocated_override: Option<Option<metal_attach::MainThreadMetalLayer>>,
 ) -> Result<(), String> {
+    let mut grant_guard = ConnectGrantCancelGuard::new(state, ui_cfg.relay_grant.as_ref());
     state.require_authenticated()?;
     if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Ok(());
@@ -420,7 +422,10 @@ pub(super) async fn activate_session_with_cfg(
             ui_cfg,
             preallocated_layer.map(metal_attach::MainThreadMetalLayer::into_render_surface),
         ) {
-            Ok(h) => Arc::new(h),
+            Ok(h) => {
+                grant_guard.disarm();
+                Arc::new(h)
+            }
             Err(err) => {
                 entry.clear_connecting_epoch(my_epoch);
                 return Err(format!("启动会话工作线程失败: {err}"));
@@ -989,7 +994,7 @@ pub async fn open_session(
         &state,
         Some(&entry),
         effective_target,
-        force_relay,
+        connection_mode,
         cfg.takeover,
         Some(my_epoch),
     )
@@ -1044,6 +1049,7 @@ pub async fn open_session(
         }
     };
 
+    let mut grant_guard = ConnectGrantCancelGuard::new(&state, relay_grant.as_ref());
     if entry.open_epoch.load(Ordering::Acquire) != my_epoch {
         return Ok(OpenSessionResult {
             session_id: sid,
@@ -1120,11 +1126,7 @@ pub async fn open_session(
         prefer_hardware_decode: cfg.prefer_hardware,
         clipboard_enabled: meta.clipboard_enabled,
         clipboard_outbound_gate: Some(Arc::clone(&entry.clipboard_outbound_gate)),
-        audio_enabled: if effective_headless {
-            false
-        } else {
-            cfg.audio_enabled
-        },
+        audio_enabled: !effective_headless && cfg.audio_enabled,
         still_refinement_enabled: prefs_snap.still_refinement_enabled,
         codec_selection_pref: prefs_snap.codec_selection_pref.sanitize_user_pref(),
         initial_mouse_mode: (!cfg.watch_only).then(|| prefs_snap.mouse_mode.clone()),
@@ -1138,20 +1140,19 @@ pub async fn open_session(
         owner_signer: security.owner_signer,
         lan_direct_addr: security.lan_direct_addr,
         lan_direct_addrs: security.lan_direct_addrs,
-        signal_client,
+        signal_client: signal_client.clone(),
+        signaling_proxy: build_session_signaling_proxy(&state, &signal_client),
         target_device_id: relay_target_id,
         self_device_id,
         self_device_name,
         self_os,
     };
 
-    let preallocated_override = if upgraded_to_desktop_while_connecting {
-        None
-    } else {
-        Some(preallocated_layer)
-    };
+    let preallocated_override =
+        (!upgraded_to_desktop_while_connecting).then_some(preallocated_layer);
 
     let is_tools_only = meta.tools_only;
+    grant_guard.disarm();
     if let Err(err) = activate_session_with_cfg(
         &app,
         &state,

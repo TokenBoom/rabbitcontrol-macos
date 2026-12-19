@@ -80,6 +80,36 @@ pub(crate) fn collect_macos_device_hardware_info() -> DeviceHardwareInfo {
     .sanitized()
 }
 
+/// 返回 macOS 硬件探测缓存指纹 `(gpu_id, driver_version)`（`OnceLock` 缓存静态机型与 OS Build，
+/// 驱动与 VideoToolbox 能力严格随 macOS Build 升级自动失效旧缓存）。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_hardware_cache_fingerprint() -> (String, String) {
+    static STATIC_BASE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    STATIC_BASE
+        .get_or_init(|| {
+            let model = run_stdout_trimmed("/usr/sbin/sysctl", &["-n", "hw.model"])
+                .map(|s| parse_sysctl_cpu_brand(&s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "macos-unknown".to_string());
+            let gpu_id = format!("{model}-{}", std::env::consts::ARCH);
+
+            let os_build = run_stdout_trimmed("/usr/sbin/sysctl", &["-n", "kern.osversion"])
+                .map(|s| parse_sysctl_cpu_brand(&s))
+                .filter(|s| !s.is_empty());
+            let os_release = run_stdout_trimmed("/usr/sbin/sysctl", &["-n", "kern.osrelease"])
+                .map(|s| parse_sysctl_cpu_brand(&s))
+                .filter(|s| !s.is_empty());
+            let driver = match (os_build, os_release) {
+                (Some(b), Some(r)) => format!("{b}-{r}"),
+                (Some(b), None) => b,
+                (None, Some(r)) => r,
+                (None, None) => std::env::consts::OS.to_string(),
+            };
+            (gpu_id, driver)
+        })
+        .clone()
+}
+
 /// 清洗并解析 `sysctl -n machdep.cpu.brand_string` 输出的 CPU 型号字符串。
 pub fn parse_sysctl_cpu_brand(output: &str) -> String {
     output

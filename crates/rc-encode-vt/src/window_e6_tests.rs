@@ -357,3 +357,60 @@ fn window_encoder_uses_pixel_density_min_qp_across_init_bitrate_and_resize() {
     assert_eq!(fs_enc.motion_qp.target_qp(), 24);
     assert_eq!(fs_enc.session.debug_last_min_qp(), 24);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn software_window_encoder_rejects_non_h264_and_never_pollutes_window_e6_cache() {
+    let _guard = lock_e6_test_guard();
+    E6_VERIFIED_KEYS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    E6_VERIFIED_WINDOW_PROFILES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+
+    // 软编窗口模式仅允许 H.264，HEVC/AV1 必须拒绝
+    for codec in [Codec::Hevc, Codec::Av1] {
+        let cfg = EncoderConfig {
+            codec,
+            resolution: Resolution::new(640, 480),
+            fps: 60,
+            bitrate_bps: 4_000_000,
+            preset: Preset::Fast,
+            ..EncoderConfig::default()
+        };
+        assert!(VtEncoder::new_for_window_with_hardware_policy(cfg, false).is_err());
+    }
+
+    let sw_cfg = EncoderConfig {
+        codec: Codec::H264,
+        resolution: Resolution::new(800, 600),
+        fps: 60,
+        bitrate_bps: 4_000_000,
+        preset: Preset::Fast,
+        ..EncoderConfig::default()
+    };
+    let mut sw_enc = VtEncoder::new_for_window_with_hardware_policy(sw_cfg, false)
+        .expect("H.264 software window encoder must construct");
+    assert!(!sw_enc.capabilities().hardware);
+    assert!(!e6_window_profile_verified(e6_profile_key(&sw_cfg)));
+
+    // 动态 Resize（跨 LLRC 阈值）仍不得写入硬件 E6 窗口配置档缓存
+    sw_enc
+        .reconfigure_window_resolution(Resolution::new(2560, 1440))
+        .expect("software window encoder resize must succeed");
+    assert!(!sw_enc.capabilities().hardware);
+    let win_cache_len = E6_VERIFIED_WINDOW_PROFILES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .len();
+    assert_eq!(
+        win_cache_len, 0,
+        "software window encoder must never write into hardware E6_VERIFIED_WINDOW_PROFILES"
+    );
+}

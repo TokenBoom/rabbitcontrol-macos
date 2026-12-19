@@ -177,18 +177,69 @@ impl PlatformMediaProvider for MacosMediaProvider {
         &self,
         cfg: &PipelineConfig,
     ) -> Result<(Box<dyn Encoder>, &'static str)> {
+        let created =
+            self.create_window_encoder_for_attempt(cfg, &CodecAttemptPolicy::auto(true))?;
+        Ok((created.encoder, created.label))
+    }
+
+    fn create_window_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
         #[cfg(target_os = "macos")]
         {
             match cfg.codec {
-                Codec::Hevc if !rc_encode_vt::supports_hardware_hevc_encode() => {
-                    Err(rc_types::Error::Encoder(
-                        "当前 macOS 设备不支持 VideoToolbox HEVC 硬件编码".into(),
-                    ))
-                }
-                Codec::H264 | Codec::Hevc => {
+                Codec::Hevc => {
+                    if !policy.bypass_soft_probe_cache
+                        && !rc_encode_vt::supports_hardware_hevc_encode()
+                    {
+                        return Err(rc_types::Error::Encoder(
+                            "当前 macOS 设备不支持 VideoToolbox HEVC 硬件编码".into(),
+                        ));
+                    }
                     let enc_cfg = rc_pipeline::default_encoder_config(cfg);
-                    let enc = rc_encode_vt::new_window_encoder(enc_cfg)?;
-                    Ok((Box::new(enc), "videotoolbox-window"))
+                    let enc = rc_encode_vt::VtEncoder::new_for_window(enc_cfg)?;
+                    rc_encode_vt::record_hardware_hevc_encode_probe_result(true);
+                    Ok(CreatedEncoder {
+                        encoder: Box::new(enc),
+                        label: "videotoolbox-window",
+                        acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                    })
+                }
+                Codec::H264 => {
+                    let enc_cfg = rc_pipeline::default_encoder_config(cfg);
+                    if policy.require_hardware {
+                        let enc = rc_encode_vt::VtEncoder::new_for_window(enc_cfg)?;
+                        rc_encode_vt::record_hardware_h264_encode_probe_result(true);
+                        Ok(CreatedEncoder {
+                            encoder: Box::new(enc),
+                            label: "videotoolbox-window",
+                            acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                        })
+                    } else {
+                        match rc_encode_vt::VtEncoder::new_for_window(enc_cfg) {
+                            Ok(enc) => {
+                                rc_encode_vt::record_hardware_h264_encode_probe_result(true);
+                                Ok(CreatedEncoder {
+                                    encoder: Box::new(enc),
+                                    label: "videotoolbox-window",
+                                    acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                                })
+                            }
+                            Err(_) => {
+                                let enc =
+                                    rc_encode_vt::VtEncoder::new_for_window_with_hardware_policy(
+                                        enc_cfg, false,
+                                    )?;
+                                Ok(CreatedEncoder {
+                                    encoder: Box::new(enc),
+                                    label: "videotoolbox-window-sw",
+                                    acceleration: CodecAccelerationEvidence::Software,
+                                })
+                            }
+                        }
+                    }
                 }
                 Codec::Av1 => Err(rc_types::Error::InvalidConfig(
                     "macOS VideoToolbox 不支持 AV1 硬件编码（仅支持 H.264 与 HEVC/H.265）".into(),
@@ -197,10 +248,21 @@ impl PlatformMediaProvider for MacosMediaProvider {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = cfg;
+            let _ = (cfg, policy);
             Err(rc_types::Error::InvalidConfig(
                 "VideoToolbox window encoder is only supported on macOS".into(),
             ))
+        }
+    }
+
+    fn hardware_cache_fingerprint(&self) -> Option<(String, String)> {
+        #[cfg(target_os = "macos")]
+        {
+            Some(crate::sys_info::macos_hardware_cache_fingerprint())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 

@@ -407,6 +407,7 @@ fn request_connect_force_relay_and_takeover_default_false_and_roundtrip_true() {
             timeout_ms: 10000,
             force_relay: false,
             takeover: false,
+            connection_mode: None,
         } if target_id == "604928235"
     ));
 
@@ -415,6 +416,7 @@ fn request_connect_force_relay_and_takeover_default_false_and_roundtrip_true() {
         timeout_ms: 10_000,
         force_relay: true,
         takeover: true,
+        connection_mode: Some("tcp_relay".to_string()),
     };
     let encoded = serde_json::to_string(&relay_req).expect("serialize force_relay request");
     let decoded: ServiceRequest =
@@ -426,7 +428,8 @@ fn request_connect_force_relay_and_takeover_default_false_and_roundtrip_true() {
             timeout_ms: 10000,
             force_relay: true,
             takeover: true,
-        } if target_id == "604928235"
+            ref connection_mode,
+        } if target_id == "604928235" && connection_mode.as_deref() == Some("tcp_relay")
     ));
 }
 

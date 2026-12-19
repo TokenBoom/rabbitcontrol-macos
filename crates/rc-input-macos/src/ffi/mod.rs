@@ -159,6 +159,8 @@ fn button_slot_index(button: PointerButtonKind) -> usize {
         PointerButtonKind::Left => 0,
         PointerButtonKind::Right => 1,
         PointerButtonKind::Middle => 2,
+        PointerButtonKind::X1 => 3,
+        PointerButtonKind::X2 => 4,
     }
 }
 
@@ -167,6 +169,17 @@ fn button_bit(button: PointerButtonKind) -> u8 {
         PointerButtonKind::Left => 1,
         PointerButtonKind::Right => 2,
         PointerButtonKind::Middle => 4,
+        PointerButtonKind::X1 => 8,
+        PointerButtonKind::X2 => 16,
+    }
+}
+
+const fn pointer_other_button_number(button: PointerButtonKind) -> Option<i64> {
+    match button {
+        PointerButtonKind::Left | PointerButtonKind::Right => None,
+        PointerButtonKind::Middle => Some(2),
+        PointerButtonKind::X1 => Some(3),
+        PointerButtonKind::X2 => Some(4),
     }
 }
 
@@ -174,9 +187,9 @@ fn button_bit(button: PointerButtonKind) -> u8 {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ClickTracker {
     pressed_mask: u8,
-    last_downs: [Option<(u64, f64, f64, i64)>; 3],
+    last_downs: [Option<(u64, f64, f64, i64)>; 5],
     next_event_number: i64,
-    active_event_numbers: [i64; 3],
+    active_event_numbers: [i64; 5],
 }
 
 impl ClickTracker {
@@ -221,7 +234,7 @@ impl ClickTracker {
         self.active_event_numbers[button_slot_index(button)]
     }
 
-    /// 若当前有任何鼠标键处于按下状态，按 Left > Right > Middle 优先级返回用于选取 `MouseDragged` 的按键。
+    /// 若当前有任何鼠标键处于按下状态，按 Left > Right > Middle > X1 > X2 优先级返回用于选取 `MouseDragged` 的按键。
     pub(crate) fn drag_button(&self) -> Option<PointerButtonKind> {
         if (self.pressed_mask & 1) != 0 {
             Some(PointerButtonKind::Left)
@@ -229,6 +242,10 @@ impl ClickTracker {
             Some(PointerButtonKind::Right)
         } else if (self.pressed_mask & 4) != 0 {
             Some(PointerButtonKind::Middle)
+        } else if (self.pressed_mask & 8) != 0 {
+            Some(PointerButtonKind::X1)
+        } else if (self.pressed_mask & 16) != 0 {
+            Some(PointerButtonKind::X2)
         } else {
             None
         }
@@ -241,7 +258,7 @@ impl ClickTracker {
 
     /// 按确定顺序返回当前所有仍处于按下状态的鼠标按键（用于断线/退出全量兜底抬起）。
     pub(crate) fn held_buttons(&self) -> Vec<PointerButtonKind> {
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(5);
         if (self.pressed_mask & 1) != 0 {
             out.push(PointerButtonKind::Left);
         }
@@ -250,6 +267,12 @@ impl ClickTracker {
         }
         if (self.pressed_mask & 4) != 0 {
             out.push(PointerButtonKind::Middle);
+        }
+        if (self.pressed_mask & 8) != 0 {
+            out.push(PointerButtonKind::X1);
+        }
+        if (self.pressed_mask & 16) != 0 {
+            out.push(PointerButtonKind::X2);
         }
         out
     }
@@ -592,96 +615,132 @@ impl CgPoster {
                     None => (0, 0),
                 };
                 self.last_delta_pos = Some((qx, qy));
-                let (event_type, cg_button, click_state, event_number, is_move_or_drag) =
-                    match (kind, button) {
-                        (PlannedMouseKind::Moved, _) => match self.clicks.drag_button() {
-                            Some(PointerButtonKind::Left) => (
-                                CGEventType::LeftMouseDragged,
-                                CGMouseButton::Left,
-                                self.clicks.drag_click_state(PointerButtonKind::Left),
-                                Some(self.clicks.event_number(PointerButtonKind::Left)),
-                                true,
-                            ),
-                            Some(PointerButtonKind::Right) => (
-                                CGEventType::RightMouseDragged,
-                                CGMouseButton::Right,
-                                self.clicks.drag_click_state(PointerButtonKind::Right),
-                                Some(self.clicks.event_number(PointerButtonKind::Right)),
-                                true,
-                            ),
-                            Some(PointerButtonKind::Middle) => (
-                                CGEventType::OtherMouseDragged,
-                                CGMouseButton::Center,
-                                self.clicks.drag_click_state(PointerButtonKind::Middle),
-                                Some(self.clicks.event_number(PointerButtonKind::Middle)),
-                                true,
-                            ),
-                            None => (CGEventType::MouseMoved, CGMouseButton::Left, 1, None, true),
-                        },
-                        (PlannedMouseKind::Down, PointerButtonKind::Left) => {
-                            let t_us = self.elapsed_us();
-                            let c = self.clicks.on_down(PointerButtonKind::Left, t_us, *x, *y);
-                            (
-                                CGEventType::LeftMouseDown,
-                                CGMouseButton::Left,
-                                c,
-                                Some(self.clicks.event_number(PointerButtonKind::Left)),
-                                false,
-                            )
-                        }
-                        (PlannedMouseKind::Up, PointerButtonKind::Left) => {
-                            let c = self.clicks.on_up(PointerButtonKind::Left);
-                            (
-                                CGEventType::LeftMouseUp,
-                                CGMouseButton::Left,
-                                c,
-                                Some(self.clicks.event_number(PointerButtonKind::Left)),
-                                false,
-                            )
-                        }
-                        (PlannedMouseKind::Down, PointerButtonKind::Right) => {
-                            let t_us = self.elapsed_us();
-                            let c = self.clicks.on_down(PointerButtonKind::Right, t_us, *x, *y);
-                            (
-                                CGEventType::RightMouseDown,
-                                CGMouseButton::Right,
-                                c,
-                                Some(self.clicks.event_number(PointerButtonKind::Right)),
-                                false,
-                            )
-                        }
-                        (PlannedMouseKind::Up, PointerButtonKind::Right) => {
-                            let c = self.clicks.on_up(PointerButtonKind::Right);
-                            (
-                                CGEventType::RightMouseUp,
-                                CGMouseButton::Right,
-                                c,
-                                Some(self.clicks.event_number(PointerButtonKind::Right)),
-                                false,
-                            )
-                        }
-                        (PlannedMouseKind::Down, PointerButtonKind::Middle) => {
-                            let t_us = self.elapsed_us();
-                            let c = self.clicks.on_down(PointerButtonKind::Middle, t_us, *x, *y);
-                            (
-                                CGEventType::OtherMouseDown,
-                                CGMouseButton::Center,
-                                c,
-                                Some(self.clicks.event_number(PointerButtonKind::Middle)),
-                                false,
-                            )
-                        }
-                        (PlannedMouseKind::Up, PointerButtonKind::Middle) => {
-                            let c = self.clicks.on_up(PointerButtonKind::Middle);
-                            (
-                                CGEventType::OtherMouseUp,
-                                CGMouseButton::Center,
-                                c,
-                                Some(self.clicks.event_number(PointerButtonKind::Middle)),
-                                false,
-                            )
-                        }
-                    };
+                let (
+                    event_type,
+                    cg_button,
+                    other_btn_num,
+                    click_state,
+                    event_number,
+                    is_move_or_drag,
+                ) = match (kind, button) {
+                    (PlannedMouseKind::Moved, _) => match self.clicks.drag_button() {
+                        Some(PointerButtonKind::Left) => (
+                            CGEventType::LeftMouseDragged,
+                            CGMouseButton::Left,
+                            None,
+                            self.clicks.drag_click_state(PointerButtonKind::Left),
+                            Some(self.clicks.event_number(PointerButtonKind::Left)),
+                            true,
+                        ),
+                        Some(PointerButtonKind::Right) => (
+                            CGEventType::RightMouseDragged,
+                            CGMouseButton::Right,
+                            None,
+                            self.clicks.drag_click_state(PointerButtonKind::Right),
+                            Some(self.clicks.event_number(PointerButtonKind::Right)),
+                            true,
+                        ),
+                        Some(
+                            other @ (PointerButtonKind::Middle
+                            | PointerButtonKind::X1
+                            | PointerButtonKind::X2),
+                        ) => (
+                            CGEventType::OtherMouseDragged,
+                            CGMouseButton::Center,
+                            pointer_other_button_number(other),
+                            self.clicks.drag_click_state(other),
+                            Some(self.clicks.event_number(other)),
+                            true,
+                        ),
+                        None => (
+                            CGEventType::MouseMoved,
+                            CGMouseButton::Left,
+                            None,
+                            1,
+                            None,
+                            true,
+                        ),
+                    },
+                    (PlannedMouseKind::Down, PointerButtonKind::Left) => {
+                        let t_us = self.elapsed_us();
+                        let c = self.clicks.on_down(PointerButtonKind::Left, t_us, *x, *y);
+                        (
+                            CGEventType::LeftMouseDown,
+                            CGMouseButton::Left,
+                            None,
+                            c,
+                            Some(self.clicks.event_number(PointerButtonKind::Left)),
+                            false,
+                        )
+                    }
+                    (PlannedMouseKind::Up, PointerButtonKind::Left) => {
+                        let c = self.clicks.on_up(PointerButtonKind::Left);
+                        (
+                            CGEventType::LeftMouseUp,
+                            CGMouseButton::Left,
+                            None,
+                            c,
+                            Some(self.clicks.event_number(PointerButtonKind::Left)),
+                            false,
+                        )
+                    }
+                    (PlannedMouseKind::Down, PointerButtonKind::Right) => {
+                        let t_us = self.elapsed_us();
+                        let c = self.clicks.on_down(PointerButtonKind::Right, t_us, *x, *y);
+                        (
+                            CGEventType::RightMouseDown,
+                            CGMouseButton::Right,
+                            None,
+                            c,
+                            Some(self.clicks.event_number(PointerButtonKind::Right)),
+                            false,
+                        )
+                    }
+                    (PlannedMouseKind::Up, PointerButtonKind::Right) => {
+                        let c = self.clicks.on_up(PointerButtonKind::Right);
+                        (
+                            CGEventType::RightMouseUp,
+                            CGMouseButton::Right,
+                            None,
+                            c,
+                            Some(self.clicks.event_number(PointerButtonKind::Right)),
+                            false,
+                        )
+                    }
+                    (
+                        PlannedMouseKind::Down,
+                        other @ (PointerButtonKind::Middle
+                        | PointerButtonKind::X1
+                        | PointerButtonKind::X2),
+                    ) => {
+                        let t_us = self.elapsed_us();
+                        let c = self.clicks.on_down(*other, t_us, *x, *y);
+                        (
+                            CGEventType::OtherMouseDown,
+                            CGMouseButton::Center,
+                            pointer_other_button_number(*other),
+                            c,
+                            Some(self.clicks.event_number(*other)),
+                            false,
+                        )
+                    }
+                    (
+                        PlannedMouseKind::Up,
+                        other @ (PointerButtonKind::Middle
+                        | PointerButtonKind::X1
+                        | PointerButtonKind::X2),
+                    ) => {
+                        let c = self.clicks.on_up(*other);
+                        (
+                            CGEventType::OtherMouseUp,
+                            CGMouseButton::Center,
+                            pointer_other_button_number(*other),
+                            c,
+                            Some(self.clicks.event_number(*other)),
+                            false,
+                        )
+                    }
+                };
                 let event = CGEvent::new_mouse_event(
                     self.source.clone(),
                     event_type,
@@ -689,6 +748,9 @@ impl CgPoster {
                     cg_button,
                 )
                 .map_err(|_| InputError::EventCreateFailed("mouse"))?;
+                if let Some(btn_num) = other_btn_num {
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, btn_num);
+                }
                 event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
                 if let Some(ev_num) = event_number {
                     event.set_integer_value_field(EventField::MOUSE_EVENT_NUMBER, ev_num);

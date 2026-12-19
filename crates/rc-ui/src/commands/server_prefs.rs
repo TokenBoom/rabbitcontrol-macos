@@ -186,19 +186,90 @@ pub(super) fn apply_wol_state_to_signal(
     }
 }
 
-/// 根据当前 `state.server.config` 启动或停用信令服务器长连接客户端，并返回最新状态快照。
-pub(crate) fn start_signal_client_if_enabled(state: &AppState) -> ServerStatusSnapshot {
-    let lan_addrs = collect_local_lan_addrs(state);
-    let authenticated = state.gate_state() == AppGateState::Authenticated;
-    let allow_wol = sync_prefs_from_disk_if_proxy(state).allow_wol;
-    // 严格遵守隐私承诺：仅当用户开启 allow_wol 时才在锁外探测主网卡 MAC。
-    let local_mac = if authenticated && !state.is_service_proxy() && allow_wol {
+/// 在获取 `state.server` 锁之前采集独立模式 WoL 状态与主网卡 MAC（仅读叶锁 `state.prefs`，零 `prefs_io_lock` 交叉）。
+fn prepare_standalone_wol_state(state: &AppState, authenticated: bool) -> (bool, Option<String>) {
+    if !authenticated || state.is_service_proxy() {
+        return (false, None);
+    }
+    let allow_wol = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow_wol;
+    let local_mac = if allow_wol {
         rc_ui::platform::primary_mac_address()
     } else {
         None
     };
+    (allow_wol, local_mac)
+}
+
+/// 在 `state.server` 锁内复检叶锁 `state.prefs.allow_wol` 并应用 WoL 状态，彻底消除并发关闭/开启 WoL 的 TOCTOU 倒挂。
+///
+/// 锁序严格固定为 `state.server -> state.prefs`（叶锁），返回 `true` 表示并发发生了 `false -> true` 切换需在锁外补探 MAC。
+fn apply_standalone_wol_under_server_lock(
+    state: &AppState,
+    handle: &SignalClientHandle,
+    pre_allow_wol: bool,
+    pre_local_mac: Option<String>,
+) -> bool {
+    let latest_allow_wol = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow_wol;
+    if !latest_allow_wol {
+        apply_wol_state_to_signal(handle, false, None);
+        false
+    } else if pre_allow_wol {
+        apply_wol_state_to_signal(handle, true, pre_local_mac);
+        false
+    } else {
+        apply_wol_state_to_signal(handle, false, None);
+        true
+    }
+}
+
+/// 若建连期间并发发生了 `allow_wol: false -> true` 切换，在释放 `state.server` 与 I/O 锁之后补探 MAC 并原子对账。
+fn finish_standalone_wol_resync_if_needed(
+    state: &AppState,
+    new_signal: &Option<Arc<SignalClientHandle>>,
+    need_resync: bool,
+) {
+    if !need_resync {
+        return;
+    }
+    let Some(target_sig) = new_signal.as_ref() else {
+        return;
+    };
+    let probed_mac = rc_ui::platform::primary_mac_address();
+    let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+    let still_current = rt
+        .signal_client
+        .as_ref()
+        .is_some_and(|cur| Arc::ptr_eq(cur, target_sig));
+    if !still_current {
+        return;
+    }
+    let latest_allow_wol = state
+        .prefs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allow_wol;
+    if latest_allow_wol {
+        apply_wol_state_to_signal(target_sig, true, probed_mac);
+    } else {
+        apply_wol_state_to_signal(target_sig, false, None);
+    }
+}
+
+/// 根据当前 `state.server.config` 启动或停用信令服务器长连接客户端，并返回最新状态快照。
+pub(crate) fn start_signal_client_if_enabled(state: &AppState) -> ServerStatusSnapshot {
+    let lan_addrs = collect_local_lan_addrs(state);
+    let authenticated = state.gate_state() == AppGateState::Authenticated;
+    let (allow_wol, local_mac) = prepare_standalone_wol_state(state, authenticated);
     let options = build_signal_client_options(state);
-    let (old, new_signal, snap) = {
+    let (old, new_signal, snap, need_wol_resync) = {
         let mut rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
         let old = rt.signal_client.take();
         let can_start = authenticated
@@ -207,7 +278,7 @@ pub(crate) fn start_signal_client_if_enabled(state: &AppState) -> ServerStatusSn
             && rt.config.enabled
             && !rt.config.server_host.trim().is_empty()
             && rt.config.signal_port != 0;
-        let snap = if can_start {
+        let (snap, need_wol_resync) = if can_start {
             let handle = Arc::new(SignalClientHandle::spawn_with_options(
                 rt.config.clone(),
                 lan_discovery::local_hostname(),
@@ -215,16 +286,18 @@ pub(crate) fn start_signal_client_if_enabled(state: &AppState) -> ServerStatusSn
                 options,
                 |_| {},
             ));
-            apply_wol_state_to_signal(&handle, allow_wol, local_mac);
+            let resync =
+                apply_standalone_wol_under_server_lock(state, &handle, allow_wol, local_mac);
             let snap = handle.status();
             rt.signal_client = Some(handle);
-            snap
+            (snap, resync)
         } else {
-            rt.config.disabled_snapshot()
+            (rt.config.disabled_snapshot(), false)
         };
         rt.last_status = snap.clone();
-        (old, rt.signal_client.clone(), snap)
+        (old, rt.signal_client.clone(), snap, need_wol_resync)
     };
+    finish_standalone_wol_resync_if_needed(state, &new_signal, need_wol_resync);
     sync_running_host_signal_client(state, new_signal);
     reap_signal_client_async(old);
     snap
@@ -333,8 +406,9 @@ pub(super) fn save_server_config_to_path(
         .current_session()
         .is_some_and(|s| !s.must_change_password)
         && next_cfg.is_configured();
+    let (allow_wol, local_mac) = prepare_standalone_wol_state(state, authenticated);
     let options = build_signal_client_options(state);
-    let (old, new_signal, snap) = {
+    let (old, new_signal, snap, need_wol_resync) = {
         let mut rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
         rt.config = next_cfg.clone();
         rt.config_epoch = rt.config_epoch.wrapping_add(1);
@@ -345,7 +419,7 @@ pub(super) fn save_server_config_to_path(
             && next_cfg.enabled
             && !next_cfg.server_host.trim().is_empty()
             && next_cfg.signal_port != 0;
-        let snap = if can_start {
+        let (snap, need_wol_resync) = if can_start {
             let handle = Arc::new(SignalClientHandle::spawn_with_options(
                 next_cfg,
                 lan_discovery::local_hostname(),
@@ -353,17 +427,20 @@ pub(super) fn save_server_config_to_path(
                 options,
                 |_| {},
             ));
+            let resync =
+                apply_standalone_wol_under_server_lock(state, &handle, allow_wol, local_mac);
             let snap = handle.status();
             rt.signal_client = Some(handle);
-            snap
+            (snap, resync)
         } else {
-            rt.config.disabled_snapshot()
+            (rt.config.disabled_snapshot(), false)
         };
         rt.last_status = snap.clone();
-        (old, rt.signal_client.clone(), snap)
+        (old, rt.signal_client.clone(), snap, need_wol_resync)
     };
 
     drop(_io_guard);
+    finish_standalone_wol_resync_if_needed(state, &new_signal, need_wol_resync);
     sync_running_host_signal_client(state, new_signal);
     reap_signal_client_async(old);
     if let Some((old_cfg, prev_sess)) = old_logout_ctx {
@@ -463,8 +540,9 @@ pub(super) fn refresh_device_id_to_path(
         .current_session()
         .is_some_and(|s| !s.must_change_password)
         && next_cfg.is_configured();
+    let (allow_wol, local_mac) = prepare_standalone_wol_state(state, authenticated);
     let options = build_signal_client_options(state);
-    let (old, new_signal, snap) = {
+    let (old, new_signal, snap, need_wol_resync) = {
         let mut rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
         rt.config = next_cfg.clone();
         rt.config_epoch = rt.config_epoch.wrapping_add(1);
@@ -475,7 +553,7 @@ pub(super) fn refresh_device_id_to_path(
             && next_cfg.enabled
             && !next_cfg.server_host.trim().is_empty()
             && next_cfg.signal_port != 0;
-        let snap = if can_start {
+        let (snap, need_wol_resync) = if can_start {
             let handle = Arc::new(SignalClientHandle::spawn_with_options(
                 next_cfg,
                 lan_discovery::local_hostname(),
@@ -483,24 +561,27 @@ pub(super) fn refresh_device_id_to_path(
                 options,
                 |_| {},
             ));
+            let resync =
+                apply_standalone_wol_under_server_lock(state, &handle, allow_wol, local_mac);
             let snap = handle.status();
             rt.signal_client = Some(handle);
-            snap
+            (snap, resync)
         } else if state.is_service_proxy() {
             let mut preserved = rt.last_status.clone();
             preserved.device_id = None;
             preserved.device_id_formatted = None;
             preserved.error_message = None;
             preserved.revision = server_config::next_status_revision();
-            preserved
+            (preserved, false)
         } else {
-            rt.config.disabled_snapshot()
+            (rt.config.disabled_snapshot(), false)
         };
         rt.last_status = snap.clone();
-        (old, rt.signal_client.clone(), snap)
+        (old, rt.signal_client.clone(), snap, need_wol_resync)
     };
 
     drop(_io_guard);
+    finish_standalone_wol_resync_if_needed(state, &new_signal, need_wol_resync);
     sync_running_host_signal_client(state, new_signal);
     reap_signal_client_async(old);
     refresh_host_security_runtime(state);

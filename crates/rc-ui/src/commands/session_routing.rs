@@ -80,14 +80,89 @@ const SIGNAL_REQUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 当信令通道正处于 `Connecting`（例如刚切网恢复瞬间）时，最多短等 4 秒待信令就绪再发起请求。
 const SIGNAL_CONNECTING_WAIT_CAP: Duration = Duration::from_secs(4);
 
+/// 后台代理模式下（`signal_client == None`）为 `UiSessionConfig` 构建跨进程信令代理句柄。
+pub(super) fn build_session_signaling_proxy(
+    state: &AppState,
+    signal_client: &Option<Arc<rc_ui::signal_client::SignalClientHandle>>,
+) -> Option<Arc<dyn rc_ui::session_bridge::SessionSignalingProxy>> {
+    if signal_client.is_none() && state.is_service_proxy() {
+        Some(Arc::new(
+            rc_ui::service_ipc::AgentIpcSignalingProxy::default_agent(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// 当已获取 `ConnectGrant` 但在 `SessionHandle` 接管前取消或失败时，向服务端补发 `ConnectCancel`。
+pub(super) fn send_connect_cancel_for_grant(
+    state: &AppState,
+    grant: &rc_ui::signal_client::ConnectGrant,
+) {
+    let sid = grant.session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let target_id = {
+        let t = grant.target_id.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    if state.is_service_proxy() {
+        use rc_ui::session_bridge::SessionSignalingProxy;
+        rc_ui::service_ipc::AgentIpcSignalingProxy::default_agent()
+            .send_connect_cancel(sid, target_id);
+        return;
+    }
+    let client = {
+        let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+        rt.signal_client.as_ref().cloned()
+    };
+    if let Some(client) = client {
+        client.send_connect_cancel(sid, target_id);
+    }
+}
+
+/// RAII 守卫：在 `resolve_endpoint_and_grant` 返回 `ConnectGrant` 后直至 `SessionHandle::try_spawn_with_surface`
+/// 成功接管前，若经任意早退/取消/失败分支退出，析构时自动向服务端补发 `ConnectCancel`。
+pub(super) struct ConnectGrantCancelGuard<'a> {
+    state: &'a AppState,
+    grant: Option<rc_ui::signal_client::ConnectGrant>,
+}
+
+impl<'a> ConnectGrantCancelGuard<'a> {
+    pub(super) fn new(
+        state: &'a AppState,
+        grant: Option<&rc_ui::signal_client::ConnectGrant>,
+    ) -> Self {
+        Self {
+            state,
+            grant: grant.cloned(),
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.grant = None;
+    }
+}
+
+impl Drop for ConnectGrantCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ref grant) = self.grant {
+            send_connect_cancel_for_grant(self.state, grant);
+        }
+    }
+}
+
 pub(super) async fn resolve_endpoint_and_grant(
     state: &AppState,
     entry: Option<&Arc<SessionEntry>>,
     target: ConnectTarget,
-    force_relay: bool,
+    connection_mode: ConnectionMode,
     takeover: bool,
     expected_epoch: Option<u64>,
 ) -> Result<(SocketAddr, Option<rc_ui::signal_client::ConnectGrant>), String> {
+    let force_relay = connection_mode == ConnectionMode::TcpRelay;
+    let mode_str = connection_mode.as_str().to_string();
     let is_cancelled = || -> bool {
         match (entry, expected_epoch) {
             (Some(e), Some(ep)) => e.open_epoch.load(Ordering::Acquire) != ep,
@@ -129,6 +204,7 @@ pub(super) async fn resolve_endpoint_and_grant(
                     return Err("连接请求已取消".to_string());
                 }
                 let timeout_ms = SIGNAL_REQUEST_CONNECT_TIMEOUT.as_millis() as u64;
+                let mode_for_ipc = mode_str.clone();
                 let grant = tauri::async_runtime::spawn_blocking(move || {
                     match call_agent_ipc(
                         ServiceRequest::RequestConnect {
@@ -136,16 +212,24 @@ pub(super) async fn resolve_endpoint_and_grant(
                             timeout_ms,
                             force_relay,
                             takeover,
+                            connection_mode: Some(mode_for_ipc),
                         },
                         SIGNAL_REQUEST_CONNECT_TIMEOUT + Duration::from_secs(2),
                     )? {
-                        ServiceResponse::ConnectGrant(grant) => Ok(*grant),
+                        resp @ (ServiceResponse::ConnectGrant(_)
+                        | ServiceResponse::ConnectGrantEx { .. }) => resp
+                            .into_connect_grant()
+                            .ok_or_else(|| "后台服务返回异常连接应答".to_string()),
                         ServiceResponse::Error { message } => Err(message),
                         other => Err(format!("后台服务返回异常连接应答: {other:?}")),
                     }
                 })
                 .await
                 .map_err(|e| format!("发起中继连接任务异常：{e}"))??;
+                if is_cancelled() {
+                    send_connect_cancel_for_grant(state, &grant);
+                    return Err("连接请求已取消".to_string());
+                }
                 return Ok((SocketAddr::from(([0, 0, 0, 0], 0)), Some(grant)));
             }
             let client = {
@@ -183,15 +267,20 @@ pub(super) async fn resolve_endpoint_and_grant(
                         takeover,
                     )
                 } else {
-                    client.request_connect_with_takeover(
+                    client.request_connect_with_options(
                         &target_id,
                         SIGNAL_REQUEST_CONNECT_TIMEOUT,
                         takeover,
+                        Some(&mode_str),
                     )
                 }
             })
             .await
             .map_err(|e| format!("发起中继连接任务异常：{e}"))??;
+            if is_cancelled() {
+                send_connect_cancel_for_grant(state, &grant);
+                return Err("连接请求已取消".to_string());
+            }
             Ok((SocketAddr::from(([0, 0, 0, 0], 0)), Some(grant)))
         }
     }

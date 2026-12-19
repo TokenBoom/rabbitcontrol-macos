@@ -660,6 +660,7 @@ pub(crate) fn handle_ipc_request(
             timeout_ms,
             force_relay,
             takeover,
+            connection_mode,
         } => {
             let sig_opt = {
                 let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
@@ -676,13 +677,130 @@ pub(crate) fn handle_ipc_request(
                 };
             }
             let timeout = resolve_request_connect_timeout(timeout_ms);
-            let res = if force_relay {
+            let effective_force_relay = force_relay
+                || connection_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("tcp_relay"));
+            let res = if effective_force_relay {
                 sig.request_relay_with_takeover(&target_id, timeout, takeover)
             } else {
-                sig.request_connect_with_takeover(&target_id, timeout, takeover)
+                sig.request_connect_with_options(
+                    &target_id,
+                    timeout,
+                    takeover,
+                    connection_mode.as_deref(),
+                )
             };
             match res {
-                Ok(grant) => ServiceResponse::ConnectGrant(Box::new(grant)),
+                Ok(grant) => ServiceResponse::from_connect_grant(grant),
+                Err(message) => ServiceResponse::Error { message },
+            }
+        }
+        ServiceRequest::CancelConnect {
+            session_id,
+            target_id,
+        } => {
+            coordinator.cancel_tcp_punch_session(&session_id);
+            let sig_opt = {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                guard.signal.as_ref().cloned()
+            };
+            if let Some(sig) = sig_opt {
+                sig.send_connect_cancel(&session_id, target_id);
+            }
+            ServiceResponse::Ok
+        }
+        ServiceRequest::GetSignalProxyActive => {
+            let sig_opt = {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                guard.signal.as_ref().cloned()
+            };
+            let active = sig_opt.as_ref().is_some_and(|s| s.is_proxy_active());
+            ServiceResponse::SignalProxyActive { active }
+        }
+        ServiceRequest::LookupLanAddrs { target_device_id } => {
+            let did = target_device_id.trim();
+            let addrs = if did.is_empty() {
+                Vec::new()
+            } else {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .lan
+                    .as_ref()
+                    .map(|lan| {
+                        lan.lookup_lan_addrs(did)
+                            .into_iter()
+                            .map(|a| a.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            ServiceResponse::LanAddrs { addrs }
+        }
+        ServiceRequest::ProbeTcpExternalAddr {
+            outbound_iface,
+            timeout_ms,
+        } => {
+            let sig_opt = {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                guard.signal.as_ref().cloned()
+            };
+            let Some(sig) = sig_opt else {
+                return ServiceResponse::Error {
+                    message: "未启用信令服务器".to_string(),
+                };
+            };
+            let timeout = Duration::from_millis(timeout_ms.clamp(200, 4_000));
+            match sig.probe_tcp_external_addr(
+                outbound_iface.as_ref(),
+                timeout,
+                &coordinator.stop_flag,
+            ) {
+                Ok(outcome) => ServiceResponse::TcpProbeResult {
+                    outcome: Some(outcome),
+                    error: None,
+                },
+                Err(error) => ServiceResponse::TcpProbeResult {
+                    outcome: None,
+                    error: Some(error),
+                },
+            }
+        }
+        ServiceRequest::ExchangeTcpPunchCoord {
+            target_id,
+            session_id,
+            public_tcp_addrs,
+            lan_tcp_addrs,
+            nonce,
+            timeout_ms,
+        } => {
+            let sig_opt = {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                guard.signal.as_ref().cloned()
+            };
+            let Some(sig) = sig_opt else {
+                return ServiceResponse::Error {
+                    message: "未启用信令服务器".to_string(),
+                };
+            };
+            if sig.status().state != ServerConnectionState::Connected {
+                return ServiceResponse::Error {
+                    message: "信令服务器未连接".to_string(),
+                };
+            }
+            let timeout = Duration::from_millis(timeout_ms.clamp(200, 5_000));
+            let cancel_guard = coordinator.register_tcp_punch_cancel(&session_id);
+            match sig.exchange_tcp_punch_coord(
+                &target_id,
+                &session_id,
+                public_tcp_addrs,
+                lan_tcp_addrs,
+                nonce.as_deref(),
+                timeout,
+                cancel_guard.flag(),
+            ) {
+                Ok(coord) => ServiceResponse::TcpPunchCoord(Box::new(coord)),
                 Err(message) => ServiceResponse::Error { message },
             }
         }
@@ -693,6 +811,7 @@ pub(crate) fn handle_ipc_request(
         ServiceRequest::RestartForUpgrade => {
             // 绝不写入 manual-stop：令主循环按 ByeReason::SessionSwitching 优雅退场，由 launchd 拉起新版。
             coordinator.stop_flag.store(true, Ordering::Release);
+            coordinator.cancel_all_tcp_punches();
             coordinator.cancel_active_spawn();
             ServiceResponse::Ok
         }

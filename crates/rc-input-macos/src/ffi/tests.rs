@@ -160,6 +160,31 @@ fn click_tracker_handles_multi_click_drag_and_independent_right_button() {
         2
     );
     assert_eq!(tracker.on_up(PointerButtonKind::Right), 2);
+
+    // 侧键 X1 / X2 的按下、拖拽、按住追踪与抬起（支持 release_all_held）
+    assert_eq!(
+        tracker.on_down(PointerButtonKind::X2, 2_100_000, 20.0, 20.0),
+        1
+    );
+    assert_eq!(tracker.drag_button(), Some(PointerButtonKind::X2));
+    assert_eq!(
+        tracker.on_down(PointerButtonKind::X1, 2_150_000, 20.0, 20.0),
+        1
+    );
+    assert_eq!(tracker.drag_button(), Some(PointerButtonKind::X1));
+    assert_eq!(
+        tracker.held_buttons(),
+        vec![PointerButtonKind::X1, PointerButtonKind::X2]
+    );
+    assert_eq!(tracker.on_up(PointerButtonKind::X1), 1);
+    assert_eq!(tracker.on_up(PointerButtonKind::X2), 1);
+    assert!(tracker.is_empty());
+    assert_eq!(
+        pointer_other_button_number(PointerButtonKind::Middle),
+        Some(2)
+    );
+    assert_eq!(pointer_other_button_number(PointerButtonKind::X1), Some(3));
+    assert_eq!(pointer_other_button_number(PointerButtonKind::X2), Some(4));
 }
 
 #[test]
