@@ -187,6 +187,24 @@ impl Default for SessionSlotState {
     }
 }
 
+impl SessionSlotState {
+    /// 复位自动解锁与在线验密的瞬态等待计数；`Some(gen)` 表示新句柄上线，`None` 表示断开取消。
+    pub fn reset_auto_unlock_transient(&mut self, next_handle_gen: Option<u64>) {
+        self.pending_password_verify = None;
+        self.canceled_auto_unlock_replies = 0;
+        self.orphaned_verify_replies = 0;
+        match next_handle_gen {
+            Some(handle_gen) if self.auto_unlock.handle_gen() == 0 => {
+                self.auto_unlock.reset_for_new_session(handle_gen);
+            }
+            Some(handle_gen) => self.auto_unlock.on_reconnected(handle_gen),
+            None => {
+                let _ = self.auto_unlock.on_cancel_auto_unlock();
+            }
+        }
+    }
+}
+
 /// 单路远控会话的稳定槽位容器（`sid` 在自动重连、模式热切与失败重试期间保持不变）。
 pub struct SessionEntry {
     /// 全局唯一稳定会话槽位 ID（绑定 `session-{sid}` / `terminal-{sid}` / `transfer-{sid}` / `portmap-{sid}`）。

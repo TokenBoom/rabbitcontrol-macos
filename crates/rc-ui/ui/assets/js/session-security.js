@@ -1058,6 +1058,11 @@
           });
       });
     }
+    if (typeof Bridge.onAutoUnlockState === 'function') {
+      Bridge.onAutoUnlockState(function (payload) {
+        handleAutoUnlockStateUpdate(payload);
+      });
+    }
     window.addEventListener('beforeunload', clearUnlockCooldownTimer);
 
     ctx.fn.syncSecurityState = syncSecurityState;

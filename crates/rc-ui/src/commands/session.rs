@@ -87,10 +87,7 @@ fn disconnect_session_inner(
         slot.last_session_update = None;
         slot.last_terminal_error = None;
         slot.host_version = None;
-        slot.pending_password_verify = None;
-        slot.canceled_auto_unlock_replies = 0;
-        slot.orphaned_verify_replies = 0;
-        let _ = slot.auto_unlock.on_cancel_auto_unlock();
+        slot.reset_auto_unlock_transient(None);
         (slot.active.take(), new_epoch)
     };
     // 先在 input_targets 仍有效时定向释放本路系统快捷键与常规按压键鼠，再清快路径与焦点。
@@ -435,15 +432,8 @@ pub(super) async fn activate_session_with_cfg(
         slot.last_session_update = None;
         slot.host_version = None;
         slot.pending_portmap_conflicts.clear();
-        slot.pending_password_verify = None;
-        slot.canceled_auto_unlock_replies = 0;
-        slot.orphaned_verify_replies = 0;
         let handle_gen = state.next_handle_gen();
-        if slot.auto_unlock.handle_gen() == 0 {
-            slot.auto_unlock.reset_for_new_session(handle_gen);
-        } else {
-            slot.auto_unlock.on_reconnected(handle_gen);
-        }
+        slot.reset_auto_unlock_transient(Some(handle_gen));
         let mut active =
             ActiveSession::with_handle_gen(sid, handle_gen, handle.clone(), watch_only);
         active.set_meta(meta);
