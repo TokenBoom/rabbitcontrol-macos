@@ -206,3 +206,27 @@ fn isolated_v6_fallback_ignores_overlay_vpn_when_physical_offline() {
         vec!["fd12:3456:789a:1::/64".to_string()]
     );
 }
+
+#[test]
+fn ipv4_fingerprint_targets_are_deduplicated_and_cover_external_plus_rfc5737() {
+    assert_eq!(DEFAULT_POLL_INTERVAL, Duration::from_secs(4));
+    assert_eq!(DEFAULT_IPV4_FINGERPRINT_TARGETS.len(), 4);
+    let mut uniq = DEFAULT_IPV4_FINGERPRINT_TARGETS.to_vec();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(
+        uniq.len(),
+        DEFAULT_IPV4_FINGERPRINT_TARGETS.len(),
+        "IPv4 探测目标不得重复"
+    );
+    assert!(DEFAULT_IPV4_FINGERPRINT_TARGETS.contains(&"1.1.1.1:53".parse().unwrap()));
+    assert!(DEFAULT_IPV4_FINGERPRINT_TARGETS.contains(&"8.8.8.8:53".parse().unwrap()));
+    assert!(DEFAULT_IPV4_FINGERPRINT_TARGETS.contains(&"223.5.5.5:53".parse().unwrap()));
+    assert!(DEFAULT_IPV4_FINGERPRINT_TARGETS.contains(&"192.0.2.1:9".parse().unwrap()));
+    // 真实调用 capture_network_fingerprint 应保持规范化排序且无重复项
+    let fp = capture_network_fingerprint();
+    let mut sorted = fp.addrs.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(fp.addrs, sorted);
+}

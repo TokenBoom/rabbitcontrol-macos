@@ -6,14 +6,14 @@
 
 ## 基线版本与上游契约
 
-> 2026-12-20 更新。macOS `v0.2.87` 升级锁定 Core `v0.2.98` 与 Apple Media `v0.2.89`，接入客户端中继传输层读写缓冲区峰值回缩优化（`> 256 KiB → shrink_to(64 KiB)`，常态 32–64 KiB 热路径零重分配、大突发帧后即时归还 MB 级堆内存），配套服务端 `v0.1.16` 深度内存治理；完整继承 `v0.2.86`–`v0.2.66` 全部能力。
+> 2026-12-20 更新。macOS `main` 升级锁定 Core `v0.2.99` 与 Apple Media `v0.2.90`，完成 `rc-host-agent` 跨平台待机 CPU 降耗治理：接入 Core `v0.2.99` 全双工信令 TLS（稳态 `250ms` 动态读超时）、`lan_discovery` 稳态 `500ms` 与 `SignalClientHandle`/`HostHandle` `.set_event_waker(...)`；macOS `status_bar.rs` `run_accessory_event_loop` 放宽至 `500ms` 稳态 + 首拍非阻塞排空 + 专属魔数过滤 + 双端 `SeqCst` 合并去重 `wake_agent_app_loop()`、`LoginWindow` 改 `LoginWindowWaker`（500ms `Condvar`）、`manual-stop` 1s 节流、`network_monitor.rs` 去重 3 次重复 IPv4 探测（10→6 sockets）并将周期 `1.5s → 4.0s`；完整继承 `v0.2.87`–`v0.2.66` 全部能力。
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.87`（锁定 `core v0.2.98` 与 `apple-media v0.2.89`；接入客户端中继读写缓冲峰值回缩治理；完整继承 `v0.2.86`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 托盘控制端管理 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.98`（`v0.2.98`：`rc-client-core` 中继传输层 `io_loop` 读/写缓冲新增 `> 256 KiB → 64 KiB` 峰值回缩，常态 32–64 KiB 热路径零重分配、大突发帧后即时归还 MB 级堆内存；完整继承 `v0.2.97`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
+| `rabbitcontrol-macos` | `main`（锁定 `core v0.2.99` 与 `apple-media v0.2.90`；完成 `rc-host-agent` 待机 CPU 事件驱动化与 `network_monitor` 去重降频治理；完整继承 `v0.2.87`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 500ms 事件驱动主循环与托盘控制端管理 + `network_monitor.rs` 4s/6-socket 路由指纹监测 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.99`（`v0.2.99`：`signal_client` 全双工读写分离与动态 `250ms` 稳态读超时、`lan_discovery` 稳态 `500ms` + 受控 `Condvar`、`SignalClientHandle`/`HostHandle` 新增 `.set_event_waker(...)`；完整继承 `v0.2.98`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.16`（Linux 启动期 THP 抑制 + 空闲全 worker `mi_collect(true)` + 有界单飞 `device_kick_seq` 反转读序 Dekker 水印 + 15 张限流/瞬态表周期过期清理与滞回低水位缩容；完整继承 `v0.1.15`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.89` | 升级锁定 `core v0.2.98`；完整继承 `v0.2.88`–`v0.2.72` 全部能力 |
+| `rabbitcontrol-apple-media` | Tag `v0.2.90` | 升级锁定 `core v0.2.99`；完整继承 `v0.2.89`–`v0.2.72` 全部能力 |
 | `rabbitcontrol-spec` | Tag `v1.0.2` | 统一错误目录（**119 个规范错误码、132 个线协议别名**，新增 `codec.encoder_init_failed` 区分硬编初始化失败与系统录屏权限缺失，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---

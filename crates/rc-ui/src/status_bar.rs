@@ -7,7 +7,62 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// `NSEventTypeApplicationDefined` 数值常量（AppKit 规范值 `15`）。
+const NSEVENT_TYPE_APPLICATION_DEFINED: usize = 15;
+/// 专用于跨线程唤醒 Accessory 主循环的合成事件魔数（避免误吞外部 `ApplicationDefined` 事件）。
+const WAKE_EVENT_SUBTYPE: i16 = 0x5243;
+const WAKE_EVENT_DATA1: isize = 0x5243_574B;
+/// 单轮主循环最多排空的 `NSEvent` 条数，防止系统事件洪泛饿死 `on_tick()`。
+#[cfg(target_os = "macos")]
+const MAX_EVENTS_PER_TICK: usize = 64;
+/// 稳态待机事件循环最长阻塞时间（500ms / 2 Hz；异步事件到达时由 `wake_agent_app_loop()` 0ms 立即唤醒）。
+#[cfg(target_os = "macos")]
+const IDLE_EVENT_WAIT_SECS: f64 = 0.5;
+
+static ACCESSORY_LOOP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Dekker 合并去重标志：双端统一使用 `Ordering::SeqCst` 防止 ARM64 StoreLoad 重排导致 Lost Wakeup。
+static ACCESSORY_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn is_rc_wake_event(ev_type: usize, subtype: i16, data1: isize) -> bool {
+    ev_type == NSEVENT_TYPE_APPLICATION_DEFINED
+        && subtype == WAKE_EVENT_SUBTYPE
+        && data1 == WAKE_EVENT_DATA1
+}
+
+/// 尝试认领一次合成唤醒投递权：仅当事件循环已激活且当前无待处理唤醒时返回 `true`。
+///
+/// `ACCESSORY_LOOP_ACTIVE` 与 `ACCESSORY_WAKE_PENDING` 双双使用 `Ordering::SeqCst`，
+/// 构成启动边界与稳态循环的严格 ARM64 Dekker 全序，杜绝冷启动与稳态任一窗口的 Lost Wakeup。
+fn try_claim_wake_slot() -> bool {
+    ACCESSORY_LOOP_ACTIVE.load(Ordering::SeqCst)
+        && !ACCESSORY_WAKE_PENDING.swap(true, Ordering::SeqCst)
+}
+
+/// 判定主循环当前排空迭代是否应传 `+0.5s` 阻塞等待：
+/// - 首拍（`first_tick == true`）不阻塞（传 `nil`），确保在循环启动前已就绪的信号/宿主/托盘事件 0ms 立即消费；
+/// - 次拍起仅首个事件（`idx == 0`）阻塞等待，取到首个事件后后续排空一律传 `nil` 立即非阻塞返回。
+fn should_block_event_wait(first_tick: bool, idx: usize) -> bool {
+    !first_tick && idx == 0
+}
+
+#[cfg(target_os = "macos")]
+fn clear_wake_slot() {
+    ACCESSORY_WAKE_PENDING.swap(false, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+struct AccessoryLoopActiveGuard;
+
+#[cfg(target_os = "macos")]
+impl Drop for AccessoryLoopActiveGuard {
+    fn drop(&mut self) {
+        ACCESSORY_LOOP_ACTIVE.store(false, Ordering::SeqCst);
+        ACCESSORY_WAKE_PENDING.store(false, Ordering::SeqCst);
+    }
+}
 
 #[cfg(target_os = "macos")]
 use crate::metal_attach::{cstr, make_ns_menu_item, make_ns_string};
@@ -585,32 +640,103 @@ mod status_bar_macos {
 
             let mode = make_ns_string("kCFRunLoopDefaultMode")
                 .ok_or_else(|| "构造 NSDefaultRunLoopMode 失败".to_string())?;
+            // 仅在 `sharedApplication` 与 `finishLaunching` 均完成后以 `SeqCst` 标记活跃；
+            // 配合首拍非阻塞 `on_tick()` 消除冷启动 500ms 延迟与 ARM64 启动边界 Lost Wakeup。
+            super::ACCESSORY_LOOP_ACTIVE.store(true, super::Ordering::SeqCst);
+            let _active_guard = super::AccessoryLoopActiveGuard;
+            let mut first_tick = true;
+
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let is_first = first_tick;
+                first_tick = false;
                 objc2::rc::autoreleasepool(|_| {
-                    let until: *mut AnyObject =
-                        msg_send![date_cls, dateWithTimeIntervalSinceNow: 0.05_f64];
-                    loop {
+                    let nil_date: *const AnyObject = std::ptr::null();
+                    let until: *const AnyObject = if super::should_block_event_wait(is_first, 0) {
+                        let d: *mut AnyObject = msg_send![
+                            date_cls,
+                            dateWithTimeIntervalSinceNow: super::IDLE_EVENT_WAIT_SECS
+                        ];
+                        d as *const AnyObject
+                    } else {
+                        nil_date
+                    };
+                    // 首拍传 `nil` 立即排空并执行首次 `on_tick()`；次拍起 `i == 0` 传 `+0.5s` 阻塞等待，
+                    // 一旦取到首个事件，后续排空一律传 `nil` 立即非阻塞返回（上限 `MAX_EVENTS_PER_TICK=64`）。
+                    for i in 0..super::MAX_EVENTS_PER_TICK {
+                        let wait_until = if super::should_block_event_wait(is_first, i) {
+                            until
+                        } else {
+                            nil_date
+                        };
                         let event: *mut AnyObject = msg_send![
                             app,
                             nextEventMatchingMask: u64::MAX,
-                            untilDate: until,
+                            untilDate: wait_until,
                             inMode: &*mode,
                             dequeue: true
                         ];
                         if event.is_null() {
                             break;
                         }
-                        let _: () = msg_send![app, sendEvent: event];
-                        let _: () = msg_send![app, updateWindows];
+                        let ev_type: usize = msg_send![event, type];
+                        let is_wake = ev_type == super::NSEVENT_TYPE_APPLICATION_DEFINED && {
+                            let subtype: i16 = msg_send![event, subtype];
+                            let data1: isize = msg_send![event, data1];
+                            super::is_rc_wake_event(ev_type, subtype, data1)
+                        };
+                        if !is_wake {
+                            let _: () = msg_send![app, sendEvent: event];
+                            let _: () = msg_send![app, updateWindows];
+                        }
                         if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
                     }
+                    // Dekker 消费者侧：必须在 `on_tick()` 排空所有业务队列之前 `SeqCst` 清零待唤醒标志。
+                    super::clear_wake_slot();
                     on_tick();
                 });
             }
         }
         Ok(())
+    }
+
+    pub(super) fn post_wake_event() {
+        if !super::try_claim_wake_slot() {
+            return;
+        }
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: 在 `autoreleasepool` 内调用 AppKit 标准工厂方法构造专属 `ApplicationDefined` 事件；
+            // 返回 autoreleased 裸指针不转移所有权（严禁 `Retained::from_raw`）；
+            // Apple 文档保证 `NSApplication.postEvent:atStart:` 线程安全，用于后台线程即时唤醒主线程事件循环。
+            unsafe {
+                let Some(app_cls) = AnyClass::get(cstr!("NSApplication")) else {
+                    return;
+                };
+                let Some(event_cls) = AnyClass::get(cstr!("NSEvent")) else {
+                    return;
+                };
+                let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+                if app.is_null() {
+                    return;
+                }
+                let ev: *mut AnyObject = msg_send![
+                    event_cls,
+                    otherEventWithType: super::NSEVENT_TYPE_APPLICATION_DEFINED,
+                    location: objc2_core_foundation::CGPoint::new(0.0, 0.0),
+                    modifierFlags: 0_usize,
+                    timestamp: 0.0_f64,
+                    windowNumber: 0_isize,
+                    context: std::ptr::null::<AnyObject>(),
+                    subtype: super::WAKE_EVENT_SUBTYPE,
+                    data1: super::WAKE_EVENT_DATA1,
+                    data2: 0_isize
+                ];
+                if !ev.is_null() {
+                    let _: () = msg_send![app, postEvent: ev, atStart: false];
+                }
+            }
+        });
     }
 
     pub(super) fn activate_app_and_unhide() {
@@ -698,6 +824,14 @@ pub fn update_status_bar(display: StatusBarDisplay) {
 pub fn remove_status_bar() {
     #[cfg(target_os = "macos")]
     status_bar_macos::remove();
+}
+
+/// 从任意后台普通线程以合并去重方式立即唤醒正在阻塞的 [`run_agent_app_loop`] 主循环。
+///
+/// 严禁在 POSIX 信号处理器（如 `SIGTERM`）内调用本函数。
+pub fn wake_agent_app_loop() {
+    #[cfg(target_os = "macos")]
+    status_bar_macos::post_wake_event();
 }
 
 /// 在后台 Aqua Agent 进程中运行无 Dock 图标的 `NSApplication` 主事件循环直至 `stop_flag` 置位。

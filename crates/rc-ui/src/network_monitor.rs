@@ -1,6 +1,6 @@
 //! 本机网络路由与接口切换轻量监测器。
 //!
-//! 每 `1.5s` 通过零发包 UDP `connect` 路由表查询采集本机可用局域网地址与默认出站本地地址，
+//! 每 `4s` 通过零发包 UDP `connect` 路由表查询采集本机可用局域网地址与默认出站本地地址，
 //! 排序去重生成 [`NetworkFingerprint`]；当检测到「有网→无网」、「无网→有网」或「IP/网卡/VPN 切换」
 //! 时立即通过回调通知调用方触发信令快重连、局域网表刷新与活动会话快检。
 //!
@@ -14,14 +14,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// 默认网络指纹轮询周期（1.5 秒）。
-pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
+/// 默认网络指纹轮询周期（4 秒，远快于 25 秒信令失活阈值且大幅降低待机内核 socket 建拆开销）。
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(4);
 
-/// 外网路由探测目标集合（仅 UDP `connect` 查内核路由表，发送 0 个报文）。
-const DEFAULT_EXTERNAL_PROBE_TARGETS: [SocketAddr; 3] = [
+/// IPv4 路由指纹探测目标集合（合并原 3 外网目标 + `192.0.2.1:9`，仅 UDP `connect` 查内核路由表、零发包，
+/// 消除此前对 `1.1.1.1`/`8.8.8.8`/`223.5.5.5` 的重复建拆）。
+const DEFAULT_IPV4_FINGERPRINT_TARGETS: [SocketAddr; 4] = [
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53)),
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53)),
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53)),
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9)),
 ];
 
 /// IPv6 外网路由探测目标集合（仅 UDP `connect` 查内核路由表，发送 0 个报文；
@@ -190,13 +192,11 @@ fn extract_isolated_physical_v6_fingerprints(
 /// 注：macOS 生产入口已通过 `rc_platform_macos::register_all()` 注册进程内 `getifaddrs` 发现器，
 /// 离线兜底路径零子进程开销。
 pub fn capture_network_fingerprint() -> NetworkFingerprint {
-    let mut addrs: Vec<String> =
-        rc_client_core::lan_discovery::discover_local_lan_ipv4s(&DEFAULT_EXTERNAL_PROBE_TARGETS)
-            .into_iter()
-            .map(|ip| ip.to_string())
-            .collect();
+    let mut addrs: Vec<String> = Vec::with_capacity(
+        DEFAULT_IPV4_FINGERPRINT_TARGETS.len() + DEFAULT_IPV6_PROBE_TARGETS.len(),
+    );
 
-    for target in DEFAULT_EXTERNAL_PROBE_TARGETS {
+    for target in DEFAULT_IPV4_FINGERPRINT_TARGETS {
         if let Some(ip) = probe_outbound_local_ip(target) {
             addrs.push(format_fingerprint_ip(ip));
         }
@@ -225,7 +225,7 @@ pub struct NetworkMonitorHandle {
 }
 
 impl NetworkMonitorHandle {
-    /// 以默认 `1.5s` 轮询周期启动本机网络切换监测线程。
+    /// 以默认 `4s` 轮询周期启动本机网络切换监测线程。
     pub fn spawn<F>(on_change: F) -> Self
     where
         F: FnMut(NetworkChangeEvent) + Send + 'static,

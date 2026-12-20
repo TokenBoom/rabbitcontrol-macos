@@ -64,6 +64,8 @@ pub(crate) struct PumpOutcome {
     pub(crate) revoked_wipe: Option<(Arc<AuthSessionManager>, u64, String)>,
 }
 
+pub(crate) type AgentWaker = Arc<dyn Fn() + Send + Sync>;
+
 pub(crate) struct AgentInner {
     pub(crate) session_type: ServiceSessionType,
     pub(crate) ipc_secret: String,
@@ -97,6 +99,7 @@ pub(crate) struct AgentInner {
     pub(crate) assist_toggle_seq: u64,
     pub(crate) active_spawn_cancel: Option<Arc<AtomicBool>>,
     pub(crate) tray_dirty: bool,
+    pub(crate) event_waker: Option<AgentWaker>,
     pub(crate) p2p_port_leases: HashMap<u64, ExternalP2pPortLease>,
     pub(crate) next_p2p_lease_id: u64,
     #[cfg(test)]
@@ -165,6 +168,7 @@ impl AgentInner {
             assist_toggle_seq: 0,
             active_spawn_cancel: None,
             tray_dirty: false,
+            event_waker: None,
             p2p_port_leases: HashMap::new(),
             next_p2p_lease_id: 1,
             #[cfg(test)]
@@ -176,6 +180,27 @@ impl AgentInner {
 
     pub(crate) fn set_ipc_secret(&mut self, secret: String) {
         self.ipc_secret = secret;
+    }
+
+    pub(crate) fn set_event_waker(&mut self, waker: Option<AgentWaker>) {
+        self.event_waker = waker.clone();
+        if let Some(ref sig) = self.signal {
+            sig.set_event_waker(waker.clone());
+        }
+        if let Some(ref host) = self.host {
+            host.set_event_waker(waker);
+        }
+    }
+
+    pub(crate) fn notify_main_loop(&self) {
+        if let Some(ref waker) = self.event_waker {
+            waker();
+        }
+    }
+
+    pub(crate) fn mark_tray_dirty(&mut self) {
+        self.tray_dirty = true;
+        self.notify_main_loop();
     }
 
     pub(crate) fn bump_state_epoch(&mut self) {
@@ -363,7 +388,7 @@ impl AgentInner {
             self.cancel_active_spawn();
             let old = self.host.take();
             self.clear_host_runtime_fields("", false);
-            self.tray_dirty = true;
+            self.mark_tray_dirty();
             self.sync_lan_advertising();
             self.sync_signal_allow_assist();
             return HostTransitionPlan::Retired(old);
@@ -376,7 +401,7 @@ impl AgentInner {
             let old = self.host.take();
             self.clear_host_runtime_fields("degraded", true);
             self.last_host_retry_at = Some(Instant::now());
-            self.tray_dirty = true;
+            self.mark_tray_dirty();
             self.sync_lan_advertising();
             self.sync_signal_allow_assist();
             return HostTransitionPlan::Retired(old);
@@ -458,6 +483,7 @@ impl AgentInner {
             Ok(handle) => {
                 handle
                     .set_window_mode_allowed(self.session_type != ServiceSessionType::LoginWindow);
+                handle.set_event_waker(self.event_waker.clone());
                 let actual = handle.listen_addr();
                 self.listen_addr = Some(actual.to_string());
                 self.display_addr = Some(format_display_addr(actual));
@@ -467,7 +493,7 @@ impl AgentInner {
                     "sck+videotoolbox".to_string()
                 };
                 self.host = Some(handle);
-                self.tray_dirty = true;
+                self.mark_tray_dirty();
                 if self.state_epoch != spawned_epoch {
                     self.sync_running_host_runtime_fields();
                 } else {
@@ -483,7 +509,7 @@ impl AgentInner {
                 eprintln!("[rc-host-agent] 启动 HostHandle 失败: {err}");
                 self.backend = "error".to_string();
                 self.last_host_retry_at = Some(Instant::now());
-                self.tray_dirty = true;
+                self.mark_tray_dirty();
                 self.sync_lan_advertising();
                 self.sync_signal_allow_assist();
                 CommitHostOutcome {
@@ -507,7 +533,7 @@ impl AgentInner {
 
         self.auth_epoch = self.auth_epoch.wrapping_add(1);
         self.bump_state_epoch();
-        self.tray_dirty = true;
+        self.mark_tray_dirty();
 
         self.server_cfg = ctx.server_cfg;
         self.prefs = ctx.prefs;
@@ -608,7 +634,7 @@ impl AgentInner {
         let prev_allow_assist = self.prefs.allow_remote_assist;
 
         self.bump_state_epoch();
-        self.tray_dirty = true;
+        self.mark_tray_dirty();
         self.prefs = next_prefs;
         if self.prefs.allow_remote_assist != prev_allow_assist {
             self.assist_toggle_seq = self.assist_toggle_seq.wrapping_add(1);
@@ -669,7 +695,7 @@ impl AgentInner {
     ) -> (Option<HostHandle>, bool) {
         self.permissions = perms;
         self.bump_state_epoch();
-        self.tray_dirty = true;
+        self.mark_tray_dirty();
 
         if !self.is_authenticated() {
             self.cancel_active_spawn();
@@ -716,7 +742,7 @@ impl AgentInner {
         let prev_allow_assist = self.prefs.allow_remote_assist;
         self.auth_epoch = self.auth_epoch.wrapping_add(1);
         self.bump_state_epoch();
-        self.tray_dirty = true;
+        self.mark_tray_dirty();
 
         self.server_cfg = next_cfg;
         self.prefs = next_prefs;
@@ -765,7 +791,7 @@ impl AgentInner {
         self.prefs = latest;
         self.bump_state_epoch();
         self.assist_toggle_seq = self.assist_toggle_seq.wrapping_add(1);
-        self.tray_dirty = true;
+        self.mark_tray_dirty();
         if self.host.is_some() {
             self.sync_running_host_runtime_fields();
         } else {
@@ -799,7 +825,7 @@ impl AgentInner {
         self.custom_password = true;
         self.password = persisted_pw;
         self.bump_state_epoch();
-        self.tray_dirty = true;
+        self.mark_tray_dirty();
 
         let mut retired = None;
         let mut need_spawn = false;

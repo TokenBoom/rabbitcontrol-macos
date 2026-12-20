@@ -30,7 +30,7 @@ use rc_ui::service_ipc::{
     ServiceSessionType,
 };
 
-use crate::agent_state::{AgentInner, HostTransitionPlan};
+use crate::agent_state::{AgentInner, AgentWaker, HostTransitionPlan};
 use crate::ipc_and_signal::{probe_local_wol_mac_if_enabled, ReloadedContext, RetiredHandles};
 
 /// 后台 `agent.sock` Inode 自愈看门狗检查周期（与 `rc-daemon` 对齐）。
@@ -133,6 +133,43 @@ impl Drop for TcpPunchCancelGuard<'_> {
     }
 }
 
+/// `LoginWindow` 无 AppKit 事件循环模式的零丢唤醒等待器（纯叶锁 `Mutex<bool>` + `Condvar`）。
+pub(crate) struct LoginWindowWaker {
+    pending: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl LoginWindowWaker {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn as_waker(self: &Arc<Self>) -> AgentWaker {
+        let w = Arc::clone(self);
+        Arc::new(move || w.wake())
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: Duration, stop_flag: &AtomicBool) {
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |pending| {
+                !*pending && !stop_flag.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+    }
+}
+
 /// `rc-host-agent` 全局并发协调器（严格执行 DAG 锁序与无锁 Host 启停）。
 pub(crate) struct AgentCoordinator {
     pub(crate) agent: Arc<Mutex<AgentInner>>,
@@ -145,10 +182,12 @@ pub(crate) struct AgentCoordinator {
     pub(crate) offline_check_in_flight: AtomicBool,
     pub(crate) revoked_wipe_pending: AtomicUsize,
     pub(crate) stop_flag: Arc<AtomicBool>,
+    pub(crate) event_waker: Option<AgentWaker>,
 }
 
 impl AgentCoordinator {
     pub(crate) fn new(inner: AgentInner, stop_flag: Arc<AtomicBool>) -> Self {
+        let event_waker = inner.event_waker.clone();
         Self {
             agent: Arc::new(Mutex::new(inner)),
             config_io_lock: Mutex::new(()),
@@ -160,6 +199,14 @@ impl AgentCoordinator {
             offline_check_in_flight: AtomicBool::new(false),
             revoked_wipe_pending: AtomicUsize::new(0),
             stop_flag,
+            event_waker,
+        }
+    }
+
+    /// 触发主循环唤醒（绝不获取 `agent` 锁，可在任意普通后台线程安全调用）。
+    pub(crate) fn wake_loop(&self) {
+        if let Some(ref waker) = self.event_waker {
+            waker();
         }
     }
 
@@ -505,7 +552,7 @@ impl AgentCoordinator {
             if let Err(message) = permissions::ensure_host_ready(&p) {
                 let mut guard = self.agent.lock().unwrap_or_else(|e| e.into_inner());
                 guard.permissions = p;
-                guard.tray_dirty = true;
+                guard.mark_tray_dirty();
                 return ServiceResponse::Error { message };
             }
             Some(p)
@@ -909,6 +956,7 @@ impl AgentCoordinator {
             }
         }
         self.stop_flag.store(true, Ordering::Release);
+        self.wake_loop();
         self.cancel_all_tcp_punches();
         self.cancel_active_spawn();
     }
@@ -951,6 +999,7 @@ impl SocketWatchdogHandle {
         agent_sock: PathBuf,
         stop_flag: Arc<AtomicBool>,
         interval: Duration,
+        on_stop_wake: Option<AgentWaker>,
         rebind: F,
     ) -> Self
     where
@@ -992,6 +1041,9 @@ impl SocketWatchdogHandle {
                         agent_sock.display()
                     );
                     stop_flag.store(true, Ordering::Release);
+                    if let Some(ref waker) = on_stop_wake {
+                        waker();
+                    }
                     break;
                 }
 
@@ -1008,6 +1060,9 @@ impl SocketWatchdogHandle {
                 }
                 if stop_flag.load(Ordering::Acquire) || config_paths::manual_stop_path().exists() {
                     stop_flag.store(true, Ordering::Release);
+                    if let Some(ref waker) = on_stop_wake {
+                        waker();
+                    }
                     break;
                 }
                 match rebind() {
@@ -1031,6 +1086,9 @@ impl SocketWatchdogHandle {
                             agent_sock.display()
                         );
                         stop_flag.store(true, Ordering::Release);
+                        if let Some(ref waker) = on_stop_wake {
+                            waker();
+                        }
                         break;
                     }
                 }

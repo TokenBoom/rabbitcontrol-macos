@@ -108,6 +108,7 @@ fn build_authenticated_inner(base: &std::path::Path) -> AgentInner {
         assist_toggle_seq: 0,
         active_spawn_cancel: None,
         tray_dirty: false,
+        event_waker: None,
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
         signal_sync_log: None,
@@ -428,6 +429,7 @@ fn socket_watchdog_self_heals_deleted_socket_and_stops_promptly() {
         sock.clone(),
         Arc::clone(&stop_flag),
         Duration::from_millis(25),
+        None,
         rebind,
     );
 

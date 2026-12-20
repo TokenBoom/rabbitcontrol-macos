@@ -367,6 +367,7 @@ fn start_signal_syncs_live_host_signal_client_on_start_replace_and_clear() {
         assist_toggle_seq: 0,
         active_spawn_cancel: None,
         tray_dirty: false,
+        event_waker: None,
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
         signal_sync_log: Some(Arc::clone(&sync_log)),
@@ -533,6 +534,7 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
         assist_toggle_seq: 0,
         active_spawn_cancel: None,
         tray_dirty: false,
+        event_waker: None,
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
         signal_sync_log: None,
@@ -755,6 +757,7 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
         assist_toggle_seq: 0,
         active_spawn_cancel: None,
         tray_dirty: false,
+        event_waker: None,
         p2p_port_leases: HashMap::new(),
         next_p2p_lease_id: 1,
         signal_sync_log: None,
@@ -824,4 +827,34 @@ fn c2_signal_identity_key_debug_redacts_device_key() {
     let s = format!("{key:?}");
     assert!(s.contains("[REDACTED]"));
     assert!(!s.contains("SENTINEL_DEVICE_KEY_SECRET"));
+}
+
+#[test]
+fn login_window_waker_wakes_immediately_and_preserves_pre_wait_signal() {
+    let waker = Arc::new(crate::host_lifecycle::LoginWindowWaker::new());
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // 1) 唤醒发生在 wait_timeout 之前：不丢通知，立即返回。
+    waker.wake();
+    let t0 = Instant::now();
+    waker.wait_timeout(Duration::from_secs(2), &stop);
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "先唤醒后等待不应丢失通知"
+    );
+
+    // 2) 等待期间由后台线程唤醒：远小于 2s 超时即返回。
+    let cb = waker.as_waker();
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        cb();
+    });
+    let t1 = Instant::now();
+    waker.wait_timeout(Duration::from_secs(2), &stop);
+    let elapsed = t1.elapsed();
+    bg.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "后台唤醒应在远小于 2s 超时内返回，实际耗时 {elapsed:?}"
+    );
 }

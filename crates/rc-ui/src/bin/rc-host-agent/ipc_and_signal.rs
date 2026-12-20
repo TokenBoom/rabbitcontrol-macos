@@ -371,6 +371,7 @@ impl AgentInner {
             options,
             |_| {},
         );
+        handle.set_event_waker(self.event_waker.clone());
         if self.prefs.allow_wol {
             if let Some(mac) = local_mac {
                 let _ = handle.set_mac_addr(Some(mac));
@@ -811,6 +812,7 @@ pub(crate) fn handle_ipc_request(
         ServiceRequest::RestartForUpgrade => {
             // 绝不写入 manual-stop：令主循环按 ByeReason::SessionSwitching 优雅退场，由 launchd 拉起新版。
             coordinator.stop_flag.store(true, Ordering::Release);
+            coordinator.wake_loop();
             coordinator.cancel_all_tcp_punches();
             coordinator.cancel_active_spawn();
             ServiceResponse::Ok
