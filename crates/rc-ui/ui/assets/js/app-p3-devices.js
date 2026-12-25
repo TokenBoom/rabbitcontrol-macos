@@ -302,6 +302,63 @@
       menu.appendChild(transferBtn);
       menu.appendChild(terminalBtn);
       menu.appendChild(portmapBtn);
+
+      if (!device.isLocal && !device.online && device.wolCapable) {
+        var wolReady =
+          typeof ns.isDeviceWolReachable === "function"
+            ? ns.isDeviceWolReachable(device)
+            : device.wolReachable !== false;
+        var wolBtn = ns.el("button", "rc-ctx-menu__item", "远程开机");
+        wolBtn.type = "button";
+        wolBtn.disabled = !wolReady;
+        wolBtn.title =
+          typeof ns.wolDisabledReason === "function"
+            ? wolReady
+              ? typeof ns.wolReadyTooltip === "function"
+                ? ns.wolReadyTooltip(device.wolReachabilityReason)
+                : ns.wolReasonText(device.wolReachabilityReason)
+              : ns.wolDisabledReason(device)
+            : "";
+        wolBtn.addEventListener("click", function () {
+          closeDeviceContextMenu(ctx);
+          ns.triggerDeviceWol(ctx, device);
+        });
+        menu.appendChild(wolBtn);
+      }
+
+      if (!device.isLocal && device.online) {
+        var canPow =
+          typeof ns.canPowerControlDevice === "function"
+            ? ns.canPowerControlDevice(device)
+            : Boolean(device.powerControlCapable);
+        var powTip =
+          typeof ns.powerDisabledReason === "function" ? ns.powerDisabledReason(device) : "";
+
+        var rebootBtn = ns.el("button", "rc-ctx-menu__item", "重启设备");
+        rebootBtn.type = "button";
+        rebootBtn.disabled = !canPow;
+        if (!canPow && powTip) rebootBtn.title = powTip;
+        rebootBtn.addEventListener("click", function () {
+          closeDeviceContextMenu(ctx);
+          if (typeof ns.openPowerConfirmModal === "function") {
+            ns.openPowerConfirmModal(ctx, device, "reboot");
+          }
+        });
+        menu.appendChild(rebootBtn);
+
+        var shutdownBtn = ns.el("button", "rc-ctx-menu__item rc-ctx-menu__item--danger", "关机");
+        shutdownBtn.type = "button";
+        shutdownBtn.disabled = !canPow;
+        if (!canPow && powTip) shutdownBtn.title = powTip;
+        shutdownBtn.addEventListener("click", function () {
+          closeDeviceContextMenu(ctx);
+          if (typeof ns.openPowerConfirmModal === "function") {
+            ns.openPowerConfirmModal(ctx, device, "shutdown");
+          }
+        });
+        menu.appendChild(shutdownBtn);
+      }
+
       var supportsRemoteUpdate =
         typeof ns.isRemoteUpdateSupportedOs === "function"
           ? ns.isRemoteUpdateSupportedOs(device.os)

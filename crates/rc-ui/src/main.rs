@@ -52,6 +52,7 @@ fn main() {
 
     rc_platform_macos::register_all();
     rc_ui::updater_macos::register_macos_update_hooks();
+    rc_ui::macos_power_hooks::register_macos_power_hooks();
 
     // 单实例守护：若已有控制端 GUI 实例正在监听 `gui.sock`，先校验可执行文件指纹；
     // 一致或处于远控忙碌态时唤起旧窗口并退出，指纹过期且空闲时令旧实例退场并由本新版接管。
@@ -764,6 +765,9 @@ fn main() {
             commands::network_reconnect::get_proxy_prefs,
             commands::network_reconnect::save_proxy_prefs,
             commands::network_reconnect::request_device_wol,
+            commands::power_action::request_device_power_action,
+            commands::power_action::cancel_device_power_action,
+            commands::power_action::get_local_power_capability,
             commands::network_reconnect::trigger_reconnect_now,
             commands::session_dispatch::session_command,
             commands::session_dispatch::session_snapshot,

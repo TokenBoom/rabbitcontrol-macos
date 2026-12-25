@@ -372,6 +372,7 @@ fn start_signal_syncs_live_host_signal_client_on_start_replace_and_clear() {
         next_p2p_lease_id: 1,
         signal_sync_log: Some(Arc::clone(&sync_log)),
         mtls_build_count: 0,
+        power: crate::power_ctrl::AgentPowerState::default(),
     };
 
     // 1) 后启动信令：应向已存在的 HostHandle 同步 Some(ptr1)。
@@ -539,6 +540,7 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
         next_p2p_lease_id: 1,
         signal_sync_log: None,
         mtls_build_count: 0,
+        power: crate::power_ctrl::AgentPowerState::default(),
     };
 
     let mut sig = SignalClientHandle::spawn(server_cfg, "agent-lease-test".into(), Vec::new());
@@ -762,6 +764,7 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
         next_p2p_lease_id: 1,
         signal_sync_log: None,
         mtls_build_count: 0,
+        power: crate::power_ctrl::AgentPowerState::default(),
     };
 
     assert!(inner.is_authenticated());

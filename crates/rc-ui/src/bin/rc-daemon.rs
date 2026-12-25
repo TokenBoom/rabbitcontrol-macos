@@ -37,6 +37,93 @@ use rc_ui::service_manager::permissions::{
     MAX_DAEMON_LAUNCHD_LOG_BYTES,
 };
 
+/// 以 fail-closed + `O_NOFOLLOW` 方式读取共享 `prefs.json` 的 `allow_remote_power` 开关。
+///
+/// 任何符号链接、非常规文件、缺失/不可读或 JSON 损坏一律返回 `Err`，防止提权执行在配置异常时 fail-open。
+fn read_allow_remote_power_fail_closed(prefs_path: &Path) -> Result<bool, String> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+
+    if let Ok(meta) = std::fs::symlink_metadata(prefs_path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("拒绝读取符号链接或非常规文件偏好配置，已中止远程电源操作".to_string());
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rc_ui::service_manager::permissions::MACOS_O_NOFOLLOW_NONBLOCK);
+    }
+    let file = opts
+        .open(prefs_path)
+        .map_err(|e| format!("无法安全读取偏好配置（fail-closed）：{e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("无法读取偏好配置属性（fail-closed）：{e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("偏好配置路径不是普通文件，已中止远程电源操作".to_string());
+    }
+    let mut raw = String::new();
+    file.take(256 * 1024)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("读取偏好配置内容失败（fail-closed）：{e}"))?;
+    let parsed: app_prefs::AppPrefs = serde_json::from_str(&raw)
+        .map_err(|e| format!("偏好配置 JSON 损坏（fail-closed）：{e}"))?;
+    Ok(parsed.allow_remote_power)
+}
+
+/// 启动期在 `prefs.json` 尚不存在时以原子 `create_new + O_NOFOLLOW` 落盘默认偏好，
+/// 使全新安装无需先改设置即可通过 `read_allow_remote_power_fail_closed` 的严格 `ENOENT` 门禁。
+fn materialize_default_prefs_if_missing(prefs_path: &Path) {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    if let Some(parent) = prefs_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = rc_ui::service_manager::permissions::ensure_private_dir(parent);
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(rc_ui::service_manager::permissions::PRIVATE_FILE_MODE);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rc_ui::service_manager::permissions::MACOS_O_NOFOLLOW_NONBLOCK);
+    }
+    match opts.open(prefs_path) {
+        Ok(mut file) => {
+            let write_ok = serde_json::to_string_pretty(&app_prefs::AppPrefs::default())
+                .ok()
+                .is_some_and(|json| {
+                    file.write_all(json.as_bytes()).is_ok()
+                        && file.write_all(b"\n").is_ok()
+                        && file.sync_all().is_ok()
+                });
+            drop(file);
+            if write_ok {
+                tighten_path_mode_and_owner(prefs_path);
+            } else {
+                let _ = std::fs::remove_file(prefs_path);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            eprintln!(
+                "[rc-daemon] 启动期初始化默认偏好文件失败 {}: {e}",
+                prefs_path.display()
+            );
+        }
+    }
+}
+
 fn current_os_boot_id() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -115,6 +202,7 @@ struct DaemonRuntime {
     auth_sync_lock: Mutex<()>,
     install_lock: Mutex<()>,
     install_status: Mutex<DaemonUpdateInstallStatus>,
+    power_exec_inflight: Arc<AtomicBool>,
     ipc_secret: String,
     stop_flag: Arc<AtomicBool>,
 }
@@ -327,6 +415,70 @@ fn bind_daemon_ipc_server(
                     .clone();
                 ServiceResponse::InstallUpdateStatus(st)
             }
+            ServiceRequest::ExecutePowerAction { action, force: _ } => {
+                let Some(norm_action) = rc_ui::service_ipc::validate_power_action_wire(&action)
+                else {
+                    return ServiceResponse::Error {
+                        message: "不支持的电源操作类型（仅允许 reboot / shutdown）".to_string(),
+                    };
+                };
+                if rt_ipc.stop_flag.load(Ordering::Acquire) {
+                    return ServiceResponse::Error {
+                        message: "后台守护服务正在关闭，无法执行电源操作".to_string(),
+                    };
+                }
+                let prefs_path = app_prefs::default_prefs_path();
+                match read_allow_remote_power_fail_closed(&prefs_path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return ServiceResponse::Error {
+                            message: "本机已关闭允许远程重启或关机".to_string(),
+                        };
+                    }
+                    Err(err) => {
+                        return ServiceResponse::Error { message: err };
+                    }
+                }
+                if rt_ipc
+                    .power_exec_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return ServiceResponse::Error {
+                        message: "已有系统重启或关机指令正在执行中".to_string(),
+                    };
+                }
+                let flag = if norm_action == "reboot" { "-r" } else { "-h" };
+                let inflight_bg = Arc::clone(&rt_ipc.power_exec_inflight);
+                // 先返回 ServiceResponse::Ok，再经短延迟触发 /sbin/shutdown，避免 UDS 提前 EOF 误报失败。
+                let spawn_res = std::thread::Builder::new()
+                    .name("rc-daemon-power-exec".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_millis(150));
+                        eprintln!("[rc-daemon] 正在执行系统电源指令: /sbin/shutdown {flag} now");
+                        match std::process::Command::new("/sbin/shutdown")
+                            .args([flag, "now"])
+                            .status()
+                        {
+                            Ok(st) if st.success() => {}
+                            Ok(st) => {
+                                eprintln!("[rc-daemon] /sbin/shutdown {flag} now 退出异常: {st}");
+                                inflight_bg.store(false, Ordering::Release);
+                            }
+                            Err(err) => {
+                                eprintln!("[rc-daemon] 启动 /sbin/shutdown {flag} now 失败: {err}");
+                                inflight_bg.store(false, Ordering::Release);
+                            }
+                        }
+                    });
+                if let Err(err) = spawn_res {
+                    rt_ipc.power_exec_inflight.store(false, Ordering::Release);
+                    return ServiceResponse::Error {
+                        message: format!("创建系统电源执行线程失败：{err}"),
+                    };
+                }
+                ServiceResponse::Ok
+            }
             ServiceRequest::InstallVerifiedUpdate {
                 dmg_path,
                 expected_sha256,
@@ -455,7 +607,9 @@ fn main() {
         rotated_previous_secret = report.rotated_previous_secret;
     }
 
-    let initial_prefs = app_prefs::load_from_path(&app_prefs::default_prefs_path());
+    let prefs_path = app_prefs::default_prefs_path();
+    materialize_default_prefs_if_missing(&prefs_path);
+    let initial_prefs = app_prefs::load_from_path(&prefs_path);
     proxy::set_global_proxy_config(initial_prefs.proxy);
 
     let binary_sha256 = current_exe_sha256();
@@ -506,6 +660,7 @@ fn main() {
         auth_sync_lock: Mutex::new(()),
         install_lock: Mutex::new(()),
         install_status: Mutex::new(DaemonUpdateInstallStatus::Idle),
+        power_exec_inflight: Arc::new(AtomicBool::new(false)),
         ipc_secret: ipc_secret.clone(),
         stop_flag: Arc::clone(&stop_flag),
     });

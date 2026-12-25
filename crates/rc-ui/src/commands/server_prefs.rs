@@ -288,6 +288,9 @@ pub(crate) fn start_signal_client_if_enabled(state: &AppState) -> ServerStatusSn
             ));
             let resync =
                 apply_standalone_wol_under_server_lock(state, &handle, allow_wol, local_mac);
+            let power_cap =
+                crate::main_app::power_standalone::compute_standalone_power_capable(state);
+            let _ = handle.set_power_control_capable(power_cap);
             let snap = handle.status();
             rt.signal_client = Some(handle);
             (snap, resync)
@@ -429,6 +432,9 @@ pub(super) fn save_server_config_to_path(
             ));
             let resync =
                 apply_standalone_wol_under_server_lock(state, &handle, allow_wol, local_mac);
+            let power_cap =
+                crate::main_app::power_standalone::compute_standalone_power_capable(state);
+            let _ = handle.set_power_control_capable(power_cap);
             let snap = handle.status();
             rt.signal_client = Some(handle);
             (snap, resync)
@@ -563,6 +569,9 @@ pub(super) fn refresh_device_id_to_path(
             ));
             let resync =
                 apply_standalone_wol_under_server_lock(state, &handle, allow_wol, local_mac);
+            let power_cap =
+                crate::main_app::power_standalone::compute_standalone_power_capable(state);
+            let _ = handle.set_power_control_capable(power_cap);
             let snap = handle.status();
             rt.signal_client = Some(handle);
             (snap, resync)

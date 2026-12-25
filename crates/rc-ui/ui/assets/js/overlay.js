@@ -369,22 +369,34 @@
     layer.className = "rc-layer";
 
     var tools = [
-      { tool: "transfer", label: "文件传输", icon: "folder-symlink" },
-      { tool: "watch", label: "观看模式", icon: "square-play" },
-      { tool: "terminal", label: "终端", icon: "square-terminal" },
-      { tool: "portmap", label: "端口映射", icon: "unplug" }
+      { tool: "transfer", label: "文件传输", icon: "folder-symlink", plain: false },
+      { tool: "watch", label: "观看模式", icon: "square-play", plain: false },
+      { tool: "terminal", label: "终端", icon: "square-terminal", plain: false },
+      { tool: "portmap", label: "端口映射", icon: "unplug", plain: false },
+      { tool: "wol", label: "远程开机", icon: "power", plain: true },
+      { tool: "reboot", label: "重启设备", icon: "rotate-cw", plain: true },
+      { tool: "shutdown", label: "关机", icon: "power", plain: true }
     ];
 
     var listEl = dom(
       "div",
       { className: "rc-tools__list" },
       tools.map(function (t) {
+        var st =
+          typeof api.getO1ToolState === "function"
+            ? api.getO1ToolState(t.tool) || {}
+            : {};
+        var isDisabled = Boolean(st.disabled);
+        var variant = t.plain ? "rc-tools__item--plain" : "rc-tools__item--tile";
+        var cls = "rc-tools__item " + variant + (isDisabled ? " is-disabled" : "");
         return dom(
           "button",
           {
             type: "button",
-            className: "rc-tools__item rc-tools__item--tile",
-            "data-rc-tool": t.tool
+            className: cls,
+            "data-rc-tool": t.tool,
+            disabled: isDisabled,
+            title: st.title || null
           },
           [
             dom("span", { className: "rc-tools__icon" }, iconEl(t.icon, 20)),
@@ -428,6 +440,7 @@
     card.addEventListener("click", function (e) {
       var toolBtn = e.target.closest("[data-rc-tool]");
       if (toolBtn) {
+        if (toolBtn.disabled) return;
         openTool(toolBtn.getAttribute("data-rc-tool"));
         return;
       }
@@ -1062,6 +1075,7 @@
     onOpenSettings: null,
     onOpenAbout: null,
     onOpenTool: null,
+    getO1ToolState: null,
     onLogout: null,
     onChangePassword: null
   };

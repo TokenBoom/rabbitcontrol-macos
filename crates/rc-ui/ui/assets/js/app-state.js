@@ -452,6 +452,28 @@
           raw && (raw.activeControllers !== undefined ? raw.activeControllers : raw.active_controllers)
         )
       : [];
+    var wolReachable =
+      raw && typeof raw.wolReachable === "boolean"
+        ? raw.wolReachable
+        : raw && typeof raw.wol_reachable === "boolean"
+          ? raw.wol_reachable
+          : null;
+    var wolReachabilityReason = String(
+      (raw && (raw.wolReachabilityReason || raw.wol_reachability_reason)) || ""
+    );
+    var powerControlCapable = Boolean(
+      online &&
+        raw &&
+        (raw.powerControlCapable !== undefined
+          ? raw.powerControlCapable
+          : raw.power_control_capable)
+    );
+    var rawLastLan = raw && (raw.lastLanAddrs || raw.last_lan_addrs);
+    var lastLanAddrs = Array.isArray(rawLastLan)
+      ? rawLastLan.map(function (item) {
+          return String(item || "").trim();
+        }).filter(Boolean)
+      : [];
     return {
       id: did,
       deviceId: did,
@@ -475,6 +497,10 @@
       activeControllers: activeControllers,
       isLocal: Boolean(raw && (raw.isLocal || raw.is_local)),
       wolCapable: Boolean(raw && (raw.wolCapable || raw.wol_capable)),
+      wolReachable: wolReachable,
+      wolReachabilityReason: wolReachabilityReason,
+      powerControlCapable: powerControlCapable,
+      lastLanAddrs: lastLanAddrs,
       allowRemoteAssist: Boolean(raw && (raw.allowRemoteAssist || raw.allow_remote_assist)),
       allowRemoteControl: allowRemoteControl,
       lastSeenAt: String((raw && (raw.lastSeenAt || raw.last_seen_at)) || ""),
@@ -760,6 +786,9 @@
         updateRestartBannerText: $("#updateRestartBannerText"),
         btnRestartForUpdate: $("#btnRestartForUpdate"),
         btnDismissUpdateRestart: $("#btnDismissUpdateRestart"),
+        powerCountdownBanner: $("#powerCountdownBanner"),
+        powerCountdownText: $("#powerCountdownText"),
+        btnCancelPowerAction: $("#btnCancelPowerAction"),
         gateOverlay: $("#gateOverlay"),
         gateTitle: $("#gateTitle"),
         gateSubtitle: $("#gateSubtitle"),
@@ -811,6 +840,8 @@
       runtime: {
         p1ControllersExpanded: false,
         wolInflightIds: {},
+        powerInflightIds: {},
+        activePowerAction: null,
         lastActiveWasDesktop: false,
         lastActiveWasDesktopBySid: {},
         endedDesktopConsumedBySid: {},

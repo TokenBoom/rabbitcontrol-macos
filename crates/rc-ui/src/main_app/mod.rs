@@ -2,6 +2,7 @@ pub(crate) mod emit_router;
 pub(crate) mod layer_attach;
 mod menu;
 mod poller;
+pub(crate) mod power_standalone;
 mod proxy_sync;
 pub(crate) mod session_poller;
 mod startup_guard;

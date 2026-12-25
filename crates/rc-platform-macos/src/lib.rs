@@ -14,6 +14,8 @@ mod mdns_macos;
 mod media_provider;
 mod net_iface_macos;
 mod platform_hooks;
+/// macOS 远程重启/关机原生 AppKit 置顶倒计时确认窗。
+pub mod power_prompt;
 mod sys_info;
 mod unix_cred;
 /// 单应用无缝窗口模式 macOS 宿主发现、拓扑、AX 操控、动态图标与通知/角标模块。
@@ -64,5 +66,7 @@ pub fn register_all() {
     mdns_macos::register();
 }
 
+#[cfg(test)]
+mod power_prompt_tests;
 #[cfg(test)]
 mod tests;

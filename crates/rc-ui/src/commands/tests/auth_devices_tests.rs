@@ -632,6 +632,10 @@ fn sort_my_device_entries_places_online_above_offline() {
         active_controllers: Vec::new(),
         is_local,
         wol_capable: false,
+        wol_reachable: None,
+        wol_reachability_reason: String::new(),
+        power_control_capable: false,
+        last_lan_addrs: Vec::new(),
         bound_at: None,
         last_seen_at: None,
     };
@@ -856,8 +860,7 @@ fn my_device_entry_maps_active_controllers_and_clears_when_offline() {
         in_session: true,
         active_controllers: vec![ctrl.clone()],
         wol_capable: false,
-        bound_at: None,
-        last_seen_at: None,
+        ..MyDeviceInfo::default()
     };
     let online_entry = map_my_device_entry(online_info.clone(), Some("999888777"));
     assert_eq!(online_entry.active_controllers.len(), 1);

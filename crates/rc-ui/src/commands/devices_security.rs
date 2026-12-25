@@ -74,6 +74,14 @@ pub struct MyDeviceEntry {
     pub is_local: bool,
     /// 是否具备 Wake-on-LAN 远程开机能力（目标已开启且已上报合法单播 MAC）。
     pub wol_capable: bool,
+    /// 服务端或本地回退判定的远程开机可达性（`Some(true)` 可达、`Some(false)` 不可达、`None` 未知）。
+    pub wol_reachable: Option<bool>,
+    /// 远程开机可达性原因码（如 `"self_lan"` / `"lan_peer"` / `"server"` / `"no_relay_peer"` / `"wol_disabled"` / `"device_disabled"`）。
+    pub wol_reachability_reason: String,
+    /// 目标在线设备当前是否支持并允许远程重启 / 关机。
+    pub power_control_capable: bool,
+    /// 目标设备最近上报的脱敏私有局域网 IPv4 列表。
+    pub last_lan_addrs: Vec<String>,
     /// 绑定时间（RFC3339）。
     pub bound_at: Option<String>,
     /// 最近活跃时间（RFC3339）。
@@ -353,6 +361,10 @@ pub(super) fn map_my_device_entry_with_hw(
         active_controllers,
         is_local,
         wol_capable,
+        wol_reachable: info.wol_reachable,
+        wol_reachability_reason: info.wol_reachability_reason,
+        power_control_capable: info.online && info.power_control_capable,
+        last_lan_addrs: info.last_lan_addrs,
         bound_at: info.bound_at,
         last_seen_at: info.last_seen_at,
     }
@@ -378,6 +390,46 @@ fn query_wol_capable_snapshot(state: &AppState) -> HashMap<String, bool> {
     }
 }
 
+fn query_power_capable_snapshot(state: &AppState) -> HashMap<String, bool> {
+    if state.is_service_proxy() {
+        match call_agent_ipc(
+            ServiceRequest::GetPowerCapableSnapshot,
+            Duration::from_millis(400),
+        ) {
+            Ok(ServiceResponse::PowerCapableSnapshot { devices }) => devices,
+            _ => HashMap::new(),
+        }
+    } else {
+        let client = {
+            let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+            rt.signal_client.as_ref().cloned()
+        };
+        client
+            .map(|c| c.device_power_capable_snapshot())
+            .unwrap_or_default()
+    }
+}
+
+/// 合并服务端与本地兜底的 WoL 可达性判定：绝不覆盖服务端权威下发的 `Some(false)`，
+/// 仅在旧服务端未下发 `wol_reachable`（`None`）且目标离线开启 WoL 且存在 `last_lan_addrs` 时做 `/24` 兜底提示。
+pub(super) fn apply_wol_reachability_fallback(
+    entry: &mut MyDeviceEntry,
+    local_lan_addrs: &[String],
+) {
+    if entry.wol_reachable.is_some() || entry.online || !entry.wol_capable {
+        return;
+    }
+    if !entry.last_lan_addrs.is_empty()
+        && !local_lan_addrs.is_empty()
+        && rc_ui::wol::is_same_lan_subnet(local_lan_addrs, &entry.last_lan_addrs)
+    {
+        entry.wol_reachable = Some(true);
+        if entry.wol_reachability_reason.is_empty() {
+            entry.wol_reachability_reason = "self_lan".to_string();
+        }
+    }
+}
+
 /// 对「我的设备」列表排序：在线设备置顶、离线设备沉底，
 /// 同在线状态下本机置前并保留服务端返回的 `last_seen_at DESC, device_id ASC` 相对顺序。
 pub(super) fn sort_my_device_entries(entries: &mut [MyDeviceEntry]) {
@@ -397,9 +449,11 @@ pub async fn list_my_devices(app: AppHandle) -> Result<Vec<MyDeviceEntry>, Strin
         state.require_authenticated()?;
         let local_did = local_device_id_snapshot(&state);
         let list = with_valid_token_in_app(&app_for_blocking, &state, |client, token| {
-            client.list_my_devices(token)
+            client.list_my_devices_for_device(token, local_did.as_deref())
         })?;
         let wol_map = query_wol_capable_snapshot(&state);
+        let power_map = query_power_capable_snapshot(&state);
+        let local_lan_addrs = host_bridge::collect_host_lan_addrs(host_bridge::DEFAULT_HOST_PORT);
         let local_wol_fallback = sync_prefs_from_disk_if_proxy(&state).allow_wol
             && rc_ui::platform::primary_mac_address().is_some();
         let mut entries: Vec<MyDeviceEntry> = list
@@ -411,7 +465,13 @@ pub async fn list_my_devices(app: AppHandle) -> Result<Vec<MyDeviceEntry>, Strin
                     .is_some_and(|local| normalize_device_id_for_match(local) == norm_id);
                 let wol_capable =
                     resolve_device_wol_capable(&d, is_local, &wol_map, local_wol_fallback);
-                map_my_device_entry_with_wol(d, local_did.as_deref(), wol_capable)
+                let power_override = power_map.get(&norm_id).copied();
+                let mut entry = map_my_device_entry_with_wol(d, local_did.as_deref(), wol_capable);
+                if let Some(cap) = power_override {
+                    entry.power_control_capable = entry.online && cap;
+                }
+                apply_wol_reachability_fallback(&mut entry, &local_lan_addrs);
+                entry
             })
             .collect();
         sort_my_device_entries(&mut entries);
@@ -438,6 +498,7 @@ pub async fn rename_my_device(
             client.rename_device(token, &device_id, &alias)
         })?;
         let wol_map = query_wol_capable_snapshot(&state);
+        let power_map = query_power_capable_snapshot(&state);
         let norm_id = normalize_device_id_for_match(&updated.device_id);
         let is_local = local_did
             .as_deref()
@@ -447,11 +508,13 @@ pub async fn rename_my_device(
             && rc_ui::platform::primary_mac_address().is_some();
         let wol_capable =
             resolve_device_wol_capable(&updated, is_local, &wol_map, local_wol_fallback);
-        Ok(map_my_device_entry_with_wol(
-            updated,
-            local_did.as_deref(),
-            wol_capable,
-        ))
+        let mut entry = map_my_device_entry_with_wol(updated, local_did.as_deref(), wol_capable);
+        if let Some(cap) = power_map.get(&norm_id).copied() {
+            entry.power_control_capable = entry.online && cap;
+        }
+        let local_lan_addrs = host_bridge::collect_host_lan_addrs(host_bridge::DEFAULT_HOST_PORT);
+        apply_wol_reachability_fallback(&mut entry, &local_lan_addrs);
+        Ok(entry)
     })
     .await
     .map_err(|e| format!("修改设备备注任务异常：{e}"))?

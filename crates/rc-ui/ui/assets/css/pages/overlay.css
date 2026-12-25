@@ -385,6 +385,25 @@
   color: var(--danger);
 }
 
+.rc-tools__item:disabled,
+.rc-tools__item.is-disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+.rc-tools__item:disabled:hover,
+.rc-tools__item.is-disabled:hover {
+  background: var(--bg-window);
+  border-color: var(--stroke);
+  box-shadow: none;
+}
+
+.rc-tools__item:disabled .rc-tools__icon,
+.rc-tools__item.is-disabled .rc-tools__icon {
+  color: var(--text-disabled);
+}
+
 .rc-tools__icon {
   display: inline-flex;
   align-items: center;

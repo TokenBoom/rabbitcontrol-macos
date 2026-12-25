@@ -25,6 +25,12 @@ pub struct GeneralPrefsSnapshot {
     pub file_transfer_dir_is_default: bool,
     /// 是否允许通过 Wake-on-LAN 远程开机启动本机。
     pub allow_wol: bool,
+    /// 是否允许本机作为被控设备接受同账号远程重启 / 关机指令。
+    pub allow_remote_power: bool,
+    /// 本机处于活跃未锁屏桌面时，收到远程重启 / 关机指令前是否弹出本地倒计时确认窗口。
+    pub confirm_remote_power_when_active: bool,
+    /// 本机系统级后台服务是否已就绪以执行远程重启 / 关机指令。
+    pub power_service_ready: bool,
     /// 是否在用户登录桌面时自动启动 GUI 客户端。
     pub autostart: bool,
     /// 防系统休眠策略（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
@@ -45,6 +51,10 @@ pub struct GeneralPrefsPatch {
     pub file_transfer_dir: Option<String>,
     /// 是否允许通过 Wake-on-LAN 远程开机启动本机。
     pub allow_wol: Option<bool>,
+    /// 是否允许本机作为被控设备接受同账号远程重启 / 关机指令。
+    pub allow_remote_power: Option<bool>,
+    /// 本机活跃桌面收到远程重启 / 关机前是否弹出倒计时确认窗口。
+    pub confirm_remote_power_when_active: Option<bool>,
     /// 是否在用户登录桌面时自动启动 GUI 客户端。
     pub autostart: Option<bool>,
     /// 防系统休眠策略（`"never"` | `"10m"` | `"30m"` | `"1h"`）。
@@ -62,6 +72,12 @@ pub(super) fn general_prefs_snapshot_from_prefs(prefs: &AppPrefs) -> GeneralPref
             .into_owned(),
         file_transfer_dir_is_default: prefs.is_default_file_transfer_dir(),
         allow_wol: prefs.allow_wol,
+        allow_remote_power: prefs.allow_remote_power,
+        confirm_remote_power_when_active: prefs.confirm_remote_power_when_active,
+        power_service_ready: matches!(
+            rc_ui::platform::power_action_capability(),
+            rc_ui::platform::PowerActionCapability::Supported
+        ),
         autostart: prefs.autostart,
         keep_awake_mode: prefs.keep_awake_mode.clone(),
         debug_log_enabled: prefs.debug_log_enabled,
@@ -210,6 +226,12 @@ pub(super) fn save_general_prefs_to_path(
     if let Some(allow_wol) = patch.allow_wol {
         next.allow_wol = allow_wol;
     }
+    if let Some(allow_remote_power) = patch.allow_remote_power {
+        next.allow_remote_power = allow_remote_power;
+    }
+    if let Some(confirm) = patch.confirm_remote_power_when_active {
+        next.confirm_remote_power_when_active = confirm;
+    }
     if let Some(autostart) = patch.autostart {
         next.autostart = autostart;
     }
@@ -255,6 +277,18 @@ pub(super) fn save_general_prefs_to_path(
                 };
                 apply_wol_state_to_signal(&sig, allow_wol, local_mac);
             }
+        }
+    }
+
+    if patch.allow_remote_power.is_some() && !state.is_service_proxy() {
+        let client = {
+            let rt = state.server.lock().unwrap_or_else(|e| e.into_inner());
+            rt.signal_client.as_ref().cloned()
+        };
+        if let Some(sig) = client {
+            let capable =
+                crate::main_app::power_standalone::compute_standalone_power_capable(state);
+            let _ = sig.set_power_control_capable(capable);
         }
     }
 

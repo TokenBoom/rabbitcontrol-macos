@@ -109,6 +109,7 @@ pub(crate) fn start_background_poller(app: AppHandle) {
     let _ = thread::Builder::new()
         .name("rc-ui-poller".to_string())
         .spawn(move || {
+            let mut standalone_power = super::power_standalone::StandalonePowerRuntime::new();
             loop {
                 thread::sleep(POLLER_INTERVAL);
 
@@ -386,7 +387,7 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                         let _ = app.emit("device://wol-changed", &wol_ev);
                     }
 
-                    for (device_id, active_controllers) in client.drain_control_state_events() {
+                    while let Some(power_ev) = client.try_recv_device_power_status() {
                         let is_current = {
                             let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
                             rt.signal_client
@@ -396,10 +397,23 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                         if !is_current {
                             break;
                         }
-                        let ctrl_ev = map_control_state_event(device_id, active_controllers);
-                        let _ = app.emit("signal://device-control-state", &ctrl_ev);
+                        let _ = app.emit("device://power-changed", &power_ev);
                     }
 
+                    while let Some(power_st) = client.try_recv_power_action_status() {
+                        let is_current = {
+                            let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
+                            rt.signal_client
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                        };
+                        if !is_current {
+                            break;
+                        }
+                        let _ = app.emit("power://status", &power_st);
+                    }
+
+                    let mut kicked_revocation = false;
                     while let Some(raw_reason) = client.try_recv_kicked_reason() {
                         let Some(zh_reason) =
                             rc_ui::signal_client::classify_auth_revocation_kick(&raw_reason)
@@ -413,6 +427,7 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                 .is_some_and(|cur| Arc::ptr_eq(cur, &client))
                         };
                         if is_current {
+                            kicked_revocation = true;
                             let app_for_kick = app.clone();
                             let _ = thread::Builder::new()
                                 .name("rc-auth-kicked".to_string())
@@ -421,6 +436,34 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                                 });
                             break;
                         }
+                    }
+
+                    let power_is_current = {
+                        let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
+                        rt.signal_client
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                    };
+                    if kicked_revocation || !power_is_current {
+                        while client.try_recv_power_action().is_some() {}
+                        while client.try_recv_power_action_cancel().is_some() {}
+                        standalone_power.reset_if_active();
+                    } else {
+                        standalone_power.pump(&st, &client, std::time::Instant::now());
+                    }
+
+                    for (device_id, active_controllers) in client.drain_control_state_events() {
+                        let is_current = {
+                            let rt = st.server.lock().unwrap_or_else(|e| e.into_inner());
+                            rt.signal_client
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                        };
+                        if !is_current {
+                            break;
+                        }
+                        let ctrl_ev = map_control_state_event(device_id, active_controllers);
+                        let _ = app.emit("signal://device-control-state", &ctrl_ev);
                     }
 
                     while let Some(incoming) = client.try_recv_incoming() {
@@ -453,6 +496,8 @@ pub(crate) fn start_background_poller(app: AppHandle) {
                             .name("rc-signal-reaper".to_string())
                             .spawn(move || drop(owned));
                     }
+                } else {
+                    standalone_power.reset_if_active();
                 }
             }
         });

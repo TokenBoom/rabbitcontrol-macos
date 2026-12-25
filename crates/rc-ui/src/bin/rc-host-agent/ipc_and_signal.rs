@@ -381,6 +381,11 @@ impl AgentInner {
             let _ = handle.set_mac_addr(None);
             let _ = handle.set_wol_enabled(false);
         }
+        let power_cap = crate::power_ctrl::compute_power_control_capable(
+            self.prefs.allow_remote_power,
+            self.allow_owner_control,
+        );
+        let _ = handle.set_power_control_capable(power_cap);
         let snap = handle.status();
         self.signal_online = snap.state == ServerConnectionState::Connected;
         if let Some(did) = snap.device_id {
@@ -586,6 +591,86 @@ pub(crate) fn handle_ipc_request(
             let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
             let events = guard.pending_control_state_events.drain(..).collect();
             ServiceResponse::ControlStateEvents { events }
+        }
+        ServiceRequest::GetPowerCapableSnapshot => {
+            let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+            let devices = guard
+                .signal
+                .as_ref()
+                .map(|s| s.device_power_capable_snapshot())
+                .unwrap_or_default();
+            ServiceResponse::PowerCapableSnapshot { devices }
+        }
+        ServiceRequest::DrainPowerEvents => {
+            let mut guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+            let device_events = guard.power.pending_device_power_events.drain(..).collect();
+            let status_events = guard.power.pending_power_status_events.drain(..).collect();
+            ServiceResponse::PowerEvents(rc_ui::service_ipc::PowerEventsBatch {
+                device_events,
+                status_events,
+            })
+        }
+        ServiceRequest::RequestPowerAction {
+            target_device_id,
+            action,
+            delay_secs,
+            force,
+            timeout_ms,
+        } => {
+            let Some(kind) = rc_ui::platform::PowerActionKind::parse(&action) else {
+                return ServiceResponse::PowerActionError(Box::new(ui_error::resolve_ui_error(
+                    codes::VALIDATION_INVALID_INPUT,
+                    ErrorPlatform::Macos,
+                    &[],
+                    None,
+                    Some("不支持的远程电源指令（仅允许 reboot 或 shutdown）".to_string()),
+                )));
+            };
+            let sig_opt = {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                guard.signal.as_ref().cloned()
+            };
+            let Some(sig) = sig_opt else {
+                return ServiceResponse::PowerActionError(Box::new(ui_error::resolve_ui_error(
+                    codes::NETWORK_UNREACHABLE,
+                    ErrorPlatform::Macos,
+                    &[],
+                    None,
+                    Some("请先在「设置 → 网络」配置并连接服务器".to_string()),
+                )));
+            };
+            if sig.status().state != ServerConnectionState::Connected {
+                return ServiceResponse::PowerActionError(Box::new(ui_error::resolve_ui_error(
+                    codes::NETWORK_UNREACHABLE,
+                    ErrorPlatform::Macos,
+                    &[],
+                    None,
+                    Some("信令服务器尚未连接，暂无法发送远程电源指令".to_string()),
+                )));
+            }
+            let timeout = resolve_request_connect_timeout(timeout_ms);
+            match sig.request_power_action(&target_device_id, kind, delay_secs, force, timeout) {
+                Ok(ack) => ServiceResponse::PowerActionAck(Box::new(ack)),
+                Err(ui_err) => ServiceResponse::PowerActionError(Box::new(ui_err)),
+            }
+        }
+        ServiceRequest::CancelPowerAction {
+            target_device_id,
+            request_id,
+        } => {
+            let sig_opt = {
+                let guard = agent_ipc.lock().unwrap_or_else(|e| e.into_inner());
+                guard.signal.as_ref().cloned()
+            };
+            let Some(sig) = sig_opt else {
+                return ServiceResponse::Error {
+                    message: "请先在「设置 → 网络」配置并连接服务器".to_string(),
+                };
+            };
+            match sig.cancel_power_action(&target_device_id, &request_id) {
+                Ok(()) => ServiceResponse::Ok,
+                Err(message) => ServiceResponse::Error { message },
+            }
         }
         ServiceRequest::ForceDisconnectRemoteDevice {
             device_id,
@@ -834,7 +919,8 @@ pub(crate) fn handle_ipc_request(
         }
         ServiceRequest::EnsureAccessToken { .. }
         | ServiceRequest::InstallVerifiedUpdate { .. }
-        | ServiceRequest::GetInstallUpdateStatus => ServiceResponse::Error {
+        | ServiceRequest::GetInstallUpdateStatus
+        | ServiceRequest::ExecutePowerAction { .. } => ServiceResponse::Error {
             message: "该请求仅由 rc-daemon 处理".to_string(),
         },
         ServiceRequest::ExitForUpgradeTakeover | ServiceRequest::ShowControlledPanel => {

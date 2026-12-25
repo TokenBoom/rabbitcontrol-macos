@@ -105,6 +105,33 @@
               </label>
             </div>
           </div>
+
+          <div class="rc-setting-row">
+            <div class="rc-setting-row__main">
+              <div class="rc-setting-row__title" id="row-allow-remote-power">允许远程重启 / 关机本机</div>
+              <div class="rc-setting-row__desc">开启后，同账号其他设备可直接向本机发送远程重启或关机指令（仅本人账号可用，协助访客不可触发）。</div>
+              <div class="rc-setting-row__detail" id="desc-remote-power-service" hidden>需先安装并运行下方「系统级后台被控服务（macOS）」后，本机才能执行远程重启或关机指令。</div>
+            </div>
+            <div class="rc-setting-row__control">
+              <label class="rc-switch">
+                <input type="checkbox" id="opt-allow-remote-power" aria-labelledby="row-allow-remote-power" checked />
+                <span class="rc-switch__knob"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="rc-setting-row">
+            <div class="rc-setting-row__main">
+              <div class="rc-setting-row__title" id="row-confirm-remote-power">活跃桌面收到远程重启 / 关机前弹出确认</div>
+              <div class="rc-setting-row__desc">开启后，本机处于活跃未锁屏桌面时将弹出置顶倒计时确认窗，允许本地立即执行或取消；锁屏或登录界面前将跳过弹窗直接执行。</div>
+            </div>
+            <div class="rc-setting-row__control">
+              <label class="rc-switch">
+                <input type="checkbox" id="opt-confirm-remote-power" aria-labelledby="row-confirm-remote-power" checked />
+                <span class="rc-switch__knob"></span>
+              </label>
+            </div>
+          </div>
         </section>
 
         <!-- G1.5 系统级后台被控服务（macOS LoginWindow/Aqua）与整体退出 -->
@@ -500,6 +527,7 @@
 
   <script src="assets/js/bridge.js"></script>
   <script src="assets/js/bridge-auto-unlock.js"></script>
+  <script src="assets/js/bridge-power.js"></script>
   <script src="assets/js/error-display.js"></script>
   <script src="assets/js/overlay-lock-update.js"></script>
   <script src="assets/js/overlay.js"></script>

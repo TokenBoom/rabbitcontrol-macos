@@ -299,6 +299,17 @@ fn sync_proxy_state_and_emit(
         }
     }
 
+    if let Ok(ServiceResponse::PowerEvents(batch)) =
+        commands::call_agent_ipc(ServiceRequest::DrainPowerEvents, Duration::from_millis(350))
+    {
+        for dev_ev in batch.device_events {
+            let _ = app.emit("device://power-changed", &dev_ev);
+        }
+        for st_ev in batch.status_events {
+            let _ = app.emit("power://status", &st_ev);
+        }
+    }
+
     agent_reachable
 }
 

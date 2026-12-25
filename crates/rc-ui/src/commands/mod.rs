@@ -16,6 +16,7 @@ pub(crate) mod devices_security;
 pub(crate) mod error;
 pub(crate) mod host;
 pub(crate) mod network_reconnect;
+pub(crate) mod power_action;
 pub(crate) mod prefs_general;
 pub(crate) mod server_prefs;
 pub(crate) mod service_lifecycle;

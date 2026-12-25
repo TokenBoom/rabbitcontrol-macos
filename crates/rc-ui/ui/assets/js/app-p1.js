@@ -21,17 +21,45 @@
     if (ctx.dom.p1WolBtn) {
       var cur = ns.findDevice(ctx, ctx.state.deviceId);
       var curDid = cur && cur.deviceId ? String(cur.deviceId) : "";
-      setWolButtonBusy(ctx.dom.p1WolBtn, Boolean(curDid && wolInflightIds[curDid]));
+      var curBusy = Boolean(curDid && wolInflightIds[curDid]);
+      var curBlocked = Boolean(cur && cur.wolReachable === false);
+      setWolButtonBusy(ctx.dom.p1WolBtn, curBusy);
+      if (!curBusy && curBlocked) {
+        ctx.dom.p1WolBtn.disabled = true;
+      }
+      ctx.dom.p1WolBtn.classList.toggle("is-disabled", !curBusy && curBlocked);
+      ctx.dom.p1WolBtn.title =
+        cur && typeof ns.wolDisabledReason === "function"
+          ? curBlocked
+            ? ns.wolDisabledReason(cur)
+            : typeof ns.wolReadyTooltip === "function"
+              ? ns.wolReadyTooltip(cur.wolReachabilityReason)
+              : ns.wolReasonText(cur.wolReachabilityReason)
+          : "";
     }
     var liveP3Btns = document.querySelectorAll(".p3__wol-btn[data-wol-device-id]");
     Array.prototype.forEach.call(liveP3Btns, function (btn) {
       var btnDid = btn.getAttribute("data-wol-device-id") || "";
-      setWolButtonBusy(btn, Boolean(btnDid && wolInflightIds[btnDid]));
+      var dev = btnDid ? ns.findMyDeviceById(ctx, btnDid) : null;
+      var busy = Boolean(btnDid && wolInflightIds[btnDid]);
+      var blocked = Boolean(dev && dev.wolReachable === false);
+      setWolButtonBusy(btn, busy);
+      if (!busy && blocked) btn.disabled = true;
+      btn.classList.toggle("is-disabled", !busy && blocked);
     });
   }
 
   function triggerDeviceWol(ctx, device) {
     if (!device || !device.deviceId) return;
+    if (device.wolReachable === false) {
+      ns.toast(
+        ctx,
+        typeof ns.wolDisabledReason === "function"
+          ? ns.wolDisabledReason(device)
+          : "当前无法进行远程开机"
+      );
+      return;
+    }
     var did = String(device.deviceId);
     var wolInflightIds = ctx.runtime.wolInflightIds;
     if (wolInflightIds[did]) return;
@@ -48,6 +76,8 @@
           if (method === "already_online") {
             ns.toast(ctx, "设备「" + device.name + "」当前已在线，无需唤醒");
             ns.refreshMyDevices(ctx, true);
+          } else if (method === "self_lan") {
+            ns.toast(ctx, "已由本机在同局域网向「" + device.name + "」直接发送远程开机魔术包");
           } else if (method === "lan_peer") {
             ns.toast(ctx, "已通过同局域网在线设备向「" + device.name + "」发送远程开机魔术包");
           } else if (method === "server") {
@@ -629,20 +659,21 @@
     }
 
     var desktopControlled = ns.isDesktopControlled(ctx, device);
-    var canWol = Boolean(
+    var showWolBtn = Boolean(
       device.isMine && !device.isLocal && !device.online && device.wolCapable && !desktopControlled
     );
+    var wolReady = showWolBtn && device.wolReachable !== false;
     dom.p1Card.classList.toggle("is-controlling", desktopControlled);
-    dom.p1Card.classList.toggle("is-wol-ready", canWol);
+    dom.p1Card.classList.toggle("is-wol-ready", wolReady);
     dom.p1Card.setAttribute(
       "aria-label",
-      (desktopControlled ? "显示远控窗口：" : canWol ? "远程开机：" : "进入桌面：") + device.name
+      (desktopControlled ? "显示远控窗口：" : wolReady ? "远程开机：" : "进入桌面：") + device.name
     );
     renderP1Banner(ctx, device);
     if (dom.p1ActiveOverlay) dom.p1ActiveOverlay.hidden = !desktopControlled;
     if (dom.p1WolBtn) {
-      dom.p1WolBtn.hidden = !canWol;
-      setWolButtonBusy(dom.p1WolBtn, Boolean(ctx.runtime.wolInflightIds[String(device.deviceId || "")]));
+      dom.p1WolBtn.hidden = !showWolBtn;
+      syncWolButtonsState(ctx);
     }
     syncP1ToolPermissions(ctx);
     var p1AppWinBtn = document.getElementById("btnP1AppWindows");

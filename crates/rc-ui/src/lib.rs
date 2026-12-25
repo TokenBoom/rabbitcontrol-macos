@@ -11,6 +11,7 @@
 pub mod file_lock;
 pub mod host_password;
 pub mod keychain;
+pub mod macos_power_hooks;
 pub mod metal_attach;
 pub mod network_monitor;
 pub mod permissions;
@@ -22,7 +23,7 @@ pub mod updater_macos;
 
 pub use rc_client_core::{
     app_prefs, auth_client, auto_unlock, cert_manager, config_paths, debug_log, display_ctrl,
-    host_bridge, hud, input_bridge, lan_discovery, model, net_iface, p2p, platform, proxy,
-    relay_transport, server_config, session_bridge, signal_client, tcp_p2p, ui_error, updater,
-    upnp, wol,
+    host_bridge, hud, input_bridge, lan_discovery, model, net_iface, p2p, platform,
+    power_coordinator, proxy, relay_transport, server_config, session_bridge, signal_client,
+    tcp_p2p, ui_error, updater, upnp, wol,
 };

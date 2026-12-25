@@ -62,6 +62,7 @@ pub(crate) struct PumpOutcome {
     pub(crate) schedule_host_retry: bool,
     pub(crate) schedule_offline_auth_check: Option<u64>,
     pub(crate) revoked_wipe: Option<(Arc<AuthSessionManager>, u64, String)>,
+    pub(crate) pending_power_commit: Option<crate::power_ctrl::PendingPowerCommit>,
 }
 
 pub(crate) type AgentWaker = Arc<dyn Fn() + Send + Sync>;
@@ -102,6 +103,7 @@ pub(crate) struct AgentInner {
     pub(crate) event_waker: Option<AgentWaker>,
     pub(crate) p2p_port_leases: HashMap<u64, ExternalP2pPortLease>,
     pub(crate) next_p2p_lease_id: u64,
+    pub(crate) power: crate::power_ctrl::AgentPowerState,
     #[cfg(test)]
     pub(crate) signal_sync_log: Option<Arc<Mutex<Vec<Option<usize>>>>>,
     #[cfg(test)]
@@ -171,6 +173,7 @@ impl AgentInner {
             event_waker: None,
             p2p_port_leases: HashMap::new(),
             next_p2p_lease_id: 1,
+            power: crate::power_ctrl::AgentPowerState::default(),
             #[cfg(test)]
             signal_sync_log: None,
             #[cfg(test)]
@@ -558,6 +561,7 @@ impl AgentInner {
         self.device_id = self.server_cfg.cached_device_id.clone();
 
         let lan = if !self.is_authenticated() {
+            self.power.reset_and_dismiss();
             self.lan.take()
         } else {
             if self.lan.is_none() {
@@ -607,6 +611,7 @@ impl AgentInner {
             self.start_signal(ctx.local_wol_mac, ctx.local_hostname, ctx.lan_addrs)
         } else {
             self.sync_signal_allow_assist();
+            self.sync_signal_power_capable();
             if prev_allow_wol != self.prefs.allow_wol {
                 self.sync_signal_wol(ctx.local_wol_mac);
             }
@@ -674,6 +679,7 @@ impl AgentInner {
         }
 
         self.sync_signal_allow_assist();
+        self.sync_signal_power_capable();
         if prev_allow_wol != self.prefs.allow_wol {
             self.sync_signal_wol(local_wol_mac);
         }

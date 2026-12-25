@@ -217,6 +217,22 @@
 
   function openTool(ctx, tool, targetDevice) {
     var device = targetDevice || ns.findDevice(ctx, ctx.state.deviceId);
+    if (tool === "wol") {
+      if (device && typeof ns.triggerDeviceWol === "function") {
+        ns.triggerDeviceWol(ctx, device);
+      } else {
+        ns.toast(ctx, "当前无法进行远程开机");
+      }
+      return;
+    }
+    if (tool === "reboot" || tool === "shutdown") {
+      if (typeof ns.openPowerConfirmModal === "function") {
+        ns.openPowerConfirmModal(ctx, device, tool);
+      } else {
+        ns.toast(ctx, "暂不支持远程电源操作");
+      }
+      return;
+    }
     if (!ns.guardRemoteControlTarget(ctx, device, "当前为本机设备，请选择其他在线设备")) {
       return;
     }

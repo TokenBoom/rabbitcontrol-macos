@@ -460,6 +460,9 @@
       ns.renderP1(ctx);
       renderTitlebar(ctx);
     }
+    if (typeof ns.refreshOpenO1ToolStates === "function") {
+      ns.refreshOpenO1ToolStates(ctx);
+    }
     if (ctx.runtime.activeMainRemoteUpdate) {
       var tracked = ns.findMyDeviceById(ctx, ctx.runtime.activeMainRemoteUpdate.deviceId);
       if (tracked) {
@@ -479,13 +482,18 @@
       var d = ctx.state.myDevices[i];
       if (d.id === did) {
         prevAllowRc = Boolean(d.allowRemoteControl);
+        var prevOnline = Boolean(d.online);
         if (typeof ev.online === "boolean") {
           d.online = ev.online;
           if (!ev.online) {
             d.inSession = false;
             d.activeControllers = [];
+            d.powerControlCapable = false;
           } else if (Array.isArray(d.activeControllers) && d.activeControllers.length > 0) {
             d.inSession = true;
+          }
+          if (typeof ns.handleDeviceOnlineTransition === "function") {
+            ns.handleDeviceOnlineTransition(ctx, d, prevOnline, d.online);
           }
         }
         if (typeof ev.hostname === "string" && ev.hostname) d.hostname = ev.hostname;
@@ -548,6 +556,11 @@
         } else if (typeof ev.wolCapable === "boolean") {
           d.wolCapable = ev.wolCapable;
         }
+        if (typeof ev.power_control_capable === "boolean") {
+          d.powerControlCapable = Boolean(d.online && ev.power_control_capable);
+        } else if (typeof ev.powerControlCapable === "boolean") {
+          d.powerControlCapable = Boolean(d.online && ev.powerControlCapable);
+        }
         d.name = d.alias.trim() || d.hostname.trim() || d.formattedId || did;
         ns.notifyMainRemoteUpdateDeviceStatus(ctx, d);
         updatedDevice = d;
@@ -603,6 +616,9 @@
       ns.renderP1(ctx);
       renderTitlebar(ctx);
     }
+    if (typeof ns.refreshOpenO1ToolStates === "function") {
+      ns.refreshOpenO1ToolStates(ctx);
+    }
   }
 
   function applyDeviceWolChanged(ctx, ev) {
@@ -622,12 +638,17 @@
           changed = true;
         }
         if (typeof ev.online === "boolean" && d.online !== ev.online) {
+          var prevOnline = Boolean(d.online);
           d.online = ev.online;
           if (!ev.online) {
             d.inSession = false;
             d.activeControllers = [];
+            d.powerControlCapable = false;
           } else if (Array.isArray(d.activeControllers) && d.activeControllers.length > 0) {
             d.inSession = true;
+          }
+          if (typeof ns.handleDeviceOnlineTransition === "function") {
+            ns.handleDeviceOnlineTransition(ctx, d, prevOnline, d.online);
           }
           changed = true;
           onlineChanged = true;
@@ -644,6 +665,9 @@
     if (ctx.state.route === "p1") {
       ns.renderP1(ctx);
       renderTitlebar(ctx);
+    }
+    if (typeof ns.refreshOpenO1ToolStates === "function") {
+      ns.refreshOpenO1ToolStates(ctx);
     }
   }
 

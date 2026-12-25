@@ -113,6 +113,7 @@ fn build_authenticated_inner(base: &std::path::Path) -> AgentInner {
         next_p2p_lease_id: 1,
         signal_sync_log: None,
         mtls_build_count: 0,
+        power: crate::power_ctrl::AgentPowerState::default(),
     }
 }
 

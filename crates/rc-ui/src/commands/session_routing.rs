@@ -400,10 +400,26 @@ pub(crate) fn apply_local_device_status_policy(
     if norm_local.is_empty() || norm_local != norm_ev {
         return false;
     }
-    let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
-    host.allow_owner_control = ev.allow_remote_control;
-    if let Some(handle) = host.handle.as_ref() {
-        handle.set_allow_owner_control(ev.allow_remote_control);
+    {
+        let mut host = state.host.lock().unwrap_or_else(|e| e.into_inner());
+        host.allow_owner_control = ev.allow_remote_control;
+        if let Some(handle) = host.handle.as_ref() {
+            handle.set_allow_owner_control(ev.allow_remote_control);
+        }
+    }
+    if !state.is_service_proxy() {
+        let sig = state
+            .server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .signal_client
+            .as_ref()
+            .cloned();
+        if let Some(sig) = sig {
+            let capable =
+                crate::main_app::power_standalone::compute_standalone_power_capable(state);
+            let _ = sig.set_power_control_capable(capable);
+        }
     }
     true
 }

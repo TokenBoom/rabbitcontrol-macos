@@ -28,6 +28,9 @@
           if (typeof ns.resetAppWindowPicker === "function") {
             ns.resetAppWindowPicker(ctx, { clearAllActiveApps: true });
           }
+          if (typeof ns.clearActivePowerCountdown === "function") {
+            ns.clearActivePowerCountdown(ctx);
+          }
         }
         ns.applyGateStatus(ctx, snap);
       });
@@ -271,6 +274,20 @@
         ns.applyDeviceWolChanged(ctx, ev);
       });
     }
+    if (typeof Bridge.onDevicePowerChanged === "function") {
+      Bridge.onDevicePowerChanged(function (ev) {
+        if (typeof ns.applyDevicePowerChanged === "function") {
+          ns.applyDevicePowerChanged(ctx, ev);
+        }
+      });
+    }
+    if (typeof Bridge.onPowerActionStatus === "function") {
+      Bridge.onPowerActionStatus(function (ev) {
+        if (typeof ns.applyPowerActionStatus === "function") {
+          ns.applyPowerActionStatus(ctx, ev);
+        }
+      });
+    }
     if (typeof Bridge.onDeviceControlState === "function") {
       Bridge.onDeviceControlState(function (ev) {
         ns.applyDeviceControlStateChanged(ctx, ev);
@@ -388,6 +405,7 @@
     ns.wireP1(ctx);
     ns.wireP2(ctx);
     ns.wireP3(ctx);
+    if (typeof ns.wirePowerUi === "function") ns.wirePowerUi(ctx);
     ns.wirePermBanner(ctx);
     ns.wireGateOverlay(ctx);
     if (window.RCLocalControlled) window.RCLocalControlled.init();

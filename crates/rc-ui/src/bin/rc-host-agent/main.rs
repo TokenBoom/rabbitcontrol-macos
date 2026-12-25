@@ -14,6 +14,7 @@ mod event_pump;
 mod host_lifecycle;
 mod instance_lock;
 mod ipc_and_signal;
+mod power_ctrl;
 
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,6 +208,7 @@ fn main() {
 
     rc_platform_macos::register_all();
     rc_ui::updater_macos::register_macos_update_hooks();
+    rc_ui::macos_power_hooks::register_macos_power_hooks();
 
     let is_daemon_mode = is_daemon_mode_env();
     let manual_stop_path = config_paths::manual_stop_path();
@@ -481,6 +483,9 @@ fn main() {
             if let Some(auth_epoch) = outcome.schedule_offline_auth_check {
                 coord_tick.trigger_offline_auth_check_async(auth_epoch);
             }
+            if let Some(power_commit) = outcome.pending_power_commit {
+                power_ctrl::spawn_power_commit_async(power_commit);
+            }
             if let Some(snap) = tray_snap {
                 metal_attach::update_status_bar(snap);
             }
@@ -518,6 +523,9 @@ fn main() {
             if let Some(auth_epoch) = outcome.schedule_offline_auth_check {
                 coordinator.trigger_offline_auth_check_async(auth_epoch);
             }
+            if let Some(power_commit) = outcome.pending_power_commit {
+                power_ctrl::spawn_power_commit_async(power_commit);
+            }
             login_waker.wait_timeout(LOGIN_WINDOW_IDLE_TICK, &stop_flag);
         }
     }
@@ -532,6 +540,7 @@ fn main() {
         ByeReason::Normal
     };
     net_monitor.stop();
+    rc_platform_macos::power_prompt::dismiss_power_confirm_prompt(None);
     #[cfg(target_os = "macos")]
     rc_capture_macos::clear_privacy_curtain();
     #[cfg(target_os = "macos")]

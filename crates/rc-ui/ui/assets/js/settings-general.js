@@ -14,6 +14,9 @@
   var optStillRefinement = document.getElementById("opt-still-refinement");
   var optCloseWindow = document.getElementById("opt-close-window");
   var optAllowWol = document.getElementById("opt-allow-wol");
+  var optAllowRemotePower = document.getElementById("opt-allow-remote-power");
+  var optConfirmRemotePower = document.getElementById("opt-confirm-remote-power");
+  var descRemotePowerService = document.getElementById("desc-remote-power-service");
   var optDownloadPath = document.getElementById("opt-download-path");
   var btnChangeDownloadPath = document.getElementById("btn-change-download-path");
   var btnOpenDownloadPath = document.getElementById("btn-open-download-path");
@@ -29,7 +32,14 @@
   var loadedKeepAwakeMode = "never";
   var loadedStillRefinementEnabled = true;
   var loadedDebugLogEnabled = false;
+  var loadedAllowRemotePower = true;
+  var loadedConfirmRemotePower = true;
   var pickingDownloadPath = false;
+
+  function syncRemotePowerServiceHint(ready) {
+    if (!descRemotePowerService) return;
+    descRemotePowerService.hidden = Boolean(ready);
+  }
 
   function applyDebugLogPathText(path) {
     if (!optDebugLogPath) return;
@@ -59,6 +69,9 @@
     serviceProxyLocked = Boolean(
       rep && rep.supported !== false && (rep.proxyActive || (rep.installed && !rep.manualStopped))
     );
+    if (rep && rep.supported !== false) {
+      syncRemotePowerServiceHint(Boolean(rep.installed && rep.daemonRunning));
+    }
     if (descAutostart) {
       var sysInstalled = Boolean(rep && rep.supported !== false && rep.installed);
       descAutostart.textContent = sysInstalled
@@ -107,6 +120,17 @@
         }
         if (gp && optAllowWol && typeof gp.allowWol === "boolean") {
           optAllowWol.checked = gp.allowWol;
+        }
+        if (gp && optAllowRemotePower && typeof gp.allowRemotePower === "boolean") {
+          loadedAllowRemotePower = gp.allowRemotePower;
+          optAllowRemotePower.checked = gp.allowRemotePower;
+        }
+        if (gp && optConfirmRemotePower && typeof gp.confirmRemotePowerWhenActive === "boolean") {
+          loadedConfirmRemotePower = gp.confirmRemotePowerWhenActive;
+          optConfirmRemotePower.checked = gp.confirmRemotePowerWhenActive;
+        }
+        if (gp && typeof gp.powerServiceReady === "boolean") {
+          syncRemotePowerServiceHint(gp.powerServiceReady);
         }
         if (gp && optDebugLog && typeof gp.debugLogEnabled === "boolean") {
           loadedDebugLogEnabled = gp.debugLogEnabled;
@@ -189,6 +213,63 @@
           })
           .then(function () {
             optAllowWol.disabled = false;
+          });
+      });
+    }
+    if (optAllowRemotePower) {
+      optAllowRemotePower.addEventListener("change", function () {
+        if (typeof Bridge.saveGeneralPrefs !== "function") return;
+        var prev = loadedAllowRemotePower;
+        var desired = Boolean(optAllowRemotePower.checked);
+        optAllowRemotePower.disabled = true;
+        Bridge.saveGeneralPrefs({ allowRemotePower: desired })
+          .then(function (saved) {
+            var actual =
+              saved && typeof saved.allowRemotePower === "boolean"
+                ? saved.allowRemotePower
+                : desired;
+            loadedAllowRemotePower = actual;
+            optAllowRemotePower.checked = actual;
+            if (saved && typeof saved.powerServiceReady === "boolean") {
+              syncRemotePowerServiceHint(saved.powerServiceReady);
+            }
+            toast(actual ? "已允许本机接受远程重启 / 关机" : "已关闭远程重启 / 关机权限");
+          })
+          .catch(function (err) {
+            optAllowRemotePower.checked = prev;
+            toast("保存远程电源设置失败：" + String(err));
+          })
+          .then(function () {
+            optAllowRemotePower.disabled = false;
+          });
+      });
+    }
+    if (optConfirmRemotePower) {
+      optConfirmRemotePower.addEventListener("change", function () {
+        if (typeof Bridge.saveGeneralPrefs !== "function") return;
+        var prev = loadedConfirmRemotePower;
+        var desired = Boolean(optConfirmRemotePower.checked);
+        optConfirmRemotePower.disabled = true;
+        Bridge.saveGeneralPrefs({ confirmRemotePowerWhenActive: desired })
+          .then(function (saved) {
+            var actual =
+              saved && typeof saved.confirmRemotePowerWhenActive === "boolean"
+                ? saved.confirmRemotePowerWhenActive
+                : desired;
+            loadedConfirmRemotePower = actual;
+            optConfirmRemotePower.checked = actual;
+            toast(
+              actual
+                ? "已开启活跃桌面远程重启 / 关机倒计时确认"
+                : "已关闭活跃桌面远程重启 / 关机倒计时确认"
+            );
+          })
+          .catch(function (err) {
+            optConfirmRemotePower.checked = prev;
+            toast("保存远程电源确认设置失败：" + String(err));
+          })
+          .then(function () {
+            optConfirmRemotePower.disabled = false;
           });
       });
     }

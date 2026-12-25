@@ -6,15 +6,15 @@
 
 ## 基线版本与上游契约
 
-> 2026-12-25 更新。macOS `v0.2.90` 升级锁定 Core `v0.2.102` 与 Apple Media `v0.2.92`，继承 Core `v0.2.102` 低帧率静屏新鲜多包在途分片伪 `unh` Watchdog 风暴根治：`DeliveryTracker::has_unhealthy_in_flight(now_us)` 与 `partials_contiguous_after_last` 精确区分新鲜紧邻分片与超期/旧残帧/跳号空洞、Desktop Watchdog `chain_intact` 与连续帧抑制同步收敛（保留 `500ms` 真实丢尾片/点击超期保底）及静屏 `IdrAck` 容忍新鲜后继分片且不污染 `confirmed_static_tail`；完整继承 `v0.2.89`–`v0.2.66` 全部能力。
+> 2026-12-25 更新。macOS `v0.2.91`（联动 `core#55` / `win#39`）升级锁定 Core `v0.2.103` 与 Apple Media `v0.2.93`，新增**远程重启 / 关机指令（`reboot` / `shutdown`）**与 **WoL 同局域网可达性判定及 `self_lan` 直发魔术包**：`rc-ui` 注册 `MacosPowerHooks`（`ClientPowerHooks` 反转口，零循环依赖）经 `rc-daemon` 校验 UID/单飞/无符号链接复读 `allow_remote_power` 后延时执行 `/sbin/shutdown`、`rc-host-agent` 与独立模式接入共享 `HostPowerCoordinator`（锁屏/`LoginWindow` 跳过弹窗经 `ByeReason` 优雅退场，活跃桌面由 `rc-platform-macos/src/power_prompt.rs` 弹出原生 AppKit 置顶倒计时确认窗，支持本地立即执行/取消与控制端远程取消），控制端在 P1/P3/O1 暴露 WoL 精确可达性置灰原因与「重启设备 / 关机」二次确认及实时倒计时横幅，设置 → 常规新增远程电源与活跃桌面确认开关；完整继承 `v0.2.90`–`v0.2.66` 全部能力。
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.90`（锁定 `core v0.2.102` 与 `apple-media v0.2.92`；接入 Core `v0.2.102` 低帧率静屏多包在途分片伪 `unh` Watchdog 风暴根治；完整继承 `v0.2.89`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 500ms 事件驱动主循环与托盘控制端管理 + `network_monitor.rs` 4s/6-socket 路由指纹监测 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.102`（`v0.2.102`：根治低帧率静屏新鲜多包在途分片伪 `unh` Watchdog 风暴——`DeliveryTracker::has_unhealthy_in_flight` + `partials_contiguous_after_last`、`chain_intact`/抑制门控与静屏 `IdrAck` 容忍及 `confirmed_static_tail` 守卫；完整继承 `v0.2.101`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
-| `rabbitcontrol-server` | Tag `v0.1.16`（Linux 启动期 THP 抑制 + 空闲全 worker `mi_collect(true)` + 有界单飞 `device_kick_seq` 反转读序 Dekker 水印 + 15 张限流/瞬态表周期过期清理与滞回低水位缩容；完整继承 `v0.1.15`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.92` | 升级锁定 `core v0.2.102`；完整继承 `v0.2.91`–`v0.2.72` 全部能力 |
-| `rabbitcontrol-spec` | Tag `v1.0.2` | 统一错误目录（**119 个规范错误码、132 个线协议别名**，新增 `codec.encoder_init_failed` 区分硬编初始化失败与系统录屏权限缺失，17 个域、4 端平台覆写）与多语言代码生成 |
+| `rabbitcontrol-macos` | Tag `v0.2.91`（锁定 `core v0.2.103` 与 `apple-media v0.2.93`；新增 `core#55` 远程重启/关机闭环、原生 AppKit 倒计时确认窗、WoL 同局域网可达性置灰与 `self_lan` 直发唤醒；完整继承 `v0.2.90`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 500ms 事件驱动主循环与托盘控制端管理 + `network_monitor.rs` 4s/6-socket 路由指纹监测 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.103`（`v0.2.103`：`core#55` 远程电源控制 `ClientPowerHooks` 反转口、`HostPowerCoordinator` 共享状态机、5 条电源信令帧、`self_lan` 同网段魔术包直发与 `X-RC-Device-Id` 设备列表可达性；完整继承 `v0.2.102`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
+| `rabbitcontrol-server` | Tag `v0.1.17`（`core#55` 4 级 WoL 路由含向后兼容 `self_lan`、权威 `evaluate_wol_reachability` + `X-RC-Device-Id` fail-closed 属主校验、`signal/power.rs` 远程电源 4 重安全门禁/有界路由表/审计日志与 `power_control_capable` 运行时广播；完整继承 `v0.1.16`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
+| `rabbitcontrol-apple-media` | Tag `v0.2.93` | 升级锁定 `core v0.2.103`；完整继承 `v0.2.92`–`v0.2.72` 全部能力 |
+| `rabbitcontrol-spec` | Tag `v1.0.3` | 统一错误目录（**126 个规范错误码、139 个线协议别名**，新增 `power` 域 7 个远程电源错误码，18 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
 
@@ -43,7 +43,7 @@
 
 ### 1.3 六大 UI 窗口与前端 IPC 契约
 
-macOS 桌面端（`crates/rc-ui`）共暴露 **151 个 IPC 命令**（`#[tauri::command]`，新增 `list_active_sessions` 支持 1-to-N 并发会话全量查询，所有会话/工具/窗口模式命令均支持显式 `sessionId` 参数与动态窗口 label 自动解析，其中 15 个 `window_mode_*` 命令涵盖窗口列表/图标/开关/聚焦/音频/虚拟屏/救窗/全关/选择器状态及 4 个安全与桌面解锁命令，首行强制 `require_unlocked()` + `require_authenticated()`，写控制与解锁命令额外强检 `!watch_only` 及本人自控权限）与 **31 个实时推送事件**（会话/工具事件按 `sessionId` 定向路由至 `session-{sid}` / `terminal-{sid}` / `transfer-{sid}` / `portmap-{sid}`，全量快照携带 `sessions[]` 数组并前向兼容顶层字段），支撑 6 个独立 HTML 视图、最多 **6 路并发 S1/W2/W3/W4 多设备会话窗口** 与 **16 槽位** 原生 `--dock-proxy` 单应用代理窗：
+macOS 桌面端（`crates/rc-ui`）共暴露 **154 个 IPC 命令**（`#[tauri::command]`，新增 `request_device_power_action` / `cancel_device_power_action` / `get_local_power_capability` 支撑远程重启/关机与能力查询，并保留 `list_active_sessions` 支持 1-to-N 并发会话全量查询，所有会话/工具/窗口模式命令均支持显式 `sessionId` 参数与动态窗口 label 自动解析，其中 15 个 `window_mode_*` 命令涵盖窗口列表/图标/开关/聚焦/音频/虚拟屏/救窗/全关/选择器状态及 4 个安全与桌面解锁命令，首行强制 `require_unlocked()` + `require_authenticated()`，写控制与解锁命令额外强检 `!watch_only` 及本人自控权限）与 **33 个实时推送事件**（会话/工具事件按 `sessionId` 定向路由至 `session-{sid}` / `terminal-{sid}` / `transfer-{sid}` / `portmap-{sid}`，全量快照携带 `sessions[]` 数组并前向兼容顶层字段），支撑 6 个独立 HTML 视图、最多 **6 路并发 S1/W2/W3/W4 多设备会话窗口** 与 **16 槽位** 原生 `--dock-proxy` 单应用代理窗：
 
 | 窗口 / 视图 | 文件路径 | 核心用途 |
 |---|---|---|
@@ -54,8 +54,8 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **151 个 IPC 命令**（`#[tauri::
 | 端口映射窗口（W4） | `portmap.html` | 本地 TCP 端口转发规则列表与启停/增删弹窗 |
 | 设置窗口（W1） | `settings.html` | 「常规 / 安全 / 键盘 / 网络」四栏配置中心 |
 
-**31 个核心实时事件通道**：
-- 门禁与设备：`gate://status`、`server://status`、`service://status`、`client://lock-changed`、`device://status-changed`、`device://snapshots`、`device://wol-changed`、`signal://device-control-state`、`tray://open-permissions`
+**33 个核心实时事件通道**：
+- 门禁与设备：`gate://status`、`server://status`、`service://status`、`client://lock-changed`、`device://status-changed`、`device://snapshots`、`device://wol-changed`、`device://power-changed`、`power://status`、`signal://device-control-state`、`tray://open-permissions`
 - 会话与被控：`session://active-state`、`session://update`、`session://lock-on-exit-pref`、`host://update`、`host://controllers-changed`
 - 工具与更新：`file://event`、`terminal://event`、`portmap://update`、`updater://progress`、`app://update-restart-required`
 - 单应用无缝窗口模式（12 通道）：`window-mode://state`、`window-mode://capabilities`、`window-mode://apps-list`、`window-mode://app-icons`、`window-mode://live-icon`、`window-mode://open-result`、`window-mode://error`、`window-mode://topology`、`window-mode://notification`、`window-mode://badge`、`window-mode://drop-event`、`window-mode://active-apps`
@@ -151,9 +151,9 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **151 个 IPC 命令**（`#[tauri::
    - 支持 **`none`（不使用） / `system`（跟随系统） / `manual`（手动 SOCKS5 或 HTTP CONNECT + 可选认证）**；
    - 覆盖全部出站 TCP 链路：REST（`:21118`）、信令（`:21116`）、TCP 中继（`:21117`）与自更新下载器；
    - **安全与路由约定**：已保存密码绝不在接口响应或日志中明文回显；代理激活时自动跳过 UDP 探测/UPnP/P2P 打洞直接走 `:21117` mTLS 中继（与 `P2pOnly` 冲突时明确返回 `proxy.config_conflict`）。
-6. **Wake-on-LAN 远程开机（#7）**
-   - 被控端仅在用户打开「允许通过远程开机启动（`allow_wol`）」时采集主网卡 MAC 并上报，关闭时不采集也不上报；
-   - 控制端调用 `request_device_wol` 自动经服务端协调三路唤醒：同局域网直发 UDP 102B Magic Packet → 同账号同网段在线节点 `WolRelay` 代发 → 可选服务端直发兜底；结果以 `WolAckResult` 或结构化 `UiError` 返回。
+6. **Wake-on-LAN 远程开机（#7 & `core#55`）与远程重启 / 关机（`core#55`）**
+   - **WoL 4 级路由与可达性**：被控端仅在用户打开「允许通过远程开机启动（`allow_wol`）」时采集主网卡 MAC 并上报，关闭时不采集也不上报；`GET /api/v1/me/devices` 携带 `X-RC-Device-Id` 返回服务端权威 `wol_reachable` / `wol_reachability_reason` / 脱敏 `last_lan_addrs`（旧服务端缺失字段时本地 `/24` 兜底，绝不覆盖服务端 `Some(false)`），P1/P3/O1 据此精确置灰不可达设备并展示中文原因 Tooltip；控制端调用 `request_device_wol` 自动经服务端协调 4 级唤醒：`already_online` → 同账号同网段在线节点 `lan_peer` 代发 → 发起方同网段直发 `self_lan`（向后兼容旧端，由 Core 调用线程发 102B Magic Packet 并立即剥离清零 `mac_addr`）→ 可选服务端 `server` 直发兜底；结果以 `WolAckResult` 或结构化 `UiError` 返回。
+   - **远程重启 / 关机（`reboot` / `shutdown`）**：信令直达免建媒体会话（仅本人同账号可用，协助访客不可触发）；`rc-ui` 通过 `register_power_hooks` 注入 `MacosPowerHooks`（探测 `daemon.sock` 返回 `Supported` / `RequiresService`），由 `rc-daemon` 强校 `peer_uid == 0 || service_owner_uid`、单飞 `AtomicBool` 与无符号链接复读系统共享 `app_prefs::default_prefs_path()` 的 `allow_remote_power` 后先回 `Ok` 再延时 ~150ms 执行固定 argv `/sbin/shutdown -r|-h now`；`rc-host-agent` 接入 Core `HostPowerCoordinator`（锁屏/`LoginWindow` 跳过弹窗，活跃桌面由 `rc-platform-macos/src/power_prompt.rs` 弹出原生 AppKit 置顶倒计时确认窗，提交前复检开关并先刷出 `power_action_status(executing)` 与 `ByeReason::SessionSwitching`/`Normal`）；前端在 P1「更多工具 (O1)」与设备右键菜单提供「重启设备 / 关机」二次确认模态框与顶部可一键取消的倒计时横幅，设置 → 常规提供「允许远程重启 / 关机本机」与「活跃桌面收到远程重启 / 关机前弹出确认」开关及系统后台服务引导提示。
 
 ---
 
@@ -362,7 +362,8 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **151 个 IPC 命令**（`#[tauri::
 | **P1 我的设备 / P2 协助 / P3 全部设备** | ✅ 已落地 | ✅ 全量对齐 | ✅ 全量对齐（侧栏过滤/P3 只读/默认 `allow_remote_control=false`） | ✅ 全量对齐（P1 仅受控端、`allow_remote_control=true` 可从桌面端 P1/P3 进入控制、默认 `false`） |
 | **四层路由（Route C）+ Bonjour/mDNS 双栈 LAN 发现 + 全链路 IPv6 双栈 P2P v2.1 / Tier 2b TCP P2P + RFC 8305 Happy Eyeballs + `Relay-first 400ms` 热切 + 自动重连** | ✅ 已落地（`core v0.2.56` 全链路 IPv6 双栈候选交换/`[::]:9901` 双栈监听/双栈 `TcpProbe`/RFC 8305 Happy Eyeballs/ULA+mDNS IPv6 + 原生 `dns_sd.h` 150ms AAAA 宽限窗 + `net_iface_macos` ULA/`IN6_IFF_*` 优选 + `network_monitor` `/64` 防抖与物理网卡离网兜底 + UI IPv6 方括号） | ⬜ 待升级 `core v0.2.56` + 补齐 `[::]:9901` 监听、Windows ULA/`GetAdaptersAddresses` 优选、双栈网络监控 `/64` 与 UI IPv6 方括号（已提适配 Issue） | ⬜ 待升级 `core v0.2.56` + 同步 `apple-media` `net_iface` ULA/`IN6_IFF_*` 优选 + UI IPv6 方括号与 `NWPathMonitor` 双栈（已提适配 Issue） | ⬜ 待升级 `core v0.2.56` + 核对 `android-media` `LinkProperties` ULA 透传 + UI IPv6 方括号与 `ConnectivityManager` 双栈（已提适配 Issue） |
 | **PCP v2 / UPnP IGD / NAT-PMP + 出站代理（#5）** | ✅ 已落地 | ✅ 系统等价实现（WinHTTP 系统代理 + 手动 SOCKS5/HTTP） | ✅ `rc_proxy_set_config_json` 接入（#3 跟进中） | ✅ JNI 代理 + UPnP 开关（`android#1` 后已可接） |
-| **Wake-on-LAN 远程开机（#7）** | ✅ 已落地 | ✅ 系统等价实现（主网卡 MAC 上报 + 离线按钮） | ✅ 主控发 WOL（#3 跟进中） | ✅ 主控发 WOL + 可选本地 MAC 上报 |
+| **Wake-on-LAN 远程开机（#7 & `core#55`）** | ✅ 已落地（4 级路由含向后兼容 `self_lan` 直发、服务端权威 `wol_reachable`/`wol_reachability_reason` 精确置灰与本地 `/24` 旧服兜底） | ✅ 系统等价实现（主网卡 MAC 上报 + `self_lan` + `wol_reachable` 精确置灰与原因 Tooltip） | ✅ 主控发 WOL（#3 跟进中） | ✅ 主控发 WOL + 可选本地 MAC 上报 |
+| **远程重启 / 关机（`core#55` / `win#39`）** | ✅ 已落地（`rc-daemon` UID/单飞/`O_NOFOLLOW` fail-closed 复读 `/sbin/shutdown` + `HostPowerCoordinator` + AppKit 置顶倒计时窗 + P1/O1/P3 入口与实时倒计时取消横幅） | ✅ 全量对齐（`InitiateSystemShutdownExW` + `ServicePrefs.allow_remote_power` + `HostPowerCoordinator` + 原生 Win32 置顶倒计时窗 + WinUI 3 确认弹窗与倒计时横幅） | 🟡 仅主控对齐（发起远程重启/关机与倒计时取消，移动端默认 `Unsupported`） | 🟡 仅主控对齐（发起远程重启/关机与倒计时取消，移动端默认 `Unsupported`） |
 | **硬件零拷贝管线 + 非对称 AV1/HEVC/H.264** | ✅ SCK + VT + Metal（M3+ AV1 硬解） | ✅ DXGI + NVENC/QSV/AMF（可接入 AV1 硬编/硬解）+ D3D11 | ✅ Metal + VT（A17 Pro+ AV1 硬解，`apple-media v0.2.0`） | ✅ MediaCodec AV1/HEVC/H.264 硬解 + ANativeWindow |
 | **多屏切换 / 改分辨率 / 虚拟屏 / 无头自动虚拟屏 / 熄屏唤醒 / 真实刷新率封顶 & Compute BWE** | ✅ 已落地（`v0.2.78` 含 `CGVirtualDisplay` 无头自动虚拟屏与物理屏休眠精准区分 + 控制端 `no_display_output`/`no_display_hint` 提示 + 5 级刷新率回退链 + 1:1 原画直出 + `ComputeBweController` + 超限帧率禁用/自适应提示） | ✅ 无头自动虚拟屏已对齐（`v0.2.37` / `win#44`：Parsec VDD 自动挂载、`WinDisc` 屏蔽、`target_display_is_asleep` 虚拟屏免挂起与 `HostScreenHintTracker` 0ms 无屏提示）；刷新率封顶待后续对齐 | 🟡 远端屏幕切换与分辨率/帧率菜单（消费 `max_fps` 与 4 项自适应字段；`no_display_output`/`no_display_hint` 可选透出提示） | 🟡 远端屏幕切换与分辨率/帧率菜单（消费 `max_fps` 与 4 项自适应字段；`no_display_output`/`no_display_hint` 可选透出提示） |
 | **防窥模式 / 自动锁屏 / 被控静音 / 观看模式** | ✅ 已落地 | ✅ 系统等价实现（遮罩窗 / `LockWorkStation` / WASAPI 静音） | 🟡 控制端触发控制中心指令（Watch-only / 锁对方屏 / 静音对方） | 🟡 控制端触发控制中心指令 + 协助被控侧基础提示 |
@@ -371,7 +372,7 @@ macOS 桌面端（`crates/rc-ui`）共暴露 **151 个 IPC 命令**（`#[tauri::
 | **W2 文件传输 + #6 权限硬闸门** | ✅ 已落地 | ✅ 全量对齐 | ✅ 全量对齐（`tool_permissions` 实时禁用 + Files 导入导出） | ✅ 全量对齐（SAF/下载目录 + 权限门控） |
 | **W3 远程终端（8 PTY / 256KiB / 本机+远端字体缓存 / 横幅修复 / 锁屏验证）** | ✅ 已落地（`v0.2.3`，`v0.2.75` 同步 `core v0.2.87`） | ✅ 全量对齐（`v0.2.34` `rc-pty-win` ConPTY 被控 + xterm + DPAPI 凭据） | ✅ 远程终端主控面板 + 锁屏口令弹窗 | ✅ 远程终端主控面板 + 锁屏口令弹窗 |
 | **W4 端口映射 + 纯工具热升级（`tools_only`）** | ✅ 已落地 | ✅ 全量对齐 | ✅ 工具页秒开 + 热切全屏桌面 | ✅ 工具页秒开 + 热切全屏桌面 |
-| **统一 `UiError` 4 级 Presenter（`spec v1.0.2`）** | ✅ 已落地（`119 codes / 132 aliases`，含 `codec.encoder_init_failed` 与采集/编码错误精准分流） | ⬜ 待升级 `core v0.2.71` / `spec v1.0.2`（替换 `format_auth_error`） | ⬜ 待升级 `core v0.2.71` / `spec v1.0.2`（`RCErrorModels.swift` + 4 级 Presenter） | ✅ 已合入基础版，待同步 `spec v1.0.2` |
+| **统一 `UiError` 4 级 Presenter（`spec v1.0.3`）** | ✅ 已落地（`126 codes / 139 aliases`，含 `power` 域 7 项错误码与 `codec.encoder_init_failed` 精准分流） | ⬜ 待升级 `core v0.2.103` / `spec v1.0.3`（替换 `format_auth_error`） | ⬜ 待升级 `core v0.2.103` / `spec v1.0.3`（`RCErrorModels.swift` + 4 级 Presenter） | ✅ 已合入基础版，待同步 `spec v1.0.3` |
 | **系统后台开机服务（FD 4096/8192）+ 提权自更新 + 远程升级自动收口** | ✅ `launchd` + 证书钉扎 | ✅ Windows Service + 签名校验 MSI/NSIS | 🔵 受 App Store 2.5.2 限制，CI 绑定 `core` 发布静态版本 | ✅ 运行期 `release-manifest.json` + `.sig` 热更新 `.so` + APK 自更新 |
 | **被控端「本机被控中」状态提示与托盘管理（`#7` 演进）** | ✅ 已落地（主窗 `#localControlledBanner` + 菜单栏状态/断开所有远控） | ⬜ 待对齐（主窗全局横幅 + 托盘断开） | 🟡 平台不适用（仅协助被控时展示状态通知/横幅） | 🟡 协助被控时前台通知栏/悬浮条提示与一键断开 |
 | **多控制端「被控中」全端同步、远程断开与弹窗接管（`#8`）** | ✅ 已落地（侧栏徽标 + P1 横幅/下拉断开 + 接管弹窗 + S1 被踢提示） | ⬜ 待对齐 | ⬜ 待对齐 | ⬜ 待对齐 |

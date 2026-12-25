@@ -90,6 +90,7 @@ impl AgentInner {
             if let Some(ref host) = self.host {
                 host.set_allow_owner_control(ev.allow_remote_control);
             }
+            self.sync_signal_power_capable();
         }
         changed
     }
@@ -121,6 +122,7 @@ impl AgentInner {
         let mut changed = std::mem::take(&mut self.tray_dirty);
         let mut retired = RetiredHandles::default();
         let mut revoked_reason: Option<String> = None;
+        let mut pending_power_commit = None;
 
         if let Some(sig) = self.signal.clone() {
             while let Some(raw_reason) = sig.try_recv_kicked_reason() {
@@ -200,6 +202,19 @@ impl AgentInner {
                 });
                 rc_ui::relay_transport::reject_relay_incoming_fast(incoming, mtls.clone());
             }
+
+            if revoked_reason.is_none() {
+                if let Some(commit) = self.pump_power_events(&sig, now, false) {
+                    pending_power_commit = Some(commit);
+                }
+            } else {
+                // 账号被强制下线：立即丢弃入站队列并重置协调器、关闭本地倒计时窗，防止继续执行或卡死 Committing。
+                while sig.try_recv_device_power_status().is_some() {}
+                while sig.try_recv_power_action_status().is_some() {}
+                while sig.try_recv_power_action().is_some() {}
+                while sig.try_recv_power_action_cancel().is_some() {}
+                self.power.reset_and_dismiss();
+            }
         }
 
         let mut revoked_wipe: Option<(Arc<AuthSessionManager>, u64, String)> = None;
@@ -233,6 +248,7 @@ impl AgentInner {
             self.pending_device_events.clear();
             self.pending_device_wol_events.clear();
             self.pending_control_state_events.clear();
+            self.power.reset_and_dismiss();
             self.clear_host_runtime_fields("", false);
             return PumpOutcome {
                 tray_changed: true,
@@ -240,6 +256,7 @@ impl AgentInner {
                 schedule_host_retry: false,
                 schedule_offline_auth_check: None,
                 revoked_wipe,
+                pending_power_commit: None,
             };
         }
 
@@ -361,6 +378,7 @@ impl AgentInner {
             schedule_host_retry,
             schedule_offline_auth_check,
             revoked_wipe,
+            pending_power_commit,
         }
     }
 }

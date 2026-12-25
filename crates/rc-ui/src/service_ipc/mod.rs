@@ -16,7 +16,7 @@ use crate::permissions::PermissionSnapshot;
 use crate::server_config::ServerStatusSnapshot;
 use crate::signal_client::{
     ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
-    TcpPunchCoordIncoming, WolAckResult,
+    PowerActionAckResult, TcpPunchCoordIncoming, WolAckResult,
 };
 use crate::tcp_p2p::{TcpProbeError, TcpProbeOutcome};
 use crate::ui_error::UiError;
@@ -340,6 +340,40 @@ pub enum ServiceRequest {
     GetInstallUpdateStatus,
     /// 通知后台 `rc-host-agent` 非阻塞重载磁盘硬件编解码能力缓存（空闲且磁盘缺失时异步重检，绝不阻塞热路径）。
     ReloadHardwareCaps,
+    /// 请求 root `rc-daemon` 以固定 argv `/sbin/shutdown` 执行系统重启或关机（仅由 `rc-daemon` 受理）。
+    ExecutePowerAction {
+        /// 动作类型（严格白名单 `"reboot"` | `"shutdown"`）。
+        action: String,
+        /// 是否请求强制关闭阻塞应用。
+        #[serde(default)]
+        force: bool,
+    },
+    /// 通过后台信令长连接向同账号目标在线设备发起远程重启 / 关机指令。
+    RequestPowerAction {
+        /// 目标 9 位设备码。
+        target_device_id: String,
+        /// 动作类型（`"reboot"` | `"shutdown"`）。
+        action: String,
+        /// 请求的倒计时秒数（`0..=300`）。
+        #[serde(default)]
+        delay_secs: u16,
+        /// 是否强制关闭阻塞应用。
+        #[serde(default)]
+        force: bool,
+        /// 超时毫秒数。
+        timeout_ms: u64,
+    },
+    /// 通过后台信令长连接取消在途远程重启 / 关机倒计时。
+    CancelPowerAction {
+        /// 目标 9 位设备码。
+        target_device_id: String,
+        /// 请求唯一标识。
+        request_id: String,
+    },
+    /// 查询后台信令连接缓存的同账号设备 `power_control_capable` 状态映射。
+    GetPowerCapableSnapshot,
+    /// 排空后台信令连接收到的设备电源能力增量与控制端电源状态更新事件批次。
+    DrainPowerEvents,
 }
 
 impl std::fmt::Debug for ServiceRequest {
@@ -488,6 +522,35 @@ impl std::fmt::Debug for ServiceRequest {
                 .finish(),
             Self::ShowControlledPanel => f.write_str("ShowControlledPanel"),
             Self::GetInstallUpdateStatus => f.write_str("GetInstallUpdateStatus"),
+            Self::ExecutePowerAction { action, force } => f
+                .debug_struct("ExecutePowerAction")
+                .field("action", action)
+                .field("force", force)
+                .finish(),
+            Self::RequestPowerAction {
+                target_device_id,
+                action,
+                delay_secs,
+                force,
+                timeout_ms,
+            } => f
+                .debug_struct("RequestPowerAction")
+                .field("target_device_id", target_device_id)
+                .field("action", action)
+                .field("delay_secs", delay_secs)
+                .field("force", force)
+                .field("timeout_ms", timeout_ms)
+                .finish(),
+            Self::CancelPowerAction {
+                target_device_id,
+                request_id,
+            } => f
+                .debug_struct("CancelPowerAction")
+                .field("target_device_id", target_device_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::GetPowerCapableSnapshot => f.write_str("GetPowerCapableSnapshot"),
+            Self::DrainPowerEvents => f.write_str("DrainPowerEvents"),
         }
     }
 }
@@ -622,6 +685,17 @@ pub enum ServiceResponse {
     },
     /// 后台守护服务当前更新安装状态快照应答。
     InstallUpdateStatus(DaemonUpdateInstallStatus),
+    /// 远程电源指令受理确认结果。
+    PowerActionAck(Box<PowerActionAckResult>),
+    /// 远程电源指令失败的结构化错误。
+    PowerActionError(Box<UiError>),
+    /// 后台信令缓存的同账号设备 `power_control_capable` 映射快照。
+    PowerCapableSnapshot {
+        /// `device_id -> power_control_capable` 映射表。
+        devices: HashMap<String, bool>,
+    },
+    /// 后台信令排空的电源能力变更与控制端状态更新事件批次。
+    PowerEvents(PowerEventsBatch),
     /// 请求被拒绝或执行失败。
     Error {
         /// 人类可读错误原因。
@@ -708,6 +782,13 @@ impl std::fmt::Debug for ServiceResponse {
             Self::InstallUpdateStatus(status) => {
                 f.debug_tuple("InstallUpdateStatus").field(status).finish()
             }
+            Self::PowerActionAck(ack) => f.debug_tuple("PowerActionAck").field(ack).finish(),
+            Self::PowerActionError(err) => f.debug_tuple("PowerActionError").field(err).finish(),
+            Self::PowerCapableSnapshot { devices } => f
+                .debug_struct("PowerCapableSnapshot")
+                .field("devices", devices)
+                .finish(),
+            Self::PowerEvents(batch) => f.debug_tuple("PowerEvents").field(batch).finish(),
             Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
         }
     }
@@ -999,9 +1080,11 @@ impl ServiceResponse {
     }
 }
 
+pub mod power;
 pub mod signaling_proxy;
 mod transport;
 
+pub use power::{validate_power_action_wire, PowerEventsBatch};
 pub use signaling_proxy::AgentIpcSignalingProxy;
 pub use transport::{is_unix_socket_listening, IpcClient, IpcServer};
 
