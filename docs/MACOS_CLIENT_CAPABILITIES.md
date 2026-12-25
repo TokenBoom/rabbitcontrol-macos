@@ -6,14 +6,14 @@
 
 ## 基线版本与上游契约
 
-> 2026-12-25 更新。macOS `v0.2.89` 升级锁定 Core `v0.2.101` 与 Apple Media `v0.2.91`，继承 Core `v0.2.101` 全套 P0 低延迟抗风暴修复：Pacer 单帧高分 IDR 1 MiB 防自淘汰保护、桌面/窗口发包防幽灵 `IdrAck` 与仅受理帧推进 `last_sent_frame_seq`、`HostPipeline` `pending_idr_watchdog_only` 来源跟踪与静屏抑制可撤销、客户端 `DeliveryTracker` 乱序防回退与 `>=90fps` 3 槽并发防误淘汰、静默 `InFlight` 健康态免于回退 `500ms` 高频重发及 `[1S CLIENT]` 四桶 `wd_src` 归因统计；完整继承 `v0.2.88`–`v0.2.66` 全部能力。
+> 2026-12-25 更新。macOS `v0.2.90` 升级锁定 Core `v0.2.102` 与 Apple Media `v0.2.92`，继承 Core `v0.2.102` 低帧率静屏新鲜多包在途分片伪 `unh` Watchdog 风暴根治：`DeliveryTracker::has_unhealthy_in_flight(now_us)` 与 `partials_contiguous_after_last` 精确区分新鲜紧邻分片与超期/旧残帧/跳号空洞、Desktop Watchdog `chain_intact` 与连续帧抑制同步收敛（保留 `500ms` 真实丢尾片/点击超期保底）及静屏 `IdrAck` 容忍新鲜后继分片且不污染 `confirmed_static_tail`；完整继承 `v0.2.89`–`v0.2.66` 全部能力。
 
 | 组件 / 仓库 | 参考基线版本 / Commit | 关键依赖与说明 |
 |---|---|---|
-| `rabbitcontrol-macos` | Tag `v0.2.89`（锁定 `core v0.2.101` 与 `apple-media v0.2.91`；接入 Core `v0.2.101` HiDPI 单帧 IDR 防自淘汰、幽灵 `IdrAck` 消除与低帧率看门狗风暴根治；完整继承 `v0.2.88`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 500ms 事件驱动主循环与托盘控制端管理 + `network_monitor.rs` 4s/6-socket 路由指纹监测 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
-| `rabbitcontrol-core` | Tag `v0.2.101`（`v0.2.101`：Pacer 单帧 IDR 1 MiB 兜底防自淘汰、桌面/窗口发包消除幽灵 `IdrAck`、`HostPipeline` `watchdog_only` 来源跟踪与静屏撤销、`DeliveryTracker` 乱序保护与 `>=90fps` 3 槽并发、静默 `InFlight` 健康态放行与 `[1S CLIENT]` `wd_src` 归因；完整继承 `v0.2.100`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
+| `rabbitcontrol-macos` | Tag `v0.2.90`（锁定 `core v0.2.102` 与 `apple-media v0.2.92`；接入 Core `v0.2.102` 低帧率静屏多包在途分片伪 `unh` Watchdog 风暴根治；完整继承 `v0.2.89`–`v0.2.66` 全部能力） | Tauri GUI（`rc-ui` + `--dock-proxy` 独立子进程）+ 系统守护双进程（`rc-daemon` / `rc-host-agent`，`agent.lock` 单实例交接 + `poll(2)` 事件驱动 IPC + DAG 无锁主机生命周期 + `5s` 9901 自动重试 + plist FD 上限 `4096/8192` 与 `ThrottleInterval = 10` + 跨进程 UDP 端口租约 IPC + `status_bar.rs` 500ms 事件驱动主循环与托盘控制端管理 + `network_monitor.rs` 4s/6-socket 路由指纹监测 + `gui.sock` 联动整体退出）+ 原生硬件/OS 后端 + Agent 远控 CLI（`rcctl`）+ 诊断 CLI（`rc-cli`） |
+| `rabbitcontrol-core` | Tag `v0.2.102`（`v0.2.102`：根治低帧率静屏新鲜多包在途分片伪 `unh` Watchdog 风暴——`DeliveryTracker::has_unhealthy_in_flight` + `partials_contiguous_after_last`、`chain_intact`/抑制门控与静屏 `IdrAck` 容忍及 `confirmed_static_tail` 守卫；完整继承 `v0.2.101`–`v0.2.80` 全部能力） | 19 个纯跨平台 Rust crate（协议、单应用多流窗口模式引擎、像素级滚轮、`DeviceHardwareInfo`、`ActiveControllerSummary` / `BusyLanRejectWorker`、`SwitchableTransport`、QUIC BBR/Pacer 低延迟、HiDPI 1:1 物理采集与超采样原生软封顶、双分辨率 HUD、Compute BWE、工具引擎、`rc-client-core`、`rc-ctl-core`） |
 | `rabbitcontrol-server` | Tag `v0.1.16`（Linux 启动期 THP 抑制 + 空闲全 worker `mi_collect(true)` + 有界单飞 `device_kick_seq` 反转读序 Dekker 水印 + 15 张限流/瞬态表周期过期清理与滞回低水位缩容；完整继承 `v0.1.15`） | 独立服务端（`server#2` `active_controllers` 离线宽限交叉验活与显式踢出即时清理、`ConnectRequest.connection_mode` `p2p_only` 零中继分配、`ConnectCancel` 取消中继等待并透传被控端、mTLS 等待槽位取消安全 `close_notify` 预读探测与 `kick_session` 覆盖 `pending` 槽位） |
-| `rabbitcontrol-apple-media` | Tag `v0.2.91` | 升级锁定 `core v0.2.101`；完整继承 `v0.2.90`–`v0.2.72` 全部能力 |
+| `rabbitcontrol-apple-media` | Tag `v0.2.92` | 升级锁定 `core v0.2.102`；完整继承 `v0.2.91`–`v0.2.72` 全部能力 |
 | `rabbitcontrol-spec` | Tag `v1.0.2` | 统一错误目录（**119 个规范错误码、132 个线协议别名**，新增 `codec.encoder_init_failed` 区分硬编初始化失败与系统录屏权限缺失，17 个域、4 端平台覆写）与多语言代码生成 |
 
 ---
