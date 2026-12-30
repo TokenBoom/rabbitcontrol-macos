@@ -64,9 +64,34 @@ mod imp {
     pub(super) const IPV6_GRACE_AFTER_IPV4: Duration = Duration::from_millis(150);
     const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
     const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
-    const POLL_TIMEOUT_MS: c_int = 250;
     const MAX_ACTIVE_QUERIES: usize = 64;
     const MAX_KNOWN_PEERS: usize = 256;
+
+    /// 计算 `libc::poll` 事件驱动阻塞超时（毫秒）：
+    /// - 无任何在途 `resolves` / `addr_queries` / `next_retry_at` 定时器时返回 `-1`（纯待机 0.00 Hz 零唤醒，
+    ///   由 `wake_read` 管道与 DNSService socket FD 即时唤醒）；
+    /// - 存在在途定时器时取全部截止时刻的最小值并钳位至 `[10, c_int::MAX]`，既不截断长退避也防已过期紧循环。
+    pub(super) fn compute_poll_timeout_ms(
+        now: Instant,
+        resolve_deadlines: impl Iterator<Item = Instant>,
+        addr_deadlines: impl Iterator<Item = Instant>,
+        next_retry_at: Option<Instant>,
+    ) -> c_int {
+        let mut earliest: Option<Instant> = next_retry_at;
+        for d in resolve_deadlines.chain(addr_deadlines) {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        }
+        match earliest {
+            None => -1,
+            Some(deadline) => deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(10, c_int::MAX as u128) as c_int,
+        }
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum AddrQueryFinishAction {
@@ -817,17 +842,17 @@ mod imp {
                 }
 
                 let now = Instant::now();
-                let mut poll_timeout_ms = POLL_TIMEOUT_MS;
-                for q in self.addr_queries.values() {
-                    if let Some(deadline) = q.grace_deadline {
-                        let rem_ms = deadline
-                            .saturating_duration_since(now)
-                            .as_millis()
-                            .clamp(10, POLL_TIMEOUT_MS as u128)
-                            as c_int;
-                        poll_timeout_ms = poll_timeout_ms.min(rem_ms);
-                    }
-                }
+                let poll_timeout_ms = compute_poll_timeout_ms(
+                    now,
+                    self.resolves
+                        .values()
+                        .map(|r| r.started_at + RESOLVE_TIMEOUT),
+                    self.addr_queries.values().map(|q| {
+                        let hard = q.started_at + ADDR_QUERY_TIMEOUT;
+                        q.grace_deadline.map_or(hard, |g| g.min(hard))
+                    }),
+                    self.next_retry_at,
+                );
 
                 // SAFETY: `pfds` 为有效连续数组，长度为 `pfds.len()`。
                 let ready = unsafe {

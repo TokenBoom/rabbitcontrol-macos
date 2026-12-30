@@ -401,10 +401,17 @@ impl Drop for AsyncPresentWorker {
 ///
 /// 延迟红线见 crate 文档（D1/D2/D6/D7/D8）。
 pub struct MetalRenderer {
-    /// 必须声明在 `core` 之前：Drop 按字段声明顺序先停止并 join `rc-metal-present` 线程，
-    /// 确保最终释放 `GpuContext` 确定性发生在调用方线程而非后台线程。
+    /// 必须声明在 `last_frame_slot` 与 `core` 之前：Drop 按字段声明顺序先停止并 join `rc-metal-present` 线程，
+    /// 再释放 `last_frame_slot` 归还 `CVPixelBuffer`，最后释放 `GpuContext` 并 `flush_texture_cache`。
     async_worker: Option<AsyncPresentWorker>,
+    /// 异步呈现模式专用最近一帧保留槽（仅短持 O(1) 纳秒锁，与后台 GPU `draw_present_commit` 彻底解耦）。
+    last_frame_slot: Mutex<Option<(RetainedPixelBuffer, (u32, u32))>>,
     core: Arc<Mutex<RendererCore>>,
+    /// 构造期冻结的是否保留末帧配置（异步 `present()` 无锁读）。
+    retain_last_frame: bool,
+    /// 与 `GpuContext` 共享的帧 tag 原子变量（无锁 `Release`/`Acquire`，仅 `bench-metrics`）。
+    #[cfg(feature = "bench-metrics")]
+    next_frame_tag: Arc<AtomicU64>,
     /// 本地镜像的 vsync 开关（免去 `present()` 热路径多余加锁，并在异步模式下作为主状态真值）。
     vsync: bool,
     /// D7 形状缓存统计：GPU 上传次数（同 id 命中不计数；纹理本体缓存在
@@ -426,6 +433,9 @@ impl MetalRenderer {
     fn from_gpu(gpu: GpuContext, cfg: MetalRendererConfig) -> Result<Self> {
         let session_start = cfg.session_start.unwrap_or_else(Instant::now);
         let vsync = cfg.vsync;
+        let retain_last_frame = cfg.retain_last_frame;
+        #[cfg(feature = "bench-metrics")]
+        let next_frame_tag = gpu.next_frame_tag_arc();
         let diag_counters = Arc::new(rc_render::RenderDiagCounters::default());
         let core = Arc::new(Mutex::new(RendererCore {
             gpu,
@@ -447,7 +457,11 @@ impl MetalRenderer {
         };
         Ok(MetalRenderer {
             async_worker,
+            last_frame_slot: Mutex::new(None),
             core,
+            retain_last_frame,
+            #[cfg(feature = "bench-metrics")]
+            next_frame_tag,
             vsync,
             cursor_shape_uploads: 0,
             session_start,
@@ -657,11 +671,18 @@ impl MetalRenderer {
 
     /// 当前是否持有已保留的最近一帧 `CVPixelBuffer`（`retain_last_frame = false` 时恒为 `false`）。
     pub fn has_retained_last_frame(&self) -> bool {
-        self.core
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .gpu
-            .has_retained_last_frame()
+        if self.async_worker.is_some() {
+            self.last_frame_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        } else {
+            self.core
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .gpu
+                .has_retained_last_frame()
+        }
     }
 
     /// 是否正在复用进程级共享 Metal 资源束（`share_process_gpu = true`）。
@@ -707,14 +728,10 @@ impl MetalRenderer {
             .set_present_timing_sink(sink);
     }
 
-    /// 设置下一次 `present` 关联的帧 tag（仅 `bench-metrics`，供 `addPresentedHandler` 回传对账）。
+    /// 设置下一次 `present` 关联的帧 tag（仅 `bench-metrics`，供 `addPresentedHandler` 回传对账，无锁写入）。
     #[cfg(feature = "bench-metrics")]
     pub fn set_next_frame_tag(&self, tag: u64) {
-        self.core
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .gpu
-            .set_next_frame_tag(tag);
+        self.next_frame_tag.store(tag, Ordering::Release);
     }
 }
 
@@ -741,23 +758,26 @@ impl Renderer for MetalRenderer {
 
         if let Some(worker) = self.async_worker.as_ref() {
             let dims = (frame.width, frame.height);
-            // 锁外完成 CoreVideo 尺寸/格式校验与 +1 retain，避免任何热路径多余加锁。
+            // 锁外完成 CoreVideo 尺寸/格式校验与 +1 retain，且异步热路径完全不触碰 `self.core.lock()`，
+            // 避免后台 `rc-metal-present` 冷唤醒 `draw_present_commit` 反向阻塞 `rc-ctrl-decode` 线程。
             let retained =
                 crate::ffi::retain_and_validate_buffer(ptr, dims).map_err(Error::InvalidFrame)?;
-            let queued = {
-                let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-                if core.gpu.retains_last_frame() {
-                    core.gpu
-                        .remember_retained_last_frame(retained.clone(), dims);
-                }
+            if self.retain_last_frame {
+                let prev = self
+                    .last_frame_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace((retained.clone(), dims));
+                // 在锁外释放旧 `CVPixelBuffer` 引用，避免 `CFRelease` 延长持锁时间。
+                drop(prev);
+            }
+            #[cfg(feature = "bench-metrics")]
+            let frame_tag = Some(self.next_frame_tag.load(Ordering::Acquire));
+            let queued = QueuedPresentFrame {
+                buffer: retained,
+                dims,
                 #[cfg(feature = "bench-metrics")]
-                let frame_tag = Some(core.gpu.current_next_frame_tag());
-                QueuedPresentFrame {
-                    buffer: retained,
-                    dims,
-                    #[cfg(feature = "bench-metrics")]
-                    frame_tag,
-                }
+                frame_tag,
             };
             let prev_err = {
                 let (lock, cv) = &*worker.mailbox;
@@ -889,9 +909,24 @@ impl Renderer for MetalRenderer {
     }
 
     fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
+        let async_last_frame = if self.async_worker.is_some() {
+            self.last_frame_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            None
+        };
         let async_re_present = {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-            let canvas = core.gpu.last_frame_size().unwrap_or(core.state.size);
+            let canvas = if self.async_worker.is_some() {
+                async_last_frame
+                    .as_ref()
+                    .map(|(_, dims)| *dims)
+                    .unwrap_or(core.state.size)
+            } else {
+                core.gpu.last_frame_size().unwrap_or(core.state.size)
+            };
             validate_still_tile_patch(patch, canvas)?;
             core.gpu
                 .upload_still_tile(patch.rect, patch.format, &patch.pixels, canvas)
@@ -902,8 +937,8 @@ impl Renderer for MetalRenderer {
             core.has_still_overlay = true;
             if self.async_worker.is_some() {
                 // 异步模式下绝不在调用线程触碰 `CAMetalLayer::nextDrawable()`（避免 ABBA 死锁与乱序提交），
-                // 克隆最近帧留待锁外经邮箱交由 `rc-metal-present` 重呈现。
-                core.gpu.clone_last_frame_retained()
+                // 使用锁外已克隆的最近帧经邮箱交由 `rc-metal-present` 重呈现。
+                async_last_frame
             } else {
                 // 静态屏下视频不会立刻推送新帧，用已保留的上一帧尽力重呈现一次。
                 let cursor = core.cursor_overlay();

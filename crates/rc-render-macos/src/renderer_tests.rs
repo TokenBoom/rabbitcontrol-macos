@@ -766,3 +766,58 @@ fn anti_burst_pacer_absorbs_early_bursts_without_delaying_wakeup_or_60fps() {
         "晚到帧后的紧邻追赶突发应等待 ~2.83ms，实际 {w_catchup:?}"
     );
 }
+
+#[test]
+fn async_present_does_not_contend_with_core_lock_held_by_gpu_commit() {
+    let mut r = MetalRenderer::new(MetalRendererConfig {
+        size: (64, 64),
+        vsync: false,
+        async_present: true,
+        retain_last_frame: true,
+        ..MetalRendererConfig::default()
+    })
+    .expect("需要 Metal 设备");
+    let buf = ffi::test_support::pixel_buffer_bgra_filled(64, 64, [20, 40, 60, 255]);
+
+    // 模拟后台 `rc-metal-present` 线程在冷 GPU 唤醒时持续持有 `self.core.lock()` 50ms：
+    // 异步 `present()` 必须完全不碰 `self.core.lock()`，在 < 10ms 内非阻塞返回且更新保留末帧。
+    let core_clone = std::sync::Arc::clone(&r.core);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = core_clone.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = held_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    held_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("holder acquired core lock");
+
+    let t0 = Instant::now();
+    r.present(cv_frame(&buf, 64, 64))
+        .expect("async present must succeed while core lock is held");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(10),
+        "async present must not block on core.lock() (elapsed={elapsed:?})"
+    );
+    assert!(
+        r.has_retained_last_frame(),
+        "async present must update last_frame_slot without waiting for core.lock()"
+    );
+
+    let _ = release_tx.send(());
+    holder.join().expect("holder join");
+
+    // 释放 core 锁后，apply_still_tile 必须能读取 last_frame_slot 并正常重呈。
+    let patch = StillTilePatch {
+        stream_epoch: 1,
+        base_frame_seq: 1,
+        rect: Rect::new(0, 0, 8, 8),
+        format: PixelFormat::Rgba8,
+        pixels: [100u8, 120, 140, 255].repeat(8 * 8),
+    };
+    r.apply_still_tile(&patch)
+        .expect("apply_still_tile must read async last_frame_slot");
+    drop(r);
+}

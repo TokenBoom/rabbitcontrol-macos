@@ -263,16 +263,11 @@ impl GpuContext {
         *guard = sink;
     }
 
-    /// 设置下一次 `present` 关联的帧 tag（仅 `bench-metrics`）。
+    /// 克隆与 `GpuContext` 共享的帧 tag 原子句柄，供异步 `MetalRenderer::present` / `set_next_frame_tag`
+    /// 无锁读写（消除与后台 `draw_present_commit` 争抢 `core.lock()`，仅 `bench-metrics`）。
     #[cfg(feature = "bench-metrics")]
-    pub(crate) fn set_next_frame_tag(&self, tag: u64) {
-        self.next_frame_tag.store(tag, Ordering::Relaxed);
-    }
-
-    /// 读取当前待关联帧 tag（供异步呈现路径在入队时精确快照，仅 `bench-metrics`）。
-    #[cfg(feature = "bench-metrics")]
-    pub(crate) fn current_next_frame_tag(&self) -> u64 {
-        self.next_frame_tag.load(Ordering::Relaxed)
+    pub(crate) fn next_frame_tag_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.next_frame_tag)
     }
 
     /// 克隆一份 `CAMetalLayer` 句柄供异步呈现线程锁外调用 `nextDrawable()`。
@@ -456,22 +451,6 @@ impl GpuContext {
         declared: (u32, u32),
     ) -> Result<(FrameSource, FrameKeepAlive), String> {
         self.wrap_retained_buffer(buffer.0, declared)
-    }
-
-    /// 记住已 retain 的跨线程最近一帧（供静帧无损补帧即时重呈现使用）。
-    pub(crate) fn remember_retained_last_frame(
-        &mut self,
-        buffer: RetainedPixelBuffer,
-        size: (u32, u32),
-    ) {
-        self.remember_last_frame(buffer.0, size);
-    }
-
-    /// 克隆最近一次呈现帧的跨线程强引用（供异步 `apply_still_tile` 经邮箱重呈现，不阻塞调用线程）。
-    pub(crate) fn clone_last_frame_retained(&self) -> Option<(RetainedPixelBuffer, (u32, u32))> {
-        self.last_frame
-            .as_ref()
-            .map(|(buf, dims)| (RetainedPixelBuffer(buf.clone()), *dims))
     }
 
     /// 把 `CVPixelBuffer`（裸指针，借用）零拷贝包装成采样纹理（D1）。
@@ -673,7 +652,7 @@ impl GpuContext {
         has_still_overlay: bool,
     ) -> Result<(), String> {
         #[cfg(feature = "bench-metrics")]
-        let tag = Some(self.next_frame_tag.load(Ordering::Relaxed));
+        let tag = Some(self.next_frame_tag.load(Ordering::Acquire));
         #[cfg(not(feature = "bench-metrics"))]
         let tag = None;
         self.draw_present_commit_inner(drawable, source, keep, overlay, has_still_overlay, tag)

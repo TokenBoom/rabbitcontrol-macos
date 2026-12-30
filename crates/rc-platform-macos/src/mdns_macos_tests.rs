@@ -102,3 +102,57 @@ fn mdns_provider_retries_after_transient_spawn_failure_and_rebuilds_after_exit()
     assert!(!Arc::ptr_eq(&first, &rebuilt));
     assert_eq!(spawn_count, 2);
 }
+
+#[test]
+fn mdns_compute_poll_timeout_ms_sleeps_indefinitely_when_idle_and_tracks_earliest_deadline() {
+    use std::time::{Duration, Instant};
+
+    use super::imp::compute_poll_timeout_ms;
+
+    let now = Instant::now();
+
+    // 1) 无 resolves、无 addr_queries、无 next_retry_at -> 返回 -1（0.00 Hz 纯事件驱动等待）。
+    assert_eq!(
+        compute_poll_timeout_ms(now, std::iter::empty(), std::iter::empty(), None),
+        -1
+    );
+
+    // 2) 仅存在 grace_deadline = now + 150ms -> 返回 150（>= 10 && <= 150）。
+    let t_grace = compute_poll_timeout_ms(
+        now,
+        std::iter::empty(),
+        std::iter::once(now + Duration::from_millis(150)),
+        None,
+    );
+    assert!((10..=150).contains(&t_grace), "got {t_grace}");
+
+    // 3) 仅存在 next_retry_at = now + 2000ms -> 保留完整退避，不被误截断至旧 250ms。
+    let t_retry = compute_poll_timeout_ms(
+        now,
+        std::iter::empty(),
+        std::iter::empty(),
+        Some(now + Duration::from_millis(2_000)),
+    );
+    assert!(
+        (1_500..=2_000).contains(&t_retry),
+        "next_retry_at must not be clamped to 250ms, got {t_retry}"
+    );
+
+    // 4) 混合多定时器（resolve 5s / grace 150ms / next_retry 40ms）-> 取三者最小值 ~40ms。
+    let t_min = compute_poll_timeout_ms(
+        now,
+        std::iter::once(now + Duration::from_secs(5)),
+        std::iter::once(now + Duration::from_millis(150)),
+        Some(now + Duration::from_millis(40)),
+    );
+    assert!((35..=40).contains(&t_min), "got {t_min}");
+
+    // 5) 截止时刻已略微过期 -> 钳位返回 10ms（非 0 防忙等、非负）。
+    let t_expired = compute_poll_timeout_ms(
+        now + Duration::from_millis(50),
+        std::iter::once(now),
+        std::iter::empty(),
+        None,
+    );
+    assert_eq!(t_expired, 10);
+}
