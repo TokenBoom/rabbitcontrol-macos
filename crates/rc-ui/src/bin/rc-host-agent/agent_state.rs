@@ -27,6 +27,8 @@ use crate::ipc_and_signal::{
 
 pub(crate) const MAX_PENDING_DEVICE_EVENTS: usize = 64;
 pub(crate) const HOST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// 运行态检查磁盘设备证书序列号漂移的兜底周期（防 `rc-daemon` 续签 IPC 瞬态丢失）。
+pub(crate) const CERT_SYNC_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const OFFLINE_DISK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn normalize_device_id_digits(raw: &str) -> String {
@@ -46,6 +48,7 @@ pub(crate) enum HostTransitionPlan {
         cfg: UiHostConfig,
         epoch: u64,
         cancel_flag: Arc<AtomicBool>,
+        cert_serial: Option<String>,
     },
 }
 
@@ -61,6 +64,7 @@ pub(crate) struct PumpOutcome {
     pub(crate) retired: RetiredHandles,
     pub(crate) schedule_host_retry: bool,
     pub(crate) schedule_offline_auth_check: Option<u64>,
+    pub(crate) schedule_cert_sync_check: Option<u64>,
     pub(crate) revoked_wipe: Option<(Arc<AuthSessionManager>, u64, String)>,
     pub(crate) pending_power_commit: Option<crate::power_ctrl::PendingPowerCommit>,
 }
@@ -94,6 +98,8 @@ pub(crate) struct AgentInner {
     pub(crate) permissions: PermissionSnapshot,
     pub(crate) degraded_permissions: bool,
     pub(crate) last_offline_disk_check: Instant,
+    pub(crate) last_cert_sync_check: Instant,
+    pub(crate) loaded_cert_serial: Option<String>,
     pub(crate) last_host_retry_at: Option<Instant>,
     pub(crate) state_epoch: u64,
     pub(crate) auth_epoch: u64,
@@ -164,6 +170,8 @@ impl AgentInner {
             permissions,
             degraded_permissions: false,
             last_offline_disk_check: Instant::now(),
+            last_cert_sync_check: Instant::now(),
+            loaded_cert_serial: None,
             last_host_retry_at: None,
             state_epoch: 0,
             auth_epoch: 0,
@@ -262,6 +270,10 @@ impl AgentInner {
     }
 
     pub(crate) fn build_mtls_bundle(&mut self) -> Option<SessionMtlsBundle> {
+        self.build_mtls_bundle_with_serial().map(|(b, _)| b)
+    }
+
+    pub(crate) fn build_mtls_bundle_with_serial(&mut self) -> Option<(SessionMtlsBundle, String)> {
         #[cfg(test)]
         {
             self.mtls_build_count = self.mtls_build_count.saturating_add(1);
@@ -287,14 +299,18 @@ impl AgentInner {
             }
         }
         let key_pem = cert_mgr.tls_key_pem().ok()?;
-        Some(SessionMtlsBundle {
-            ca_cert_pem,
-            cert_pem,
-            key_pem,
-            local_user_id: meta.user_id,
-            expected_peer_device_id: None,
-            expected_peer_user_id: None,
-        })
+        let serial_hex = meta.serial_hex;
+        Some((
+            SessionMtlsBundle {
+                ca_cert_pem,
+                cert_pem,
+                key_pem,
+                local_user_id: meta.user_id,
+                expected_peer_device_id: None,
+                expected_peer_user_id: None,
+            },
+            serial_hex,
+        ))
     }
 
     pub(crate) fn start_lan(&mut self, local_hostname: String) {
@@ -336,6 +352,7 @@ impl AgentInner {
         self.connected_peer = None;
         self.pending_approval = None;
         self.active_controllers.clear();
+        self.loaded_cert_serial = None;
         self.degraded_permissions = degraded;
     }
 
@@ -343,7 +360,10 @@ impl AgentInner {
     pub(crate) fn sync_running_host_runtime_fields(&mut self) {
         let allow_remote_assist = self.effective_allow_remote_assist();
         let owner_verifier = self.build_owner_verifier();
-        let mtls_bundle = self.build_mtls_bundle();
+        let (mtls_bundle, cert_serial) = match self.build_mtls_bundle_with_serial() {
+            Some((bundle, serial)) => (Some(bundle), Some(serial)),
+            None => (None, None),
+        };
         let file_transfer_dir = Some(self.prefs.resolved_file_transfer_dir());
         let pw_opt = if self.password.is_empty() {
             None
@@ -370,6 +390,7 @@ impl AgentInner {
             host.set_window_mode_allowed(window_mode_allowed);
             host.set_owner_verifier(owner_verifier);
             host.set_mtls_config(mtls_bundle, true);
+            self.loaded_cert_serial = cert_serial;
             host.set_file_transfer_dir(file_transfer_dir);
             host.set_password_mode(pw_opt, auto_rotate);
             host.set_signal_client(sig);
@@ -418,7 +439,10 @@ impl AgentInner {
 
         let owner_verifier = self.build_owner_verifier();
         let allow_remote_assist = self.effective_allow_remote_assist();
-        let mtls_bundle = self.build_mtls_bundle();
+        let (mtls_bundle, cert_serial) = match self.build_mtls_bundle_with_serial() {
+            Some((bundle, serial)) => (Some(bundle), Some(serial)),
+            None => (None, None),
+        };
         let file_transfer_dir = Some(self.prefs.resolved_file_transfer_dir());
         let listen_addr = host_bridge::default_host_listen_addr();
         let require_approval = self.session_type != ServiceSessionType::LoginWindow;
@@ -455,6 +479,7 @@ impl AgentInner {
             cfg,
             epoch: self.state_epoch,
             cancel_flag,
+            cert_serial,
         }
     }
 
@@ -464,6 +489,7 @@ impl AgentInner {
         &mut self,
         res: Result<HostHandle, String>,
         spawned_epoch: u64,
+        cert_serial: Option<String>,
         stopping: bool,
     ) -> CommitHostOutcome {
         self.active_spawn_cancel = None;
@@ -495,6 +521,7 @@ impl AgentInner {
                 } else {
                     "sck+videotoolbox".to_string()
                 };
+                self.loaded_cert_serial = cert_serial;
                 self.host = Some(handle);
                 self.mark_tray_dirty();
                 if self.state_epoch != spawned_epoch {
@@ -878,6 +905,7 @@ impl AgentInner {
         self.cancel_active_spawn();
         self.p2p_port_leases.clear();
         self.active_controllers.clear();
+        self.loaded_cert_serial = None;
         if let Some(ref s) = self.signal {
             s.request_stop();
         }

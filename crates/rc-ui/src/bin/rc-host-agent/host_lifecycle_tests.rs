@@ -102,6 +102,8 @@ fn build_authenticated_inner(base: &std::path::Path) -> AgentInner {
         permissions: PermissionSnapshot::from_flags(true, true, true, true, None),
         degraded_permissions: false,
         last_offline_disk_check: Instant::now(),
+        last_cert_sync_check: Instant::now(),
+        loaded_cert_serial: None,
         last_host_retry_at: None,
         state_epoch: 0,
         auth_epoch: 0,
@@ -219,15 +221,21 @@ fn commit_guards_logout_and_degraded_on_err_and_reconciles_epoch_drift() {
     let granted = PermissionSnapshot::from_flags(true, true, true, true, None);
 
     // 1) NeedSpawn 窗口内发生登出：Err 提交不得把 backend 覆写为 "error"，Ok 提交必须退回 retired
-    let (cfg, epoch, cancel_flag) = match inner.prepare_host_transition(granted.clone(), false) {
-        HostTransitionPlan::NeedSpawn {
-            cfg,
-            epoch,
-            cancel_flag,
-        } => (cfg, epoch, cancel_flag),
-        _ => panic!("expected NeedSpawn"),
-    };
+    let (cfg, epoch, cancel_flag, cert_serial) =
+        match inner.prepare_host_transition(granted.clone(), false) {
+            HostTransitionPlan::NeedSpawn {
+                cfg,
+                epoch,
+                cancel_flag,
+                cert_serial,
+            } => (cfg, epoch, cancel_flag, cert_serial),
+            _ => panic!("expected NeedSpawn"),
+        };
     assert!(!cancel_flag.load(Ordering::Acquire));
+    assert!(
+        inner.loaded_cert_serial.is_none(),
+        "HostHandle 尚未提交前不得提前写入 loaded_cert_serial"
+    );
 
     inner.current_auth().wipe_local_credentials();
     let _ = inner.prepare_host_transition(granted.clone(), false);
@@ -237,17 +245,29 @@ fn commit_guards_logout_and_degraded_on_err_and_reconciles_epoch_drift() {
     );
     assert_eq!(inner.backend, "");
 
-    let err_out = inner.commit_spawned_host(Err("late bind err".to_string()), epoch, false);
+    let err_out = inner.commit_spawned_host(
+        Err("late bind err".to_string()),
+        epoch,
+        Some("serial-aborted".to_string()),
+        false,
+    );
     assert!(err_out.result.is_err());
+    assert!(inner.loaded_cert_serial.is_none());
     assert_eq!(
         inner.backend, "",
         "登出后迟到的 Err 不得把空 backend 覆写为 error"
     );
 
     let dummy_host = spawn_test_ephemeral_host(cfg, None).unwrap();
-    let ok_out = inner.commit_spawned_host(Ok(dummy_host), epoch, false);
+    let ok_out = inner.commit_spawned_host(
+        Ok(dummy_host),
+        epoch,
+        Some("serial-aborted".to_string()),
+        false,
+    );
     assert!(ok_out.result.is_err());
     assert!(inner.host.is_none());
+    assert!(inner.loaded_cert_serial.is_none());
     if let Some(mut h) = ok_out.retired {
         h.stop();
     } else {
@@ -256,12 +276,13 @@ fn commit_guards_logout_and_degraded_on_err_and_reconciles_epoch_drift() {
 
     // 2) Epoch 漂移对账：NeedSpawn 期间修改 allow_assist_file_transfer 与 allow_owner_control，提交后自动同步至新 HostHandle
     let mut inner2 = build_authenticated_inner(&base);
-    let (cfg2, epoch2, _) = match inner2.prepare_host_transition(granted, false) {
+    let (cfg2, epoch2, _, cert_serial2) = match inner2.prepare_host_transition(granted, false) {
         HostTransitionPlan::NeedSpawn {
             cfg,
             epoch,
             cancel_flag,
-        } => (cfg, epoch, cancel_flag),
+            cert_serial,
+        } => (cfg, epoch, cancel_flag, cert_serial),
         _ => panic!("expected NeedSpawn"),
     };
     let mut next_prefs = inner2.prefs.clone();
@@ -285,8 +306,15 @@ fn commit_guards_logout_and_degraded_on_err_and_reconciles_epoch_drift() {
     }));
     assert_ne!(inner2.state_epoch, epoch2);
 
+    let _ = cert_serial;
+    let _ = cert_serial2;
     let host2 = spawn_test_ephemeral_host(cfg2, None).unwrap();
-    let out2 = inner2.commit_spawned_host(Ok(host2), epoch2, false);
+    let out2 = inner2.commit_spawned_host(
+        Ok(host2),
+        epoch2,
+        Some("serial-before-drift".to_string()),
+        false,
+    );
     assert!(out2.result.is_ok());
     assert!(
         !inner2

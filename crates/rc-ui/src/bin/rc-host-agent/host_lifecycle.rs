@@ -180,6 +180,7 @@ pub(crate) struct AgentCoordinator {
     pub(crate) keep_awake: rc_ui::power::KeepAwakeManager,
     pub(crate) host_retry_in_flight: AtomicBool,
     pub(crate) offline_check_in_flight: AtomicBool,
+    pub(crate) cert_sync_in_flight: AtomicBool,
     pub(crate) revoked_wipe_pending: AtomicUsize,
     pub(crate) stop_flag: Arc<AtomicBool>,
     pub(crate) event_waker: Option<AgentWaker>,
@@ -197,6 +198,7 @@ impl AgentCoordinator {
             keep_awake: rc_ui::power::KeepAwakeManager::new(),
             host_retry_in_flight: AtomicBool::new(false),
             offline_check_in_flight: AtomicBool::new(false),
+            cert_sync_in_flight: AtomicBool::new(false),
             revoked_wipe_pending: AtomicUsize::new(0),
             stop_flag,
             event_waker,
@@ -373,6 +375,7 @@ impl AgentCoordinator {
                 cfg,
                 epoch,
                 cancel_flag,
+                cert_serial,
             } => {
                 let spawn_res = if self.is_stopping() || cancel_flag.load(Ordering::Acquire) {
                     Err("host listener stopped during bind".to_string())
@@ -381,7 +384,7 @@ impl AgentCoordinator {
                 };
                 let outcome = {
                     let mut guard = self.agent.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.commit_spawned_host(spawn_res, epoch, self.is_stopping())
+                    guard.commit_spawned_host(spawn_res, epoch, cert_serial, self.is_stopping())
                 };
                 if let Some(mut retired) = outcome.retired {
                     retired.stop();

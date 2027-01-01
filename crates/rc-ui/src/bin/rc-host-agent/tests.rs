@@ -361,6 +361,8 @@ fn start_signal_syncs_live_host_signal_client_on_start_replace_and_clear() {
         permissions: permissions::check_permissions(),
         degraded_permissions: false,
         last_offline_disk_check: std::time::Instant::now(),
+        last_cert_sync_check: std::time::Instant::now(),
+        loaded_cert_serial: None,
         last_host_retry_at: None,
         state_epoch: 0,
         auth_epoch: 0,
@@ -529,6 +531,8 @@ fn p2p_port_lease_lifecycle_rejects_invalid_enforces_cap_renews_releases_and_exp
         permissions: permissions::check_permissions(),
         degraded_permissions: false,
         last_offline_disk_check: std::time::Instant::now(),
+        last_cert_sync_check: std::time::Instant::now(),
+        loaded_cert_serial: None,
         last_host_retry_at: None,
         state_epoch: 0,
         auth_epoch: 0,
@@ -649,9 +653,10 @@ fn try_ensure_host_state_with_permissions(
             cfg,
             epoch,
             cancel_flag,
+            cert_serial,
         } => {
             let res = HostHandle::spawn_cancelable(cfg, Some(cancel_flag));
-            let outcome = inner.commit_spawned_host(res, epoch, false);
+            let outcome = inner.commit_spawned_host(res, epoch, cert_serial, false);
             if let Some(mut r) = outcome.retired {
                 r.stop();
             }
@@ -753,6 +758,8 @@ fn try_ensure_host_state_clears_active_controllers_on_degraded_permissions_and_l
         permissions: permissions::PermissionSnapshot::from_flags(true, true, true, true, None),
         degraded_permissions: false,
         last_offline_disk_check: std::time::Instant::now(),
+        last_cert_sync_check: std::time::Instant::now(),
+        loaded_cert_serial: None,
         last_host_retry_at: None,
         state_epoch: 0,
         auth_epoch: 0,

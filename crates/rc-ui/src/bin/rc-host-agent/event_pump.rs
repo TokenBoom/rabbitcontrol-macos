@@ -16,8 +16,8 @@ use rc_ui::service_ipc::{
 use rc_ui::signal_client::{DeviceStatusEvent, DeviceWolCapabilityEvent};
 
 use crate::agent_state::{
-    normalize_device_id_digits, AgentInner, PumpOutcome, HOST_RETRY_INTERVAL,
-    MAX_PENDING_DEVICE_EVENTS, OFFLINE_DISK_CHECK_INTERVAL,
+    normalize_device_id_digits, AgentInner, PumpOutcome, CERT_SYNC_CHECK_INTERVAL,
+    HOST_RETRY_INTERVAL, MAX_PENDING_DEVICE_EVENTS, OFFLINE_DISK_CHECK_INTERVAL,
 };
 use crate::ipc_and_signal::RetiredHandles;
 
@@ -255,6 +255,7 @@ impl AgentInner {
                 retired: retired_all,
                 schedule_host_retry: false,
                 schedule_offline_auth_check: None,
+                schedule_cert_sync_check: None,
                 revoked_wipe,
                 pending_power_commit: None,
             };
@@ -372,11 +373,23 @@ impl AgentInner {
             false
         };
 
+        let schedule_cert_sync_check = if !stopping
+            && self.is_authenticated()
+            && self.host.is_some()
+            && now.saturating_duration_since(self.last_cert_sync_check) >= CERT_SYNC_CHECK_INTERVAL
+        {
+            self.last_cert_sync_check = now;
+            Some(self.auth_epoch)
+        } else {
+            None
+        };
+
         PumpOutcome {
             tray_changed: changed,
             retired,
             schedule_host_retry,
             schedule_offline_auth_check,
+            schedule_cert_sync_check,
             revoked_wipe,
             pending_power_commit,
         }

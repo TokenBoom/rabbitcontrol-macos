@@ -10,6 +10,7 @@
 #![deny(unsafe_code)]
 
 mod agent_state;
+mod cert_sync;
 mod event_pump;
 mod host_lifecycle;
 mod instance_lock;
@@ -483,6 +484,9 @@ fn main() {
             if let Some(auth_epoch) = outcome.schedule_offline_auth_check {
                 coord_tick.trigger_offline_auth_check_async(auth_epoch);
             }
+            if let Some(auth_epoch) = outcome.schedule_cert_sync_check {
+                coord_tick.trigger_cert_sync_check_async(auth_epoch);
+            }
             if let Some(power_commit) = outcome.pending_power_commit {
                 power_ctrl::spawn_power_commit_async(power_commit);
             }
@@ -522,6 +526,9 @@ fn main() {
             }
             if let Some(auth_epoch) = outcome.schedule_offline_auth_check {
                 coordinator.trigger_offline_auth_check_async(auth_epoch);
+            }
+            if let Some(auth_epoch) = outcome.schedule_cert_sync_check {
+                coordinator.trigger_cert_sync_check_async(auth_epoch);
             }
             if let Some(power_commit) = outcome.pending_power_commit {
                 power_ctrl::spawn_power_commit_async(power_commit);

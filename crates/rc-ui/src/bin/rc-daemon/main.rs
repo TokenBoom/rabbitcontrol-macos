@@ -196,9 +196,101 @@ fn tighten_daemon_auth_and_certs() {
     tighten_dir_tree_shallow(&rc_ui::cert_manager::default_certs_dir());
 }
 
+/// 证书续签后向 `rc-host-agent` 推送 `RefreshAuthAndCerts` 的最大尝试次数。
+const AGENT_NOTIFY_MAX_ATTEMPTS: usize = 3;
+/// 证书续签通知重试退避间隔（每次等待均可被 `stop_flag` 或代际取消标志立即打断）。
+const AGENT_NOTIFY_RETRY_BACKOFFS: [Duration; 2] =
+    [Duration::from_millis(200), Duration::from_millis(600)];
+
+fn sleep_interruptible(duration: Duration, cancel_flags: &[&AtomicBool]) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel_flags.iter().any(|f| f.load(Ordering::Acquire)) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(20)));
+    }
+    !cancel_flags.iter().any(|f| f.load(Ordering::Acquire))
+}
+
+fn notify_agent_refresh_with_retry_using<F>(
+    max_attempts: usize,
+    backoffs: &[Duration],
+    cancel_flags: &[&AtomicBool],
+    mut call_once: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), String>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        if cancel_flags.iter().any(|f| f.load(Ordering::Acquire)) {
+            return Err("cancelled".to_string());
+        }
+        match call_once() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = err;
+                if attempt + 1 < attempts {
+                    let delay = backoffs
+                        .get(attempt)
+                        .copied()
+                        .unwrap_or_else(|| Duration::from_millis(200));
+                    if !sleep_interruptible(delay, cancel_flags) {
+                        return Err("cancelled".to_string());
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn spawn_notify_agent_refresh_with_retry(
+    thread_name: &'static str,
+    agent_sock: std::path::PathBuf,
+    secret: String,
+    stop_flag: Arc<AtomicBool>,
+    gen_cancel: Option<Arc<AtomicBool>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let cancel_refs: Vec<&AtomicBool> = match gen_cancel.as_deref() {
+                Some(g) => vec![stop_flag.as_ref(), g],
+                None => vec![stop_flag.as_ref()],
+            };
+            let res = notify_agent_refresh_with_retry_using(
+                AGENT_NOTIFY_MAX_ATTEMPTS,
+                &AGENT_NOTIFY_RETRY_BACKOFFS,
+                &cancel_refs,
+                || {
+                    IpcClient::call_with_secret(
+                        &agent_sock,
+                        &secret,
+                        ServiceRequest::RefreshAuthAndCerts,
+                        Duration::from_secs(2),
+                    )
+                    .map(|_| ())
+                },
+            );
+            if let Err(err) = res {
+                if !cancel_refs.iter().any(|f| f.load(Ordering::Acquire)) {
+                    eprintln!(
+                        "[rc-daemon] 通知 rc-host-agent 刷新认证/证书失败（已重试 {} 次）：{err}",
+                        AGENT_NOTIFY_MAX_ATTEMPTS
+                    );
+                }
+            }
+        });
+}
+
 struct DaemonRuntime {
     auth: Arc<AuthSessionManager>,
     maintainer: Mutex<Option<AuthMaintainerHandle>>,
+    maintainer_cancel: Mutex<Option<Arc<AtomicBool>>>,
     auth_sync_lock: Mutex<()>,
     install_lock: Mutex<()>,
     install_status: Mutex<DaemonUpdateInstallStatus>,
@@ -225,18 +317,13 @@ impl DaemonRuntime {
     }
 
     fn notify_agent_refresh_async(&self) {
-        let sock = config_paths::agent_socket_path();
-        let sec = self.ipc_secret.clone();
-        let _ = std::thread::Builder::new()
-            .name("rc-daemon-kick-notify".to_string())
-            .spawn(move || {
-                let _ = IpcClient::call_with_secret(
-                    &sock,
-                    &sec,
-                    ServiceRequest::RefreshAuthAndCerts,
-                    Duration::from_secs(2),
-                );
-            });
+        spawn_notify_agent_refresh_with_retry(
+            "rc-daemon-kick-notify",
+            config_paths::agent_socket_path(),
+            self.ipc_secret.clone(),
+            Arc::clone(&self.stop_flag),
+            None,
+        );
     }
 
     fn restart_maintainer(&self) {
@@ -245,6 +332,20 @@ impl DaemonRuntime {
         let secret = self.ipc_secret.clone();
         let agent_sock_kick = agent_sock.clone();
         let secret_kick = secret.clone();
+        let stop_for_cert = Arc::clone(&self.stop_flag);
+        let stop_for_kick = Arc::clone(&self.stop_flag);
+        let gen_cancel = Arc::new(AtomicBool::new(false));
+        let gen_cancel_cert = Arc::clone(&gen_cancel);
+        let gen_cancel_kick = Arc::clone(&gen_cancel);
+
+        if let Some(prev_cancel) = self
+            .maintainer_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(gen_cancel)
+        {
+            prev_cancel.store(true, Ordering::Release);
+        }
 
         let new_handle = auth.spawn_background_maintainer_with_callbacks(
             Duration::from_secs(30),
@@ -254,27 +355,23 @@ impl DaemonRuntime {
             },
             move || {
                 tighten_daemon_auth_and_certs();
-                let _ = IpcClient::call_with_secret(
-                    &agent_sock,
-                    &secret,
-                    ServiceRequest::RefreshAuthAndCerts,
-                    Duration::from_secs(2),
+                spawn_notify_agent_refresh_with_retry(
+                    "rc-daemon-cert-notify",
+                    agent_sock.clone(),
+                    secret.clone(),
+                    Arc::clone(&stop_for_cert),
+                    Some(Arc::clone(&gen_cancel_cert)),
                 );
             },
             move |reason| {
                 eprintln!("[rc-daemon] 认证需要重新登录: {reason}");
-                let sock = agent_sock_kick.clone();
-                let sec = secret_kick.clone();
-                let _ = std::thread::Builder::new()
-                    .name("rc-daemon-kick-notify".to_string())
-                    .spawn(move || {
-                        let _ = IpcClient::call_with_secret(
-                            &sock,
-                            &sec,
-                            ServiceRequest::RefreshAuthAndCerts,
-                            Duration::from_secs(2),
-                        );
-                    });
+                spawn_notify_agent_refresh_with_retry(
+                    "rc-daemon-kick-notify",
+                    agent_sock_kick.clone(),
+                    secret_kick.clone(),
+                    Arc::clone(&stop_for_kick),
+                    Some(Arc::clone(&gen_cancel_kick)),
+                );
             },
         );
 
@@ -289,6 +386,14 @@ impl DaemonRuntime {
     }
 
     fn stop_maintainer(&self) {
+        if let Some(prev_cancel) = self
+            .maintainer_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev_cancel.store(true, Ordering::Release);
+        }
         if let Some(mut handle) = self
             .maintainer
             .lock()
@@ -657,6 +762,7 @@ fn main() {
     let rt = Arc::new(DaemonRuntime {
         auth,
         maintainer: Mutex::new(None),
+        maintainer_cancel: Mutex::new(None),
         auth_sync_lock: Mutex::new(()),
         install_lock: Mutex::new(()),
         install_status: Mutex::new(DaemonUpdateInstallStatus::Idle),
@@ -753,3 +859,6 @@ fn main() {
     let _install_drain = rt.install_lock.lock().unwrap_or_else(|e| e.into_inner());
     rt.stop_maintainer();
 }
+
+#[cfg(test)]
+mod tests;
